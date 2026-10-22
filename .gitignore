@@ -1,0 +1,5 @@
+/target/
+**/target/
+langswap.ini
+langswap.log
+/langswap/

@@ -1,0 +1,425 @@
+#![windows_subsystem = "windows"]
+
+mod calibrate;
+mod clip;
+mod keys;
+mod layout;
+mod log;
+mod settings;
+mod ui;
+
+use std::cell::Cell;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const CLASS: &str = "LangSwapMsgWindow";
+const HOTKEY_LANG: i32 = 1;
+const HOTKEY_CAPS: i32 = 2;
+/// Starts a calibration; wParam 1 = silent (no dialogs, saves the result).
+pub const WM_CALIBRATE: u32 = WM_APP + 2;
+/// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
+const PASTE_TIMEOUT_MS: u64 = 1000;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// Retype the text on the other language's layout.
+    Lang,
+    /// Retype the text on the same layout with Caps Lock flipped.
+    Caps,
+}
+
+thread_local! {
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+    static LAST_HE: Cell<isize> = const { Cell::new(0) };
+    static LAST_EN: Cell<isize> = const { Cell::new(0) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// (Re)registers both shortcuts from the current settings.
+pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
+    unregister_hotkeys(hwnd);
+    let s = settings::get();
+    let mut errors = Vec::new();
+    for (id, hk, name) in [(HOTKEY_LANG, s.lang, "language swap"), (HOTKEY_CAPS, s.caps, "caps swap")] {
+        if hk.vk == 0 {
+            continue;
+        }
+        if unsafe { RegisterHotKey(hwnd, id, hk.mods | MOD_NOREPEAT, hk.vk) } == 0 {
+            errors.push(format!("{} ({name}) is already used by another app.", settings::describe(hk)));
+        } else {
+            log!("registered {} for {name}", settings::describe(hk));
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join(" ")) }
+}
+
+pub fn unregister_hotkeys(hwnd: HWND) {
+    unsafe {
+        UnregisterHotKey(hwnd, HOTKEY_LANG);
+        UnregisterHotKey(hwnd, HOTKEY_CAPS);
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Waits while still servicing messages (WM_RENDERFORMAT arrives as a sent
+/// message from the target app and must be answered during waits).
+pub fn pump_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        if done() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= end {
+            return false;
+        }
+        let left = (end - now).as_millis().min(10) as u32;
+        unsafe {
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, left, QS_ALLINPUT);
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+pub fn pump_for(ms: u64) {
+    pump_until(ms, || false);
+}
+
+pub fn process_name(pid: u32) -> String {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return format!("pid {pid}");
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 {
+            return format!("pid {pid}");
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit('\\').next().unwrap_or(&full).to_string()
+    }
+}
+
+fn caps_on(target_tid: u32) -> bool {
+    unsafe {
+        let me = GetCurrentThreadId();
+        let attached = AttachThreadInput(me, target_tid, 1) != 0;
+        let on = GetKeyState(VK_CAPITAL as i32) & 1 != 0;
+        if attached {
+            AttachThreadInput(me, target_tid, 0);
+        }
+        on
+    }
+}
+
+fn pick_layout(lang: u16) -> Option<layout::Hkl> {
+    let remembered = if lang == layout::LANG_HEBREW { LAST_HE.get() } else { LAST_EN.get() };
+    let all = layout::installed();
+    all.iter()
+        .copied()
+        .find(|&h| h as isize == remembered && remembered != 0)
+        .or_else(|| all.iter().copied().find(|&h| layout::lang(h) == lang))
+}
+
+/// Zed copies the whole line when nothing is selected and tags it in its
+/// clipboard metadata. Treat that as "no selection".
+fn is_whole_line_copy(formats: &[(String, Vec<u8>)]) -> bool {
+    formats.iter().any(|(name, data)| {
+        let s = String::from_utf8_lossy(data).replace(' ', "");
+        name.to_ascii_lowercase().contains("metadata") && s.contains("\"is_entire_line\":true")
+    })
+}
+
+fn copy_selection(hwnd: HWND) -> Option<(String, Vec<(String, Vec<u8>)>)> {
+    let before = clip::clear(hwnd);
+    keys::copy();
+    if !pump_until(settings::get().copy_ms, || clip::seq() != before && clip::has_text()) {
+        return None;
+    }
+    pump_for(20); // let the app finish writing all its formats
+    clip::read(hwnd)
+}
+
+/// Offers `out` on the clipboard, presses Ctrl+V in the target and waits
+/// for the paste to read it. Returns whether the target read our text before
+/// Ctrl+V, or None if the clipboard could not be opened. The caller restores
+/// the user's clipboard afterwards.
+pub fn paste_text(hwnd: HWND, out: &str, lcid: u32, pid: u32, cfg: &settings::Settings) -> Option<bool> {
+    clip::TARGET_PID.store(pid, Ordering::SeqCst);
+    if !clip::offer_text(hwnd, out, lcid) {
+        return None;
+    }
+    // Apps with a clipboard listener (WinUI Notepad) cache the clipboard
+    // and refresh it when it changes; pasting before that pastes stale
+    // data. Their read of our text is the "ready" signal.
+    let ready = pump_until(cfg.ready_ms, || clip::TARGET_READ.load(Ordering::SeqCst));
+    // Last check before pasting: if something replaced our text meanwhile,
+    // offer it again rather than pasting someone else's clipboard.
+    if cfg.clipboard_check && !clip::still_ours(hwnd) {
+        log!("clipboard changed before paste, re-offering");
+        clip::offer_text(hwnd, out, lcid);
+        pump_for(100);
+    }
+    keys::paste();
+    // The paste reads the clipboard asynchronously. While our text is still
+    // unrendered, that read is the signal that it's done. If someone already
+    // fetched it (a clipboard listener caching it ahead of time), the paste
+    // read is invisible and only a fixed wait is left.
+    let t = Instant::now();
+    if clip::RENDERED.load(Ordering::SeqCst) {
+        pump_for(cfg.post_ms);
+    } else if pump_until(PASTE_TIMEOUT_MS, || clip::RENDERED.load(Ordering::SeqCst)) {
+        log!("paste read the clipboard after {} ms", t.elapsed().as_millis());
+    } else {
+        log!("paste didn't read the clipboard within {PASTE_TIMEOUT_MS} ms");
+    }
+    Some(ready)
+}
+
+fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
+    let t0 = Instant::now();
+    let cfg = settings::get();
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() {
+        return;
+    }
+    let mut pid = 0;
+    let tid = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    let mut gti: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let focus = if unsafe { GetGUIThreadInfo(tid, &mut gti) } != 0 && !gti.hwndFocus.is_null() {
+        gti.hwndFocus
+    } else {
+        fg
+    };
+    let app = process_name(pid);
+
+    if !pump_until(3000, || !keys::any_held(hotkey_vk)) {
+        log!("{app}: modifiers still held after 3s, aborting");
+        return;
+    }
+
+    let src_hkl = unsafe { GetKeyboardLayout(tid) };
+    let caps = caps_on(tid);
+    let src_lang = layout::lang(src_hkl);
+    if src_lang == layout::LANG_HEBREW {
+        LAST_HE.set(src_hkl as isize);
+    } else if src_lang == layout::LANG_ENGLISH {
+        LAST_EN.set(src_hkl as isize);
+    }
+    // Lang: other language, as if typed with caps off.
+    // Caps: same layout, as if typed with caps flipped.
+    let (dst_hkl, dst_caps) = match mode {
+        Mode::Caps => (src_hkl, !caps),
+        Mode::Lang => {
+            let dst_lang = if caps || src_lang == layout::LANG_ENGLISH {
+                layout::LANG_HEBREW
+            } else if src_lang == layout::LANG_HEBREW {
+                layout::LANG_ENGLISH
+            } else {
+                log!("{app}: layout {:08X} is neither English nor Hebrew", src_hkl as usize);
+                return;
+            };
+            let Some(dst_hkl) = pick_layout(dst_lang) else {
+                log!("{app}: no installed layout for language {dst_lang:#x}");
+                return;
+            };
+            (dst_hkl, false)
+        }
+    };
+    log!("{app}: {mode:?} src {:08X} caps={caps} -> dst {:08X} caps={dst_caps}", src_hkl as usize, dst_hkl as usize);
+
+    let Some(saved) = clip::save(hwnd) else { return };
+
+    let mut got = copy_selection(hwnd);
+    let whole_line = got.as_ref().is_some_and(|(_, f)| is_whole_line_copy(f));
+    if got.as_ref().is_none_or(|(t, _)| t.is_empty()) || whole_line {
+        log!("{app}: no selection (whole_line_copy={whole_line}), selecting line");
+        keys::select_line();
+        pump_for(30);
+        got = copy_selection(hwnd);
+    }
+    let Some((text, formats)) = got.filter(|(t, _)| !t.is_empty()) else {
+        log!("{app}: nothing to convert");
+        clip::restore(hwnd, &saved);
+        return;
+    };
+    log!("{app}: formats {:?}", formats.iter().map(|f| &f.0).collect::<Vec<_>>());
+
+    let src = layout::Layout::load(src_hkl);
+    let dst = layout::Layout::load(dst_hkl);
+    let out = layout::convert(&text, &src, caps, &dst, dst_caps);
+    log!("{app}: {text:?} -> {out:?}");
+
+    let lcid = dst_hkl as usize as u32 & 0xFFFF;
+    if out != text {
+        if let Some(ready) = paste_text(hwnd, &out, lcid, pid, &cfg) {
+            log!("{app}: pasted (target read before paste: {ready})");
+        }
+    }
+    clip::restore(hwnd, &saved);
+    clip::forget();
+
+    if caps != dst_caps {
+        keys::toggle_caps();
+    }
+    if mode == Mode::Lang && dst_hkl != src_hkl {
+        unsafe { PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, dst_hkl as isize) };
+    }
+    log!("{app}: done in {} ms", t0.elapsed().as_millis());
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY => {
+            let mode = if wp as i32 == HOTKEY_CAPS { Mode::Caps } else { Mode::Lang };
+            if !BUSY.get() {
+                BUSY.set(true);
+                run(hwnd, mode, (lp as usize >> 16) as u32 & 0xFFFF);
+                BUSY.set(false);
+            }
+            0
+        }
+        WM_CALIBRATE => {
+            if !BUSY.get() {
+                BUSY.set(true);
+                calibrate::run(hwnd, wp != 1);
+                BUSY.set(false);
+            }
+            0
+        }
+        WM_RENDERFORMAT => {
+            clip::render(wp as u32);
+            0
+        }
+        WM_RENDERALLFORMATS => {
+            clip::render_all(hwnd);
+            0
+        }
+        ui::WM_TRAY => {
+            ui::on_tray(hwnd, lp);
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            ui::remove_tray(hwnd);
+            PostQuitMessage(0);
+            0
+        }
+        _ if msg == TASKBAR_CREATED.get() => {
+            ui::add_tray(hwnd); // Explorer restarted
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn find_running() -> HWND {
+    let class = wide(CLASS);
+    unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
+}
+
+fn main() {
+    log::init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--quit") {
+        let h = find_running();
+        if !h.is_null() {
+            unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--settings") {
+        // open the running instance's settings window, or start and open it
+        let h = find_running();
+        if !h.is_null() {
+            unsafe { PostMessageW(h, ui::WM_TRAY, 0, WM_LBUTTONDBLCLK as isize) };
+            return;
+        }
+    }
+    let calibrate = args.iter().any(|a| a == "--calibrate");
+    if calibrate {
+        // calibrate against whatever has focus, saving the result (for scripts)
+        let h = find_running();
+        if !h.is_null() {
+            unsafe { PostMessageW(h, WM_CALIBRATE, 1, 0) };
+            return;
+        }
+    }
+    if args.iter().any(|a| a == "--dump") {
+        for hkl in layout::installed() {
+            let l = layout::Layout::load(hkl);
+            for (shift, caps, name) in [(false, false, "plain"), (true, false, "shift"), (false, true, "caps"), (true, true, "caps+shift")] {
+                log!("{:08X} {name:<10} {}", hkl as usize, l.row(shift, caps));
+            }
+        }
+        return;
+    }
+    if !find_running().is_null() {
+        log!("already running");
+        return;
+    }
+
+    unsafe {
+        use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, ICC_HOTKEY_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
+        use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE};
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES };
+        InitCommonControlsEx(&icc);
+        settings::set(settings::load());
+
+        let inst = GetModuleHandleW(std::ptr::null());
+        let class = wide(CLASS);
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = inst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        // A hidden top-level window (not message-only): it owns the clipboard,
+        // receives the hotkeys, and anchors the tray menu.
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+        let tc = wide("TaskbarCreated");
+        TASKBAR_CREATED.set(RegisterWindowMessageW(tc.as_ptr()));
+        ui::add_tray(hwnd);
+        if let Err(e) = register_hotkeys(hwnd) {
+            log!("{e}");
+            ui::open_settings(); // let the user pick a free shortcut
+        }
+        log!("langswap started");
+        if args.iter().any(|a| a == "--settings") {
+            ui::open_settings();
+        }
+        if calibrate {
+            PostMessageW(hwnd, WM_CALIBRATE, 1, 0);
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            let dlg = ui::settings_window();
+            if !dlg.is_null() && IsDialogMessageW(dlg, &msg) != 0 {
+                continue; // Tab / Enter / Esc in the settings window
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        log!("langswap exiting");
+    }
+}
