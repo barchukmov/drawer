@@ -6,6 +6,9 @@ Typed `akuo` when you meant `שלום`? Select it and press the shortcut — lan
 retypes it on the other layout (Hebrew ⇄ English). A second shortcut flips text
 typed with Caps Lock on by mistake.
 
+langswap is a vibecoded, modern replacement for [LangOver](https://langover.com/).
+Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/langswap/issues).
+
 ## Shortcuts
 
 | Shortcut | Does |
