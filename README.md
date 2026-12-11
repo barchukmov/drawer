@@ -6,6 +6,9 @@ Typed `akuo` when you meant `שלום`? Select it and press the shortcut — lan
 retypes it on the other layout (Hebrew ⇄ English). A second shortcut flips text
 typed with Caps Lock on by mistake.
 
+It also does OCR (snip any part of the screen, get the text on the clipboard),
+cleans up messy text with a local or cloud LLM, and has a few Explorer shortcuts.
+
 langswap is a vibecoded, modern replacement for [LangOver](https://langover.com/).
 Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/langswap/issues).
 
@@ -15,8 +18,68 @@ Issues and suggestions are welcome — [open an issue](https://github.com/barchu
 | --- | --- |
 | `Ctrl+Shift+F10` | Swap the selected text to the other language's layout |
 | `Ctrl+Shift+F11` | Swap the selected text's Caps Lock state |
+| `Ctrl+Alt+C` | Clean up the selected text in place (fillers, typos, punctuation) |
+| `Ctrl+Alt+O` | Snip a screen region → OCR → text on the clipboard |
+| `Ctrl+Alt+P` | Same, then clean the text up |
+| `Ctrl+Alt+T` | Windows Terminal in the active Explorer folder (After Effects keeps its own `Ctrl+Alt+T`) |
+| `Ctrl+Alt+F` | Open / focus [Everything](https://www.voidtools.com/) |
+| `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
 
-Both can be changed in **Settings** (double-click the tray icon, or right-click → Settings…).
+All of them can be changed or turned off in **Settings** (double-click the tray icon,
+or right-click → Settings…). If an older AutoHotkey script still holds one of these
+keys, quit it first or pick another shortcut. While langswap is working the tray icon
+turns orange; results and errors show as notifications.
+
+## OCR (Google Cloud Vision)
+
+OCR uses Google Cloud Vision's `DOCUMENT_TEXT_DETECTION`, which reads typed and
+handwritten English and Hebrew well.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project,
+   enable the **Cloud Vision API**, and create an **API key** (APIs & Services →
+   Credentials). Restricting the key to the Vision API is a good idea.
+2. Paste it into Settings → *Google Vision API key*.
+
+**Cost:** the first 1,000 images a month are free; after that Google bills per
+1,000 images. Google requires a billing account on the project even for the
+free tier. langswap counts its own calls in `langswap-usage.ini` and stops at the
+monthly limit set in Settings (default 1,000) so you don't get billed by accident.
+*OCR languages* (default `en,iw`) are hints; leave it empty to let Vision detect.
+
+## Text cleanup
+
+Cleanup runs locally by default, with no internet and no cost:
+
+- **Local** — any small GGUF chat model served by llama.cpp's `llama-server.exe`.
+  The default is FluidVoice's *Fluid-1.1 Pico* model with FluidVoice's own prompt
+  (`%LOCALAPPDATA%\FluidVoice\FluidIntelligence\Models\fluid-1.1-pico-q4_k_m.gguf`,
+  present if you use [FluidVoice](https://github.com/altic-dev/FluidVoice)).
+  Download llama.cpp's Windows CPU build from its
+  [releases](https://github.com/ggml-org/llama.cpp/releases) (`llama-*-bin-win-cpu-x64.zip`),
+  unzip it anywhere, and point Settings → *llama-server.exe* at it (or put it in a
+  `llama\` folder next to `langswap.exe`). langswap starts the server hidden on first
+  use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits.
+- **Cloud** — Gemini (`gemini-2.5-flash`) or Claude (`claude-haiku-5-5`) with an API
+  key from [Google AI Studio](https://aistudio.google.com/apikey) or the
+  [Anthropic Console](https://console.anthropic.com/).
+
+*Cleanup engine* **auto** uses the local model, except text containing Hebrew goes to the
+cloud when a cloud key is set (the small local model barely edits Hebrew). **local
+model only** / **cloud only** force one.
+
+**Licensing:** langswap does not include any model or llama.cpp binary. FluidVoice's
+model is licensed for personal, non-commercial use, so it's only used from your own
+FluidVoice install. Don't redistribute it with langswap.
+
+API keys are stored in plain text in `langswap.ini`. They're masked in Settings and
+never written to the log; keep the ini private.
+
+## Explorer shortcuts
+
+Terminal needs [Windows Terminal](https://aka.ms/terminal); the archive shortcut needs
+[7-Zip](https://www.7-zip.org/). Paths to Everything and 7-Zip default to
+`Program Files` and can be changed in Settings, as can the list of apps that keep the
+terminal shortcut for themselves.
 
 ## How it works
 
@@ -27,12 +90,21 @@ in the tray menu measures them for the app you're using.
 
 Settings are saved to `langswap.ini` next to the exe; a log goes to `langswap.log`.
 
+Pressing the OCR shortcut opens the Windows snipping overlay; langswap waits up to a
+minute for the snip. Pressing another langswap shortcut meanwhile cancels the wait.
+
 ## Build
 
 Requires Rust (MSVC toolchain).
 
 ```powershell
 cargo build --release
+```
+
+Tests: `cargo test`. Live tests (real llama-server, real Vision API with a dummy key):
+
+```powershell
+$env:LANGSWAP_LLAMA_SERVER = 'C:\path\to\llama-server.exe'; cargo test -- --ignored --nocapture --test-threads 1
 ```
 
 The exe is at `target\release\langswap.exe`. No installer — run it, and add it to

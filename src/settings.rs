@@ -10,10 +10,62 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
+/// An API key. Debug output never shows it, so settings can be logged.
+#[derive(Clone, Default, PartialEq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "<none>" } else { "<set>" })
+    }
+}
+
+impl Secret {
+    pub fn is_set(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Engine {
+    /// Local model, but Hebrew goes to the cloud when a cloud key is set.
+    Auto,
+    /// Always the local model.
+    Fluid,
+    /// Always Gemini / Claude.
+    Cloud,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 3] = [Engine::Auto, Engine::Fluid, Engine::Cloud];
+    pub fn name(self) -> &'static str {
+        match self {
+            Engine::Auto => "auto",
+            Engine::Fluid => "fluid",
+            Engine::Cloud => "cloud",
+        }
+    }
+    fn parse(v: &str) -> Option<Engine> {
+        Engine::ALL.into_iter().find(|e| e.name().eq_ignore_ascii_case(v))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub lang: Hotkey,
     pub caps: Hotkey,
+    /// Clean up the selected text in place.
+    pub clean: Hotkey,
+    /// Snip a region and OCR it to the clipboard.
+    pub ocr: Hotkey,
+    /// Snip, OCR, then clean up.
+    pub ocr_clean: Hotkey,
+    /// Windows Terminal in the active Explorer folder.
+    pub terminal: Hotkey,
+    /// Open / focus Everything.
+    pub everything: Hotkey,
+    /// 7-Zip: extract selected archives / zip selected folders in Explorer.
+    pub zip: Hotkey,
     /// How long to wait for the app to put the selection on the clipboard.
     pub copy_ms: u64,
     /// Max wait for the app to pick up our text before pasting.
@@ -23,6 +75,35 @@ pub struct Settings {
     pub post_ms: u64,
     /// Re-check right before Ctrl+V that our text is still on the clipboard.
     pub clipboard_check: bool,
+
+    pub vision_key: Secret,
+    /// Comma-separated Vision language hints, e.g. "en,iw". Empty = auto-detect.
+    pub vision_langs: String,
+    /// Local cap on Vision calls per calendar month (1,000 are free).
+    pub vision_limit: u32,
+
+    pub engine: Engine,
+    /// llama.cpp's llama-server.exe, downloaded separately.
+    pub llama_server: String,
+    /// GGUF model; defaults to FluidVoice's Fluid-1.1 Pico.
+    pub fluid_model: String,
+    pub fluid_port: u16,
+    /// Stop llama-server after this many idle minutes (0 = never).
+    pub fluid_idle_min: u32,
+    pub gemini_key: Secret,
+    pub gemini_model: String,
+    pub anthropic_key: Secret,
+    pub anthropic_model: String,
+
+    pub everything_exe: String,
+    pub seven_zip: String,
+    /// Apps (exe names, comma-separated) that keep the terminal shortcut for themselves.
+    pub terminal_skip: String,
+}
+
+pub fn default_model_path() -> String {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    format!("{base}\\FluidVoice\\FluidIntelligence\\Models\\fluid-1.1-pico-q4_k_m.gguf")
 }
 
 impl Default for Settings {
@@ -30,10 +111,31 @@ impl Default for Settings {
         Settings {
             lang: Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F10 as u32 },
             caps: Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F11 as u32 },
+            clean: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'C' as u32 },
+            ocr: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'O' as u32 },
+            ocr_clean: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'P' as u32 },
+            terminal: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'T' as u32 },
+            everything: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 },
+            zip: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'X' as u32 },
             copy_ms: 400,
             ready_ms: 400,
             post_ms: 300,
             clipboard_check: true,
+            vision_key: Secret::default(),
+            vision_langs: "en,iw".into(),
+            vision_limit: 1000,
+            engine: Engine::Auto,
+            llama_server: String::new(),
+            fluid_model: default_model_path(),
+            fluid_port: 47611,
+            fluid_idle_min: 15,
+            gemini_key: Secret::default(),
+            gemini_model: "gemini-2.5-flash".into(),
+            anthropic_key: Secret::default(),
+            anthropic_model: "claude-haiku-5-5".into(),
+            everything_exe: crate::tools::default_everything(),
+            seven_zip: crate::tools::default_seven_zip(),
+            terminal_skip: "AfterFX.exe".into(),
         }
     }
 }
@@ -72,6 +174,27 @@ pub fn load() -> Settings {
                 "ready_ms" => s.ready_ms = v.parse().unwrap_or(s.ready_ms),
                 "post_ms" => s.post_ms = v.parse().unwrap_or(s.post_ms),
                 "clipboard_check" => s.clipboard_check = v == "1" || v.eq_ignore_ascii_case("true"),
+                "clean_hotkey" => s.clean = parse_hotkey(v).unwrap_or(s.clean),
+                "ocr_hotkey" => s.ocr = parse_hotkey(v).unwrap_or(s.ocr),
+                "ocr_clean_hotkey" => s.ocr_clean = parse_hotkey(v).unwrap_or(s.ocr_clean),
+                "vision_key" => s.vision_key = Secret(v.into()),
+                "vision_langs" => s.vision_langs = v.into(),
+                "vision_limit" => s.vision_limit = v.parse().unwrap_or(s.vision_limit),
+                "cleanup_engine" => s.engine = Engine::parse(v).unwrap_or(s.engine),
+                "llama_server" => s.llama_server = v.into(),
+                "fluid_model" if !v.is_empty() => s.fluid_model = v.into(),
+                "fluid_port" => s.fluid_port = v.parse().unwrap_or(s.fluid_port),
+                "fluid_idle_minutes" => s.fluid_idle_min = v.parse().unwrap_or(s.fluid_idle_min),
+                "gemini_key" => s.gemini_key = Secret(v.into()),
+                "gemini_model" if !v.is_empty() => s.gemini_model = v.into(),
+                "anthropic_key" => s.anthropic_key = Secret(v.into()),
+                "anthropic_model" if !v.is_empty() => s.anthropic_model = v.into(),
+                "terminal_hotkey" => s.terminal = parse_hotkey(v).unwrap_or(s.terminal),
+                "everything_hotkey" => s.everything = parse_hotkey(v).unwrap_or(s.everything),
+                "zip_hotkey" => s.zip = parse_hotkey(v).unwrap_or(s.zip),
+                "everything_exe" if !v.is_empty() => s.everything_exe = v.into(),
+                "seven_zip" if !v.is_empty() => s.seven_zip = v.into(),
+                "terminal_skip" => s.terminal_skip = v.into(),
                 _ => {}
             }
         }
@@ -94,6 +217,38 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
         describe(s.caps), s.caps.mods, s.caps.vk,
         s.copy_ms, s.ready_ms, s.post_ms, s.clipboard_check as u8
     );
+    let hk = |name: &str, h: Hotkey| format!("; {name} = {}\n{name}={},{}\n", describe(h), h.mods, h.vk);
+    let text = text
+        + "\n; OCR + text cleanup. API keys are stored here in plain text: keep this file private.\n"
+        + &hk("clean_hotkey", s.clean)
+        + &hk("ocr_hotkey", s.ocr)
+        + &hk("ocr_clean_hotkey", s.ocr_clean)
+        + &format!(
+            "vision_key={}\n\
+             ; language hints, comma-separated (en, iw = Hebrew); empty = auto-detect\n\
+             vision_langs={}\n\
+             vision_limit={}\n\
+             ; auto | fluid | cloud\n\
+             cleanup_engine={}\n\
+             llama_server={}\n\
+             fluid_model={}\n\
+             fluid_port={}\n\
+             fluid_idle_minutes={}\n\
+             gemini_key={}\n\
+             gemini_model={}\n\
+             anthropic_key={}\n\
+             anthropic_model={}\n",
+            s.vision_key.0, s.vision_langs, s.vision_limit, s.engine.name(), s.llama_server, s.fluid_model,
+            s.fluid_port, s.fluid_idle_min, s.gemini_key.0, s.gemini_model, s.anthropic_key.0, s.anthropic_model
+        )
+        + "\n; Explorer shortcuts\n"
+        + &hk("terminal_hotkey", s.terminal)
+        + &hk("everything_hotkey", s.everything)
+        + &hk("zip_hotkey", s.zip)
+        + &format!(
+            "everything_exe={}\nseven_zip={}\n; apps that keep the terminal shortcut, comma-separated exe names\nterminal_skip={}\n",
+            s.everything_exe, s.seven_zip, s.terminal_skip
+        );
     std::fs::write(path(), text)
 }
 

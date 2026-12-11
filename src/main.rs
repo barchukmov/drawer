@@ -1,11 +1,16 @@
 #![windows_subsystem = "windows"]
 
 mod calibrate;
+mod cleanup;
 mod clip;
+mod http;
+mod jobs;
 mod keys;
 mod layout;
 mod log;
+mod ocr;
 mod settings;
+mod tools;
 mod ui;
 
 use std::cell::Cell;
@@ -20,6 +25,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CLASS: &str = "LangSwapMsgWindow";
 const HOTKEY_LANG: i32 = 1;
 const HOTKEY_CAPS: i32 = 2;
+pub const HOTKEY_CLEAN: i32 = 3;
+pub const HOTKEY_OCR: i32 = 4;
+pub const HOTKEY_OCR_CLEAN: i32 = 5;
+pub const HOTKEY_TERMINAL: i32 = 6;
+pub const HOTKEY_EVERYTHING: i32 = 7;
+pub const HOTKEY_ZIP: i32 = 8;
+/// Checks whether the cleanup model has been idle long enough to stop it.
+const TIMER_IDLE: usize = 1;
 /// Starts a calibration; wParam 1 = silent (no dialogs, saves the result).
 pub const WM_CALIBRATE: u32 = WM_APP + 2;
 /// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
@@ -38,14 +51,30 @@ thread_local! {
     static LAST_HE: Cell<isize> = const { Cell::new(0) };
     static LAST_EN: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// A hotkey pressed while a job was waiting for the user (the snip);
+    /// it cancels the wait and runs once the job has finished.
+    pub static PENDING_HOTKEY: Cell<(i32, isize)> = const { Cell::new((0, 0)) };
 }
 
-/// (Re)registers both shortcuts from the current settings.
+pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static str); 8] {
+    [
+        (HOTKEY_LANG, s.lang, "language swap"),
+        (HOTKEY_CAPS, s.caps, "caps swap"),
+        (HOTKEY_CLEAN, s.clean, "clean up selection"),
+        (HOTKEY_OCR, s.ocr, "OCR"),
+        (HOTKEY_OCR_CLEAN, s.ocr_clean, "OCR + cleanup"),
+        (HOTKEY_TERMINAL, s.terminal, "terminal"),
+        (HOTKEY_EVERYTHING, s.everything, "Everything"),
+        (HOTKEY_ZIP, s.zip, "7-Zip"),
+    ]
+}
+
+/// (Re)registers all shortcuts from the current settings.
 pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     unregister_hotkeys(hwnd);
     let s = settings::get();
     let mut errors = Vec::new();
-    for (id, hk, name) in [(HOTKEY_LANG, s.lang, "language swap"), (HOTKEY_CAPS, s.caps, "caps swap")] {
+    for (id, hk, name) in hotkey_list(&s) {
         if hk.vk == 0 {
             continue;
         }
@@ -60,9 +89,29 @@ pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
 
 pub fn unregister_hotkeys(hwnd: HWND) {
     unsafe {
-        UnregisterHotKey(hwnd, HOTKEY_LANG);
-        UnregisterHotKey(hwnd, HOTKEY_CAPS);
+        for id in HOTKEY_LANG..=HOTKEY_ZIP {
+            UnregisterHotKey(hwnd, id);
+        }
     }
+}
+
+/// Runs `f` on a worker thread and waits for it while servicing messages,
+/// so clipboard requests, the tray and the settings window stay responsive.
+pub fn background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    let mut out = None;
+    pump_until(u64::MAX / 4, || match rx.try_recv() {
+        Ok(v) => {
+            out = Some(v);
+            true
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        Err(_) => panic!("worker thread died"),
+    });
+    out.unwrap()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -145,7 +194,7 @@ fn is_whole_line_copy(formats: &[(String, Vec<u8>)]) -> bool {
     })
 }
 
-fn copy_selection(hwnd: HWND) -> Option<(String, Vec<(String, Vec<u8>)>)> {
+pub fn copy_selection(hwnd: HWND) -> Option<(String, Vec<(String, Vec<u8>)>)> {
     let before = clip::clear(hwnd);
     keys::copy();
     if !pump_until(settings::get().copy_ms, || clip::seq() != before && clip::has_text()) {
@@ -287,12 +336,29 @@ fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            let mode = if wp as i32 == HOTKEY_CAPS { Mode::Caps } else { Mode::Lang };
-            if !BUSY.get() {
-                BUSY.set(true);
-                run(hwnd, mode, (lp as usize >> 16) as u32 & 0xFFFF);
-                BUSY.set(false);
+            let id = wp as i32;
+            let vk = (lp as usize >> 16) as u32 & 0xFFFF;
+            if BUSY.get() {
+                if jobs::waiting_for_user() {
+                    PENDING_HOTKEY.set((id, lp));
+                }
+                return 0;
             }
+            BUSY.set(true);
+            match id {
+                HOTKEY_LANG => run(hwnd, Mode::Lang, vk),
+                HOTKEY_CAPS => run(hwnd, Mode::Caps, vk),
+                _ => jobs::run(hwnd, id, vk),
+            }
+            BUSY.set(false);
+            let (next, next_lp) = PENDING_HOTKEY.replace((0, 0));
+            if next != 0 {
+                PostMessageW(hwnd, WM_HOTKEY, next as usize, next_lp);
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_IDLE => {
+            cleanup::idle_check(&settings::get());
             0
         }
         WM_CALIBRATE => {
@@ -320,6 +386,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            cleanup::stop_server();
             ui::remove_tray(hwnd);
             PostQuitMessage(0);
             0
@@ -386,6 +453,8 @@ fn main() {
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES };
         InitCommonControlsEx(&icc);
         settings::set(settings::load());
+        // Explorer automation (terminal / 7-Zip shortcuts) talks COM.
+        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
 
         let inst = GetModuleHandleW(std::ptr::null());
         let class = wide(CLASS);
@@ -400,6 +469,7 @@ fn main() {
         let tc = wide("TaskbarCreated");
         TASKBAR_CREATED.set(RegisterWindowMessageW(tc.as_ptr()));
         ui::add_tray(hwnd);
+        SetTimer(hwnd, TIMER_IDLE, 60_000, None);
         if let Err(e) = register_hotkeys(hwnd) {
             log!("{e}");
             ui::open_settings(); // let the user pick a free shortcut

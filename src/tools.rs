@@ -1,0 +1,500 @@
+//! Explorer helper tools: Windows Terminal here, Everything, 7-Zip zip/extract.
+//! Explorer COM access is done through raw vtables (windows-sys has no COM wrappers).
+//! Callers are on an STA thread with COM already initialized.
+
+use std::ffi::c_void;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY};
+use windows_sys::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Desktop, SHGetKnownFolderPath, SHGetPathFromIDListW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW,
+    GetForegroundWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, ASFW_ANY,
+    SW_RESTORE,
+};
+
+// ---------------------------------------------------------------- helpers
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn from_wide_ptr(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut n = 0;
+    while *p.add(n) != 0 {
+        n += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+pub fn default_everything() -> String {
+    let pf = env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    format!(r"{pf}\Everything\Everything.exe")
+}
+
+pub fn default_seven_zip() -> String {
+    let pf = env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    format!(r"{pf}\7-Zip\7zG.exe")
+}
+
+fn is_dir(path: &str) -> bool {
+    let w = wide(path);
+    let a = unsafe { GetFileAttributesW(w.as_ptr()) };
+    a != u32::MAX && a & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+fn file_exists(path: &str) -> bool {
+    let w = wide(path);
+    unsafe { GetFileAttributesW(w.as_ptr()) != u32::MAX }
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+struct EnumCtx {
+    class: String,
+    visible_only: bool,
+    out: Vec<HWND>,
+}
+
+unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = &mut *(lparam as *mut EnumCtx);
+    if ctx.visible_only && IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    if class_name(hwnd) == ctx.class {
+        ctx.out.push(hwnd);
+    }
+    1
+}
+
+fn windows_of_class(class: &str, visible_only: bool) -> Vec<HWND> {
+    let mut ctx = EnumCtx { class: class.to_string(), visible_only, out: Vec::new() };
+    unsafe { EnumWindows(Some(enum_cb), &mut ctx as *mut EnumCtx as LPARAM) };
+    ctx.out
+}
+
+/// Start a process via CreateProcessW; closes the handles right away.
+fn spawn(cmdline: &str) -> bool {
+    let mut cmd = wide(cmdline);
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            null(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            0,
+            null(),
+            null(),
+            &si,
+            &mut pi,
+        );
+        if ok == 0 {
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        true
+    }
+}
+
+fn activate(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+// ---------------------------------------------------------------- raw COM
+
+const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> GUID {
+    GUID { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+const CLSID_SHELL_WINDOWS: GUID =
+    guid(0x9BA05972, 0xF6A8, 0x11CF, [0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39]);
+const IID_ISHELL_WINDOWS: GUID =
+    guid(0x85CB6900, 0x4D95, 0x11CF, [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85]);
+const IID_IWEB_BROWSER2: GUID =
+    guid(0xD30C1661, 0xCDAF, 0x11D0, [0x8A, 0x3E, 0x00, 0xC0, 0x4F, 0xC9, 0xE2, 0x6E]);
+const IID_ISERVICE_PROVIDER: GUID =
+    guid(0x6D5140C1, 0x7436, 0x11CE, [0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA]);
+const SID_STOP_LEVEL_BROWSER: GUID =
+    guid(0x4C96BE40, 0x915C, 0x11CF, [0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37]);
+const IID_ISHELL_BROWSER: GUID =
+    guid(0x000214E2, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+const IID_IFOLDER_VIEW: GUID =
+    guid(0xCDE725B0, 0xCCC9, 0x4519, [0x91, 0x7E, 0x32, 0x5D, 0x72, 0xFA, 0xB4, 0xCE]);
+const IID_IPERSIST_FOLDER2: GUID =
+    guid(0x1AC3D9F0, 0x175C, 0x11D1, [0x95, 0xBE, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x4F]);
+const IID_ISHELL_ITEM_ARRAY: GUID =
+    guid(0xB63EA76D, 0x1F85, 0x456F, [0xA1, 0x9C, 0x48, 0x15, 0x9E, 0xFA, 0x85, 0x8B]);
+
+const SVGIO_SELECTION: u32 = 1;
+const SIGDN_FILESYSPATH: i32 = 0x8005_8000u32 as i32;
+const VT_I4: u16 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Variant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    val: [u64; 2], // 24 bytes total (x64 layout)
+}
+
+/// Owned COM interface pointer; Release on drop.
+struct Com(*mut c_void);
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(self.slot(2));
+                f(self.0);
+            }
+        }
+    }
+}
+
+impl Com {
+    fn new(p: *mut c_void) -> Option<Com> {
+        if p.is_null() {
+            None
+        } else {
+            Some(Com(p))
+        }
+    }
+
+    unsafe fn slot(&self, idx: usize) -> *const c_void {
+        let vtbl = *(self.0 as *const *const *const c_void);
+        *vtbl.add(idx)
+    }
+
+    /// QueryInterface (vtable 0).
+    fn qi(&self, iid: &GUID) -> Option<Com> {
+        unsafe {
+            let f: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+                std::mem::transmute(self.slot(0));
+            let mut out = null_mut();
+            if f(self.0, iid, &mut out) < 0 {
+                return None;
+            }
+            Com::new(out)
+        }
+    }
+}
+
+/// Find the shell view of the active tab of Explorer window `fg`.
+fn active_view(fg: HWND) -> Option<Com> {
+    unsafe {
+        // Active tab window (Windows 11 tabs); null when there are no tabs.
+        let tab_class = wide("ShellTabWindowClass");
+        let active_tab = FindWindowExW(fg, null_mut(), tab_class.as_ptr(), null());
+
+        let mut sw_ptr = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_WINDOWS,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_ISHELL_WINDOWS,
+            &mut sw_ptr,
+        );
+        if hr < 0 {
+            return None;
+        }
+        let shell_windows = Com::new(sw_ptr)?;
+
+        // IShellWindows: IDispatch(0-6), get_Count = 7, Item = 8
+        let get_count: extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(shell_windows.slot(7));
+        let item: extern "system" fn(*mut c_void, Variant, *mut *mut c_void) -> i32 =
+            std::mem::transmute(shell_windows.slot(8));
+        let mut count = 0i32;
+        if get_count(shell_windows.0, &mut count) < 0 {
+            return None;
+        }
+
+        for i in 0..count {
+            let v = Variant { vt: VT_I4, r1: 0, r2: 0, r3: 0, val: [i as u32 as u64, 0] };
+            let mut disp = null_mut();
+            if item(shell_windows.0, v, &mut disp) < 0 {
+                continue;
+            }
+            let Some(disp) = Com::new(disp) else { continue };
+            let Some(wb) = disp.qi(&IID_IWEB_BROWSER2) else { continue };
+
+            // IWebBrowser2 : IWebBrowserApp : IWebBrowser : IDispatch.
+            // IWebBrowser methods are 7..=31 (get_Busy = 31); IWebBrowserApp starts at
+            // Quit = 32 ... get_Name = 36, get_HWND = 37.
+            let get_hwnd: extern "system" fn(*mut c_void, *mut isize) -> i32 =
+                std::mem::transmute(wb.slot(37));
+            let mut h: isize = 0;
+            if get_hwnd(wb.0, &mut h) < 0 || h != fg as isize {
+                continue;
+            }
+
+            let Some(sp) = wb.qi(&IID_ISERVICE_PROVIDER) else { continue };
+            // IServiceProvider::QueryService = 3
+            let query_service: extern "system" fn(
+                *mut c_void,
+                *const GUID,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(sp.slot(3));
+            let mut sb_ptr = null_mut();
+            if query_service(sp.0, &SID_STOP_LEVEL_BROWSER, &IID_ISHELL_BROWSER, &mut sb_ptr) < 0 {
+                continue;
+            }
+            let Some(sb) = Com::new(sb_ptr) else { continue };
+
+            if !active_tab.is_null() {
+                // IShellBrowser::GetWindow = 3
+                let get_window: extern "system" fn(*mut c_void, *mut HWND) -> i32 =
+                    std::mem::transmute(sb.slot(3));
+                let mut tab: HWND = null_mut();
+                if get_window(sb.0, &mut tab) < 0 || tab != active_tab {
+                    continue;
+                }
+            }
+
+            // IShellBrowser::QueryActiveShellView = 15
+            let query_view: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(sb.slot(15));
+            let mut view = null_mut();
+            if query_view(sb.0, &mut view) < 0 {
+                continue;
+            }
+            if let Some(v) = Com::new(view) {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+/// Folder of the active tab of Explorer window `fg` (class CabinetWClass), or None.
+pub fn explorer_folder(fg: HWND) -> Option<String> {
+    unsafe {
+        let view = active_view(fg)?;
+        let fv = view.qi(&IID_IFOLDER_VIEW)?;
+        // IFolderView::GetFolder = 5
+        let get_folder: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+            std::mem::transmute(fv.slot(5));
+        let mut pf = null_mut();
+        if get_folder(fv.0, &IID_IPERSIST_FOLDER2, &mut pf) < 0 {
+            return None;
+        }
+        let pf = Com::new(pf)?;
+        // IPersistFolder2::GetCurFolder = 5
+        let get_cur: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(pf.slot(5));
+        let mut pidl = null_mut();
+        if get_cur(pf.0, &mut pidl) < 0 || pidl.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl as *const _, buf.as_mut_ptr());
+        CoTaskMemFree(pidl);
+        if ok == 0 {
+            return None;
+        }
+        let s = from_wide_ptr(buf.as_ptr());
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+/// Filesystem paths selected in the active tab of Explorer window `fg`.
+pub fn explorer_selection(fg: HWND) -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let Some(view) = active_view(fg) else { return out };
+        let Some(fv) = view.qi(&IID_IFOLDER_VIEW) else { return out };
+        // IFolderView::Items = 8
+        let items: extern "system" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> i32 =
+            std::mem::transmute(fv.slot(8));
+        let mut arr = null_mut();
+        if items(fv.0, SVGIO_SELECTION, &IID_ISHELL_ITEM_ARRAY, &mut arr) < 0 {
+            return out;
+        }
+        let Some(arr) = Com::new(arr) else { return out };
+        // IShellItemArray::GetCount = 7, GetItemAt = 8
+        let get_count: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(arr.slot(7));
+        let get_item: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(arr.slot(8));
+        let mut n = 0u32;
+        if get_count(arr.0, &mut n) < 0 {
+            return out;
+        }
+        for i in 0..n {
+            let mut it = null_mut();
+            if get_item(arr.0, i, &mut it) < 0 {
+                continue;
+            }
+            let Some(it) = Com::new(it) else { continue };
+            // IShellItem::GetDisplayName = 5
+            let get_name: extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32 =
+                std::mem::transmute(it.slot(5));
+            let mut name: *mut u16 = null_mut();
+            if get_name(it.0, SIGDN_FILESYSPATH, &mut name) < 0 || name.is_null() {
+                continue;
+            }
+            let s = from_wide_ptr(name);
+            CoTaskMemFree(name as *const c_void);
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- tools
+
+fn desktop_dir() -> Option<String> {
+    unsafe {
+        let mut p: *mut u16 = null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Desktop, 0, null_mut(), &mut p);
+        let s = if hr >= 0 { from_wide_ptr(p) } else { String::new() };
+        if !p.is_null() {
+            CoTaskMemFree(p as *const c_void);
+        }
+        if s.is_empty() {
+            env("USERPROFILE").map(|u| format!(r"{u}\Desktop"))
+        } else {
+            Some(s)
+        }
+    }
+}
+
+/// Launch Windows Terminal for foreground window `fg`. `pump(ms)` waits while dispatching messages.
+pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
+    const TERMINAL: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+
+    let mut dir = env("USERPROFILE").unwrap_or_else(|| r"C:\".into());
+    if !fg.is_null() {
+        let class = class_name(fg);
+        if class == "CabinetWClass" {
+            if let Some(p) = explorer_folder(fg) {
+                if is_dir(&p) {
+                    dir = p;
+                }
+            }
+        } else if class == "Progman" || class == "WorkerW" {
+            if let Some(d) = desktop_dir() {
+                if is_dir(&d) {
+                    dir = d;
+                }
+            }
+        }
+    }
+    // A trailing backslash would escape the closing quote.
+    if dir.ends_with('\\') {
+        dir.push('.');
+    }
+
+    let before = windows_of_class(TERMINAL, false);
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    if !spawn(&format!("wt.exe -d \"{dir}\"")) {
+        return Err("Windows Terminal (wt.exe) not found".into());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let now = windows_of_class(TERMINAL, false);
+        if let Some(&hwnd) = now.iter().find(|h| !before.contains(h)) {
+            for _ in 0..5 {
+                activate(hwnd);
+                pump(100);
+                if unsafe { GetForegroundWindow() } == hwnd {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        pump(50);
+    }
+    Err("Windows Terminal window did not appear".into())
+}
+
+pub fn open_everything(exe: &str) -> Result<(), String> {
+    if let Some(&hwnd) = windows_of_class("EVERYTHING", true).first() {
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        activate(hwnd);
+        return Ok(());
+    }
+    if !file_exists(exe) {
+        return Err(format!("Everything not found: {exe}"));
+    }
+    if spawn(&format!("\"{exe}\"")) {
+        Ok(())
+    } else {
+        Err(format!("Could not start Everything: {exe}"))
+    }
+}
+
+/// Returns number of 7-Zip jobs started.
+pub fn zip_or_extract(fg: HWND, seven_zip: &str) -> Result<usize, String> {
+    let sel = explorer_selection(fg);
+    if sel.is_empty() {
+        return Err("Select an archive or folder first".into());
+    }
+    if !file_exists(seven_zip) {
+        return Err(format!("7-Zip not found: {seven_zip}"));
+    }
+    let mut started = 0;
+    for path in &sel {
+        let cmd = if is_dir(path) {
+            format!("\"{seven_zip}\" a -tzip \"{path}.zip\" \"{path}\"")
+        } else {
+            let p = Path::new(path);
+            let parent = p.parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            let parent = parent.trim_end_matches('\\');
+            let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            format!("\"{seven_zip}\" x \"{path}\" -o\"{parent}\\{stem}\\\" -spe")
+        };
+        if spawn(&cmd) {
+            started += 1;
+        }
+    }
+    if started == 0 {
+        return Err(format!("Could not start 7-Zip: {seven_zip}"));
+    }
+    Ok(started)
+}

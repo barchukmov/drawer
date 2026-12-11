@@ -230,3 +230,32 @@ pub fn still_ours(hwnd: HWND) -> bool {
 pub fn forget() {
     *PENDING.lock().unwrap() = None;
 }
+
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
+
+pub fn has_image() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_BITMAP) != 0 || IsClipboardFormatAvailable(CF_DIB) != 0 }
+}
+
+/// Encodes the clipboard's image as PNG.
+pub fn image_png(hwnd: HWND) -> Result<Vec<u8>, String> {
+    let _o = open(hwnd).ok_or("Could not open the clipboard")?;
+    // Windows synthesizes CF_BITMAP from CF_DIB / CF_DIBV5 when needed.
+    let hbm = unsafe { GetClipboardData(CF_BITMAP) };
+    if hbm.is_null() {
+        return Err("No image on the clipboard".into());
+    }
+    crate::ocr::hbitmap_to_png(hbm as _)
+}
+
+/// Puts plain text on the clipboard for good (unlike `offer_text`, which
+/// borrows the clipboard for one paste). Visible to clipboard history.
+pub fn set_text(hwnd: HWND, text: &str) -> bool {
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect();
+    let Some(_o) = open(hwnd) else { return false };
+    unsafe {
+        EmptyClipboard();
+        !SetClipboardData(CF_UNICODETEXT, global_from(&bytes)).is_null()
+    }
+}

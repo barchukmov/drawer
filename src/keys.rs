@@ -22,6 +22,8 @@ const DELETE: Key = Key { vk: VK_DELETE, sc: 0x53, ext: true };
 const KEY_C: Key = Key { vk: 0x43, sc: 0x2E, ext: false };
 const KEY_V: Key = Key { vk: 0x56, sc: 0x2F, ext: false };
 const CAPS: Key = Key { vk: VK_CAPITAL, sc: 0x3A, ext: false };
+const ALT: Key = Key { vk: VK_MENU, sc: 0x38, ext: false };
+const LWIN: Key = Key { vk: VK_LWIN, sc: 0x5B, ext: true };
 
 fn ev(k: Key, up: bool) -> INPUT {
     let mut flags = 0;
@@ -83,4 +85,18 @@ pub fn any_held(hotkey_vk: u32) -> bool {
         .map(|&k| k as i32)
         .chain([hotkey_vk as i32])
         .any(|k| unsafe { GetAsyncKeyState(k) } as u16 & 0x8000 != 0)
+}
+
+/// Re-sends a shortcut to the foreground app (our hotkey must be
+/// unregistered first). Modifiers the user still holds are not pressed again.
+pub fn send_hotkey(mods: u32, vk: u32) {
+    let held = |k: u16| unsafe { GetAsyncKeyState(k as i32) } as u16 & 0x8000 != 0;
+    let mut press = Vec::new();
+    for (flag, key) in [(MOD_CONTROL, CTRL), (MOD_SHIFT, SHIFT), (MOD_ALT, ALT), (MOD_WIN, LWIN)] {
+        if mods & flag != 0 && !held(key.vk) {
+            press.push(key);
+        }
+    }
+    let sc = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as u16;
+    chord(&press, Key { vk: vk as u16, sc, ext: false });
 }
