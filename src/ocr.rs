@@ -30,7 +30,7 @@ fn gdiplus() {
 /// simpler flat API for in-memory output without COM streams).
 pub fn hbitmap_to_png(hbm: HBITMAP) -> Result<Vec<u8>, String> {
     gdiplus();
-    let path = std::env::temp_dir().join(format!("langswap-snip-{}.png", std::process::id()));
+    let path = std::env::temp_dir().join(format!("drawer-snip-{}.png", std::process::id()));
     let wpath: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
     unsafe {
         let mut bmp: *mut GpBitmap = std::ptr::null_mut();
@@ -66,8 +66,8 @@ pub fn base64(data: &[u8]) -> String {
 
 fn usage_path() -> std::path::PathBuf {
     std::env::current_exe()
-        .map(|p| p.with_file_name("langswap-usage.ini"))
-        .unwrap_or_else(|_| "langswap-usage.ini".into())
+        .map(|p| p.with_file_name("drawer-usage.ini"))
+        .unwrap_or_else(|_| "drawer-usage.ini".into())
 }
 
 fn this_month() -> String {
@@ -79,7 +79,7 @@ fn this_month() -> String {
 /// Vision calls made this month, from the local counter.
 pub fn used_this_month() -> u32 {
     let month = this_month();
-    std::fs::read_to_string(usage_path())
+    crate::settings::read_with_legacy("drawer-usage.ini", "langswap-usage.ini").ok_or(())
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_once('='))
@@ -95,10 +95,10 @@ fn reserve_call(limit: u32) -> Result<u32, String> {
         return Err(format!("Monthly Vision limit reached ({used}/{limit}). Raise it in Settings if billing allows."));
     }
     let month = this_month();
-    let old = std::fs::read_to_string(usage_path()).unwrap_or_default();
+    let old = crate::settings::read_with_legacy("drawer-usage.ini", "langswap-usage.ini").ok_or(()).unwrap_or_default();
     let mut lines: Vec<String> = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != month)).map(str::to_string).collect();
     if lines.is_empty() {
-        lines.push("; Google Cloud Vision calls per month, counted by langswap".into());
+        lines.push("; Google Cloud Vision calls per month, counted by drawer".into());
     }
     lines.push(format!("{month}={}", used + 1));
     let _ = std::fs::write(usage_path(), lines.join("\n") + "\n");

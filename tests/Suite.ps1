@@ -1,5 +1,5 @@
 ﻿# End-to-end suite for Notepad. Each case pastes its starting text in one shot,
-# sets layout + caps, presses the langswap hotkey, and checks text, resulting layout,
+# sets layout + caps, presses the drawer hotkey, and checks text, resulting layout,
 # caps state and that the user's clipboard came back. Hard cap: 110 seconds.
 #   powershell -File tests\Suite.ps1 [-Only en-basic,he-caps]
 param([string[]]$Only)
@@ -15,16 +15,16 @@ public static class F {
 }
 '@
 
-if (-not (Get-Process langswap -ErrorAction SilentlyContinue)) {
-  Start-Process "$PSScriptRoot\..\target\release\langswap.exe"; Start-Sleep -Milliseconds 300
+if (-not (Get-Process drawer -ErrorAction SilentlyContinue)) {
+  Start-Process "$PSScriptRoot\..\target\release\drawer.exe"; Start-Sleep -Milliseconds 300
 }
 
-$file = Join-Path $env:TEMP "langswap-e2e.txt"; Set-Content $file '' -NoNewline
+$file = Join-Path $env:TEMP "drawer-e2e.txt"; Set-Content $file '' -NoNewline
 Start-Process notepad.exe $file
 $np = $null
 for ($i = 0; $i -lt 50 -and -not $np; $i++) {
   Start-Sleep -Milliseconds 100
-  $np = Get-Process notepad -ErrorAction SilentlyContinue | ? { $_.MainWindowTitle -like 'langswap-e2e*' } | select -First 1
+  $np = Get-Process notepad -ErrorAction SilentlyContinue | ? { $_.MainWindowTitle -like 'drawer-e2e*' } | select -First 1
 }
 if (-not $np) { throw "Notepad window did not appear" }
 [F]::ShowWindow($np.MainWindowHandle, 9) | Out-Null; [F]::SetForegroundWindow($np.MainWindowHandle) | Out-Null

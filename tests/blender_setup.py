@@ -6,7 +6,7 @@ import bpy, os, sys
 
 d = sys.argv[sys.argv.index("--") + 1]
 seed_path, state_path = os.path.join(d, "seed.txt"), os.path.join(d, "state.txt")
-text = bpy.data.texts.new("langswap")
+text = bpy.data.texts.new("drawer")
 last_seed = [None]
 
 def setup():
@@ -35,7 +35,7 @@ def tick():
             f.write(text.as_string())
         os.replace(tmp, state_path)
     except Exception as e:
-        print("langswap tick error:", e)
+        print("drawer tick error:", e)
     return 0.1
 
 bpy.app.timers.register(setup, first_interval=0.5)

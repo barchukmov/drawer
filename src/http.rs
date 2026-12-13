@@ -59,7 +59,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
         let path: Vec<u16> = std::slice::from_raw_parts(uc.lpszUrlPath, (uc.dwUrlPathLength + uc.dwExtraInfoLength) as usize).iter().copied().chain([0]).collect();
         let secure = uc.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
 
-        let agent = wide("langswap");
+        let agent = wide("drawer");
         let session = check(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0), "WinHttpOpen")?;
         WinHttpSetTimeouts(session.0, timeouts.0, timeouts.0, timeouts.1, timeouts.1);
         let conn = check(WinHttpConnect(session.0, host.as_ptr(), uc.nPort, 0), "connect")?;

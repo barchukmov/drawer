@@ -1,5 +1,8 @@
-// Embed a manifest that opts into Common Controls v6 (modern-looking widgets).
+// Embeds drawer's icon (resource 1), so Explorer, the taskbar and the
+// settings window show the same logo as the tray. No manifest here: GPUI
+// already embeds one (Common Controls v6, per-monitor DPI).
 fn main() {
-    println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg-bins=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
+    println!("cargo:rerun-if-changed=assets/drawer.rc");
+    println!("cargo:rerun-if-changed=assets/drawer.ico");
+    embed_resource::compile("assets/drawer.rc", embed_resource::NONE).manifest_optional().unwrap();
 }

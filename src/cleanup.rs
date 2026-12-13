@@ -2,7 +2,7 @@
 //! or Gemini / Claude in the cloud. Everything here blocks; call it from a
 //! worker thread (`crate::background`).
 //!
-//! The local model and llama-server.exe are never shipped with langswap:
+//! The local model and llama-server.exe are never shipped with drawer:
 //! FluidVoice's model is licensed for personal, non-commercial use only, so
 //! both paths come from the user's settings.
 
@@ -98,7 +98,7 @@ struct Server {
 
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
-/// Job object that kills llama-server if langswap dies without cleaning up.
+/// Job object that kills llama-server if drawer dies without cleaning up.
 static JOB: Mutex<isize> = Mutex::new(0);
 
 fn touch() {
@@ -113,7 +113,7 @@ pub fn healthy(cfg: &Settings) -> bool {
     http::request("GET", &format!("{}/health", base_url(cfg)), &[], None, (500, 1500)).is_ok_and(|r| r.status == 200)
 }
 
-/// The llama-server.exe to run: the configured one, or `llama\llama-server.exe` next to langswap.exe.
+/// The llama-server.exe to run: the configured one, or `llama\llama-server.exe` next to drawer.exe.
 pub fn server_exe(cfg: &Settings) -> Option<std::path::PathBuf> {
     if !cfg.llama_server.trim().is_empty() {
         return Some(cfg.llama_server.trim().trim_matches('"').into());
@@ -185,7 +185,7 @@ pub fn start_server(cfg: &Settings) -> Result<(), String> {
         }
         if !alive(process) {
             stop_server();
-            return Err("llama-server exited while starting (wrong model file? see langswap.log)".into());
+            return Err("llama-server exited while starting (wrong model file? see drawer.log)".into());
         }
     }
     stop_server();
@@ -234,13 +234,13 @@ pub fn idle_check(cfg: &Settings) {
 #[cfg(test)]
 mod tests {
     //! Live tests, run with `cargo test -- --ignored --nocapture` and
-    //! LANGSWAP_LLAMA_SERVER pointing at llama-server.exe.
+    //! DRAWER_LLAMA_SERVER pointing at llama-server.exe.
     use super::*;
 
     fn cfg() -> Settings {
         let mut s = Settings::default();
-        s.llama_server = std::env::var("LANGSWAP_LLAMA_SERVER").unwrap_or_default();
-        s.fluid_port = 47612; // don't collide with a running langswap
+        s.llama_server = std::env::var("DRAWER_LLAMA_SERVER").unwrap_or_default();
+        s.fluid_port = 47612; // don't collide with a running drawer
         s
     }
 

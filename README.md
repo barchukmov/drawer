@@ -1,15 +1,17 @@
-# langswap
+# drawer
+
+*Formerly langswap.*
 
 A tiny Windows tray app that fixes text typed in the wrong keyboard layout.
 
-Typed `akuo` when you meant `שלום`? Select it and press the shortcut — langswap
+Typed `akuo` when you meant `שלום`? Select it and press the shortcut — drawer
 retypes it on the other layout (Hebrew ⇄ English). A second shortcut flips text
 typed with Caps Lock on by mistake.
 
 It also does OCR (snip any part of the screen, get the text on the clipboard),
 cleans up messy text with a local or cloud LLM, and has a few Explorer shortcuts.
 
-langswap is a vibecoded, modern replacement for [LangOver](https://langover.com/).
+drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
 Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/langswap/issues).
 
 ## Shortcuts
@@ -26,8 +28,10 @@ Issues and suggestions are welcome — [open an issue](https://github.com/barchu
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
 
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
-or right-click → Settings…). If an older AutoHotkey script still holds one of these
-keys, quit it first or pick another shortcut. While langswap is working the tray icon
+or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
+and [gpui-kit](https://gpui-kit.com/); changes save as you make them. Click a shortcut
+and press the new keys (Backspace turns it off). If an older AutoHotkey script still holds one of these
+keys, quit it first or pick another shortcut. While drawer is working the tray icon
 turns orange; results and errors show as notifications.
 
 ## OCR (Google Cloud Vision)
@@ -42,7 +46,7 @@ handwritten English and Hebrew well.
 
 **Cost:** the first 1,000 images a month are free; after that Google bills per
 1,000 images. Google requires a billing account on the project even for the
-free tier. langswap counts its own calls in `langswap-usage.ini` and stops at the
+free tier. drawer counts its own calls in `drawer-usage.ini` and stops at the
 monthly limit set in Settings (default 1,000) so you don't get billed by accident.
 *OCR languages* (default `en,iw`) are hints; leave it empty to let Vision detect.
 
@@ -57,7 +61,7 @@ Cleanup runs locally by default, with no internet and no cost:
   Download llama.cpp's Windows CPU build from its
   [releases](https://github.com/ggml-org/llama.cpp/releases) (`llama-*-bin-win-cpu-x64.zip`),
   unzip it anywhere, and point Settings → *llama-server.exe* at it (or put it in a
-  `llama\` folder next to `langswap.exe`). langswap starts the server hidden on first
+  `llama\` folder next to `drawer.exe`). drawer starts the server hidden on first
   use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits.
 - **Cloud** — Gemini (`gemini-2.5-flash`) or Claude (`claude-haiku-5-5`) with an API
   key from [Google AI Studio](https://aistudio.google.com/apikey) or the
@@ -67,11 +71,11 @@ Cleanup runs locally by default, with no internet and no cost:
 cloud when a cloud key is set (the small local model barely edits Hebrew). **local
 model only** / **cloud only** force one.
 
-**Licensing:** langswap does not include any model or llama.cpp binary. FluidVoice's
+**Licensing:** drawer does not include any model or llama.cpp binary. FluidVoice's
 model is licensed for personal, non-commercial use, so it's only used from your own
-FluidVoice install. Don't redistribute it with langswap.
+FluidVoice install. Don't redistribute it with drawer.
 
-API keys are stored in plain text in `langswap.ini`. They're masked in Settings and
+API keys are stored in plain text in `drawer.ini`. They're masked in Settings and
 never written to the log; keep the ini private.
 
 ## Explorer shortcuts
@@ -83,19 +87,22 @@ terminal shortcut for themselves.
 
 ## How it works
 
-langswap copies the selection, maps each character through the keyboard layouts,
+drawer copies the selection, maps each character through the keyboard layouts,
 pastes the result, and then restores your clipboard. Some apps are slow to copy or
-paste; the timings in Settings control how long langswap waits. **Calibrate timings…**
+paste; the timings in Settings control how long drawer waits. **Calibrate timings…**
 in the tray menu measures them for the app you're using.
 
-Settings are saved to `langswap.ini` next to the exe; a log goes to `langswap.log`.
+Settings are saved to `drawer.ini` next to the exe (an existing `langswap.ini` is read
+the first time); a log goes to `drawer.log`.
 
-Pressing the OCR shortcut opens the Windows snipping overlay; langswap waits up to a
-minute for the snip. Pressing another langswap shortcut meanwhile cancels the wait.
+Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
+Esc, a right click, or pressing another drawer shortcut cancels. drawer reads the
+pixels from its own capture, so the clipboard is only touched to hand you the text.
 
 ## Build
 
-Requires Rust (MSVC toolchain).
+Requires Rust (MSVC toolchain) and the Visual Studio C++ build tools. gpui-kit needs
+Rust 1.100 or newer; `rust-toolchain.toml` pins it, so rustup fetches it on first build.
 
 ```powershell
 cargo build --release
@@ -107,7 +114,8 @@ Tests: `cargo test`. Live tests (real llama-server, real Vision API with a dummy
 $env:LANGSWAP_LLAMA_SERVER = 'C:\path\to\llama-server.exe'; cargo test -- --ignored --nocapture --test-threads 1
 ```
 
-The exe is at `target\release\langswap.exe`. No installer — run it, and add it to
+The exe is at `target\release\drawer.exe` (the settings window is the same exe run
+with `--settings-ui`). No installer — run it, and add it to
 your Startup folder if you want it on login.
 
 ## License

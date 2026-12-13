@@ -1,4 +1,4 @@
-//! User settings, stored as `langswap.ini` next to the exe.
+//! User settings, stored as `drawer.ini` next to the exe.
 
 use std::sync::Mutex;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -152,8 +152,8 @@ pub fn set(s: Settings) {
 
 fn path() -> std::path::PathBuf {
     std::env::current_exe()
-        .map(|p| p.with_file_name("langswap.ini"))
-        .unwrap_or_else(|_| "langswap.ini".into())
+        .map(|p| p.with_file_name("drawer.ini"))
+        .unwrap_or_else(|_| "drawer.ini".into())
 }
 
 fn parse_hotkey(v: &str) -> Option<Hotkey> {
@@ -161,9 +161,16 @@ fn parse_hotkey(v: &str) -> Option<Hotkey> {
     Some(Hotkey { mods: m.trim().parse().ok()?, vk: k.trim().parse().ok()? })
 }
 
+/// Reads `name` next to the exe, falling back to the file langswap (drawer's
+/// old name) used, so settings and counters survive the rename.
+pub fn read_with_legacy(name: &str, legacy: &str) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    std::fs::read_to_string(exe.with_file_name(name)).or_else(|_| std::fs::read_to_string(exe.with_file_name(legacy))).ok()
+}
+
 pub fn load() -> Settings {
     let mut s = Settings::default();
-    if let Ok(text) = std::fs::read_to_string(path()) {
+    if let Some(text) = read_with_legacy("drawer.ini", "langswap.ini") {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
@@ -204,7 +211,7 @@ pub fn load() -> Settings {
 
 pub fn save(s: &Settings) -> std::io::Result<()> {
     let text = format!(
-        "; langswap settings. Hotkeys are <modifiers>,<virtual key>; modifiers: 1 Alt, 2 Ctrl, 4 Shift, 8 Win. vk 0 = off.\n\
+        "; drawer settings. Hotkeys are <modifiers>,<virtual key>; modifiers: 1 Alt, 2 Ctrl, 4 Shift, 8 Win. vk 0 = off.\n\
          ; lang_hotkey = {}\n\
          lang_hotkey={},{}\n\
          ; caps_hotkey = {}\n\

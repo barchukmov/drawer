@@ -9,11 +9,7 @@ use crate::{HOTKEY_CLEAN, HOTKEY_EVERYTHING, HOTKEY_OCR, HOTKEY_OCR_CLEAN, HOTKE
 use std::cell::Cell;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-/// How long to wait for the user to finish a snip.
-const SNIP_TIMEOUT_MS: u64 = 60_000;
 
 thread_local! {
     static WAITING: Cell<bool> = const { Cell::new(false) };
@@ -23,10 +19,6 @@ thread_local! {
 /// cancels the wait instead of being dropped.
 pub fn waiting_for_user() -> bool {
     WAITING.get()
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 pub fn run(hwnd: HWND, id: i32, vk: u32) {
@@ -55,17 +47,16 @@ fn clean_text(text: &str, cfg: &Settings) -> Result<String, String> {
     let (text_owned, c) = (text.to_string(), cfg.clone());
     let cloud = cleanup::use_cloud(text, cfg);
     let out = if cloud {
-        ui::set_busy(Some("Cleaning up (cloud)…"));
+        ui::progress("Cleaning up (cloud)…");
         background(move || cleanup::cloud(&text_owned, &c))?
     } else {
         let c2 = c.clone();
         if !background(move || cleanup::healthy(&c2)) {
-            ui::set_busy(Some("Loading the cleanup model…"));
-            ui::notify("Loading the cleanup model…", Kind::Info);
+            ui::progress("Loading the cleanup model…");
             let c3 = c.clone();
             background(move || cleanup::start_server(&c3))?;
         }
-        ui::set_busy(Some("Cleaning up…"));
+        ui::progress("Cleaning up…");
         background(move || cleanup::local(&text_owned, &c))?
     };
     log!("cleanup ({}) {} -> {} chars in {} ms", if cloud { "cloud" } else { "local" }, text.chars().count(), out.chars().count(), t.elapsed().as_millis());
@@ -104,6 +95,7 @@ fn clean_selection(hwnd: HWND, vk: u32, cfg: &Settings) -> Result<(), String> {
     };
     if cleaned == text {
         clip::restore(hwnd, &saved);
+        ui::notify("✓ Already clean, nothing changed", Kind::Info);
         return Ok(());
     }
     if unsafe { GetForegroundWindow() } != fg {
@@ -118,40 +110,28 @@ fn clean_selection(hwnd: HWND, vk: u32, cfg: &Settings) -> Result<(), String> {
     }
     clip::restore(hwnd, &saved);
     clip::forget();
+    ui::notify("✓ Cleaned up", Kind::Info);
     Ok(())
 }
 
-/// Starts the Windows snipping overlay and waits for its image.
-/// None = cancelled / timed out / replaced by another hotkey.
-fn snip(hwnd: HWND) -> Result<Option<Vec<u8>>, String> {
-    let seq = clip::seq();
-    let (verb, target) = (wide("open"), wide("ms-screenclip:"));
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-    if r as isize <= 32 {
-        return Err("Could not start the Windows snipping tool".into());
-    }
-    ui::set_busy(Some("Snip a region…"));
+/// drawer's snip overlay. None = cancelled, or replaced by another shortcut.
+fn snip() -> Result<Option<Vec<u8>>, String> {
+    ui::set_busy(Some("Select a region…"));
     WAITING.set(true);
-    let got = pump_until(SNIP_TIMEOUT_MS, || PENDING_HOTKEY.get().0 != 0 || (clip::seq() != seq && clip::has_image()));
+    let r = crate::snip::select(|| PENDING_HOTKEY.get().0 != 0);
     WAITING.set(false);
     if PENDING_HOTKEY.get().0 != 0 {
-        log!("snip wait cancelled by another shortcut");
-        return Ok(None);
+        log!("snip cancelled by another shortcut");
     }
-    if !got {
-        log!("snip: no image within {} s", SNIP_TIMEOUT_MS / 1000);
-        return Ok(None);
-    }
-    pump_for(50); // let the snipping tool finish writing its formats
-    clip::image_png(hwnd).map(Some)
+    r
 }
 
 fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
     if !cfg.vision_key.is_set() {
         return Err("Set a Google Cloud Vision API key in Settings first".into());
     }
-    let Some(png) = snip(hwnd)? else { return Ok(()) };
-    ui::set_busy(Some("Reading text…"));
+    let Some(png) = snip()? else { return Ok(()) };
+    ui::progress("Reading text…");
     let c = cfg.clone();
     let text = background(move || ocr::vision(&png, &c))?;
     if text.is_empty() {
@@ -173,7 +153,8 @@ fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
     if !clip::set_text(hwnd, &text) {
         return Err("Could not put the text on the clipboard".into());
     }
-    ui::notify(&format!("Copied {} characters", text.chars().count()), Kind::Info);
+    let n = text.chars().count();
+    ui::notify(&if clean { format!("✓ Read, cleaned and copied ({n} characters)") } else { format!("✓ Text copied ({n} characters)") }, Kind::Info);
     Ok(())
 }
 

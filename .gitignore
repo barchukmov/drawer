@@ -1,8 +1,12 @@
 /target/
 **/target/
+drawer.ini
 langswap.ini
+drawer.log
 langswap.log
 /langswap/
+/drawer/
+drawer-usage.ini
 langswap-usage.ini
 # Never commit third-party model weights or llama.cpp binaries (FluidVoice's model is non-commercial).
 *.gguf

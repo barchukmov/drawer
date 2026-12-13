@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayout, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const SENTINEL: &str = "langswap-sentinel";
+const SENTINEL: &str = "drawer-sentinel";
 /// Clean trials in a row for a bisection step to count as passing.
 const STEP_PASSES: u32 = 3;
 /// Clean trials in a row the final timings must survive.
@@ -45,7 +45,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let (t, c) = (wide(text), wide("langswap calibration"));
+    let (t, c) = (wide(text), wide("drawer calibration"));
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags | MB_SETFOREGROUND | MB_TOPMOST) }
 }
 
@@ -191,7 +191,7 @@ pub fn run(hwnd: HWND, interactive: bool) {
         let intro = "Calibration finds the shortest waits that still paste correctly.\n\n\
             After you press OK, click into an empty line in the app to tune (a text editor; \
             pick the slowest app you use, the timings apply everywhere). Three seconds later \
-            langswap pastes and deletes test text there for about half a minute. \
+            drawer pastes and deletes test text there for about half a minute. \
             Don't type meanwhile; press Esc to stop.";
         if message(intro, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
             return;

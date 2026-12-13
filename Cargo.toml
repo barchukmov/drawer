@@ -1,11 +1,15 @@
 [package]
-name = "langswap"
+name = "drawer"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
 serde_json = "1"
+gpui-kit = "0.13.0"
+
+[build-dependencies]
+embed-resource = "3"
 
 [dependencies.windows-sys]
 version = "0.59"
@@ -34,5 +38,11 @@ features = [
 
 [profile.release]
 opt-level = "s"
-lto = true
+# Thin LTO runs in parallel; full LTO over GPUI's ~370 crates took minutes per build.
+lto = "thin"
 panic = "abort"
+
+# Day-to-day `cargo build`: dependencies are optimized once and cached, so the
+# GPUI window stays smooth while drawer's own code compiles fast and incrementally.
+[profile.dev.package."*"]
+opt-level = 2

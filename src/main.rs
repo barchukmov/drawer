@@ -10,6 +10,9 @@ mod layout;
 mod log;
 mod ocr;
 mod settings;
+mod settings_ui;
+mod snip;
+mod toast;
 mod tools;
 mod ui;
 
@@ -22,7 +25,9 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: &str = "LangSwapMsgWindow";
+const CLASS: &str = "DrawerMsgWindow";
+/// The settings window's title, used to find and focus it.
+pub const SETTINGS_TITLE: &str = "drawer settings";
 const HOTKEY_LANG: i32 = 1;
 const HOTKEY_CAPS: i32 = 2;
 pub const HOTKEY_CLEAN: i32 = 3;
@@ -35,6 +40,11 @@ pub const HOTKEY_ZIP: i32 = 8;
 const TIMER_IDLE: usize = 1;
 /// Starts a calibration; wParam 1 = silent (no dialogs, saves the result).
 pub const WM_CALIBRATE: u32 = WM_APP + 2;
+/// From the settings window: wParam 1 = pause the shortcuts (a shortcut box
+/// is recording), 0 = resume.
+pub const WM_PAUSE_HOTKEYS: u32 = WM_APP + 4;
+/// From the settings window: drawer.ini changed, load it.
+pub const WM_RELOAD_SETTINGS: u32 = WM_APP + 5;
 /// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
 const PASTE_TIMEOUT_MS: u64 = 1000;
 
@@ -51,6 +61,8 @@ thread_local! {
     static LAST_HE: Cell<isize> = const { Cell::new(0) };
     static LAST_EN: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Shortcuts are off while the settings window records one.
+    static PAUSED: Cell<bool> = const { Cell::new(false) };
     /// A hotkey pressed while a job was waiting for the user (the snip);
     /// it cancels the wait and runs once the job has finished.
     pub static PENDING_HOTKEY: Cell<(i32, isize)> = const { Cell::new((0, 0)) };
@@ -72,6 +84,9 @@ pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static 
 /// (Re)registers all shortcuts from the current settings.
 pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     unregister_hotkeys(hwnd);
+    if PAUSED.get() {
+        return Ok(());
+    }
     let s = settings::get();
     let mut errors = Vec::new();
     for (id, hk, name) in hotkey_list(&s) {
@@ -341,6 +356,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if BUSY.get() {
                 if jobs::waiting_for_user() {
                     PENDING_HOTKEY.set((id, lp));
+                } else {
+                    // Still working on the previous shortcut; say so rather
+                    // than dropping the press silently.
+                    log!("shortcut {id} ignored: busy");
+                    ui::notify("Still working on the previous shortcut…", ui::Kind::Info);
                 }
                 return 0;
             }
@@ -355,6 +375,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if next != 0 {
                 PostMessageW(hwnd, WM_HOTKEY, next as usize, next_lp);
             }
+            0
+        }
+        WM_PAUSE_HOTKEYS => {
+            PAUSED.set(wp == 1);
+            log!("shortcuts {}", if wp == 1 { "paused for recording" } else { "resumed" });
+            if let Err(e) = register_hotkeys(hwnd) {
+                log!("{e}");
+                ui::notify(&e, ui::Kind::Error);
+            }
+            0
+        }
+        WM_RELOAD_SETTINGS => {
+            reload_settings(hwnd);
+            0
+        }
+        WM_TIMER if wp == ui::TIMER_SETTINGS => {
+            ui::check_settings_closed();
             0
         }
         WM_TIMER if wp == TIMER_IDLE => {
@@ -386,6 +423,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            ui::close_settings();
             cleanup::stop_server();
             ui::remove_tray(hwnd);
             PostQuitMessage(0);
@@ -399,7 +437,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn find_running() -> HWND {
+/// Loads drawer.ini again and applies it (shortcuts, tray tooltip).
+pub fn reload_settings(hwnd: HWND) {
+    let s = settings::load();
+    log!("settings reloaded: {s:?}");
+    settings::set(s);
+    if let Err(e) = register_hotkeys(hwnd) {
+        log!("{e}");
+        ui::notify(&e, ui::Kind::Error);
+    }
+    ui::add_tray(hwnd);
+}
+
+/// Lets the settings window turn shortcuts back on if it dies mid-recording.
+pub fn resume_hotkeys() {
+    PAUSED.set(false);
+}
+
+pub fn find_running() -> HWND {
     let class = wide(CLASS);
     unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
 }
@@ -408,6 +463,10 @@ fn main() {
     log::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if args.iter().any(|a| a == "--settings-ui") {
+        settings_ui::run();
+        return;
+    }
     if args.iter().any(|a| a == "--quit") {
         let h = find_running();
         if !h.is_null() {
@@ -474,7 +533,7 @@ fn main() {
             log!("{e}");
             ui::open_settings(); // let the user pick a free shortcut
         }
-        log!("langswap started");
+        log!("drawer started");
         if args.iter().any(|a| a == "--settings") {
             ui::open_settings();
         }
@@ -483,13 +542,9 @@ fn main() {
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            let dlg = ui::settings_window();
-            if !dlg.is_null() && IsDialogMessageW(dlg, &msg) != 0 {
-                continue; // Tab / Enter / Esc in the settings window
-            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        log!("langswap exiting");
+        log!("drawer exiting");
     }
 }

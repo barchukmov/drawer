@@ -1,0 +1,3 @@
+[toolchain]
+# gpui-kit needs Rust 1.100+
+channel = "1.100"

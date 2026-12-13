@@ -1,5 +1,5 @@
 ﻿# Real-desktop test driver: types physical keys into the foreground app,
-# presses langswap's hotkey (from langswap.ini), and screenshots the window. Dot-source it:  . .\tests\Drive.ps1
+# presses drawer's hotkey (from drawer.ini), and screenshots the window. Dot-source it:  . .\tests\Drive.ps1
 Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @'
 using System; using System.Runtime.InteropServices; using System.Drawing; using System.Threading;
 public static class D {
@@ -60,15 +60,15 @@ public static class D {
       g.CopyFromScreen(r.L, r.T, 0, 0, b.Size); b.Save(path); } }
 }
 '@
-$script:LogPath = Join-Path $PSScriptRoot '..\target\release\langswap.log'
-# The shortcut langswap is using: "<mods>,<vk>" from langswap.ini, else the default.
+$script:LogPath = Join-Path $PSScriptRoot '..\target\release\drawer.log'
+# The shortcut drawer is using: "<mods>,<vk>" from drawer.ini, else the default.
 function Get-Hotkey($key, $default) {
-  $ini = Join-Path $PSScriptRoot '..\target\release\langswap.ini'
+  $ini = Join-Path $PSScriptRoot '..\target\release\drawer.ini'
   $line = if (Test-Path $ini) { Get-Content $ini | ? { $_ -match "^$key=" } | select -First 1 }
   $p = $(if ($line) { $line.Split('=')[1] } else { $default }).Split(',')
   return @([uint32]$p[0], [uint32]$p[1])
 }
-# Press the hotkey and wait until langswap logs that it finished (not a fixed sleep).
+# Press the hotkey and wait until drawer logs that it finished (not a fixed sleep).
 function Hk([switch]$Caps) {
   $n = @(Get-Content $script:LogPath -Encoding UTF8).Count
   $hk = if ($Caps) { Get-Hotkey 'caps_hotkey' '6,122' } else { Get-Hotkey 'lang_hotkey' '6,121' }
@@ -79,7 +79,7 @@ function Hk([switch]$Caps) {
     $new = @(Get-Content $script:LogPath -Encoding UTF8 | Select-Object -Skip $n)
     if ($new | Where-Object { $_ -match 'done in|nothing to convert|aborting|neither|no installed layout' }) { Start-Sleep -Milliseconds 150; return }
   }
-  Write-Warning "langswap did not finish within 5s"
+  Write-Warning "drawer did not finish within 5s"
 }
 function Shot($name) { $p = Join-Path $PSScriptRoot "shots\$name.png"; New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null; [D]::Shot($p); $p }
 function Ctrl($ch) { [D]::Chord(@(0x11), [uint16][char]$ch, 0, $false); Start-Sleep -Milliseconds 150 }
@@ -89,7 +89,7 @@ function Home { [D]::Tap(0x24, 0x47, $true) }
 function End { [D]::Tap(0x23, 0x4F, $true) }
 function Caps { [D]::Tap(0x14, 0x3A, $false); Start-Sleep -Milliseconds 100 }
 function Clear-Doc { SelectAll; Press-Delete; Start-Sleep -Milliseconds 100 }
-function LastLog($n = 8) { Get-Content (Join-Path $PSScriptRoot '..\target\release\langswap.log') -Encoding UTF8 -Tail $n }
+function LastLog($n = 8) { Get-Content (Join-Path $PSScriptRoot '..\target\release\drawer.log') -Encoding UTF8 -Tail $n }
 
 # --- safety + readback ---------------------------------------------------
 function FgProc { $p = 0; [void][D]::GetWindowThreadProcessId_([D]::GetForegroundWindow()); (Get-Process -Id ([D]::FgPid())).ProcessName }

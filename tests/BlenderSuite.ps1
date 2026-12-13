@@ -1,6 +1,6 @@
 ﻿# Blender text-editor E2E: starts its own Blender (factory settings), seeds text
 # through a file, puts the mouse over Blender (keyboard focus follows the mouse
-# there), presses the langswap hotkey and reads the result back. Hard cap: 110 s.
+# there), presses the drawer hotkey and reads the result back. Hard cap: 110 s.
 param([string[]]$Only)
 $ErrorActionPreference = 'Stop'
 $deadline = (Get-Date).AddSeconds(110)
@@ -30,7 +30,7 @@ public static class BW {
 
 # Store (MSIX) Blender can only be started through its app execution alias
 $blender = "$env:LOCALAPPDATA\Microsoft\WindowsApps\blender-launcher.exe"
-$dir = Join-Path $env:TEMP "langswap-blender"; New-Item -ItemType Directory -Force $dir | Out-Null
+$dir = Join-Path $env:TEMP "drawer-blender"; New-Item -ItemType Directory -Force $dir | Out-Null
 Remove-Item "$dir\*" -ErrorAction SilentlyContinue
 $seed = Join-Path $dir 'seed.txt'; $state = Join-Path $dir 'state.txt'
 

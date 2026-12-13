@@ -10,8 +10,8 @@ pub fn init() {
     START.get_or_init(Instant::now);
     PATH.get_or_init(|| {
         std::env::current_exe()
-            .map(|p| p.with_file_name("langswap.log"))
-            .unwrap_or_else(|_| PathBuf::from("langswap.log"))
+            .map(|p| p.with_file_name("drawer.log"))
+            .unwrap_or_else(|_| PathBuf::from("drawer.log"))
     });
 }
 

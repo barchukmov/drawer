@@ -1,5 +1,5 @@
-# Runs `langswap --calibrate` against an empty Notepad and prints the result
-# from the log. Keeps langswap.ini as it was unless -Keep. Hard cap: 100 seconds.
+# Runs `drawer --calibrate` against an empty Notepad and prints the result
+# from the log. Keeps drawer.ini as it was unless -Keep. Hard cap: 100 seconds.
 #   powershell -File tests\Calibrate.ps1 [-Keep]
 param([switch]$Keep)
 $ErrorActionPreference = 'Stop'
@@ -11,18 +11,18 @@ public static class F {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 }
 '@
-$exe = "$PSScriptRoot\..\target\release\langswap.exe"
-$ini = "$PSScriptRoot\..\target\release\langswap.ini"
-$log = "$PSScriptRoot\..\target\release\langswap.log"
+$exe = "$PSScriptRoot\..\target\release\drawer.exe"
+$ini = "$PSScriptRoot\..\target\release\drawer.ini"
+$log = "$PSScriptRoot\..\target\release\drawer.log"
 $iniBefore = if (Test-Path $ini) { Get-Content $ini -Raw } else { $null }
 
-if (-not (Get-Process langswap -ErrorAction SilentlyContinue)) { Start-Process $exe; Start-Sleep -Milliseconds 300 }
-$file = Join-Path $env:TEMP "langswap-calibrate.txt"; Set-Content $file '' -NoNewline
+if (-not (Get-Process drawer -ErrorAction SilentlyContinue)) { Start-Process $exe; Start-Sleep -Milliseconds 300 }
+$file = Join-Path $env:TEMP "drawer-calibrate.txt"; Set-Content $file '' -NoNewline
 Start-Process notepad.exe $file
 $np = $null
 for ($i = 0; $i -lt 50 -and -not $np; $i++) {
   Start-Sleep -Milliseconds 100
-  $np = Get-Process notepad -ErrorAction SilentlyContinue | ? { $_.MainWindowTitle -like 'langswap-calibrate*' } | select -First 1
+  $np = Get-Process notepad -ErrorAction SilentlyContinue | ? { $_.MainWindowTitle -like 'drawer-calibrate*' } | select -First 1
 }
 if (-not $np) { throw "Notepad window did not appear" }
 try {
