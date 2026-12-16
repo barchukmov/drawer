@@ -15,11 +15,11 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, SHGetKnownFolderPath, SHGetPathFromIDListW,
+    FOLDERID_Desktop, SHGetKnownFolderPath, SHGetPathFromIDListW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW,
-    GetForegroundWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, ASFW_ANY,
+    GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, ASFW_ANY,
     SW_RESTORE,
 };
 
@@ -429,16 +429,28 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
         dir.push('.');
     }
 
-    let before = windows_of_class(TERMINAL, false);
+    let mut seen = windows_of_class(TERMINAL, false);
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    if !spawn(&format!("wt.exe -d \"{dir}\"")) {
+    // Through the shell, as Explorer and AutoHotkey's Run do: wt.exe is an
+    // app alias, and a profile set to run as administrator makes it re-launch
+    // itself elevated, which works reliably from ShellExecute.
+    let (file, args) = (wide("wt.exe"), wide(&format!("-d \"{dir}\"")));
+    let r = unsafe { ShellExecuteW(null_mut(), null(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
+    if r as isize <= 32 {
         return Err("Windows Terminal (wt.exe) not found".into());
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // With an elevated profile, a first window opens and closes at once and
+    // the real one follows after the UAC prompt, so wait for a window that stays.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         let now = windows_of_class(TERMINAL, false);
-        if let Some(&hwnd) = now.iter().find(|h| !before.contains(h)) {
+        if let Some(&hwnd) = now.iter().find(|h| !seen.contains(h)) {
+            seen.push(hwnd);
+            pump(400);
+            if unsafe { IsWindow(hwnd) } == 0 {
+                continue; // the hand-off window
+            }
             for _ in 0..5 {
                 activate(hwnd);
                 pump(100);
