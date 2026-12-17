@@ -58,4 +58,4 @@ while ((Get-Date) -lt $deadline) {
 }
 $log = Join-Path $installDir 'drawer.log'
 if (Test-Path $log) { Get-Content $log -Tail 8 }
-throw "drawer didn't pick up the new build within 30 s (is it running a build with the updater, and does $installDir\update-from.txt point at $live?)"
+throw "drawer didn't pick up the new build within 30 s (is it running a build with the updater, and does $installDir\update-from.txt point at ${live}?)"

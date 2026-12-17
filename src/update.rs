@@ -20,14 +20,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThrea
 pub const INTERVAL_MS: u32 = 2000;
 /// Passed to the new copy: wait for the old one to be gone before starting.
 pub const AFTER_UPDATE: &str = "--after-update";
+/// Attempts at one build before giving up on it (one per tick).
+const TRIES: u32 = 10;
 
 type Stamp = (u64, SystemTime);
 
 thread_local! {
     /// The source's stamp at the last check, to swap only once it holds still.
     static SEEN: Cell<Option<Stamp>> = const { Cell::new(None) };
-    /// A build that failed to go in, so it isn't retried every tick.
-    static FAILED: Cell<Option<Stamp>> = const { Cell::new(None) };
+    /// The build that failed to go in and how often, so a short lock (a
+    /// virus scan of the fresh copy, say) is retried but a lasting one isn't
+    /// retried forever.
+    static FAILED: Cell<Option<(Stamp, u32)>> = const { Cell::new(None) };
 }
 
 fn exe() -> Option<PathBuf> {
@@ -85,7 +89,11 @@ pub fn check(hwnd: HWND) {
         SEEN.set(None);
         return; // already running it (a copy keeps the file's times)
     }
-    if FAILED.get() == Some(s) {
+    let tries = match FAILED.get() {
+        Some((f, n)) if f == s => n,
+        _ => 0,
+    };
+    if tries >= TRIES {
         return;
     }
     // Two ticks the same, so a build still being written isn't taken.
@@ -106,10 +114,12 @@ pub fn check(hwnd: HWND) {
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
         Err(e) => {
-            FAILED.set(Some(s));
+            FAILED.set(Some((s, tries + 1)));
             let msg = format!("Couldn't update drawer: {e}");
-            crate::log!("{msg}");
-            crate::ui::notify(&msg, crate::ui::Kind::Error);
+            crate::log!("{msg} (try {} of {TRIES})", tries + 1);
+            if tries + 1 == TRIES {
+                crate::ui::notify(&msg, crate::ui::Kind::Error);
+            }
         }
     }
 }
