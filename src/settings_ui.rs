@@ -445,9 +445,9 @@ fn title_bar(window: &Window, cx: &App) -> impl IntoElement {
         .h(TITLE_BAR_HEIGHT)
         .justify_between()
         .items_center()
-        .bg(cx.theme().title_bar)
-        .border_b_1()
-        .border_color(cx.theme().title_bar_border)
+        // Same colour as the window and no rule under it, so the bar reads as
+        // part of the page rather than a strip on top of it.
+        .bg(cx.theme().background)
         .text_color(fg)
         .child(
             h_flex()
