@@ -135,7 +135,7 @@ fn swap(src: &Path, cur: &Path) -> Result<PathBuf, String> {
     Ok(old)
 }
 
-fn is_elevated() -> bool {
+pub fn is_elevated() -> bool {
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {

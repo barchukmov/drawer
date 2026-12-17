@@ -32,7 +32,7 @@ pub fn run(hwnd: HWND, id: i32, vk: u32) {
         HOTKEY_EVERYTHING => tools::open_everything(&cfg.everything_exe),
         HOTKEY_ZIP => tools::zip_or_extract(unsafe { GetForegroundWindow() }, &cfg.seven_zip).map(|n| log!("7-Zip: {n} job(s) started")),
         HOTKEY_SPOTLIGHT => crate::spotlight::toggle(),
-        HOTKEY_ZED => tools::open_zed(unsafe { GetForegroundWindow() }, &cfg.zed_exe),
+        HOTKEY_ZED => tools::open_zed(unsafe { GetForegroundWindow() }, &cfg.zed_exe, &pump_for),
         _ => Ok(()),
     };
     ui::set_busy(None);

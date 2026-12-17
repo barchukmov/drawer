@@ -452,6 +452,32 @@ fn desktop_dir() -> Option<String> {
     }
 }
 
+/// Waits up to `secs` for a window of `class` not in `seen` that stays (a
+/// first window may be a hand-off that closes at once), then brings it forward.
+fn activate_new_window(class: &str, mut seen: Vec<HWND>, secs: u64, pump: &dyn Fn(u64)) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        let now = windows_of_class(class, false);
+        if let Some(&hwnd) = now.iter().find(|h| !seen.contains(h)) {
+            seen.push(hwnd);
+            pump(400);
+            if unsafe { IsWindow(hwnd) } == 0 {
+                continue; // the hand-off window
+            }
+            for _ in 0..5 {
+                activate(hwnd);
+                pump(100);
+                if unsafe { GetForegroundWindow() } == hwnd {
+                    break;
+                }
+            }
+            return true;
+        }
+        pump(50);
+    }
+    false
+}
+
 /// Launch Windows Terminal for foreground window `fg`. `pump(ms)` waits while dispatching messages.
 pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
     const TERMINAL: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
@@ -473,52 +499,39 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
             }
         }
     }
-    // A trailing backslash would escape the closing quote.
-    if dir.ends_with('\\') {
-        dir.push('.');
-    }
 
-    let mut seen = windows_of_class(TERMINAL, false);
-    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    // Through the shell, as Explorer and AutoHotkey's Run do: wt.exe is an
-    // app alias, and a profile set to run as administrator makes it re-launch
-    // itself elevated, which works reliably from ShellExecute.
-    let (file, args) = (wide("wt.exe"), wide(&format!("-d \"{dir}\"")));
-    let r = unsafe { ShellExecuteW(null_mut(), null(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
-    if r as isize <= 32 {
-        return Err("Windows Terminal (wt.exe) not found".into());
+    let seen = windows_of_class(TERMINAL, false);
+    // Elevated without a UAC prompt, when that's set up in Settings.
+    if !crate::elevate::launch(&crate::elevate::Launch::Terminal { dir: dir.clone() }, pump) {
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        // A trailing backslash would escape the closing quote.
+        if dir.ends_with('\\') {
+            dir.push('.');
+        }
+        // Through the shell, as Explorer and AutoHotkey's Run do: wt.exe is an
+        // app alias, and a profile set to run as administrator makes it re-launch
+        // itself elevated, which works reliably from ShellExecute.
+        let (file, args) = (wide("wt.exe"), wide(&format!("-d \"{dir}\"")));
+        let r = unsafe { ShellExecuteW(null_mut(), null(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
+        if r as isize <= 32 {
+            return Err("Windows Terminal (wt.exe) not found".into());
+        }
     }
 
     // With an elevated profile, a first window opens and closes at once and
     // the real one follows after the UAC prompt, so wait for a window that stays.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        let now = windows_of_class(TERMINAL, false);
-        if let Some(&hwnd) = now.iter().find(|h| !seen.contains(h)) {
-            seen.push(hwnd);
-            pump(400);
-            if unsafe { IsWindow(hwnd) } == 0 {
-                continue; // the hand-off window
-            }
-            for _ in 0..5 {
-                activate(hwnd);
-                pump(100);
-                if unsafe { GetForegroundWindow() } == hwnd {
-                    break;
-                }
-            }
-            return Ok(());
-        }
-        pump(50);
+    if activate_new_window(TERMINAL, seen, 30, pump) {
+        Ok(())
+    } else {
+        Err("Windows Terminal window did not appear".into())
     }
-    Err("Windows Terminal window did not appear".into())
 }
 
 /// Zed on what the active Explorer window shows: its selected files and
 /// folders, else the folder itself (the desktop's, on the desktop). With
 /// nothing to open, Zed just comes up. Through the shell, like the terminal:
 /// Zed may be set to run as administrator, which needs ShellExecute.
-pub fn open_zed(fg: HWND, exe: &str) -> Result<(), String> {
+pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> Result<(), String> {
     if !file_exists(exe) {
         return Err(format!("Zed not found: {exe} (set its path in Settings → Tools)"));
     }
@@ -536,6 +549,14 @@ pub fn open_zed(fg: HWND, exe: &str) -> Result<(), String> {
                 targets.extend(desktop_dir().filter(|d| is_dir(d)));
             }
         }
+    }
+    // Elevated without a UAC prompt, when that's set up in Settings. The
+    // helper can't hand us the foreground, so bring its window up ourselves;
+    // a running Zed may open the paths in a window it already has.
+    let seen = windows_of_class("Zed::Window", false);
+    if crate::elevate::launch(&crate::elevate::Launch::Zed { exe: exe.to_string(), paths: targets.clone() }, pump) {
+        activate_new_window("Zed::Window", seen, 10, pump);
+        return Ok(());
     }
     // A trailing backslash would escape the closing quote.
     let args: Vec<String> = targets.iter().map(|t| format!("\"{}\"", if t.ends_with('\\') { format!("{t}.") } else { t.clone() })).collect();
