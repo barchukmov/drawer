@@ -6,7 +6,10 @@
 //! the tray is told to reload it, so it applies immediately. While a shortcut
 //! box is recording, the tray's shortcuts are paused so the keys reach us.
 
+use crate::actions;
+use crate::bindings::{self, Recorded};
 use crate::settings::{self, Engine, Hotkey, Secret, Settings};
+use crate::spotlight::bias::Saved;
 use gpui_kit::component::{
     ActiveTheme as _, Theme, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -19,18 +22,12 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::base::StyledExt as _;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-/// The shortcut box that is recording, or -1. While one is, the tray's
+/// The item whose shortcut box is recording. While one is, the tray's
 /// shortcuts are paused.
-static RECORDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static RECORDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-fn tell_tray(msg: u32, wp: usize) {
-    let h = crate::find_running();
-    if !h.is_null() {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h, msg, wp, 0) };
-    }
-}
+use crate::tell_tray;
 
 struct Current(Settings);
 impl Global for Current {}
@@ -137,94 +134,59 @@ fn path_field(title: &'static str, get: Get<String>, set: Set<String>) -> Settin
 
 // ------------------------------------------------- shortcut recorder ----
 
-/// Maps a GPUI key name to a Windows virtual key.
-fn vk_for(key: &str) -> Option<u32> {
-    let k = key.to_ascii_lowercase();
-    if k.len() == 1 {
-        let c = k.chars().next()?;
-        if c.is_ascii_alphanumeric() {
-            return Some(c.to_ascii_uppercase() as u32);
+/// Binds `h` to `item` (the item's old shortcut goes; another item that
+/// had `h` loses it, and we say so), or removes the item's shortcut.
+fn set_shortcut(item: &Saved, h: Option<Hotkey>, window: &mut Window, cx: &mut App) {
+    if let Some(h) = h {
+        if let Err(e) = bindings::check_free(h) {
+            window.push_notification(Notification::error(e), cx);
+            return;
         }
-        let scan = unsafe { VkKeyScanW(c as u16) };
-        return (scan != -1).then_some((scan & 0xFF) as u32);
     }
-    if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
-        return Some(VK_F1 as u32 + n - 1);
+    let mut taken = None;
+    update(cx, |s| match h {
+        Some(h) => taken = bindings::assign(&mut s.bindings, h, item.clone()),
+        None => bindings::remove(&mut s.bindings, &item.id),
+    });
+    if let (Some(old), Some(h)) = (taken, h) {
+        let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), old.title, item.title);
+        window.push_notification(Notification::warning(msg), cx);
     }
-    Some(match k.as_str() {
-        "space" => VK_SPACE,
-        "tab" => VK_TAB,
-        "enter" => VK_RETURN,
-        "insert" => VK_INSERT,
-        "delete" => VK_DELETE,
-        "home" => VK_HOME,
-        "end" => VK_END,
-        "pageup" => VK_PRIOR,
-        "pagedown" => VK_NEXT,
-        "left" => VK_LEFT,
-        "right" => VK_RIGHT,
-        "up" => VK_UP,
-        "down" => VK_DOWN,
-        "pause" => VK_PAUSE,
-        _ => return None,
-    } as u32)
 }
 
-/// Checks a shortcut against drawer's other shortcuts and other apps.
-/// (drawer's own shortcuts are unregistered while this window is open.)
-fn check_hotkey(h: Hotkey, id: usize, s: &Settings) -> Result<(), String> {
-    if h.vk == 0 {
-        return Ok(());
-    }
-    if let Some((_, _, name)) = crate::hotkey_list(s).iter().enumerate().find(|(i, (_, k, _))| *i != id && *k == h).map(|(_, x)| *x) {
-        return Err(format!("{} is already used for {name}.", settings::describe(h)));
-    }
-    unsafe {
-        if RegisterHotKey(std::ptr::null_mut(), 0xBFFF, h.mods | MOD_NOREPEAT, h.vk) == 0 {
-            return Err(format!("{} is already used by another app.", settings::describe(h)));
+/// Pauses the tray's shortcuts while a box records (so the keys reach us),
+/// resumes them when it stops for any reason. Called on every render.
+fn track_recording(id: &str, recording: bool) {
+    let mut r = RECORDING.lock().unwrap_or_else(|p| p.into_inner());
+    let mine = r.as_deref() == Some(id);
+    if recording && !mine {
+        let was_idle = r.is_none();
+        *r = Some(id.to_string());
+        if was_idle {
+            tell_tray(crate::WM_PAUSE_HOTKEYS, 1);
         }
-        UnregisterHotKey(std::ptr::null_mut(), 0xBFFF);
+    } else if !recording && mine {
+        *r = None;
+        tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
     }
-    Ok(())
 }
 
-fn set_hotkey(s: &mut Settings, id: usize, h: Hotkey) {
-    let slot = match id {
-        0 => &mut s.lang,
-        1 => &mut s.caps,
-        2 => &mut s.clean,
-        3 => &mut s.ocr,
-        4 => &mut s.ocr_clean,
-        5 => &mut s.terminal,
-        6 => &mut s.everything,
-        7 => &mut s.zip,
-        8 => &mut s.spotlight,
-        _ => &mut s.zed,
-    };
-    *slot = h;
-}
-
-/// Click, then press the keys. Backspace / Delete turns it off, Esc cancels.
-fn hotkey_field(id: usize, description: &'static str) -> SettingItem {
-    let title = crate::hotkey_list(&Settings::default())[id].2;
+/// An item's shortcut box. Click, then press the keys. Backspace / Delete
+/// removes the shortcut, Esc cancels. The x button removes it too.
+fn hotkey_field(item: Saved, title: String, description: String) -> SettingItem {
     SettingItem::new(
         title,
         SettingField::render(move |_, window, cx| {
+            let item = item.clone();
+            let id = item.id.clone();
             let focus = window.use_keyed_state(SharedString::from(format!("hotkey-focus-{id}")), cx, |_, cx| cx.focus_handle()).read(cx).clone();
             let recording = focus.is_focused(window);
-            // Focus changes re-render us: pause the tray's shortcuts while
-            // this box records, resume when it loses focus for any reason.
-            use std::sync::atomic::Ordering::SeqCst;
-            let me = id as i32;
-            if recording && RECORDING.swap(me, SeqCst) != me {
-                tell_tray(crate::WM_PAUSE_HOTKEYS, 1);
-            } else if !recording && RECORDING.compare_exchange(me, -1, SeqCst, SeqCst).is_ok() {
-                tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
-            }
-            let current = crate::hotkey_list(cfg(cx))[id].1;
+            // Focus changes re-render us.
+            track_recording(&id, recording);
+            let current = bindings::of(&cfg(cx).bindings, &id).map(|b| b.hotkey);
             let theme = cx.theme();
-            let label = if recording { "Press a shortcut…".to_string() } else { settings::describe(current) };
-            div()
+            let label = if recording { "Press a shortcut…".to_string() } else { current.map_or("(none)".to_string(), settings::describe) };
+            let field = div()
                 .id(SharedString::from(format!("hotkey-{id}")))
                 .track_focus(&focus)
                 .w_64()
@@ -237,51 +199,67 @@ fn hotkey_field(id: usize, description: &'static str) -> SettingItem {
                 .border_color(if recording { theme.ring } else { theme.input })
                 .bg(theme.background)
                 .text_sm()
-                .when(recording, |d| d.text_color(theme.muted_foreground))
+                .when(recording || current.is_none(), |d| d.text_color(theme.muted_foreground))
                 .cursor_pointer()
                 .child(label)
                 .on_click({
                     let focus = focus.clone();
                     move |_, window, cx| window.focus(&focus, cx)
                 })
-                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    let ks = &ev.keystroke;
-                    let m = &ks.modifiers;
-                    cx.stop_propagation();
-                    if matches!(ks.key.as_str(), "control" | "alt" | "shift" | "platform" | "function" | "capslock") {
-                        return;
-                    }
-                    let plain = !(m.control || m.alt || m.shift || m.platform);
-                    if plain && ks.key == "escape" {
-                        window.blur(cx);
-                        return;
-                    }
-                    let h = if plain && matches!(ks.key.as_str(), "backspace" | "delete") {
-                        Hotkey { mods: 0, vk: 0 }
-                    } else {
-                        let Some(vk) = vk_for(&ks.key) else { return };
-                        let mut mods = 0;
-                        if m.control { mods |= MOD_CONTROL; }
-                        if m.alt { mods |= MOD_ALT; }
-                        if m.shift { mods |= MOD_SHIFT; }
-                        if m.platform { mods |= MOD_WIN; }
-                        if mods == 0 && !(VK_F1 as u32..=VK_F24 as u32).contains(&vk) {
-                            window.push_notification(Notification::warning("Add Ctrl, Alt, Shift or Win to the key."), cx);
-                            return;
+                .on_key_down({
+                    let item = item.clone();
+                    move |ev: &KeyDownEvent, window, cx| {
+                        let ks = &ev.keystroke;
+                        let m = &ks.modifiers;
+                        cx.stop_propagation();
+                        match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform) {
+                            Recorded::Wait => {}
+                            Recorded::Cancel => window.blur(cx),
+                            Recorded::Refused(why) => window.push_notification(Notification::warning(why), cx),
+                            Recorded::Clear => {
+                                set_shortcut(&item, None, window, cx);
+                                window.blur(cx);
+                            }
+                            Recorded::Set(h) => {
+                                set_shortcut(&item, Some(h), window, cx);
+                                window.blur(cx);
+                            }
                         }
-                        Hotkey { mods, vk }
-                    };
-                    match check_hotkey(h, id, cfg(cx)) {
-                        Ok(()) => {
-                            update(cx, |s| set_hotkey(s, id, h));
-                            window.blur(cx);
-                        }
-                        Err(e) => window.push_notification(Notification::error(e), cx),
                     }
-                })
+                });
+            let remove = tool(format!("hotkey-rm-{id}"), "x", "Remove the shortcut").on_click(move |_, w, cx| set_shortcut(&item, None, w, cx));
+            h_flex().gap_1().items_center().child(field).child(div().when(current.is_none(), |d| d.invisible()).child(remove))
         }),
     )
     .description(description)
+}
+
+/// Settings → Shortcuts: every action (bound or not) by group, then the
+/// other items that have a shortcut.
+fn shortcuts_page(cx: &App) -> SettingPage {
+    let mut groups: Vec<SettingGroup> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for a in &actions::ALL {
+        if seen.contains(&a.group) {
+            continue;
+        }
+        seen.push(a.group);
+        let items: Vec<SettingItem> =
+            actions::ALL.iter().filter(|x| x.group == a.group).map(|x| hotkey_field(actions::saved(x), x.title.to_string(), x.subtitle.to_string())).collect();
+        groups.push(SettingGroup::new().title(a.group).items(items));
+    }
+    let others: Vec<SettingItem> = cfg(cx)
+        .bindings
+        .iter()
+        .filter(|b| b.item.source != actions::SOURCE)
+        .map(|b| hotkey_field(b.item.clone(), b.item.title.clone(), b.item.id.trim_start_matches("shell:AppsFolder\\").to_string()))
+        .collect();
+    let others = if others.is_empty() { vec![empty_note("None yet. Select an app, file or folder in the search bar and press Ctrl+K.")] } else { others };
+    groups.push(SettingGroup::new().title("Apps, files and folders").description("Opened by their shortcut from anywhere.").items(others));
+    SettingPage::new("Shortcuts")
+        .icon(icon("keyboard"))
+        .description("Click a shortcut and press the new keys; Backspace removes it. Anything the search bar finds can have one: select it there and press Ctrl+K.")
+        .groups(groups)
 }
 
 // ------------------------------------------------------- search page ----
@@ -498,7 +476,7 @@ fn search_page() -> SettingPage {
 
     SettingPage::new("Search")
         .icon(icon("search"))
-        .description("Pin, nickname and push down items from the search bar itself: select a result and press Ctrl+P (pin), Ctrl+N (nickname), Ctrl+B (push down) or Ctrl+R (reset its rank). Here you reorder and remove.")
+        .description("Pin, nickname and push down items from the search bar itself: select a result and press Ctrl+P (pin), Ctrl+N (nickname), Ctrl+B (push down), Ctrl+R (reset its rank) or Ctrl+K (a shortcut, see Shortcuts). Here you reorder and remove.")
         .groups([
             SettingGroup::new().title("Pinned").description("Hard favorites: they stay on top while what you type still matches them. Drag a row or use the arrows to reorder.").items(pinned),
             SettingGroup::new().title("Nicknames").description("Type a nickname in full and its item comes first.").items(nicks),
@@ -584,24 +562,7 @@ fn pages(cx: &App) -> Vec<SettingPage> {
     let used = crate::ocr::used_this_month();
     let limit = cfg(cx).vision_limit;
     vec![
-        SettingPage::new("Shortcuts").icon(icon("keyboard")).description("Click a shortcut and press the new keys. Backspace turns it off.").groups([
-            SettingGroup::new().title("Text").items([
-                hotkey_field(0, "Retype the selection on the other layout (Hebrew ⇄ English)"),
-                hotkey_field(1, "Retype the selection with Caps Lock flipped"),
-                hotkey_field(2, "Clean up the selected text in place"),
-            ]),
-            SettingGroup::new().title("Screen text").items([
-                hotkey_field(3, "Snip a region; its text goes to the clipboard"),
-                hotkey_field(4, "Snip, read and clean up the text"),
-            ]),
-            SettingGroup::new().title("Explorer").items([
-                hotkey_field(5, "Windows Terminal in the active Explorer folder"),
-                hotkey_field(6, "Open or focus Everything"),
-                hotkey_field(7, "Extract selected archives / zip selected folders with 7-Zip"),
-                hotkey_field(9, "Zed in the active Explorer folder, or with the selected files"),
-            ]),
-            SettingGroup::new().title("Search").items([hotkey_field(8, "Show or hide the search bar")]),
-        ]),
+        shortcuts_page(cx),
         SettingPage::new("OCR").icon(icon("scan-text")).description("Google Cloud Vision reads typed and handwritten text.").groups([
             SettingGroup::new().title("Google Cloud Vision").items([
                 secret_field("API key", |s| &s.vision_key, |s, v| s.vision_key = Secret(v))

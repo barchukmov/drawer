@@ -1,0 +1,275 @@
+//! Everything drawer can do to the window in front: one list, shared by the
+//! shortcuts (`bindings`), the search bar (its "actions" source) and the
+//! Settings window. Adding an action is adding an entry to [`ALL`].
+//!
+//! Actions run in the tray process, against the foreground window. The
+//! search bar is another process, so it hands the tray the action's id
+//! ([`ask_tray`]); the tray checks the id against this list before running.
+
+use crate::settings::Hotkey;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// The search bar's source name for actions; bindings to actions carry it.
+pub const SOURCE: &str = "actions";
+/// Item ids are `action:<id>`, so they never collide with paths or apps.
+const PREFIX: &str = "action:";
+/// WM_COPYDATA tag of "run this action" from the search bar.
+pub const COPYDATA_RUN: usize = 0x4452_4143;
+
+/// What an action runs with.
+pub struct Ctx {
+    /// The tray's window (clipboard owner, hotkey window).
+    pub hwnd: HWND,
+    /// The key that triggered it, to wait until it's released.
+    pub vk: u32,
+    /// The shortcut that triggered it (its RegisterHotKey id and keys), or
+    /// None when picked in the search bar.
+    pub via: Option<(i32, Hotkey)>,
+}
+
+pub struct Action {
+    /// Stable: saved in drawer.ini.
+    pub id: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    /// More words the search bar finds it by, space-separated.
+    pub keywords: &'static str,
+    /// A Lucide icon bundled in `icons.rs`.
+    pub icon: &'static str,
+    /// Its group on Settings → Shortcuts.
+    pub group: &'static str,
+    /// Its drawer.ini key from before bindings, and the default it had then
+    /// (also the default for a new install).
+    pub legacy: Option<(&'static str, Hotkey)>,
+    /// Offered in the search bar (toggling the bar from the bar isn't).
+    pub in_bar: bool,
+    pub run: fn(&Ctx) -> Result<(), String>,
+}
+
+const fn hk(mods: u32, vk: u32) -> Hotkey {
+    Hotkey { mods, vk }
+}
+
+const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
+const CTRL_SHIFT: u32 = MOD_CONTROL | MOD_SHIFT;
+
+pub static ALL: [Action; 11] = [
+    Action {
+        id: "layout-swap",
+        title: "Swap keyboard language",
+        subtitle: "Retype the selection on the other layout (Hebrew \u{21c4} English)",
+        keywords: "hebrew english layout retype language",
+        icon: "languages",
+        group: "Text",
+        legacy: Some(("lang_hotkey", hk(CTRL_SHIFT, VK_F10 as u32))),
+        in_bar: true,
+        run: crate::lang_swap,
+    },
+    Action {
+        id: "caps-swap",
+        title: "Flip Caps Lock on the selection",
+        subtitle: "Retype the selection with Caps Lock flipped",
+        keywords: "caps lock case upper lower retype",
+        icon: "case-sensitive",
+        group: "Text",
+        legacy: Some(("caps_hotkey", hk(CTRL_SHIFT, VK_F11 as u32))),
+        in_bar: true,
+        run: crate::caps_swap,
+    },
+    Action {
+        id: "clean-selection",
+        title: "Clean up the selected text",
+        subtitle: "Fix typos, punctuation and filler words in place",
+        keywords: "cleanup clean fix typos grammar",
+        icon: "sparkles",
+        group: "Text",
+        legacy: Some(("clean_hotkey", hk(CTRL_ALT, 'C' as u32))),
+        in_bar: true,
+        run: crate::jobs::clean,
+    },
+    Action {
+        id: "ocr",
+        title: "Copy text from the screen",
+        subtitle: "Snip a region; its text goes to the clipboard (OCR)",
+        keywords: "ocr snip screenshot read text",
+        icon: "scan-text",
+        group: "Screen text",
+        legacy: Some(("ocr_hotkey", hk(CTRL_ALT, 'O' as u32))),
+        in_bar: true,
+        run: crate::jobs::snip_text,
+    },
+    Action {
+        id: "ocr-clean",
+        title: "Copy and clean up text from the screen",
+        subtitle: "Snip, read and clean up the text (OCR + cleanup)",
+        keywords: "ocr snip screenshot read text cleanup",
+        icon: "wand-sparkles",
+        group: "Screen text",
+        legacy: Some(("ocr_clean_hotkey", hk(CTRL_ALT, 'P' as u32))),
+        in_bar: true,
+        run: crate::jobs::snip_text_clean,
+    },
+    Action {
+        id: "terminal",
+        title: "Terminal here",
+        subtitle: "Windows Terminal in the active Explorer folder",
+        keywords: "terminal shell console cmd powershell wt",
+        icon: "square-terminal",
+        group: "Explorer",
+        legacy: Some(("terminal_hotkey", hk(CTRL_ALT, 'T' as u32))),
+        in_bar: true,
+        run: crate::jobs::terminal,
+    },
+    Action {
+        id: "everything",
+        title: "Open Everything",
+        subtitle: "Open or focus Everything",
+        keywords: "everything voidtools find files",
+        icon: "folder-search",
+        group: "Explorer",
+        legacy: Some(("everything_hotkey", hk(CTRL_ALT, 'F' as u32))),
+        in_bar: true,
+        run: crate::jobs::everything,
+    },
+    Action {
+        id: "7zip",
+        title: "Zip or extract with 7-Zip",
+        subtitle: "Extract the selected archives, or zip the selected folders",
+        keywords: "7zip 7-zip zip unzip extract archive compress",
+        icon: "file-archive",
+        group: "Explorer",
+        legacy: Some(("zip_hotkey", hk(CTRL_ALT, 'X' as u32))),
+        in_bar: true,
+        run: crate::jobs::seven_zip,
+    },
+    Action {
+        id: "zed",
+        title: "Open in Zed",
+        subtitle: "Zed in the active Explorer folder, or with the selected files",
+        keywords: "zed editor code",
+        icon: "code",
+        group: "Explorer",
+        legacy: Some(("zed_hotkey", hk(CTRL_ALT, 'Z' as u32))),
+        in_bar: true,
+        run: crate::jobs::zed,
+    },
+    Action {
+        id: "search-bar",
+        title: "Search bar",
+        subtitle: "Show or hide the search bar",
+        keywords: "spotlight search launcher",
+        icon: "text-search",
+        group: "Drawer",
+        legacy: Some(("spotlight_hotkey", hk(MOD_ALT, VK_SPACE as u32))),
+        in_bar: false,
+        run: crate::jobs::search_bar,
+    },
+    Action {
+        id: "settings",
+        title: "Open Drawer settings",
+        subtitle: "Shortcuts, OCR, cleanup and search settings",
+        keywords: "drawer settings preferences options config",
+        icon: "settings",
+        group: "Drawer",
+        legacy: None,
+        in_bar: true,
+        run: crate::jobs::open_settings,
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static Action> {
+    ALL.iter().find(|a| a.id == id)
+}
+
+/// The search item id for an action.
+pub fn item_id(a: &Action) -> String {
+    format!("{PREFIX}{}", a.id)
+}
+
+/// The action an item id names.
+pub fn by_item_id(item_id: &str) -> Option<&'static Action> {
+    find(item_id.strip_prefix(PREFIX)?)
+}
+
+/// The action as a bindable item.
+pub fn saved(a: &Action) -> crate::spotlight::bias::Saved {
+    crate::spotlight::bias::Saved { source: SOURCE.into(), id: item_id(a), title: a.title.into() }
+}
+
+/// From the search bar's process: asks the tray to run an action on the
+/// window that was in front before the bar opened. The bar hides right
+/// after; the tray waits for that and gives the focus back before running.
+pub fn ask_tray(a: &Action) -> Result<(), String> {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let tray = crate::find_running();
+    if tray.is_null() {
+        return Err("Drawer isn't running, so it can't run actions.".into());
+    }
+    unsafe {
+        // We're in front now; let the tray hand the focus back.
+        let mut pid = 0;
+        GetWindowThreadProcessId(tray, &mut pid);
+        AllowSetForegroundWindow(pid);
+        let cds = COPYDATASTRUCT { dwData: COPYDATA_RUN, cbData: a.id.len() as u32, lpData: a.id.as_ptr() as *mut _ };
+        let mut r = 0usize;
+        let sent = SendMessageTimeoutW(tray, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r);
+        if sent == 0 || r == 0 {
+            return Err(format!("Drawer didn't take \"{}\".", a.title));
+        }
+    }
+    Ok(())
+}
+
+/// In the tray: the action a WM_COPYDATA from the bar asks for, checked
+/// against the list (any process can send one).
+///
+/// # Safety
+/// `lp` must be the LPARAM of a WM_COPYDATA message being handled.
+pub unsafe fn from_copydata(lp: isize) -> Option<usize> {
+    let cds = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
+    if cds.dwData != COPYDATA_RUN || cds.lpData.is_null() || cds.cbData > 64 {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+    let id = std::str::from_utf8(bytes).ok()?;
+    ALL.iter().position(|a| a.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::AssetSource as _;
+
+    #[test]
+    fn ids_are_unique_and_stable() {
+        let mut ids: Vec<&str> = ALL.iter().map(|a| a.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), ALL.len());
+        for a in &ALL {
+            assert!(a.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "{}", a.id);
+            assert_eq!(by_item_id(&item_id(a)).map(|x| x.id), Some(a.id));
+        }
+        assert!(find("settings").is_some());
+        assert!(by_item_id("C:\\action:zed").is_none());
+    }
+
+    #[test]
+    fn every_action_has_a_bundled_icon() {
+        for a in &ALL {
+            let path = format!("icons/{}.svg", a.icon);
+            assert!(matches!(crate::icons::Assets.load(&path), Ok(Some(_))), "{} uses {}, not bundled", a.id, a.icon);
+        }
+    }
+
+    #[test]
+    fn legacy_keys_are_unique() {
+        let mut keys: Vec<&str> = ALL.iter().filter_map(|a| a.legacy.map(|l| l.0)).collect();
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+    }
+}

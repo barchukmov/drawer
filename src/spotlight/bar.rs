@@ -4,6 +4,8 @@
 
 use super::bias;
 use super::engine;
+use crate::bindings::{self, Binding, Recorded};
+use crate::settings::{describe, Hotkey};
 use super::item::{Item, Query};
 use futures::StreamExt as _;
 use super::rank::{Ranker, Relevance};
@@ -45,6 +47,8 @@ enum BiasAction {
     FavoriteFolder,
     /// Ctrl+R: forget how often it was picked.
     ResetRank,
+    /// Ctrl+K: a keyboard shortcut that opens it from anywhere.
+    Shortcut,
 }
 
 /// The folder a result's "favorite folder" means: a folder itself, or a
@@ -77,6 +81,14 @@ struct Bar {
     scroll: ScrollHandle,
     /// Typing a nickname for this item (Ctrl+N); the query to go back to.
     naming: Option<(Item, String)>,
+    /// Recording a shortcut for this item (Ctrl+K). The keys go to `focus`
+    /// (the window), not the query box.
+    recording: Option<Item>,
+    focus: FocusHandle,
+    /// The shortcuts, read again whenever the bar shows.
+    bindings: Vec<Binding>,
+    /// A line about what just happened (a shortcut set or moved).
+    notice: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -95,6 +107,7 @@ impl Bar {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    this.bindings = crate::settings::load().bindings;
                     this.input.update(cx, |s, cx| {
                         s.focus(window, cx);
                         s.select_all(window, cx);
@@ -102,6 +115,8 @@ impl Bar {
                 } else {
                     // Clicked away or opened something: get out of the way.
                     this.expanded = None;
+                    this.notice = None;
+                    this.finish_recording(None, false, window, cx);
                     if let Some((_, query)) = this.naming.take() {
                         this.input.update(cx, |s, cx| s.set_value(query, window, cx));
                     }
@@ -126,6 +141,10 @@ impl Bar {
             _search: None,
             scroll: ScrollHandle::new(),
             naming: None,
+            recording: None,
+            focus: cx.focus_handle(),
+            bindings: crate::settings::load().bindings,
+            notice: None,
             _subs: subs,
         }
     }
@@ -142,6 +161,7 @@ impl Bar {
         let text = self.query(cx);
         if text != self.shown_for {
             self.moved = false;
+            self.notice = None;
         }
         if text.trim().is_empty() {
             self._search = None;
@@ -215,7 +235,7 @@ impl Bar {
 
     /// The list's height: rows (up to MAX_ROWS), plus an open detail.
     fn list_height(&self) -> f32 {
-        let rows = self.items.len() + self.errors.len() + self.no_results() as usize;
+        let rows = self.items.len() + self.errors.len() + self.notice.is_some() as usize + self.no_results() as usize;
         if rows == 0 {
             return 0.;
         }
@@ -224,7 +244,7 @@ impl Bar {
     }
 
     fn no_results(&self) -> bool {
-        self.items.is_empty() && self.errors.is_empty() && !self.pending && !self.shown_for.trim().is_empty()
+        self.items.is_empty() && self.errors.is_empty() && self.notice.is_none() && !self.pending && !self.shown_for.trim().is_empty()
     }
 
     fn expanded_item(&self) -> Option<&Item> {
@@ -308,6 +328,10 @@ impl Bar {
                 super::history::reset(&item.id);
                 Ok(())
             }
+            BiasAction::Shortcut => {
+                self.start_recording(item, window, cx);
+                return;
+            }
             BiasAction::Nickname => {
                 // The query box takes the nickname; Enter saves, Esc cancels.
                 let query = self.query(cx);
@@ -330,6 +354,64 @@ impl Bar {
             }
             Err(e) => self.show_error(e, window, cx),
         }
+    }
+
+    /// Starts recording a shortcut for `item`: the next key combination is
+    /// its shortcut. The tray's shortcuts pause meanwhile, so it reaches us.
+    fn start_recording(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        // Only items the tray can find again by id can be opened by a shortcut.
+        let sources = super::sources::all(&crate::settings::load());
+        if !sources.iter().find(|s| s.name() == item.source).is_some_and(|s| s.resolve(&item.id).is_some()) {
+            return self.show_error(format!("{} can't have a shortcut.", item.title), window, cx);
+        }
+        self.recording = Some(item);
+        self.errors.clear();
+        self.notice = None;
+        window.focus(&self.focus, cx);
+        crate::tell_tray(crate::WM_PAUSE_HOTKEYS, crate::PAUSE_FOR_BAR);
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Ends recording. `change`: set the item's shortcut to `hotkey`, or
+    /// remove it (None). A combination another item had moves to this one.
+    fn finish_recording(&mut self, hotkey: Option<Hotkey>, change: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.recording.take() else { return };
+        if change {
+            if let Some(h) = hotkey {
+                if let Err(e) = bindings::check_free(h) {
+                    self.recording = Some(item); // try another combination
+                    return self.show_error(e, window, cx);
+                }
+            }
+            let mut s = crate::settings::load();
+            let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
+            let taken = match hotkey {
+                Some(h) => bindings::assign(&mut s.bindings, h, saved),
+                None => {
+                    bindings::remove(&mut s.bindings, &item.id);
+                    None
+                }
+            };
+            match crate::settings::save(&s) {
+                Ok(()) => {
+                    self.errors.clear();
+                    self.notice = Some(match (hotkey, taken) {
+                        (Some(h), Some(old)) => format!("{} now opens {} (it was {}'s).", describe(h), item.title, old.title),
+                        (Some(h), None) => format!("{} now opens {}.", describe(h), item.title),
+                        (None, _) => format!("{} has no shortcut now.", item.title),
+                    });
+                    self.bindings = s.bindings;
+                    crate::tell_tray(crate::WM_RELOAD_SETTINGS, 0);
+                }
+                Err(e) => self.errors = vec![format!("Saving the shortcut failed: {e}")],
+            }
+        }
+        // After the reload, so the tray registers the new set.
+        crate::tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.fit(window);
+        cx.notify();
     }
 
     fn show_error(&mut self, e: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -367,6 +449,17 @@ impl Bar {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = &ks.modifiers;
+        if self.recording.is_some() {
+            cx.stop_propagation();
+            match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform) {
+                Recorded::Wait => {}
+                Recorded::Cancel => self.finish_recording(None, false, window, cx),
+                Recorded::Clear => self.finish_recording(None, true, window, cx),
+                Recorded::Set(h) => self.finish_recording(Some(h), true, window, cx),
+                Recorded::Refused(why) => self.show_error(why.into(), window, cx),
+            }
+            return;
+        }
         if self.naming.is_some() {
             match ks.key.as_str() {
                 "enter" => self.finish_naming(true, window, cx),
@@ -383,6 +476,7 @@ impl Bar {
                 "b" => Some(BiasAction::Bury),
                 "f" => Some(BiasAction::FavoriteFolder),
                 "r" => Some(BiasAction::ResetRank),
+                "k" => Some(BiasAction::Shortcut),
                 _ => None,
             };
             if let Some(a) = bias {
@@ -441,7 +535,7 @@ impl Bar {
     }
 
     /// Buttons for what the user can say about an item (nickname, pin,
-    /// favorite folder, push down, reset rank), shown on the selected row and
+    /// shortcut, favorite folder, push down, reset rank), shown on the selected row and
     /// on the row under the mouse. Elsewhere only the ones that are on stay
     /// visible, as marks. Hidden buttons keep their space, so hovering or
     /// selecting a row doesn't shift its title.
@@ -452,10 +546,14 @@ impl Bar {
         let nicks: Vec<String> = b.nicks_of(&item.id).map(str::to_string).collect();
         let fav_folder = folder_of(item).map(|f| b.is_favorite_folder(&f));
         let picked = super::history::total(&item.id) > 0;
+        let bound = bindings::of(&self.bindings, &item.id).map(|b| b.hotkey);
         let tag_bg = cx.theme().secondary;
         let mut row = h_flex().gap_1().items_center().flex_shrink_0();
         for n in nicks.iter().take(2) {
             row = row.child(div().px_1p5().rounded(px(4.)).bg(tag_bg).text_xs().text_color(muted).child(n.clone()));
+        }
+        if let Some(h) = bound {
+            row = row.child(div().px_1p5().rounded(px(4.)).bg(tag_bg).text_xs().text_color(muted).child(describe(h)));
         }
         // `mark`: stays visible when the row is neither selected nor hovered.
         // `on` (pinned, favored, pushed down) draws in the accent colour, so
@@ -478,7 +576,16 @@ impl Bar {
         };
         row = row
             .child(button("nick", "tag", !nicks.is_empty(), false, "Nickname (Ctrl+N)", BiasAction::Nickname, cx))
-            .child(button("pin", "pin", pinned, pinned, if pinned { "Unpin (Ctrl+P)" } else { "Pin to the top (Ctrl+P)" }, BiasAction::Pin, cx));
+            .child(button("pin", "pin", pinned, pinned, if pinned { "Unpin (Ctrl+P)" } else { "Pin to the top (Ctrl+P)" }, BiasAction::Pin, cx))
+            .child(button(
+                "shortcut",
+                "keyboard",
+                bound.is_some(),
+                bound.is_some(),
+                if bound.is_some() { "Change or remove its shortcut (Ctrl+K)" } else { "Set a shortcut (Ctrl+K)" },
+                BiasAction::Shortcut,
+                cx,
+            ));
         if let Some(fav) = fav_folder {
             row = row.child(button("folder", "folder-heart", fav, fav, if fav { "Stop favoring its folder (Ctrl+F)" } else { "Favor its folder (Ctrl+F)" }, BiasAction::FavoriteFolder, cx));
         }
@@ -558,10 +665,12 @@ impl Render for Bar {
         let b = bias::current();
         let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, &b, cx).into_any_element()).collect();
         let naming = self.naming.as_ref().map(|(item, _)| item.title.clone());
+        let recording = self.recording.as_ref().map(|item| item.title.clone());
         let messages: Vec<_> = self
             .errors
             .iter()
             .map(|e| self.message_row("triangle-alert", e.clone(), cx).into_any_element())
+            .chain(self.notice.iter().map(|n| self.message_row("keyboard", n.clone(), cx).into_any_element()))
             .chain(self.no_results().then(|| self.message_row("search", "No results".into(), cx).into_any_element()))
             .collect();
         let theme = cx.theme();
@@ -573,6 +682,7 @@ impl Render for Bar {
             .border_color(theme.border)
             .rounded(px(12.))
             .overflow_hidden()
+            .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
             .child(
                 h_flex()
@@ -581,12 +691,28 @@ impl Render for Bar {
                     .px_4()
                     .gap_3()
                     .items_center()
-                    .child(super::views::icon(if naming.is_some() { "tag" } else { "search" }).size(px(20.)).text_color(theme.muted_foreground))
+                    .child(
+                        super::views::icon(if recording.is_some() {
+                            "keyboard"
+                        } else if naming.is_some() {
+                            "tag"
+                        } else {
+                            "search"
+                        })
+                        .size(px(20.))
+                        .text_color(theme.muted_foreground),
+                    )
+                    .when_some(recording.clone(), |d, title| {
+                        d.child(div().flex_shrink_0().max_w(px(260.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.primary.opacity(0.18)).text_sm().child(format!("Shortcut for {title}")))
+                    })
                     .when_some(naming.clone(), |d, title| {
                         d.child(div().flex_shrink_0().max_w(px(260.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.secondary).text_sm().child(format!("Nickname for {title}")))
                     })
                     .child(Input::new(&self.input).appearance(false).large().flex_1())
-                    .when(naming.is_some(), |d| d.child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child("Enter saves · Esc cancels"))),
+                    .when(naming.is_some(), |d| d.child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child("Enter saves · Esc cancels")))
+                    .when(recording.is_some(), |d| {
+                        d.child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child("Press the keys · Backspace removes · Esc cancels"))
+                    }),
             )
             .when(list_h > 0., |d| {
                 d.child(div().h(px(1.)).flex_shrink_0().bg(theme.border)).child(

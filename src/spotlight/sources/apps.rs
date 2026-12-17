@@ -25,7 +25,7 @@ use windows_sys::core::GUID;
 
 /// The view that draws these items.
 pub const KIND: &str = "app";
-const NAME: &str = "apps";
+pub const NAME: &str = "apps";
 /// Apps beat files that match equally well (the ranker adds `app_priority`
 /// on top for good matches).
 const BOOST: f32 = 15.;
@@ -74,6 +74,14 @@ static INDEX: Mutex<Option<Arc<Index>>> = Mutex::new(None);
 static READY: Condvar = Condvar::new();
 static BUILDING: AtomicBool = AtomicBool::new(false);
 static ICONS: Mutex<Option<HashMap<String, Arc<Image>>>> = Mutex::new(None);
+/// Set in the tray, which reads the list only to open apps by shortcut.
+static NO_ICONS: AtomicBool = AtomicBool::new(false);
+
+/// Reads no icons from now on (they cost memory and time, and the tray
+/// shows none).
+pub fn skip_icons() {
+    NO_ICONS.store(true, Ordering::Relaxed);
+}
 
 /// Starts reading the app list, so it's ready by the first search. Cheap to
 /// call again: it does nothing while a read runs or the list is fresh.
@@ -85,7 +93,9 @@ pub fn prewarm() {
             let (apps, items) = read_apps();
             *INDEX.lock().unwrap() = Some(Arc::new(Index { apps, built: Instant::now() }));
             READY.notify_all();
-            load_icons(items);
+            if !NO_ICONS.load(Ordering::Relaxed) {
+                load_icons(items);
+            }
             BUILDING.store(false, Ordering::Release);
         });
         if started.is_err() {

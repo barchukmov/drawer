@@ -5,7 +5,8 @@
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
 use crate::{background, cleanup, clip, keys, log, ocr, process_name, pump_for, pump_until, tools};
-use crate::{HOTKEY_CLEAN, HOTKEY_EVERYTHING, HOTKEY_OCR, HOTKEY_OCR_CLEAN, HOTKEY_SPOTLIGHT, HOTKEY_TERMINAL, HOTKEY_ZED, HOTKEY_ZIP, PENDING_HOTKEY};
+use crate::actions::{Action, Ctx};
+use crate::PENDING_HOTKEY;
 use std::cell::Cell;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
@@ -21,26 +22,51 @@ pub fn waiting_for_user() -> bool {
     WAITING.get()
 }
 
-pub fn run(hwnd: HWND, id: i32, vk: u32) {
-    let cfg = settings::get();
+/// Runs an action on the foreground window; a failure becomes a toast.
+pub fn run(action: &Action, ctx: &Ctx) {
     let t = Instant::now();
-    let result = match id {
-        HOTKEY_CLEAN => clean_selection(hwnd, vk, &cfg),
-        HOTKEY_OCR => snip_ocr(hwnd, false, &cfg),
-        HOTKEY_OCR_CLEAN => snip_ocr(hwnd, true, &cfg),
-        HOTKEY_TERMINAL => terminal(hwnd, &cfg),
-        HOTKEY_EVERYTHING => tools::open_everything(&cfg.everything_exe),
-        HOTKEY_ZIP => tools::zip_or_extract(unsafe { GetForegroundWindow() }, &cfg.seven_zip).map(|n| log!("7-Zip: {n} job(s) started")),
-        HOTKEY_SPOTLIGHT => crate::spotlight::toggle(),
-        HOTKEY_ZED => tools::open_zed(unsafe { GetForegroundWindow() }, &cfg.zed_exe, &pump_for),
-        _ => Ok(()),
-    };
+    let result = (action.run)(ctx);
     ui::set_busy(None);
     if let Err(e) = result {
-        let e = cleanup::redact(&e, &cfg);
-        log!("job {id} failed after {} ms: {e}", t.elapsed().as_millis());
+        let e = cleanup::redact(&e, &settings::get());
+        log!("{} failed after {} ms: {e}", action.id, t.elapsed().as_millis());
         ui::notify(&e, Kind::Error);
     }
+}
+
+// The actions' entry points (see `actions::ALL`).
+
+pub fn clean(c: &Ctx) -> Result<(), String> {
+    clean_selection(c.hwnd, c.vk, &settings::get())
+}
+
+pub fn snip_text(c: &Ctx) -> Result<(), String> {
+    snip_ocr(c.hwnd, false, &settings::get())
+}
+
+pub fn snip_text_clean(c: &Ctx) -> Result<(), String> {
+    snip_ocr(c.hwnd, true, &settings::get())
+}
+
+pub fn everything(_: &Ctx) -> Result<(), String> {
+    tools::open_everything(&settings::get().everything_exe)
+}
+
+pub fn seven_zip(_: &Ctx) -> Result<(), String> {
+    tools::zip_or_extract(unsafe { GetForegroundWindow() }, &settings::get().seven_zip).map(|n| log!("7-Zip: {n} job(s) started"))
+}
+
+pub fn zed(_: &Ctx) -> Result<(), String> {
+    tools::open_zed(unsafe { GetForegroundWindow() }, &settings::get().zed_exe, &pump_for)
+}
+
+pub fn search_bar(_: &Ctx) -> Result<(), String> {
+    crate::spotlight::toggle()
+}
+
+pub fn open_settings(_: &Ctx) -> Result<(), String> {
+    ui::open_settings();
+    Ok(())
 }
 
 /// Cleans `text` with the configured engine, loading the local model first if needed.
@@ -161,21 +187,25 @@ fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
 }
 
 /// Windows Terminal in the active Explorer folder. Apps listed in
-/// `terminal_skip` keep the shortcut: it's passed through to them.
-fn terminal(hwnd: HWND, cfg: &Settings) -> Result<(), String> {
+/// `terminal_skip` keep the shortcut: it's passed through to them. (Picked
+/// in the search bar, there's no shortcut to pass.)
+pub fn terminal(c: &Ctx) -> Result<(), String> {
+    let cfg = settings::get();
     let fg = unsafe { GetForegroundWindow() };
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(fg, &mut pid) };
     let app = process_name(pid);
-    if cfg.terminal_skip.split(',').map(str::trim).any(|s| !s.is_empty() && s.eq_ignore_ascii_case(&app)) {
-        log!("{app}: passing the terminal shortcut through");
-        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd, HOTKEY_TERMINAL) };
-        keys::send_hotkey(cfg.terminal.mods, cfg.terminal.vk);
-        pump_for(100);
-        if let Err(e) = crate::register_hotkeys(hwnd) {
-            log!("{e}");
+    if let Some((id, hk)) = c.via {
+        if cfg.terminal_skip.split(',').map(str::trim).any(|s| !s.is_empty() && s.eq_ignore_ascii_case(&app)) {
+            log!("{app}: passing the terminal shortcut through");
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(c.hwnd, id) };
+            keys::send_hotkey(hk.mods, hk.vk);
+            pump_for(100);
+            if let Err(e) = crate::register_hotkeys(c.hwnd) {
+                log!("{e}");
+            }
+            return Ok(());
         }
-        return Ok(());
     }
     tools::open_terminal(fg, &pump_for)
 }

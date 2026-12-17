@@ -10,6 +10,12 @@ gpui_kit::assets::icon_assets!(
     [
         // spotlight
         AppWindow,
+        Code,
+        FolderSearch,
+        Keyboard,
+        Languages,
+        TextSearch,
+        WandSparkles,
         FileArchive,
         FileCode,
         FileImage,
@@ -22,7 +28,6 @@ gpui_kit::assets::icon_assets!(
         Tag,
         // settings
         FolderPlus,
-        Keyboard,
         PinOff,
         ScanText,
         Sparkles,
@@ -72,6 +77,7 @@ mod tests {
             include_str!("spotlight/views/app.rs"),
             include_str!("spotlight/views/file.rs"),
             include_str!("spotlight/views/plain.rs"),
+            include_str!("spotlight/views/action.rs"),
         ];
         // Literals that happen to be icon names but aren't used as icons.
         let not_icons = ["cloud", "expand", "space"];

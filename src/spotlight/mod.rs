@@ -26,7 +26,7 @@ pub(crate) mod history;
 mod item;
 mod rank;
 mod source;
-mod sources;
+pub(crate) mod sources;
 mod view;
 mod views;
 
@@ -35,6 +35,7 @@ pub use bar::run;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 /// The bar's window title; the tray finds the window by it.
 pub const TITLE: &str = "Drawer Spotlight";
@@ -68,20 +69,70 @@ pub fn prewarm() {
     }
 }
 
+/// In the tray: the window that was in front when the bar last opened.
+/// Actions picked in the bar run on it.
+static BEFORE: AtomicIsize = AtomicIsize::new(0);
+
 /// From the tray's shortcut: shows the bar, or hides it if it has focus.
 pub fn toggle() -> Result<(), String> {
     let h = find();
+    let fg = unsafe { GetForegroundWindow() };
+    if h.is_null() || fg != h {
+        BEFORE.store(fg as isize, Ordering::Relaxed);
+    }
     if h.is_null() {
         return spawn(true);
     }
     unsafe {
-        if IsWindowVisible(h) != 0 && GetForegroundWindow() == h {
+        if IsWindowVisible(h) != 0 && fg == h {
             ShowWindow(h, SW_HIDE);
         } else {
             show(h);
         }
     }
     Ok(())
+}
+
+/// In the tray, before running an action picked in the bar: waits for the
+/// bar to hide and puts the window it opened over back in front (the bar
+/// allowed us to take the foreground), so the job acts on that window.
+pub fn give_focus_back() {
+    let bar = find();
+    crate::pump_until(1000, || bar.is_null() || unsafe { IsWindowVisible(bar) } == 0);
+    let before = BEFORE.load(Ordering::Relaxed) as HWND;
+    unsafe {
+        if before.is_null() || IsWindow(before) == 0 || GetForegroundWindow() == before {
+            return;
+        }
+        SetForegroundWindow(before);
+    }
+    if !crate::pump_until(500, || unsafe { GetForegroundWindow() } == before) {
+        crate::log!("could not give the focus back to the window under the search bar");
+    }
+    crate::pump_for(30); // let it settle its own focus (the edit box) too
+}
+
+/// Opens an item a shortcut is bound to, through the source that found it,
+/// as Enter in the bar would. Runs in the tray.
+pub fn open(saved: &bias::Saved) -> Result<(), String> {
+    let all = sources::all(&crate::settings::get());
+    let Some(src) = all.iter().find(|s| s.name() == saved.source).cloned() else {
+        return Err(format!("{} can't be opened by a shortcut.", saved.title));
+    };
+    // Finding it may read the app list or touch the disk: off the UI thread.
+    let id = saved.id.clone();
+    let finder = src.clone();
+    let item = crate::background(move || finder.resolve(&id)).ok_or_else(|| format!("{} is gone, so its shortcut does nothing.", saved.title))?;
+    src.activate(&item, source::Activation::Open)
+}
+
+/// In the tray, whenever the shortcuts change: the app list is read ahead
+/// if a shortcut opens an app (without icons: the tray draws none).
+pub fn prepare_shortcuts(bindings: &[crate::bindings::Binding]) {
+    sources::apps::skip_icons();
+    if bindings.iter().any(|b| b.item.source == sources::apps::NAME) {
+        sources::apps::prewarm();
+    }
 }
 
 /// Closes the bar's process (the tray is exiting).

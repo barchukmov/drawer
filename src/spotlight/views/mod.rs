@@ -1,5 +1,6 @@
 //! The views the bar knows. Register a view for a new item kind here.
 
+mod action;
 mod app;
 mod file;
 mod plain;
@@ -7,7 +8,7 @@ mod plain;
 use super::view::Views;
 
 pub fn standard() -> Views {
-    Views::new(plain::Plain).with(super::sources::everything::KIND, file::File).with(super::sources::apps::KIND, app::App)
+    Views::new(plain::Plain).with(super::sources::everything::KIND, file::File).with(super::sources::apps::KIND, app::App).with(super::sources::actions::KIND, action::Action)
 }
 
 pub(crate) use crate::icons::icon;
