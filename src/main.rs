@@ -3,6 +3,7 @@
 mod calibrate;
 mod cleanup;
 mod clip;
+mod elevate;
 mod http;
 mod icons;
 mod jobs;
@@ -475,6 +476,17 @@ pub fn find_running() -> HWND {
 fn main() {
     log::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // The admin-launch helper and its setup: no window, no tray, just the job.
+    match args.first().map(String::as_str) {
+        Some(elevate::LAUNCH) => std::process::exit(elevate::helper_main()),
+        Some(flag @ (elevate::SETUP | elevate::REMOVE)) => {
+            let r = if flag == elevate::SETUP { elevate::setup(args.get(1).map(String::as_str)) } else { elevate::remove() };
+            log!("{flag}: {}", r.as_ref().map(|_| "done".to_string()).unwrap_or_else(|e| e.clone()));
+            std::process::exit(if r.is_ok() { 0 } else { 1 });
+        }
+        _ => {}
+    }
 
     if args.iter().any(|a| a == "--settings-ui") {
         settings_ui::run();

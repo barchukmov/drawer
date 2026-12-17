@@ -518,6 +518,66 @@ fn search_page() -> SettingPage {
         ])
 }
 
+// ------------------------------------------------------ admin launch ----
+
+/// Runs the elevated setup (or removal) off the UI thread: it waits on the
+/// UAC prompt and the setup process. Then reports and redraws.
+fn admin_setup(window: &mut Window, cx: &mut App, remove: bool) {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::elevate::run_elevated(remove));
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let r = rx.await.unwrap_or_else(|_| Err("The setup stopped unexpectedly".into()));
+            let _ = cx.update(|window, cx| {
+                match r {
+                    Ok(()) if remove => window.push_notification(Notification::success("Removed. Zed and Terminal ask UAC again."), cx),
+                    Ok(()) => window.push_notification(Notification::success("Set up. Zed and Terminal now open without a UAC prompt."), cx),
+                    Err(e) if e == "Cancelled" => {}
+                    Err(e) => window.push_notification(Notification::error(e), cx),
+                }
+                window.refresh();
+            });
+        })
+        .detach();
+}
+
+/// Settings → Tools: the one-time setup that opens Zed and Windows Terminal
+/// as administrator without a UAC prompt each time.
+fn admin_launch_group() -> SettingGroup {
+    use crate::elevate::Status;
+    SettingGroup::new()
+        .title("Open as administrator without a prompt")
+        .description(
+            "Zed and Windows Terminal run as administrator, so each shortcut asks UAC. Set this up once (one UAC prompt) and Drawer opens them \
+             elevated without asking: it installs a small helper in Program Files and a scheduled task that opens only a genuine Zed (signed by \
+             Zed Industries) or Windows Terminal, with existing files and folders. The trade-off: any program running as you can use it too, to \
+             open Zed or Terminal as administrator on a folder it picks, and a folder can carry settings that run tools (such as a Zed language \
+             server). So it's close to leaving those two apps elevated for anything on this account.",
+        )
+        .items([SettingItem::render(|_, _, cx| {
+            let status = crate::elevate::status();
+            let note = match status {
+                Status::Off => "Not set up: Zed and Terminal ask UAC each time.",
+                Status::Outdated => "Drawer was updated and the helper needs setting up again; until then they ask UAC.",
+                Status::Ready => "Set up: Zed and Terminal open without a UAC prompt.",
+            };
+            let setup = Button::new("admin-setup")
+                .outline()
+                .label(if status == Status::Off { "Set up admin launching\u{2026}" } else { "Set up again\u{2026}" })
+                .on_click(|_, w, cx| admin_setup(w, cx, false));
+            let remove = Button::new("admin-remove").outline().label("Remove\u{2026}").on_click(|_, w, cx| admin_setup(w, cx, true));
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().text_sm().text_color(cx.theme().muted_foreground).child(note))
+                .when(status != Status::Ready, |d| d.child(setup))
+                .when(status != Status::Off, |d| d.child(remove))
+        })])
+}
+
 // ------------------------------------------------------------- pages ----
 
 fn pages(cx: &App) -> Vec<SettingPage> {
@@ -593,7 +653,7 @@ fn pages(cx: &App) -> Vec<SettingPage> {
                     window.remove_window();
                 }))
             }),
-        ])]),
+        ]), admin_launch_group()]),
         SettingPage::new("Timing").icon(icon("timer")).description("How long Drawer waits for apps to copy and paste.").groups([SettingGroup::new().items([
             number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),
             number_field("Wait for app before paste, max (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
