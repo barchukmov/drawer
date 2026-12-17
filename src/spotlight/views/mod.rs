@@ -10,10 +10,7 @@ pub fn standard() -> Views {
     Views::new(plain::Plain).with(super::sources::everything::KIND, file::File).with(super::sources::apps::KIND, app::App)
 }
 
-/// A lucide icon from gpui-kit's bundled set.
-pub(crate) fn icon(name: &str) -> gpui_kit::component::Icon {
-    gpui_kit::component::Icon::default().path(format!("icons/{name}.svg"))
-}
+pub(crate) use crate::icons::icon;
 
 /// Title over a muted subtitle, both cut with "…" when too long. The
 /// item's matched parts of the title are drawn bold in the accent colour.
