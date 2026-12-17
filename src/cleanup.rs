@@ -113,13 +113,38 @@ pub fn healthy(cfg: &Settings) -> bool {
     http::request("GET", &format!("{}/health", base_url(cfg)), &[], None, (500, 1500)).is_ok_and(|r| r.status == 200)
 }
 
-/// The llama-server.exe to run: the configured one, or `llama\llama-server.exe` next to drawer.exe.
+/// The llama-server.exe to run: the configured one, else `llama\llama-server.exe`
+/// next to drawer.exe, else one on PATH (winget's `ggml.llamacpp` puts a link
+/// in `%LOCALAPPDATA%\Microsoft\WinGet\Links`).
 pub fn server_exe(cfg: &Settings) -> Option<std::path::PathBuf> {
     if !cfg.llama_server.trim().is_empty() {
         return Some(cfg.llama_server.trim().trim_matches('"').into());
     }
     let p = std::env::current_exe().ok()?.with_file_name("llama").join("llama-server.exe");
-    p.exists().then_some(p)
+    if p.exists() {
+        return Some(p);
+    }
+    crate::tools::find_tool("llama-server.exe")
+}
+
+/// The GGUF model to serve: the configured one when it exists, else the first
+/// `.gguf` in a `models` folder next to drawer.exe (where the installer puts one).
+pub fn model_path(cfg: &Settings) -> String {
+    let configured = cfg.fluid_model.trim().trim_matches('"').to_string();
+    if std::path::Path::new(&configured).is_file() {
+        return configured;
+    }
+    let dir = std::env::current_exe().ok().map(|e| e.with_file_name("models"));
+    let mut found: Vec<_> = dir
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .collect();
+    found.sort();
+    found.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or(configured)
 }
 
 fn job() -> HANDLE {
@@ -153,7 +178,8 @@ pub fn start_server(cfg: &Settings) -> Result<(), String> {
     if !exe.is_file() {
         return Err(format!("llama-server not found: {}", exe.display()));
     }
-    let model = cfg.fluid_model.trim().trim_matches('"');
+    let model = model_path(cfg);
+    let model = model.as_str();
     if !std::path::Path::new(model).is_file() {
         return Err(format!("Cleanup model not found: {model}"));
     }

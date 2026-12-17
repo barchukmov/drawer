@@ -16,7 +16,7 @@ $ini = "$PSScriptRoot\..\target\release\drawer.ini"
 $log = "$PSScriptRoot\..\target\release\drawer.log"
 $iniBefore = if (Test-Path $ini) { Get-Content $ini -Raw } else { $null }
 
-if (-not (Get-Process drawer -ErrorAction SilentlyContinue)) { Start-Process $exe; Start-Sleep -Milliseconds 300 }
+if (-not (Get-Process drawer -ErrorAction SilentlyContinue)) { Start-Process $exe -ArgumentList '--background'; Start-Sleep -Milliseconds 300 }
 $file = Join-Path $env:TEMP "drawer-calibrate.txt"; Set-Content $file '' -NoNewline
 Start-Process notepad.exe $file
 $np = $null

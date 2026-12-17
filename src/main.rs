@@ -508,8 +508,16 @@ fn main() {
         }
         return;
     }
-    if !find_running().is_null() {
+    // Started by hand (Start menu, double-click), Drawer opens Settings; the
+    // sign-in Run entry passes --background so it starts quietly in the tray.
+    let background = args.iter().any(|a| a == "--background");
+    let open_settings = args.iter().any(|a| a == "--settings") || (!background && !calibrate);
+    let h = find_running();
+    if !h.is_null() {
         log!("already running");
+        if open_settings {
+            unsafe { PostMessageW(h, ui::WM_TRAY, 0, WM_LBUTTONDBLCLK as isize) };
+        }
         return;
     }
 
@@ -543,7 +551,7 @@ fn main() {
         }
         spotlight::prewarm();
         log!("drawer started");
-        if args.iter().any(|a| a == "--settings") {
+        if open_settings {
             ui::open_settings();
         }
         if calibrate {

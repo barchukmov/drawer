@@ -12,3 +12,4 @@ langswap-usage.ini
 *.gguf
 llama-server.exe
 /llama/
+/dist/

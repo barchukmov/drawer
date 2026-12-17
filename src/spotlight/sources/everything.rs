@@ -27,13 +27,17 @@ pub struct Everything {
     es: PathBuf,
 }
 
-/// The es.exe to use: the setting, else next to Everything.exe, else PATH.
+/// The es.exe to use: the setting, else next to Everything.exe, else on the
+/// current PATH or in winget's folders (`winget install voidtools.Everything.Cli`).
 pub fn es_path(s: &crate::settings::Settings) -> PathBuf {
     if !s.es_exe.trim().is_empty() {
-        return s.es_exe.trim().into();
+        return s.es_exe.trim().trim_matches('"').into();
     }
     let beside = Path::new(&s.everything_exe).with_file_name("es.exe");
-    if beside.exists() { beside } else { "es.exe".into() }
+    if beside.exists() {
+        return beside;
+    }
+    crate::tools::find_tool("es.exe").unwrap_or_else(|| "es.exe".into())
 }
 
 impl Everything {
@@ -47,7 +51,9 @@ impl Everything {
     fn run_es(&self, query: &Query, cancel: &AtomicBool) -> Result<Vec<String>, String> {
         static N: AtomicU64 = AtomicU64::new(0);
         let out = std::env::temp_dir().join(format!("drawer-es-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        let mut child = Command::new(&self.es)
+        // Not found when the bar started: look again, in case it was installed since.
+        let es = if self.es.is_absolute() { self.es.clone() } else { crate::tools::find_tool("es.exe").unwrap_or_else(|| self.es.clone()) };
+        let mut child = Command::new(&es)
             .arg("-n")
             .arg(query.limit.to_string())
             .arg("-export-txt")
@@ -63,7 +69,7 @@ impl Everything {
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => format!(
                     "es.exe not found ({}). Get Everything's command-line tool from voidtools.com/downloads and put es.exe next to Everything.exe, or set its path in Settings → Tools.",
-                    self.es.display()
+                    es.display()
                 ),
                 _ => format!("Could not run es.exe: {e}"),
             })?;

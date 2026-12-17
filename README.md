@@ -14,6 +14,22 @@ cleans up messy text with a local or cloud LLM, and has a few Explorer shortcuts
 Drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
 Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/drawer/issues).
 
+## Install
+
+Download from [Releases](https://github.com/barchukmov/drawer/releases):
+
+- **`Drawer-<version>-setup.exe`** — installs for your user only (no admin prompt),
+  adds a Start menu entry and, if you like, starts Drawer when you sign in. It can
+  also install the optional helpers for you with winget: [Everything](https://www.voidtools.com/)
+  (`Ctrl+Alt+F` and the spotlight search), [7-Zip](https://www.7-zip.org/) (`Ctrl+Alt+X`),
+  [Windows Terminal](https://aka.ms/terminal) (`Ctrl+Alt+T`), [llama.cpp](https://github.com/ggml-org/llama.cpp)
+  and a small local model (Qwen2.5 1.5B, about 1.1 GB) for offline text cleanup.
+- **`Drawer-<version>-portable.zip`** — just `drawer.exe`; unzip anywhere and run it.
+  Settings are saved next to the exe.
+
+Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
+(`drawer.exe --background`).
+
 ## Shortcuts
 
 | Shortcut | Does |
@@ -58,10 +74,12 @@ Cleanup runs locally by default, with no internet and no cost:
   The default is FluidVoice's *Fluid-1.1 Pico* model with FluidVoice's own prompt
   (`%LOCALAPPDATA%\FluidVoice\FluidIntelligence\Models\fluid-1.1-pico-q4_k_m.gguf`,
   present if you use [FluidVoice](https://github.com/altic-dev/FluidVoice)).
-  Download llama.cpp's Windows CPU build from its
+  The installer can set both up for you. By hand: `winget install ggml.llamacpp`
+  (Drawer finds `llama-server.exe` on PATH), or download llama.cpp's Windows CPU build from its
   [releases](https://github.com/ggml-org/llama.cpp/releases) (`llama-*-bin-win-cpu-x64.zip`),
   unzip it anywhere, and point Settings → *llama-server.exe* at it (or put it in a
-  `llama\` folder next to `drawer.exe`). Drawer starts the server hidden on first
+  `llama\` folder next to `drawer.exe`). If the configured model isn't there, Drawer uses the
+  first `.gguf` in a `models\` folder next to `drawer.exe`. Drawer starts the server hidden on first
   use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits.
 - **Cloud** — Gemini (`gemini-2.5-flash`) or Claude (`claude-haiku-5-5`) with an API
   key from [Google AI Studio](https://aistudio.google.com/apikey) or the
@@ -115,8 +133,14 @@ $env:LANGSWAP_LLAMA_SERVER = 'C:\path\to\llama-server.exe'; cargo test -- --igno
 ```
 
 The exe is at `target\release\drawer.exe` (the settings window is the same exe run
-with `--settings-ui`). No installer — run it, and add it to
-your Startup folder if you want it on login.
+with `--settings-ui`). To build the installer and portable zip (needs
+[Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+
+```powershell
+.\packaging\build.ps1 -Build
+```
+
+They land in `dist\`.
 
 ## License
 

@@ -1,5 +1,6 @@
-//! drawer's on-screen status card: a small dark toast in the bottom-right
-//! corner of the monitor under the mouse. It never takes focus (so a paste
+//! Drawer's on-screen status card: a small toast in the bottom-right
+//! corner of the monitor under the mouse, in the Settings window's colours
+//! (light or dark, following Windows). It never takes focus (so a paste
 //! into the user's app is unaffected) and is drawn by us, so it shows even
 //! when Windows notifications are muted.
 
@@ -59,15 +60,49 @@ unsafe fn font(dpi: u32) -> HFONT {
     FONT.get()
 }
 
+/// Whether Windows apps are in light mode (the Settings window follows the same switch).
+fn light_mode() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("AppsUseLightTheme");
+    let mut v: u32 = 0;
+    let mut n = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut u32 as *mut _, &mut n) } == 0;
+    ok && v != 0
+}
+
+/// `0xRRGGBB` to a GDI `COLORREF` (`0x00BBGGRR`).
+const fn rgb(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+/// The Settings window's colours (gpui-kit's default theme, neutral palette):
+/// background, border, text, error text.
+fn colors() -> (u32, u32, u32, u32) {
+    if light_mode() {
+        (rgb(0xFFFFFF), rgb(0xE5E5E5), rgb(0x0A0A0A), rgb(0xDC2626))
+    } else {
+        (rgb(0x0A0A0A), rgb(0x262626), rgb(0xFAFAFA), rgb(0xF87171))
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
     let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
-    let bg = CreateSolidBrush(0x00271F1A); // #1A1F27 (BGR)
-    FillRect(hdc, &rc, bg);
+    let (bg_color, border_color, text_color, error_color) = colors();
+    // The card: background with a 1px border, rounded like the window region.
+    let bg = CreateSolidBrush(bg_color);
+    let pen = CreatePen(PS_SOLID, 1, border_color);
+    let (old_brush, old_pen) = (SelectObject(hdc, bg), SelectObject(hdc, pen));
+    let r = scale(10, dpi);
+    RoundRect(hdc, 0, 0, rc.right, rc.bottom, r, r);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
     DeleteObject(bg);
+    DeleteObject(pen);
     // drawer's logo, then the text (errors in a soft red)
     let s = scale(LOGO, dpi);
     let pad = scale(12, dpi);
@@ -76,7 +111,7 @@ unsafe fn paint(hwnd: HWND) {
     DestroyIcon(icon);
     let old = SelectObject(hdc, font(dpi));
     SetBkMode(hdc, TRANSPARENT as i32);
-    SetTextColor(hdc, if KIND.get() == Kind::Error { 0x008A8AFF } else { 0x00F5F5F5 });
+    SetTextColor(hdc, if KIND.get() == Kind::Error { error_color } else { text_color });
     let text = wide(&label());
     let mut tr = RECT { left: pad + s + scale(10, dpi), top: 0, right: rc.right - scale(16, dpi), bottom: rc.bottom };
     DrawTextW(hdc, text.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);

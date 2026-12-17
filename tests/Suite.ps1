@@ -16,7 +16,7 @@ public static class F {
 '@
 
 if (-not (Get-Process drawer -ErrorAction SilentlyContinue)) {
-  Start-Process "$PSScriptRoot\..\target\release\drawer.exe"; Start-Sleep -Milliseconds 300
+  Start-Process "$PSScriptRoot\..\target\release\drawer.exe" -ArgumentList '--background'; Start-Sleep -Milliseconds 300
 }
 
 $file = Join-Path $env:TEMP "drawer-e2e.txt"; Set-Content $file '' -NoNewline
