@@ -198,7 +198,8 @@ fn set_hotkey(s: &mut Settings, id: usize, h: Hotkey) {
         5 => &mut s.terminal,
         6 => &mut s.everything,
         7 => &mut s.zip,
-        _ => &mut s.spotlight,
+        8 => &mut s.spotlight,
+        _ => &mut s.zed,
     };
     *slot = h;
 }
@@ -537,6 +538,7 @@ fn pages(cx: &App) -> Vec<SettingPage> {
                 hotkey_field(5, "Windows Terminal in the active Explorer folder"),
                 hotkey_field(6, "Open or focus Everything"),
                 hotkey_field(7, "Extract selected archives / zip selected folders with 7-Zip"),
+                hotkey_field(9, "Zed in the active Explorer folder, or with the selected files"),
             ]),
             SettingGroup::new().title("Search").items([hotkey_field(8, "Show or hide the search bar")]),
         ]),
@@ -577,8 +579,20 @@ fn pages(cx: &App) -> Vec<SettingPage> {
         SettingPage::new("Tools").icon(icon("wrench")).groups([SettingGroup::new().items([
             path_field("Everything", |s| s.everything_exe.clone(), |s, v| s.everything_exe = v),
             path_field("7-Zip (7zG.exe)", |s| s.seven_zip.clone(), |s, v| s.seven_zip = v),
+            path_field("Zed", |s| s.zed_exe.clone(), |s, v| s.zed_exe = v),
             text_field("Apps that keep the terminal shortcut", |s| s.terminal_skip.clone(), |s, v| s.terminal_skip = v)
                 .description("Comma-separated exe names, e.g. AfterFX.exe"),
+            // The tray icon has no menu (a click opens this window), so
+            // quitting lives here.
+            SettingItem::render(|_, _, _| {
+                h_flex().justify_end().child(Button::new("quit").label("Quit Drawer").on_click(|_, window, _| {
+                    let h = crate::find_running();
+                    if !h.is_null() {
+                        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h, windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE, 0, 0) };
+                    }
+                    window.remove_window();
+                }))
+            }),
         ])]),
         SettingPage::new("Timing").icon(icon("timer")).description("How long Drawer waits for apps to copy and paste.").groups([SettingGroup::new().items([
             number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),

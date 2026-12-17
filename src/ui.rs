@@ -11,9 +11,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 const TRAY_ID: u32 = 1;
-const CMD_SETTINGS: usize = 10;
-const CMD_QUIT: usize = 11;
-const CMD_CALIBRATE: usize = 12;
 /// Polls whether the settings process has exited.
 pub const TIMER_SETTINGS: usize = 2;
 pub const BLUE: (u32, u32, u32) = (0x25, 0x63, 0xEB);
@@ -114,6 +111,18 @@ pub fn make_icon(size: i32, bg: (u32, u32, u32)) -> HICON {
 #[cfg(test)]
 mod logo_tests {
     /// Regenerates assets/drawer.ico (embedded in the exe by build.rs) and
+    /// Dumps the tray icon at common sizes, for looking at.
+    /// Run: cargo test dump_tray_icons -- --ignored
+    #[test]
+    #[ignore]
+    fn dump_tray_icons() {
+        for s in [16, 20, 24, 32] {
+            let px = super::logo_pixels(s, super::BLUE);
+            let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
+            std::fs::write(std::env::temp_dir().join(format!("drawer-tray-{s}.bgra")), bytes).unwrap();
+        }
+    }
+
     /// assets/logo-*.rgba from the same drawing as the tray icon.
     /// Run: cargo test write_logo_assets -- --ignored
     #[test]
@@ -249,33 +258,10 @@ pub fn remove_tray(hwnd: HWND) {
 }
 
 /// Handles WM_TRAY on the main window.
-pub fn on_tray(hwnd: HWND, lp: LPARAM) {
-    match lp as u32 & 0xFFFF {
-        WM_LBUTTONDBLCLK => open_settings(),
-        WM_RBUTTONUP | WM_CONTEXTMENU => unsafe {
-            let menu = CreatePopupMenu();
-            let (a, c, b) = (wide("Settings…"), wide("Calibrate timings…"), wide("Quit"));
-            AppendMenuW(menu, MF_STRING, CMD_SETTINGS, a.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_CALIBRATE, c.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            AppendMenuW(menu, MF_STRING, CMD_QUIT, b.as_ptr());
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(hwnd); // required so the menu closes on outside click
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
-            DestroyMenu(menu);
-            match cmd as usize {
-                CMD_SETTINGS => open_settings(),
-                CMD_CALIBRATE => {
-                    PostMessageW(hwnd, crate::WM_CALIBRATE, 0, 0); // after the menu is gone
-                }
-                CMD_QUIT => {
-                    DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
-        },
-        _ => {}
+/// A click on the tray icon opens Settings (which has Quit). No menu.
+pub fn on_tray(_hwnd: HWND, lp: LPARAM) {
+    if matches!(lp as u32 & 0xFFFF, WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
+        open_settings();
     }
 }
 

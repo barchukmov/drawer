@@ -68,6 +68,8 @@ pub struct Settings {
     pub zip: Hotkey,
     /// Show / hide the spotlight search bar.
     pub spotlight: Hotkey,
+    /// Zed in the active Explorer folder, or with its selected files.
+    pub zed: Hotkey,
     /// How long to wait for the app to put the selection on the clipboard.
     pub copy_ms: u64,
     /// Max wait for the app to pick up our text before pasting.
@@ -99,6 +101,7 @@ pub struct Settings {
 
     pub everything_exe: String,
     pub seven_zip: String,
+    pub zed_exe: String,
     /// Apps (exe names, comma-separated) that keep the terminal shortcut for themselves.
     pub terminal_skip: String,
 }
@@ -120,6 +123,7 @@ impl Default for Settings {
             everything: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 },
             zip: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'X' as u32 },
             spotlight: Hotkey { mods: MOD_ALT, vk: VK_SPACE as u32 },
+            zed: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'Z' as u32 },
             copy_ms: 400,
             ready_ms: 400,
             post_ms: 300,
@@ -138,6 +142,7 @@ impl Default for Settings {
             anthropic_model: "claude-haiku-5-5".into(),
             everything_exe: crate::tools::default_everything(),
             seven_zip: crate::tools::default_seven_zip(),
+            zed_exe: crate::tools::default_zed(),
             terminal_skip: "AfterFX.exe".into(),
         }
     }
@@ -203,6 +208,8 @@ pub fn load() -> Settings {
                 "everything_hotkey" => s.everything = parse_hotkey(v).unwrap_or(s.everything),
                 "zip_hotkey" => s.zip = parse_hotkey(v).unwrap_or(s.zip),
                 "spotlight_hotkey" => s.spotlight = parse_hotkey(v).unwrap_or(s.spotlight),
+                "zed_hotkey" => s.zed = parse_hotkey(v).unwrap_or(s.zed),
+                "zed_exe" if !v.is_empty() => s.zed_exe = v.into(),
                 "everything_exe" if !v.is_empty() => s.everything_exe = v.into(),
                 "seven_zip" if !v.is_empty() => s.seven_zip = v.into(),
                 "terminal_skip" => s.terminal_skip = v.into(),
@@ -256,9 +263,10 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
         + &hk("terminal_hotkey", s.terminal)
         + &hk("everything_hotkey", s.everything)
         + &hk("zip_hotkey", s.zip)
+        + &hk("zed_hotkey", s.zed)
         + &format!(
-            "everything_exe={}\nseven_zip={}\n; apps that keep the terminal shortcut, comma-separated exe names\nterminal_skip={}\n",
-            s.everything_exe, s.seven_zip, s.terminal_skip
+            "everything_exe={}\nseven_zip={}\nzed_exe={}\n; apps that keep the terminal shortcut, comma-separated exe names\nterminal_skip={}\n",
+            s.everything_exe, s.seven_zip, s.zed_exe, s.terminal_skip
         )
         + "\n; Search bar\n"
         + &hk("spotlight_hotkey", s.spotlight);

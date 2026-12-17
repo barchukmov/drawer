@@ -5,7 +5,7 @@
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
 use crate::{background, cleanup, clip, keys, log, ocr, process_name, pump_for, pump_until, tools};
-use crate::{HOTKEY_CLEAN, HOTKEY_EVERYTHING, HOTKEY_OCR, HOTKEY_OCR_CLEAN, HOTKEY_SPOTLIGHT, HOTKEY_TERMINAL, HOTKEY_ZIP, PENDING_HOTKEY};
+use crate::{HOTKEY_CLEAN, HOTKEY_EVERYTHING, HOTKEY_OCR, HOTKEY_OCR_CLEAN, HOTKEY_SPOTLIGHT, HOTKEY_TERMINAL, HOTKEY_ZED, HOTKEY_ZIP, PENDING_HOTKEY};
 use std::cell::Cell;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
@@ -32,6 +32,7 @@ pub fn run(hwnd: HWND, id: i32, vk: u32) {
         HOTKEY_EVERYTHING => tools::open_everything(&cfg.everything_exe),
         HOTKEY_ZIP => tools::zip_or_extract(unsafe { GetForegroundWindow() }, &cfg.seven_zip).map(|n| log!("7-Zip: {n} job(s) started")),
         HOTKEY_SPOTLIGHT => crate::spotlight::toggle(),
+        HOTKEY_ZED => tools::open_zed(unsafe { GetForegroundWindow() }, &cfg.zed_exe),
         _ => Ok(()),
     };
     ui::set_busy(None);

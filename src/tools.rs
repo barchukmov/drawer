@@ -49,6 +49,11 @@ pub fn default_everything() -> String {
     format!(r"{pf}\Everything\Everything.exe")
 }
 
+pub fn default_zed() -> String {
+    let local = env("LOCALAPPDATA").unwrap_or_default();
+    format!(r"{local}\Programs\Zed\Zed.exe")
+}
+
 pub fn default_seven_zip() -> String {
     let pf = env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
     format!(r"{pf}\7-Zip\7zG.exe")
@@ -507,6 +512,40 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
         pump(50);
     }
     Err("Windows Terminal window did not appear".into())
+}
+
+/// Zed on what the active Explorer window shows: its selected files and
+/// folders, else the folder itself (the desktop's, on the desktop). With
+/// nothing to open, Zed just comes up. Through the shell, like the terminal:
+/// Zed may be set to run as administrator, which needs ShellExecute.
+pub fn open_zed(fg: HWND, exe: &str) -> Result<(), String> {
+    if !file_exists(exe) {
+        return Err(format!("Zed not found: {exe} (set its path in Settings → Tools)"));
+    }
+    let mut targets = Vec::new();
+    if !fg.is_null() {
+        let class = class_name(fg);
+        if class == "CabinetWClass" {
+            targets = explorer_selection(fg);
+            if targets.is_empty() {
+                targets.extend(explorer_folder(fg).filter(|p| is_dir(p)));
+            }
+        } else if class == "Progman" || class == "WorkerW" {
+            targets = explorer_selection(fg);
+            if targets.is_empty() {
+                targets.extend(desktop_dir().filter(|d| is_dir(d)));
+            }
+        }
+    }
+    // A trailing backslash would escape the closing quote.
+    let args: Vec<String> = targets.iter().map(|t| format!("\"{}\"", if t.ends_with('\\') { format!("{t}.") } else { t.clone() })).collect();
+    let (file, args) = (wide(exe), wide(&args.join(" ")));
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let r = unsafe { ShellExecuteW(null_mut(), null(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
+    if r as isize <= 32 {
+        return Err(format!("Could not start Zed (error {})", r as isize));
+    }
+    Ok(())
 }
 
 pub fn open_everything(exe: &str) -> Result<(), String> {

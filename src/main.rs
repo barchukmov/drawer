@@ -40,6 +40,7 @@ pub const HOTKEY_TERMINAL: i32 = 6;
 pub const HOTKEY_EVERYTHING: i32 = 7;
 pub const HOTKEY_ZIP: i32 = 8;
 pub const HOTKEY_SPOTLIGHT: i32 = 9;
+pub const HOTKEY_ZED: i32 = 10;
 /// Checks whether the cleanup model has been idle long enough to stop it.
 const TIMER_IDLE: usize = 1;
 const TIMER_UPDATE: usize = 0x5550;
@@ -73,7 +74,7 @@ thread_local! {
     pub static PENDING_HOTKEY: Cell<(i32, isize)> = const { Cell::new((0, 0)) };
 }
 
-pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static str); 9] {
+pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static str); 10] {
     [
         (HOTKEY_LANG, s.lang, "language swap"),
         (HOTKEY_CAPS, s.caps, "caps swap"),
@@ -84,6 +85,7 @@ pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static 
         (HOTKEY_EVERYTHING, s.everything, "Everything"),
         (HOTKEY_ZIP, s.zip, "7-Zip"),
         (HOTKEY_SPOTLIGHT, s.spotlight, "search bar"),
+        (HOTKEY_ZED, s.zed, "Zed"),
     ]
 }
 
@@ -110,7 +112,7 @@ pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
 
 pub fn unregister_hotkeys(hwnd: HWND) {
     unsafe {
-        for id in HOTKEY_LANG..=HOTKEY_SPOTLIGHT {
+        for id in HOTKEY_LANG..=HOTKEY_ZED {
             UnregisterHotKey(hwnd, id);
         }
     }
