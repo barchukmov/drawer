@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod actions;
+mod bindings;
 mod calibrate;
 mod cleanup;
 mod clip;
@@ -32,16 +34,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CLASS: &str = "DrawerMsgWindow";
 /// The settings window's title, used to find and focus it.
 pub const SETTINGS_TITLE: &str = "Drawer Settings";
-const HOTKEY_LANG: i32 = 1;
-const HOTKEY_CAPS: i32 = 2;
-pub const HOTKEY_CLEAN: i32 = 3;
-pub const HOTKEY_OCR: i32 = 4;
-pub const HOTKEY_OCR_CLEAN: i32 = 5;
-pub const HOTKEY_TERMINAL: i32 = 6;
-pub const HOTKEY_EVERYTHING: i32 = 7;
-pub const HOTKEY_ZIP: i32 = 8;
-pub const HOTKEY_SPOTLIGHT: i32 = 9;
-pub const HOTKEY_ZED: i32 = 10;
 /// Checks whether the cleanup model has been idle long enough to stop it.
 const TIMER_IDLE: usize = 1;
 const TIMER_UPDATE: usize = 0x5550;
@@ -52,6 +44,13 @@ pub const WM_CALIBRATE: u32 = WM_APP + 2;
 pub const WM_PAUSE_HOTKEYS: u32 = WM_APP + 4;
 /// From the settings window: drawer.ini changed, load it.
 pub const WM_RELOAD_SETTINGS: u32 = WM_APP + 5;
+/// Runs `actions::ALL[wParam]`, asked for by the search bar.
+const WM_RUN_ACTION: u32 = WM_APP + 6;
+/// WM_PAUSE_HOTKEYS wParam from the search bar: paused while it records a
+/// shortcut. Resumed when it says so, or when the bar is no longer shown.
+pub const PAUSE_FOR_BAR: usize = 2;
+/// While the bar has the shortcuts paused: is it still showing?
+const TIMER_BAR_PAUSE: usize = 0x5551;
 /// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
 const PASTE_TIMEOUT_MS: u64 = 1000;
 
@@ -75,22 +74,13 @@ thread_local! {
     pub static PENDING_HOTKEY: Cell<(i32, isize)> = const { Cell::new((0, 0)) };
 }
 
-pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static str); 10] {
-    [
-        (HOTKEY_LANG, s.lang, "language swap"),
-        (HOTKEY_CAPS, s.caps, "caps swap"),
-        (HOTKEY_CLEAN, s.clean, "clean up selection"),
-        (HOTKEY_OCR, s.ocr, "OCR"),
-        (HOTKEY_OCR_CLEAN, s.ocr_clean, "OCR + cleanup"),
-        (HOTKEY_TERMINAL, s.terminal, "terminal"),
-        (HOTKEY_EVERYTHING, s.everything, "Everything"),
-        (HOTKEY_ZIP, s.zip, "7-Zip"),
-        (HOTKEY_SPOTLIGHT, s.spotlight, "search bar"),
-        (HOTKEY_ZED, s.zed, "Zed"),
-    ]
+thread_local! {
+    /// How many bindings are registered (as hotkey ids 1..=n).
+    static REGISTERED: Cell<i32> = const { Cell::new(0) };
 }
 
-/// (Re)registers all shortcuts from the current settings.
+/// (Re)registers every binding; a binding's hotkey id is its place in
+/// `Settings::bindings` plus one.
 pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     unregister_hotkeys(hwnd);
     if PAUSED.get() {
@@ -98,24 +88,56 @@ pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     }
     let s = settings::get();
     let mut errors = Vec::new();
-    for (id, hk, name) in hotkey_list(&s) {
-        if hk.vk == 0 {
-            continue;
-        }
-        if unsafe { RegisterHotKey(hwnd, id, hk.mods | MOD_NOREPEAT, hk.vk) } == 0 {
-            errors.push(format!("{} ({name}) is already used by another app.", settings::describe(hk)));
+    for (i, b) in s.bindings.iter().enumerate() {
+        let name = &b.item.title;
+        if unsafe { RegisterHotKey(hwnd, i as i32 + 1, b.hotkey.mods | MOD_NOREPEAT, b.hotkey.vk) } == 0 {
+            errors.push(format!("{} ({name}) is already used by another app.", settings::describe(b.hotkey)));
         } else {
-            log!("registered {} for {name}", settings::describe(hk));
+            log!("registered {} for {name}", settings::describe(b.hotkey));
         }
     }
+    REGISTERED.set(s.bindings.len() as i32);
     if errors.is_empty() { Ok(()) } else { Err(errors.join(" ")) }
 }
 
 pub fn unregister_hotkeys(hwnd: HWND) {
-    unsafe {
-        for id in HOTKEY_LANG..=HOTKEY_ZED {
-            UnregisterHotKey(hwnd, id);
+    for id in 1..=REGISTERED.replace(0) {
+        unsafe { UnregisterHotKey(hwnd, id) };
+    }
+}
+
+/// A shortcut was pressed: run its action, or open its item.
+fn on_hotkey(hwnd: HWND, id: i32, vk: u32) {
+    let s = settings::get();
+    let Some(b) = s.bindings.get((id - 1) as usize) else { return };
+    if b.item.source == actions::SOURCE {
+        match actions::by_item_id(&b.item.id) {
+            Some(a) => jobs::run(a, &actions::Ctx { hwnd, vk, via: Some((id, b.hotkey)) }),
+            None => log!("shortcut {}: no action {}", settings::describe(b.hotkey), b.item.id),
         }
+        return;
+    }
+    if let Err(e) = spotlight::open(&b.item) {
+        log!("shortcut {}: {e}", settings::describe(b.hotkey));
+        ui::notify(&e, ui::Kind::Error);
+    }
+}
+
+pub fn lang_swap(c: &actions::Ctx) -> Result<(), String> {
+    run(c.hwnd, Mode::Lang, c.vk);
+    Ok(())
+}
+
+pub fn caps_swap(c: &actions::Ctx) -> Result<(), String> {
+    run(c.hwnd, Mode::Caps, c.vk);
+    Ok(())
+}
+
+/// After a job: runs the shortcut pressed while it waited for the user.
+fn run_pending(hwnd: HWND) {
+    let (next, next_lp) = PENDING_HOTKEY.replace((0, 0));
+    if next != 0 {
+        unsafe { PostMessageW(hwnd, WM_HOTKEY, next as usize, next_lp) };
     }
 }
 
@@ -374,21 +396,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             BUSY.set(true);
-            match id {
-                HOTKEY_LANG => run(hwnd, Mode::Lang, vk),
-                HOTKEY_CAPS => run(hwnd, Mode::Caps, vk),
-                _ => jobs::run(hwnd, id, vk),
-            }
+            on_hotkey(hwnd, id, vk);
             BUSY.set(false);
-            let (next, next_lp) = PENDING_HOTKEY.replace((0, 0));
-            if next != 0 {
-                PostMessageW(hwnd, WM_HOTKEY, next as usize, next_lp);
+            run_pending(hwnd);
+            0
+        }
+        WM_COPYDATA => {
+            // From the search bar: run an action. Checked against the list,
+            // then run from our own queue so the bar isn't kept waiting.
+            match actions::from_copydata(lp) {
+                Some(ix) => {
+                    PostMessageW(hwnd, WM_RUN_ACTION, ix, 0);
+                    1
+                }
+                None => 0,
             }
+        }
+        WM_RUN_ACTION => {
+            let Some(action) = actions::ALL.get(wp) else { return 0 };
+            if BUSY.get() {
+                ui::notify("Still working on the previous shortcut…", ui::Kind::Info);
+                return 0;
+            }
+            BUSY.set(true);
+            // The job acts on the window in front: the one the bar was over.
+            spotlight::give_focus_back();
+            jobs::run(action, &actions::Ctx { hwnd, vk: VK_RETURN as u32, via: None });
+            BUSY.set(false);
+            run_pending(hwnd);
             0
         }
         WM_PAUSE_HOTKEYS => {
-            PAUSED.set(wp == 1);
-            log!("shortcuts {}", if wp == 1 { "paused for recording" } else { "resumed" });
+            PAUSED.set(wp != 0);
+            log!("shortcuts {}", if wp != 0 { "paused for recording" } else { "resumed" });
+            if wp == PAUSE_FOR_BAR {
+                SetTimer(hwnd, TIMER_BAR_PAUSE, 500, None);
+            } else {
+                KillTimer(hwnd, TIMER_BAR_PAUSE);
+            }
             if let Err(e) = register_hotkeys(hwnd) {
                 log!("{e}");
                 ui::notify(&e, ui::Kind::Error);
@@ -401,6 +446,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == ui::TIMER_SETTINGS => {
             ui::check_settings_closed();
+            0
+        }
+        WM_TIMER if wp == TIMER_BAR_PAUSE => {
+            // The bar hides when it stops recording for any reason; if it
+            // died or hid without saying so, don't stay paused.
+            let bar = spotlight::find();
+            if bar.is_null() || IsWindowVisible(bar) == 0 {
+                KillTimer(hwnd, TIMER_BAR_PAUSE);
+                if PAUSED.replace(false) {
+                    log!("shortcuts resumed (search bar closed)");
+                    if let Err(e) = register_hotkeys(hwnd) {
+                        log!("{e}");
+                    }
+                }
+            }
             0
         }
         WM_TIMER if wp == TIMER_UPDATE => {
@@ -455,6 +515,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn reload_settings(hwnd: HWND) {
     let s = settings::load();
     log!("settings reloaded: {s:?}");
+    spotlight::prepare_shortcuts(&s.bindings);
     settings::set(s);
     if let Err(e) = register_hotkeys(hwnd) {
         log!("{e}");
@@ -466,6 +527,14 @@ pub fn reload_settings(hwnd: HWND) {
 /// Lets the settings window turn shortcuts back on if it dies mid-recording.
 pub fn resume_hotkeys() {
     PAUSED.set(false);
+}
+
+/// From the settings window or the search bar: posts a message to the tray.
+pub fn tell_tray(msg: u32, wp: usize) {
+    let h = find_running();
+    if !h.is_null() {
+        unsafe { PostMessageW(h, msg, wp, 0) };
+    }
 }
 
 pub fn find_running() -> HWND {
@@ -551,7 +620,9 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES };
         InitCommonControlsEx(&icc);
-        settings::set(settings::load());
+        let s = settings::load();
+        spotlight::prepare_shortcuts(&s.bindings);
+        settings::set(s);
         // Explorer automation (terminal / 7-Zip shortcuts) talks COM.
         windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
 

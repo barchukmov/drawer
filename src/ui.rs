@@ -214,7 +214,10 @@ pub fn add_tray(hwnd: HWND) {
     let busy = BUSY_TEXT.with_borrow(|b| b.clone());
     let tip = match &busy {
         Some(t) => format!("Drawer — {t}"),
-        None => format!("Drawer — {} language, {} caps", settings::describe(s.lang), settings::describe(s.caps)),
+        None => match crate::actions::find("layout-swap").and_then(|a| crate::bindings::of(&s.bindings, &crate::actions::item_id(a))) {
+            Some(b) => format!("Drawer — {} swaps the language", settings::describe(b.hotkey)),
+            None => "Drawer".into(),
+        },
     };
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();

@@ -1,0 +1,218 @@
+//! Keyboard shortcuts for anything the search bar finds: an action, an app,
+//! a file or a folder. A binding is a key combination and the item it opens.
+//!
+//! They live in drawer.ini, one line each:
+//! `shortcut=<modifiers>,<vk>\t<source>\t<item id>\t<title>`. Before
+//! bindings, each job had its own `<job>_hotkey=` key; `migrate` turns those
+//! (or their defaults) into bindings to the matching actions once.
+
+use crate::actions;
+use crate::settings::Hotkey;
+use crate::spotlight::bias::Saved;
+use std::collections::HashMap;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// The drawer.ini key of a binding line.
+pub const KEY: &str = "shortcut";
+/// Written once bindings are saved: from then on the old `*_hotkey` keys
+/// (and their defaults) are ignored, so a removed shortcut stays removed.
+pub const SAVED_KEY: &str = "shortcuts_saved";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binding {
+    pub hotkey: Hotkey,
+    pub item: Saved,
+}
+
+pub fn parse_hotkey(v: &str) -> Option<Hotkey> {
+    let (m, k) = v.split_once(',')?;
+    Some(Hotkey { mods: m.trim().parse().ok()?, vk: k.trim().parse().ok()? })
+}
+
+/// A `shortcut=` value.
+pub fn parse(v: &str) -> Option<Binding> {
+    let mut f = v.split('\t');
+    let hotkey = parse_hotkey(f.next()?)?;
+    let (source, id) = (f.next()?.trim(), f.next()?.trim());
+    if hotkey.vk == 0 || source.is_empty() || id.is_empty() {
+        return None;
+    }
+    Some(Binding { hotkey, item: Saved { source: source.into(), id: id.into(), title: f.next().unwrap_or("").trim().into() } })
+}
+
+/// The `shortcut=` value for a binding.
+pub fn format(b: &Binding) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    format!("{},{}\t{}\t{}\t{}", b.hotkey.mods, b.hotkey.vk, clean(&b.item.source), clean(&b.item.id), clean(&b.item.title))
+}
+
+/// The bindings an ini from before bindings meant: each action's old key,
+/// or its default when the key is missing. A key set to vk 0 was turned
+/// off and stays off. `legacy` maps ini keys to their values.
+pub fn migrate(legacy: &HashMap<String, String>) -> Vec<Binding> {
+    actions::ALL
+        .iter()
+        .filter_map(|a| {
+            let (key, default) = a.legacy?;
+            let hotkey = legacy.get(key).and_then(|v| parse_hotkey(v)).unwrap_or(default);
+            (hotkey.vk != 0).then(|| Binding { hotkey, item: actions::saved(a) })
+        })
+        .collect()
+}
+
+/// The binding of an item, by id.
+pub fn of<'a>(list: &'a [Binding], id: &str) -> Option<&'a Binding> {
+    list.iter().find(|b| b.item.id == id)
+}
+
+/// Binds `hotkey` to `item`. An item has one shortcut and a shortcut one
+/// item: the item's old one goes, and an item that had this combination
+/// loses it. Returns that item, so the caller can say so.
+pub fn assign(list: &mut Vec<Binding>, hotkey: Hotkey, item: Saved) -> Option<Saved> {
+    list.retain(|b| b.item.id != item.id);
+    let taken = list.iter().position(|b| b.hotkey == hotkey).map(|i| list.remove(i).item);
+    list.push(Binding { hotkey, item });
+    taken
+}
+
+pub fn remove(list: &mut Vec<Binding>, id: &str) {
+    list.retain(|b| b.item.id != id);
+}
+
+/// Whether another app holds the combination. Drawer's own shortcuts must
+/// be paused (unregistered) while asking, or they count too.
+pub fn check_free(h: Hotkey) -> Result<(), String> {
+    unsafe {
+        if RegisterHotKey(std::ptr::null_mut(), 0xBFFF, h.mods | MOD_NOREPEAT, h.vk) == 0 {
+            return Err(format!("{} is already used by another app.", crate::settings::describe(h)));
+        }
+        UnregisterHotKey(std::ptr::null_mut(), 0xBFFF);
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ recording ----
+
+/// What a key press means while a shortcut box records.
+#[derive(Debug, PartialEq)]
+pub enum Recorded {
+    /// A modifier alone, or a key we can't bind: keep waiting.
+    Wait,
+    /// Esc: stop recording, change nothing.
+    Cancel,
+    /// Backspace / Delete: remove the shortcut.
+    Clear,
+    Set(Hotkey),
+    /// Not allowed; says why.
+    Refused(&'static str),
+}
+
+/// GPUI key name + modifiers -> what to do. Shared by the Settings window
+/// and the search bar, so both record the same way.
+pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Recorded {
+    if matches!(key, "control" | "alt" | "shift" | "platform" | "function" | "capslock") {
+        return Recorded::Wait;
+    }
+    let plain = !(ctrl || alt || shift || win);
+    if plain && key == "escape" {
+        return Recorded::Cancel;
+    }
+    if plain && matches!(key, "backspace" | "delete") {
+        return Recorded::Clear;
+    }
+    let Some(vk) = vk_for(key) else { return Recorded::Wait };
+    let mut mods = 0;
+    for (on, flag) in [(ctrl, MOD_CONTROL), (alt, MOD_ALT), (shift, MOD_SHIFT), (win, MOD_WIN)] {
+        if on {
+            mods |= flag;
+        }
+    }
+    if mods == 0 && !(VK_F1 as u32..=VK_F24 as u32).contains(&vk) {
+        return Recorded::Refused("Add Ctrl, Alt, Shift or Win to the key.");
+    }
+    Recorded::Set(Hotkey { mods, vk })
+}
+
+/// Maps a GPUI key name to a Windows virtual key.
+pub fn vk_for(key: &str) -> Option<u32> {
+    let k = key.to_ascii_lowercase();
+    if k.len() == 1 {
+        let c = k.chars().next()?;
+        if c.is_ascii_alphanumeric() {
+            return Some(c.to_ascii_uppercase() as u32);
+        }
+        let scan = unsafe { VkKeyScanW(c as u16) };
+        return (scan != -1).then_some((scan & 0xFF) as u32);
+    }
+    if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
+        return Some(VK_F1 as u32 + n - 1);
+    }
+    Some(match k.as_str() {
+        "space" => VK_SPACE,
+        "tab" => VK_TAB,
+        "enter" => VK_RETURN,
+        "insert" => VK_INSERT,
+        "delete" => VK_DELETE,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" => VK_PRIOR,
+        "pagedown" => VK_NEXT,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "pause" => VK_PAUSE,
+        _ => return None,
+    } as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str) -> Saved {
+        Saved { source: "everything".into(), id: id.into(), title: id.rsplit('\\').next().unwrap().into() }
+    }
+
+    const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
+
+    #[test]
+    fn line_round_trip() {
+        let b = Binding { hotkey: Hotkey { mods: CTRL_ALT, vk: 'Q' as u32 }, item: item(r"C:\Work\Q3 report.xlsx") };
+        assert_eq!(parse(&format(&b)), Some(b.clone()));
+        // tabs in a title can't break the line
+        let tabbed = Binding { item: Saved { title: "a\tb".into(), ..b.item.clone() }, ..b.clone() };
+        assert_eq!(parse(&format(&tabbed)).unwrap().item.title, "a b");
+        assert_eq!(parse("3,0\tapps\tx\tX"), None); // off isn't a binding
+        assert_eq!(parse("3,81\tapps"), None);
+        assert_eq!(parse("junk"), None);
+    }
+
+    #[test]
+    fn one_item_one_shortcut() {
+        let k = |c: char| Hotkey { mods: CTRL_ALT, vk: c as u32 };
+        let mut list = Vec::new();
+        assert_eq!(assign(&mut list, k('A'), item(r"C:\a")), None);
+        assert_eq!(assign(&mut list, k('B'), item(r"C:\b")), None);
+        // a new combination for an item replaces its old one
+        assert_eq!(assign(&mut list, k('C'), item(r"C:\a")), None);
+        assert_eq!(list.len(), 2);
+        assert_eq!(of(&list, r"C:\a").unwrap().hotkey, k('C'));
+        // a combination another item has moves, and says from where
+        assert_eq!(assign(&mut list, k('B'), item(r"C:\a")).map(|s| s.id), Some(r"C:\b".to_string()));
+        assert_eq!(list.len(), 1);
+        assert!(of(&list, r"C:\b").is_none());
+        remove(&mut list, r"C:\a");
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn recording() {
+        assert_eq!(record("control", true, false, false, false), Recorded::Wait);
+        assert_eq!(record("escape", false, false, false, false), Recorded::Cancel);
+        assert_eq!(record("backspace", false, false, false, false), Recorded::Clear);
+        assert_eq!(record("t", true, true, false, false), Recorded::Set(Hotkey { mods: CTRL_ALT, vk: 'T' as u32 }));
+        assert_eq!(record("f9", false, false, false, false), Recorded::Set(Hotkey { mods: 0, vk: VK_F9 as u32 }));
+        assert!(matches!(record("t", false, false, false, false), Recorded::Refused(_)));
+    }
+}
