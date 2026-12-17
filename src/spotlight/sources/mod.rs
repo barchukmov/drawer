@@ -8,5 +8,5 @@ use std::sync::Arc;
 
 /// The sources for the current settings.
 pub fn all(s: &Settings) -> Vec<Arc<dyn Source>> {
-    vec![Arc::new(everything::Everything::new(everything::es_path(s)))]
+    vec![Arc::new(everything::Everything::new(&s.everything_exe))]
 }

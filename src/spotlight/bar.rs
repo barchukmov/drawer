@@ -4,6 +4,7 @@
 
 use super::engine;
 use super::item::{Item, Query};
+use futures::StreamExt as _;
 use super::rank::{Ranker, Relevance};
 use super::source::Activation;
 use super::view::Views;
@@ -39,6 +40,8 @@ struct Bar {
     expanded: Option<String>,
     /// The query the shown results are for.
     shown_for: String,
+    /// Some sources haven't answered yet.
+    pending: bool,
     cancel: Arc<AtomicBool>,
     _search: Option<Task<()>>,
     scroll: ScrollHandle,
@@ -78,6 +81,7 @@ impl Bar {
             selected: 0,
             expanded: None,
             shown_for: String::new(),
+            pending: false,
             cancel: Arc::new(AtomicBool::new(false)),
             _search: None,
             scroll: ScrollHandle::new(),
@@ -97,7 +101,7 @@ impl Bar {
         let text = self.query(cx);
         if text.trim().is_empty() {
             self._search = None;
-            self.show(text, engine::Outcome { items: Vec::new(), errors: Vec::new() }, window, cx);
+            self.show(text, engine::Outcome { items: Vec::new(), errors: Vec::new() }, false, window, cx);
             return;
         }
         let ranker = self.ranker.clone();
@@ -106,19 +110,30 @@ impl Bar {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let q = text.clone();
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let sources = super::sources::all(&crate::settings::load());
-                    engine::search(&Query { text: q, limit: LIMIT }, &sources, ranker.as_ref(), &cancel)
+            // Each source on its own task; show results as each one answers.
+            let sources = super::sources::all(&crate::settings::load());
+            let mut running: futures::stream::FuturesUnordered<_> = sources
+                .into_iter()
+                .map(|src| {
+                    let (q, cancel) = (text.clone(), cancel.clone());
+                    cx.background_executor().spawn(async move { src.search(&Query { text: q, limit: LIMIT }, &cancel) })
                 })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| this.show(text, outcome, window, cx));
+                .collect();
+            let mut answered = Vec::new();
+            while let Some(r) = running.next().await {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                answered.push(r);
+                let outcome = engine::merge(&text, &answered, ranker.as_ref(), LIMIT);
+                let pending = !running.is_empty();
+                let q = text.clone();
+                let _ = this.update_in(cx, |this, window, cx| this.show(q, outcome, pending, window, cx));
+            }
         }));
     }
 
-    fn show(&mut self, query: String, outcome: engine::Outcome, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(&mut self, query: String, outcome: engine::Outcome, pending: bool, window: &mut Window, cx: &mut Context<Self>) {
         // A newer query may have finished first.
         if query != self.query(cx) {
             return;
@@ -126,16 +141,19 @@ impl Bar {
         for e in &outcome.errors {
             crate::log!("spotlight: {e}");
         }
+        // Keep the selection on the same item when later results arrive.
+        let keep = (query == self.shown_for).then(|| self.items.get(self.selected).map(|i| i.id.clone())).flatten();
         self.items = outcome.items;
         self.errors = outcome.errors;
         self.shown_for = query;
-        self.selected = 0;
+        self.pending = pending;
+        self.selected = keep.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
         if let Some(id) = &self.expanded {
             if !self.items.iter().any(|i| &i.id == id) {
                 self.expanded = None;
             }
         }
-        self.scroll.scroll_to_item(0);
+        self.scroll.scroll_to_item(self.selected);
         self.fit(window);
         cx.notify();
     }
@@ -151,7 +169,7 @@ impl Bar {
     }
 
     fn no_results(&self) -> bool {
-        self.items.is_empty() && self.errors.is_empty() && !self.shown_for.trim().is_empty()
+        self.items.is_empty() && self.errors.is_empty() && !self.pending && !self.shown_for.trim().is_empty()
     }
 
     fn expanded_item(&self) -> Option<&Item> {

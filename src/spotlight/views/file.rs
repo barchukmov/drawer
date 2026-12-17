@@ -95,6 +95,9 @@ impl ItemView for File {
         if let Some(t) = hit.modified {
             facts = facts.child(fact("Modified", ago(t), cx));
         }
+        if hit.run_count > 0 {
+            facts = facts.child(fact("Opened", format!("{} time{} from search", hit.run_count, if hit.run_count == 1 { "" } else { "s" }), cx));
+        }
         Some(
             v_flex()
                 .size_full()
@@ -107,6 +110,7 @@ impl ItemView for File {
                         .text_color(cx.theme().muted_foreground)
                         .child(key_hint("Enter", "Open", cx))
                         .child(key_hint("Ctrl+Enter", "Show in folder", cx))
+                        .child(key_hint("Ctrl+Shift+Enter", "As admin", cx))
                         .child(key_hint("Tab", "Collapse", cx)),
                 )
                 .into_any_element(),
@@ -114,6 +118,6 @@ impl ItemView for File {
     }
 
     fn detail_height(&self) -> Pixels {
-        px(96.)
+        px(112.)
     }
 }

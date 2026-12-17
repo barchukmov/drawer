@@ -1,10 +1,9 @@
-//! Runs a query through every source and the ranker, off the UI thread.
+//! Merges what the sources found and has the ranker order it. The bar runs
+//! each source on its own background task and calls `merge` as each one
+//! finishes, so fast sources (apps) show before slow ones (files).
 
-use super::item::{Item, Query};
+use super::item::Item;
 use super::rank::Ranker;
-use super::source::Source;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
 pub struct Outcome {
     pub items: Vec<Item>,
@@ -12,20 +11,16 @@ pub struct Outcome {
     pub errors: Vec<String>,
 }
 
-/// Searches all sources at once, merges and ranks their items.
-pub fn search(query: &Query, sources: &[Arc<dyn Source>], ranker: &dyn Ranker, cancel: &AtomicBool) -> Outcome {
-    let results: Vec<_> = std::thread::scope(|s| {
-        let running: Vec<_> = sources.iter().map(|src| s.spawn(move || src.search(query, cancel))).collect();
-        running.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a source crashed".into()))).collect()
-    });
+/// Merges the sources answered so far, ranks, keeps the best `limit`.
+pub fn merge(query: &str, answered: &[Result<Vec<Item>, String>], ranker: &dyn Ranker, limit: usize) -> Outcome {
     let mut out = Outcome { items: Vec::new(), errors: Vec::new() };
-    for r in results {
+    for r in answered {
         match r {
-            Ok(items) => out.items.extend(items),
-            Err(e) => out.errors.push(e),
+            Ok(items) => out.items.extend(items.iter().cloned()),
+            Err(e) => out.errors.push(e.clone()),
         }
     }
-    ranker.rank(&query.text, &mut out.items);
-    out.items.truncate(query.limit);
+    ranker.rank(query, &mut out.items);
+    out.items.truncate(limit);
     out
 }

@@ -98,8 +98,6 @@ pub struct Settings {
     pub anthropic_model: String,
 
     pub everything_exe: String,
-    /// Everything's command-line client; empty = next to Everything.exe, else PATH.
-    pub es_exe: String,
     pub seven_zip: String,
     /// Apps (exe names, comma-separated) that keep the terminal shortcut for themselves.
     pub terminal_skip: String,
@@ -139,7 +137,6 @@ impl Default for Settings {
             anthropic_key: Secret::default(),
             anthropic_model: "claude-haiku-5-5".into(),
             everything_exe: crate::tools::default_everything(),
-            es_exe: String::new(),
             seven_zip: crate::tools::default_seven_zip(),
             terminal_skip: "AfterFX.exe".into(),
         }
@@ -206,7 +203,6 @@ pub fn load() -> Settings {
                 "everything_hotkey" => s.everything = parse_hotkey(v).unwrap_or(s.everything),
                 "zip_hotkey" => s.zip = parse_hotkey(v).unwrap_or(s.zip),
                 "spotlight_hotkey" => s.spotlight = parse_hotkey(v).unwrap_or(s.spotlight),
-                "es_exe" => s.es_exe = v.into(),
                 "everything_exe" if !v.is_empty() => s.everything_exe = v.into(),
                 "seven_zip" if !v.is_empty() => s.seven_zip = v.into(),
                 "terminal_skip" => s.terminal_skip = v.into(),
@@ -264,9 +260,8 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
             "everything_exe={}\nseven_zip={}\n; apps that keep the terminal shortcut, comma-separated exe names\nterminal_skip={}\n",
             s.everything_exe, s.seven_zip, s.terminal_skip
         )
-        + "\n; Search bar. es_exe empty = es.exe next to Everything.exe, else on PATH.\n"
-        + &hk("spotlight_hotkey", s.spotlight)
-        + &format!("es_exe={}\n", s.es_exe);
+        + "\n; Search bar\n"
+        + &hk("spotlight_hotkey", s.spotlight);
     std::fs::write(path(), text)
 }
 

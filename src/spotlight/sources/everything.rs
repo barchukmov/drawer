@@ -1,19 +1,50 @@
-//! Files and folders from Everything, through its command-line client es.exe.
+//! Files and folders from Everything, asked directly over its IPC (the
+//! WM_COPYDATA protocol its SDK uses), as Flow Launcher does. No es.exe:
+//! no process per keystroke, no temp file, and Everything hands back size,
+//! date, folder-or-file, run count and which part of the name matched, so
+//! nothing has to touch the disk.
 
 use crate::spotlight::item::{Item, Query};
 use crate::spotlight::source::{Activation, Source};
-use std::os::windows::process::CommandExt as _;
+use std::cell::RefCell;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// The view that draws these items.
 pub const KIND: &str = "file";
 const NAME: &str = "everything";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Everything returns this many candidates, which the ranker then orders;
+/// more than the bar shows, so the best names aren't cut by Everything's sort.
+/// Sorted by name: on a big index, sorting by date costs Everything ~200 ms
+/// more per search (measured), and the ranker reorders anyway.
+const CANDIDATES: u32 = 300;
+
+// ---- Everything's IPC (everything_ipc.h) ----
+const IPC_CLASSES: [&str; 2] = ["EVERYTHING_TASKBAR_NOTIFICATION", "EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)"];
+const COPYDATA_QUERY2W: usize = 18;
+const COPYDATA_INC_RUN_COUNTW: usize = 24;
+const SEARCH_REGEX: u32 = 0x8;
+const REQUEST_FULL_PATH_AND_FILE_NAME: u32 = 0x4;
+const REQUEST_SIZE: u32 = 0x10;
+const REQUEST_DATE_MODIFIED: u32 = 0x40;
+const REQUEST_RUN_COUNT: u32 = 0x400;
+const REQUEST_HIGHLIGHTED_FILE_NAME: u32 = 0x2000;
+const SORT_NAME_ASCENDING: u32 = 1;
+const ITEM_FOLDER: u32 = 0x1;
+const ITEM_DRIVE: u32 = 0x2;
+/// Our id on replies, so a stray WM_COPYDATA isn't taken for one.
+const REPLY_ID: usize = 0x4452_5752;
+
+/// Path parts that are almost never what the user is looking for.
+const NOISE: &[&str] = &["\\appdata\\", "\\$recycle.bin\\", "\\windows\\winsxs\\", "\\node_modules\\", "\\.git\\", "\\target\\", "\\.cargo\\registry\\"];
 
 /// What the view shows about a hit.
 pub struct FileHit {
@@ -21,83 +52,305 @@ pub struct FileHit {
     pub is_dir: bool,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
+    pub run_count: u32,
+}
+
+/// A row that isn't a file: something to do about Everything itself.
+enum Fix {
+    Start(PathBuf),
 }
 
 pub struct Everything {
-    es: PathBuf,
-}
-
-/// The es.exe to use: the setting, else next to Everything.exe, else on the
-/// current PATH or in winget's folders (`winget install voidtools.Everything.Cli`).
-pub fn es_path(s: &crate::settings::Settings) -> PathBuf {
-    if !s.es_exe.trim().is_empty() {
-        return s.es_exe.trim().trim_matches('"').into();
-    }
-    let beside = Path::new(&s.everything_exe).with_file_name("es.exe");
-    if beside.exists() {
-        return beside;
-    }
-    crate::tools::find_tool("es.exe").unwrap_or_else(|| "es.exe".into())
+    exe: PathBuf,
 }
 
 impl Everything {
-    pub fn new(es: PathBuf) -> Self {
-        Everything { es }
+    /// `exe` is Everything.exe, to start it when it isn't running.
+    pub fn new(exe: &str) -> Self {
+        Everything { exe: exe.trim().trim_matches('"').into() }
     }
+}
 
-    /// Runs es.exe and returns the paths it found. Results go through an
-    /// export file rather than stdout: the file is UTF-8, while piped
-    /// output would be in a code page that can't hold every file name.
-    fn run_es(&self, query: &Query, cancel: &AtomicBool) -> Result<Vec<String>, String> {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let out = std::env::temp_dir().join(format!("drawer-es-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        // Not found when the bar started: look again, in case it was installed since.
-        let es = if self.es.is_absolute() { self.es.clone() } else { crate::tools::find_tool("es.exe").unwrap_or_else(|| self.es.clone()) };
-        let mut child = Command::new(&es)
-            .arg("-n")
-            .arg(query.limit.to_string())
-            .arg("-export-txt")
-            .arg(&out)
-            .arg("-utf8-bom")
-            // Everything's own search syntax, passed through untouched.
-            .raw_arg(format!("-search* {}", query.text.trim()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => format!(
-                    "es.exe not found ({}). Get Everything's command-line tool from voidtools.com/downloads and put es.exe next to Everything.exe, or set its path in Settings → Tools.",
-                    es.display()
-                ),
-                _ => format!("Could not run es.exe: {e}"),
-            })?;
-        let start = Instant::now();
-        let status = loop {
-            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-                break st;
-            }
-            if cancel.load(Ordering::Relaxed) || start.elapsed() > TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&out);
-                return if cancel.load(Ordering::Relaxed) { Ok(Vec::new()) } else { Err("Everything took too long to answer.".into()) };
-            }
-            std::thread::sleep(Duration::from_millis(3));
-        };
-        let bytes = std::fs::read(&out).unwrap_or_default();
-        let _ = std::fs::remove_file(&out);
-        match status.code() {
-            Some(0) => {}
-            Some(8) => return Err("Everything isn't running. Start it and try again.".into()),
-            Some(4 | 6) => return Err("es.exe didn't understand the search; it may be too old. Update it from voidtools.com.".into()),
-            Some(c) => return Err(format!("es.exe failed (exit code {c}).")),
-            None => return Err("es.exe was stopped.".into()),
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn ipc_window() -> HWND {
+    for class in IPC_CLASSES {
+        let c = wide(class);
+        let h = unsafe { FindWindowW(c.as_ptr(), std::ptr::null()) };
+        if !h.is_null() {
+            return h;
         }
-        let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).into_owned();
-        Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
     }
+    std::ptr::null_mut()
+}
+
+thread_local! {
+    /// The reply to this thread's query, as the bytes Everything sent.
+    static REPLY: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn reply_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_COPYDATA {
+        let cds = &*(lp as *const COPYDATASTRUCT);
+        if cds.dwData == REPLY_ID && !cds.lpData.is_null() {
+            let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize).to_vec();
+            REPLY.set(Some(bytes));
+            return 1;
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// A message-only window for Everything's reply, gone when dropped.
+struct ReplyWindow(HWND);
+
+impl ReplyWindow {
+    fn new() -> Result<Self, String> {
+        static CLASS: OnceLock<Vec<u16>> = OnceLock::new();
+        let class = CLASS.get_or_init(|| {
+            let name = wide("DrawerEverythingReply");
+            unsafe {
+                let mut wc: WNDCLASSW = std::mem::zeroed();
+                wc.lpfnWndProc = Some(reply_proc);
+                wc.hInstance = GetModuleHandleW(std::ptr::null());
+                wc.lpszClassName = name.as_ptr();
+                RegisterClassW(&wc);
+            }
+            name
+        });
+        let h = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null()) };
+        if h.is_null() { Err("Could not create a window for Everything's reply".into()) } else { Ok(ReplyWindow(h)) }
+    }
+}
+
+impl Drop for ReplyWindow {
+    fn drop(&mut self) {
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+enum Asked {
+    Reply(Vec<u8>),
+    NotRunning,
+    Cancelled,
+}
+
+/// Sends one query and pumps this thread's messages until the reply comes.
+fn ask(search: &str, regex: bool, sort: u32, max: u32, cancel: &AtomicBool) -> Result<Asked, String> {
+    let flags = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
+    let everything = ipc_window();
+    if everything.is_null() {
+        return Ok(Asked::NotRunning);
+    }
+    let reply = ReplyWindow::new()?;
+    REPLY.set(None);
+    // EVERYTHING_IPC_QUERY2: seven DWORDs, then the search text.
+    let mut buf: Vec<u8> = Vec::new();
+    for v in [reply.0 as usize as u32, REPLY_ID as u32, if regex { SEARCH_REGEX } else { 0 }, 0, max, flags, sort] {
+        buf.extend(v.to_le_bytes());
+    }
+    for u in wide(search) {
+        buf.extend(u.to_le_bytes());
+    }
+    let cds = COPYDATASTRUCT { dwData: COPYDATA_QUERY2W, cbData: buf.len() as u32, lpData: buf.as_mut_ptr().cast() };
+    let mut accepted = 0usize;
+    let sent = unsafe { SendMessageTimeoutW(everything, WM_COPYDATA, reply.0 as WPARAM, &cds as *const _ as LPARAM, SMTO_NORMAL, 2000, &mut accepted) };
+    if sent == 0 {
+        let err = unsafe { GetLastError() };
+        crate::log!("everything: query not delivered (error {err})");
+        return Ok(Asked::NotRunning); // hung or gone
+    }
+    if accepted == 0 {
+        return Err("Everything refused the search. Is IPC turned off in its options?".into());
+    }
+    let start = Instant::now();
+    loop {
+        if let Some(bytes) = REPLY.take() {
+            return Ok(Asked::Reply(bytes));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Asked::Cancelled);
+        }
+        if start.elapsed() > TIMEOUT {
+            return Err("Everything took too long to answer.".into());
+        }
+        unsafe {
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 15, QS_ALLINPUT);
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// One result, read from an EVERYTHING_IPC_LIST2 reply.
+struct Raw {
+    path: String,
+    is_dir: bool,
+    size: Option<u64>,
+    modified: Option<SystemTime>,
+    run_count: u32,
+    highlighted_name: Option<String>,
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn u32(&mut self) -> Option<u32> {
+        let v = u32::from_le_bytes(self.b.get(self.at..self.at + 4)?.try_into().ok()?);
+        self.at += 4;
+        Some(v)
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let v = u64::from_le_bytes(self.b.get(self.at..self.at + 8)?.try_into().ok()?);
+        self.at += 8;
+        Some(v)
+    }
+    /// A length in UTF-16 units, the text, and its terminating null.
+    fn text(&mut self) -> Option<String> {
+        let n = self.u32()? as usize;
+        let bytes = self.b.get(self.at..self.at + n * 2)?;
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        self.at += (n + 1) * 2;
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+fn filetime(ft: u64) -> Option<SystemTime> {
+    const UNIX_1601: u64 = 116_444_736_000_000_000;
+    (ft != 0 && ft != u64::MAX && ft > UNIX_1601).then(|| UNIX_EPOCH + Duration::from_nanos((ft - UNIX_1601) * 100))
+}
+
+fn parse(b: &[u8]) -> Option<Vec<Raw>> {
+    let mut head = Reader { b, at: 0 };
+    let (_total, count, _offset, flags, _sort) = (head.u32()?, head.u32()?, head.u32()?, head.u32()?, head.u32()?);
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let mut entry = Reader { b, at: 20 + i * 8 };
+        let (item_flags, data) = (entry.u32()?, entry.u32()?);
+        let mut r = Reader { b, at: data as usize };
+        let mut raw = Raw { path: String::new(), is_dir: item_flags & (ITEM_FOLDER | ITEM_DRIVE) != 0, size: None, modified: None, run_count: 0, highlighted_name: None };
+        // The fields come in the order of their request bits.
+        for bit in 0..16 {
+            let f = 1u32 << bit;
+            if flags & f == 0 {
+                continue;
+            }
+            match f {
+                0x1 | 0x2 | 0x8 | 0x200 | 0x4000 | 0x8000 => {
+                    r.text()?;
+                }
+                REQUEST_FULL_PATH_AND_FILE_NAME => raw.path = r.text()?,
+                REQUEST_HIGHLIGHTED_FILE_NAME => raw.highlighted_name = Some(r.text()?),
+                REQUEST_SIZE => raw.size = Some(r.u64()?).filter(|&n| n != u64::MAX && !raw.is_dir),
+                REQUEST_DATE_MODIFIED => raw.modified = filetime(r.u64()?),
+                0x20 | 0x80 | 0x800 | 0x1000 => {
+                    r.u64()?;
+                }
+                0x100 => {
+                    r.u32()?;
+                }
+                REQUEST_RUN_COUNT => raw.run_count = r.u32()?,
+                _ => return None,
+            }
+        }
+        out.push(raw);
+    }
+    Some(out)
+}
+
+/// Everything marks the matched parts with `*`; `**` is a literal star.
+/// Returns the plain name and the byte ranges that were marked.
+fn highlights(marked: &str) -> (String, Vec<Range<usize>>) {
+    let mut plain = String::with_capacity(marked.len());
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut on = false;
+    let mut chars = marked.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '*' {
+            if chars.peek() == Some(&'*') {
+                chars.next();
+            } else {
+                on = !on;
+                continue;
+            }
+        }
+        let start = plain.len();
+        plain.push(c);
+        if on {
+            match ranges.last_mut() {
+                Some(r) if r.end == start => r.end = plain.len(),
+                _ => ranges.push(start..plain.len()),
+            }
+        }
+    }
+    (plain, ranges)
+}
+
+/// A query typed as a path: `C:\foo\` lists C:\foo, `C:\foo\bar` lists
+/// what in C:\foo matches "bar". Returns (folder, filter), or None.
+fn split_path(text: &str) -> Option<(PathBuf, String)> {
+    let t = text.trim();
+    let b = t.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let i = t.rfind('\\')?;
+    let dir = PathBuf::from(&t[..=i]);
+    dir.is_dir().then(|| (dir, t[i + 1..].to_string()))
+}
+
+/// Lists a folder directly; much faster than asking Everything for
+/// `parent:` (which still scans the whole index).
+fn list_dir(dir: &Path, filter: &str, cancel: &AtomicBool) -> Result<Vec<Item>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("Can't read {}: {e}", dir.display()))?;
+    let mut items = Vec::new();
+    for e in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let hl = if filter.trim().is_empty() {
+            Vec::new()
+        } else {
+            match crate::spotlight::fuzzy::fuzzy(filter, &name) {
+                Some(m) => m.ranges,
+                None => continue,
+            }
+        };
+        let meta = e.metadata().ok(); // from the directory listing; no extra disk read
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let path = e.path();
+        let mut item = Item::new(NAME, KIND, path.display().to_string(), name, dir.display().to_string(), 0, Arc::new(()));
+        item.highlights = hl;
+        // folders first, then by name (the ranker sees an empty title score
+        // when there's no filter)
+        item.boost = if is_dir { 10. } else { 0. };
+        item.data = Arc::new(FileHit { size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()), modified: meta.as_ref().and_then(|m| m.modified().ok()), is_dir, path, run_count: 0 });
+        items.push(item);
+    }
+    items.sort_by_key(|i| i.title.to_lowercase());
+    for (rank, it) in items.iter_mut().enumerate() {
+        it.source_rank = rank;
+    }
+    Ok(items)
+}
+
+fn boost(path: &str, run_count: u32) -> f32 {
+    let p = path.to_lowercase() + "\\";
+    let mut b = 0.;
+    if NOISE.iter().any(|n| p.contains(n)) {
+        b -= 60.;
+    }
+    b -= p.matches('\\').count() as f32 * 0.5; // shallower first
+    b + (4. * (1. + run_count as f32).ln()).min(12.) // opened through Everything before
 }
 
 impl Source for Everything {
@@ -106,52 +359,178 @@ impl Source for Everything {
     }
 
     fn search(&self, query: &Query, cancel: &AtomicBool) -> Result<Vec<Item>, String> {
-        if query.text.trim().is_empty() {
+        let text = query.text.trim();
+        if text.is_empty() {
             return Ok(Vec::new());
         }
-        let paths = self.run_es(query, cancel)?;
-        let mut items = Vec::with_capacity(paths.len());
-        for (rank, p) in paths.into_iter().enumerate() {
+        // A path lists that folder; `@pattern` = regex, as in Flow Launcher.
+        if let Some((dir, filter)) = split_path(text) {
+            return list_dir(&dir, &filter, cancel);
+        }
+        let (search, regex) = match text.strip_prefix('@') {
+            Some(re) => (re.to_string(), true),
+            None => (text.to_string(), false),
+        };
+        let sort = SORT_NAME_ASCENDING;
+        // One query at a time: Everything 1.4 answers them in turn, so while
+        // one runs a newer one just waits here (or gives up if replaced),
+        // instead of stale searches piling up in Everything.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = loop {
             if cancel.load(Ordering::Relaxed) {
-                break;
+                return Ok(Vec::new());
             }
-            let path = PathBuf::from(&p);
-            let meta = std::fs::metadata(&path).ok();
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-            let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone());
+            match ONE.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let bytes = match ask(&search, regex, sort, CANDIDATES.max(query.limit as u32 * 6), cancel)? {
+            Asked::Reply(b) => b,
+            Asked::Cancelled => return Ok(Vec::new()),
+            Asked::NotRunning => {
+                let mut fix = Item::new(NAME, "plain", "everything:start".into(), "Everything isn't running".into(), "Press Enter to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(self.exe.clone())));
+                fix.boost = 500.; // above everything else
+                return Ok(vec![fix]);
+            }
+        };
+        let raws = parse(&bytes).ok_or("Everything's reply couldn't be read.")?;
+        let mut items = Vec::with_capacity(raws.len());
+        for (rank, raw) in raws.into_iter().enumerate() {
+            let path = PathBuf::from(&raw.path);
+            let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| raw.path.clone());
             let subtitle = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
-            let hit = FileHit {
-                size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()),
-                modified: meta.as_ref().and_then(|m| m.modified().ok()),
-                is_dir,
-                path,
-            };
-            items.push(Item::new(NAME, KIND, p, title, subtitle, rank, Arc::new(hit)));
+            let mut item = Item::new(NAME, KIND, raw.path.clone(), title, subtitle, rank, Arc::new(()));
+            if let Some((plain, marks)) = raw.highlighted_name.as_deref().map(highlights) {
+                if plain == item.title {
+                    item.highlights = marks;
+                }
+            }
+            item.boost = boost(&raw.path, raw.run_count);
+            item.data = Arc::new(FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified, run_count: raw.run_count });
+            items.push(item);
         }
         Ok(items)
     }
 
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
-        let hit = item.data::<FileHit>().ok_or("not a file")?;
-        match how {
-            Activation::Open | Activation::Admin => open(&hit.path),
-            Activation::Reveal => Command::new("explorer.exe")
-                .raw_arg(format!("/select,\"{}\"", hit.path.display()))
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| format!("Could not open Explorer: {e}")),
+        if let Some(Fix::Start(exe)) = item.data::<Fix>() {
+            if !exe.is_file() {
+                return Err(format!("Everything isn't installed at {}. Get it from voidtools.com, or set its path in Settings → Tools.", exe.display()));
+            }
+            return shell(None, exe, Some("-startup"));
         }
+        let hit = item.data::<FileHit>().ok_or("not a file")?;
+        let done = match how {
+            Activation::Open => shell(None, &hit.path, None),
+            Activation::Admin => shell(Some("runas"), &hit.path, None),
+            Activation::Reveal => shell(None, Path::new("explorer.exe"), Some(&format!("/select,\"{}\"", hit.path.display()))),
+        };
+        if done.is_ok() && how != Activation::Reveal {
+            inc_run_count(&hit.path);
+        }
+        done
     }
 }
 
-/// Opens a file or folder the way double-clicking it in Explorer would.
-fn open(path: &Path) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let file = w(&path.display().to_string());
-    let dir = w(&path.parent().map(|d| d.display().to_string()).unwrap_or_default());
-    let verb = w("open");
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), dir.as_ptr(), SW_SHOWNORMAL) };
-    if r as isize > 32 { Ok(()) } else { Err(format!("Could not open {} (error {})", path.display(), r as isize)) }
+/// Tells Everything a file was opened, so it ranks higher next time.
+fn inc_run_count(path: &Path) {
+    let everything = ipc_window();
+    if everything.is_null() {
+        return;
+    }
+    let mut name = wide(&path.display().to_string());
+    let cds = COPYDATASTRUCT { dwData: COPYDATA_INC_RUN_COUNTW, cbData: (name.len() * 2) as u32, lpData: name.as_mut_ptr().cast() };
+    let mut r = 0usize;
+    unsafe { SendMessageTimeoutW(everything, WM_COPYDATA, 0, &cds as *const _ as LPARAM, SMTO_NORMAL, 500, &mut r) };
 }
+
+/// Everything's run count for a file (for tests).
+#[cfg(test)]
+fn run_count(path: &Path) -> usize {
+    const COPYDATA_GET_RUN_COUNTW: usize = 20;
+    let mut name = wide(&path.display().to_string());
+    let cds = COPYDATASTRUCT { dwData: COPYDATA_GET_RUN_COUNTW, cbData: (name.len() * 2) as u32, lpData: name.as_mut_ptr().cast() };
+    let mut r = 0usize;
+    unsafe { SendMessageTimeoutW(ipc_window(), WM_COPYDATA, 0, &cds as *const _ as LPARAM, SMTO_NORMAL, 500, &mut r) };
+    r
+}
+
+/// Opens a file or folder the way double-clicking it in Explorer would
+/// (`verb` "runas" = as administrator).
+fn shell(verb: Option<&str>, file: &Path, args: Option<&str>) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let f = wide(&file.display().to_string());
+    let dir = wide(&file.parent().map(|d| d.display().to_string()).unwrap_or_default());
+    let v = verb.map(wide);
+    let a = args.map(wide);
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            v.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            f.as_ptr(),
+            a.as_ref().map_or(std::ptr::null(), |a| a.as_ptr()),
+            dir.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    };
+    match r as isize {
+        n if n > 32 => Ok(()),
+        5 if verb == Some("runas") => Ok(()), // the user said no to UAC
+        n => Err(format!("Could not open {} (error {n})", file.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_marks() {
+        let (plain, r) = highlights("my *rep*ort **x*.txt*");
+        assert_eq!(plain, "my report *x.txt");
+        assert_eq!(r, vec![3..6, 12..16]);
+    }
+
+    #[test]
+    fn path_queries() {
+        assert_eq!(split_path(r"C:\Windows\"), Some((r"C:\Windows\".into(), String::new())));
+        assert_eq!(split_path(r"C:\Windows\notep"), Some((r"C:\Windows\".into(), "notep".into())));
+        assert_eq!(split_path(r"C:\"), Some((r"C:\".into(), String::new())));
+        assert_eq!(split_path("report"), None);
+        assert_eq!(split_path(r"C:\no-such-dir-here\x"), None);
+        let found = list_dir(Path::new(r"C:\Windows"), "notep", &AtomicBool::new(false)).unwrap();
+        assert!(found.iter().any(|i| i.title.eq_ignore_ascii_case("notepad.exe")));
+    }
+
+    /// Against the running Everything: cargo test everything_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn everything_live() {
+        let src = Everything::new(r"C:\Program Files\Everything\Everything.exe");
+        let cancel = AtomicBool::new(false);
+        for q in ["notepad.exe", "notepad.exe", "notepad.exe", "drawer", "invoice", r"C:\Windows\", "@^cargo\\.toml$"] {
+            let t = Instant::now();
+            let items = src.search(&Query { text: q.into(), limit: 50 }, &cancel).unwrap();
+            println!("{q:?}: {} items in {:?}", items.len(), t.elapsed());
+            for it in items.iter().take(4) {
+                let h = it.data::<FileHit>().unwrap();
+                println!("   {} | {} | dir={} size={:?} mod={:?} runs={} hl={:?}", it.title, it.subtitle, h.is_dir, h.size, h.modified.is_some(), h.run_count, it.highlights);
+            }
+            assert!(!items.is_empty(), "{q}");
+        }
+        // run count round trip on a scratch file
+        let f = std::env::temp_dir().join("drawer-runcount-test.txt");
+        std::fs::write(&f, "x").unwrap();
+        std::thread::sleep(Duration::from_millis(1500)); // let Everything index it
+        let before = run_count(&f);
+        inc_run_count(&f);
+        let after = run_count(&f);
+        println!("run count {before} -> {after}");
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(after, before + 1);
+    }
+}
+
+

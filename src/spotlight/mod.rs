@@ -20,7 +20,7 @@
 
 mod bar;
 mod engine;
-mod fuzzy;
+pub(crate) mod fuzzy;
 mod history;
 mod item;
 mod rank;
