@@ -26,6 +26,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Sorted by name: on a big index, sorting by date costs Everything ~200 ms
 /// more per search (measured), and the ranker reorders anyway.
 const CANDIDATES: u32 = 300;
+/// Shorter queries aren't sent to Everything.
+const MIN_CHARS: usize = 2;
 
 // ---- Everything's IPC (everything_ipc.h) ----
 const IPC_CLASSES: [&str; 2] = ["EVERYTHING_TASKBAR_NOTIFICATION", "EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)"];
@@ -121,7 +123,13 @@ impl ReplyWindow {
             name
         });
         let h = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null()) };
-        if h.is_null() { Err("Could not create a window for Everything's reply".into()) } else { Ok(ReplyWindow(h)) }
+        if h.is_null() {
+            return Err("Could not create a window for Everything's reply".into());
+        }
+        // When drawer runs as administrator, Windows drops messages from
+        // Everything (not elevated) unless the window lets them in.
+        unsafe { ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, std::ptr::null_mut()) };
+        Ok(ReplyWindow(h))
     }
 }
 
@@ -134,11 +142,15 @@ impl Drop for ReplyWindow {
 enum Asked {
     Reply(Vec<u8>),
     NotRunning,
-    Cancelled,
 }
 
 /// Sends one query and pumps this thread's messages until the reply comes.
-fn ask(search: &str, regex: bool, sort: u32, max: u32, cancel: &AtomicBool) -> Result<Asked, String> {
+///
+/// No cancelling once sent: Everything runs a query it was handed whatever
+/// we do, and replying to a window we'd already closed holds it up for the
+/// next one (seconds, measured), so a replaced query is still waited out.
+/// Superseded queries are dropped before they're sent instead.
+fn ask(search: &str, regex: bool, sort: u32, max: u32) -> Result<Asked, String> {
     let flags = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
     let everything = ipc_window();
     if everything.is_null() {
@@ -156,11 +168,16 @@ fn ask(search: &str, regex: bool, sort: u32, max: u32, cancel: &AtomicBool) -> R
     }
     let cds = COPYDATASTRUCT { dwData: COPYDATA_QUERY2W, cbData: buf.len() as u32, lpData: buf.as_mut_ptr().cast() };
     let mut accepted = 0usize;
-    let sent = unsafe { SendMessageTimeoutW(everything, WM_COPYDATA, reply.0 as WPARAM, &cds as *const _ as LPARAM, SMTO_NORMAL, 2000, &mut accepted) };
+    // Takes as long as Everything is busy with an earlier query; it still
+    // gets this one if we time out, so wait the whole TIMEOUT, don't resend.
+    let sent = unsafe { SendMessageTimeoutW(everything, WM_COPYDATA, reply.0 as WPARAM, &cds as *const _ as LPARAM, SMTO_NORMAL, TIMEOUT.as_millis() as u32, &mut accepted) };
     if sent == 0 {
         let err = unsafe { GetLastError() };
         crate::log!("everything: query not delivered (error {err})");
-        return Ok(Asked::NotRunning); // hung or gone
+        if err == ERROR_TIMEOUT {
+            return Err("Everything is busy and didn't take the search.".into());
+        }
+        return Ok(Asked::NotRunning); // gone
     }
     if accepted == 0 {
         return Err("Everything refused the search. Is IPC turned off in its options?".into());
@@ -169,9 +186,6 @@ fn ask(search: &str, regex: bool, sort: u32, max: u32, cancel: &AtomicBool) -> R
     loop {
         if let Some(bytes) = REPLY.take() {
             return Ok(Asked::Reply(bytes));
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(Asked::Cancelled);
         }
         if start.elapsed() > TIMEOUT {
             return Err("Everything took too long to answer.".into());
@@ -353,6 +367,66 @@ fn boost(path: &str, run_count: u32) -> f32 {
     b + (4. * (1. + run_count as f32).ln()).min(12.) // opened through Everything before
 }
 
+/// Everything's latest answers, newest last, to narrow while it works on the
+/// next one. That is how its own window feels instant: each keystroke
+/// filters what the last one found instead of scanning the whole index.
+static RECENT: std::sync::Mutex<std::collections::VecDeque<(String, Vec<Item>)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+const RECENT_MAX: usize = 8;
+
+fn remember(search: &str, items: &[Item]) {
+    let mut recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
+    recent.retain(|(s, _)| s != search);
+    if recent.len() >= RECENT_MAX {
+        recent.pop_front();
+    }
+    recent.push_back((search.to_string(), items.to_vec()));
+}
+
+/// Search terms, if `text` is plain words (Everything ANDs them, each a
+/// substring of the name, or of the full path when it has a `\`). None for
+/// anything with operators, wildcards or functions, which we don't mimic.
+fn plain_terms(text: &str) -> Option<Vec<String>> {
+    if text.contains(['"', '|', '!', '<', '>', '*', '?', ':']) {
+        return None;
+    }
+    let terms: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+    (!terms.is_empty()).then_some(terms)
+}
+
+/// Whether everything matching `new` also matches `old`: each old term is
+/// inside some new term. Then `new`'s results are a subset of `old`'s.
+fn narrows(old: &[String], new: &[String]) -> bool {
+    old.iter().all(|o| new.iter().any(|n| n.contains(o.as_str())))
+}
+
+/// The closest earlier answer, filtered down to `text`. Incomplete when that
+/// answer was cut at CANDIDATES; Everything's real one replaces it.
+fn narrowed(text: &str) -> Option<Vec<Item>> {
+    let terms = plain_terms(text)?;
+    let recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
+    let (_, items) = recent
+        .iter()
+        .filter_map(|(s, items)| Some((plain_terms(s)?, items)))
+        .filter(|(old, _)| narrows(old, &terms))
+        .max_by_key(|(old, _)| old.iter().map(String::len).sum::<usize>())?;
+    let keep = |it: &Item| {
+        let (name, path) = (it.title.to_lowercase(), it.id.to_lowercase());
+        terms.iter().all(|t| if t.contains('\\') { path.contains(t.as_str()) } else { name.contains(t.as_str()) })
+    };
+    let out: Vec<Item> = items
+        .iter()
+        .filter(|it| keep(it))
+        .enumerate()
+        .map(|(rank, it)| {
+            let mut it = it.clone();
+            it.source_rank = rank;
+            it.highlights.clear(); // marks were for the old query; the ranker redoes them
+            it
+        })
+        .collect();
+    Some(out)
+}
+
 impl Source for Everything {
     fn name(&self) -> &'static str {
         NAME
@@ -366,6 +440,11 @@ impl Source for Everything {
         // A path lists that folder; `@pattern` = regex, as in Flow Launcher.
         if let Some((dir, filter)) = split_path(text) {
             return list_dir(&dir, &filter, cancel);
+        }
+        // One letter matches most of a big index: slow for Everything, and
+        // the next keystroke replaces it anyway.
+        if text.chars().count() < MIN_CHARS {
+            return Ok(Vec::new());
         }
         let (search, regex) = match text.strip_prefix('@') {
             Some(re) => (re.to_string(), true),
@@ -386,9 +465,8 @@ impl Source for Everything {
                 Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             }
         };
-        let bytes = match ask(&search, regex, sort, CANDIDATES.max(query.limit as u32 * 6), cancel)? {
+        let bytes = match ask(&search, regex, sort, CANDIDATES.max(query.limit as u32 * 6))? {
             Asked::Reply(b) => b,
-            Asked::Cancelled => return Ok(Vec::new()),
             Asked::NotRunning => {
                 let mut fix = Item::new(NAME, "plain", "everything:start".into(), "Everything isn't running".into(), "Press Enter to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(self.exe.clone())));
                 fix.boost = 500.; // above everything else
@@ -411,7 +489,18 @@ impl Source for Everything {
             item.data = Arc::new(FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified, run_count: raw.run_count });
             items.push(item);
         }
+        if !regex {
+            remember(&search, &items);
+        }
         Ok(items)
+    }
+
+    fn provisional(&self, query: &Query) -> Option<Vec<Item>> {
+        let text = query.text.trim();
+        if text.starts_with('@') || text.as_bytes().get(1) == Some(&b':') {
+            return None; // regex, or a path (listed from disk, already fast)
+        }
+        narrowed(text)
     }
 
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
@@ -494,6 +583,26 @@ mod tests {
     }
 
     #[test]
+    fn narrowing() {
+        let t = |s: &str| plain_terms(s).unwrap();
+        assert!(narrows(&t("dr"), &t("drawer")));
+        assert!(narrows(&t("draw"), &t("src drawer")));
+        assert!(!narrows(&t("drawer"), &t("draw")));
+        assert_eq!(plain_terms("ext:pdf"), None);
+        let file = |p: &str| {
+            let path = PathBuf::from(p);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            Item::new(NAME, KIND, p.into(), name, String::new(), 0, Arc::new(()))
+        };
+        remember("zqxnarrowtest", &[file(r"C:\a\zqxnarrowtest-one.txt"), file(r"C:\src\zqxnarrowtest-two.rs"), file(r"C:\b\zqxnarrowtest-three.txt")]);
+        let got: Vec<String> = narrowed("zqxnarrowtest-t").unwrap().into_iter().map(|i| i.title).collect();
+        assert_eq!(got, ["zqxnarrowtest-two.rs", "zqxnarrowtest-three.txt"]);
+        let got: Vec<String> = narrowed(r"zqxnarrowtest src\").unwrap().into_iter().map(|i| i.title).collect();
+        assert_eq!(got, ["zqxnarrowtest-two.rs"]);
+        assert!(narrowed("unrelatedzz").is_none());
+    }
+
+    #[test]
     fn path_queries() {
         assert_eq!(split_path(r"C:\Windows\"), Some((r"C:\Windows\".into(), String::new())));
         assert_eq!(split_path(r"C:\Windows\notep"), Some((r"C:\Windows\".into(), "notep".into())));
@@ -502,6 +611,33 @@ mod tests {
         assert_eq!(split_path(r"C:\no-such-dir-here\x"), None);
         let found = list_dir(Path::new(r"C:\Windows"), "notep", &AtomicBool::new(false)).unwrap();
         assert!(found.iter().any(|i| i.title.eq_ignore_ascii_case("notepad.exe")));
+    }
+
+    /// Typing fast: a search per keystroke on its own thread, each one
+    /// cancelling the last, as the bar does.
+    #[test]
+    #[ignore]
+    fn everything_typing() {
+        let src = Arc::new(Everything::new(r"C:\Program Files\Everything\Everything.exe"));
+        let word = "invoice";
+        let mut prev: Option<Arc<AtomicBool>> = None;
+        let mut handles = vec![];
+        for n in 1..=word.len() {
+            if let Some(c) = prev.take() { c.store(true, Ordering::Relaxed); }
+            let cancel = Arc::new(AtomicBool::new(false));
+            prev = Some(cancel.clone());
+            let (src, q) = (src.clone(), word[..n].to_string());
+            handles.push(std::thread::spawn(move || {
+                let t = Instant::now();
+                let r = src.search(&Query { text: q.clone(), limit: 50 }, &cancel).map(|v| v.len());
+                println!("{q:?} -> {r:?} in {:?} (cancelled={})", t.elapsed(), cancel.load(Ordering::Relaxed));
+                r
+            }));
+            std::thread::sleep(Duration::from_millis(70));
+        }
+        let last = handles.pop().unwrap().join().unwrap();
+        for h in handles { let _ = h.join(); }
+        assert!(last.unwrap() > 0);
     }
 
     /// Against the running Everything: cargo test everything_live -- --ignored --nocapture

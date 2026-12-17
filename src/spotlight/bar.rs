@@ -112,20 +112,28 @@ impl Bar {
             }
             // Each source on its own task; show results as each one answers.
             let sources = super::sources::all(&crate::settings::load());
+            // A slot per source: its quick provisional answer at first, its
+            // real one once it comes.
+            let mut answered: Vec<Option<Result<Vec<Item>, String>>> = sources.iter().map(|s| s.provisional(&Query { text: text.clone(), limit: LIMIT }).map(Ok)).collect();
+            if answered.iter().any(Option::is_some) {
+                let outcome = engine::merge(&text, answered.iter().flatten(), ranker.as_ref(), LIMIT);
+                let q = text.clone();
+                let _ = this.update_in(cx, |this, window, cx| this.show(q, outcome, true, window, cx));
+            }
             let mut running: futures::stream::FuturesUnordered<_> = sources
                 .into_iter()
-                .map(|src| {
+                .enumerate()
+                .map(|(i, src)| {
                     let (q, cancel) = (text.clone(), cancel.clone());
-                    cx.background_executor().spawn(async move { src.search(&Query { text: q, limit: LIMIT }, &cancel) })
+                    cx.background_executor().spawn(async move { (i, src.search(&Query { text: q, limit: LIMIT }, &cancel)) })
                 })
                 .collect();
-            let mut answered = Vec::new();
-            while let Some(r) = running.next().await {
+            while let Some((i, r)) = running.next().await {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                answered.push(r);
-                let outcome = engine::merge(&text, &answered, ranker.as_ref(), LIMIT);
+                answered[i] = Some(r);
+                let outcome = engine::merge(&text, answered.iter().flatten(), ranker.as_ref(), LIMIT);
                 let pending = !running.is_empty();
                 let q = text.clone();
                 let _ = this.update_in(cx, |this, window, cx| this.show(q, outcome, pending, window, cx));

@@ -12,7 +12,7 @@ pub struct Outcome {
 }
 
 /// Merges the sources answered so far, ranks, keeps the best `limit`.
-pub fn merge(query: &str, answered: &[Result<Vec<Item>, String>], ranker: &dyn Ranker, limit: usize) -> Outcome {
+pub fn merge<'a>(query: &str, answered: impl IntoIterator<Item = &'a Result<Vec<Item>, String>>, ranker: &dyn Ranker, limit: usize) -> Outcome {
     let mut out = Outcome { items: Vec::new(), errors: Vec::new() };
     for r in answered {
         match r {

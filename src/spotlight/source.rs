@@ -19,6 +19,12 @@ pub trait Source: Send + Sync {
     /// Runs on a worker thread. `cancel` turns true once a newer query has
     /// replaced this one: stop early and return anything.
     fn search(&self, query: &Query, cancel: &AtomicBool) -> Result<Vec<Item>, String>;
+    /// A quick first answer from what the source already has (say, an
+    /// earlier search's results narrowed down), shown until `search` answers.
+    /// Possibly incomplete. Must not block.
+    fn provisional(&self, _query: &Query) -> Option<Vec<Item>> {
+        None
+    }
     /// Opens one of this source's items.
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String>;
 }
