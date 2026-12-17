@@ -34,6 +34,7 @@ const IPC_CLASSES: [&str; 2] = ["EVERYTHING_TASKBAR_NOTIFICATION", "EVERYTHING_T
 const COPYDATA_QUERY2W: usize = 18;
 const COPYDATA_INC_RUN_COUNTW: usize = 24;
 const SEARCH_REGEX: u32 = 0x8;
+const SEARCH_MATCH_DIACRITICS: u32 = 0x10;
 const REQUEST_FULL_PATH_AND_FILE_NAME: u32 = 0x4;
 const REQUEST_SIZE: u32 = 0x10;
 const REQUEST_DATE_MODIFIED: u32 = 0x40;
@@ -147,23 +148,38 @@ enum Asked {
 /// we do, and replying to a window we'd already closed holds it up for the
 /// next one (seconds, measured), so a replaced query is still waited out.
 /// Superseded queries are dropped before they're sent instead.
-fn ask(search: &str, regex: bool, sort: u32, max: u32) -> Result<Asked, String> {
-    let flags = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
+fn ask(search: &str, search_flags: u32, sort: u32, max: u32) -> Result<Asked, String> {
+    #[cfg(test)]
+    ASKED.fetch_add(1, Ordering::Relaxed);
+    let fields = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
+    exchange(COPYDATA_QUERY2W, |reply| {
+        // EVERYTHING_IPC_QUERY2: seven DWORDs, then the search text.
+        let mut buf: Vec<u8> = Vec::new();
+        for v in [reply, REPLY_ID as u32, search_flags, 0, max, fields, sort] {
+            buf.extend(v.to_le_bytes());
+        }
+        for u in wide(search) {
+            buf.extend(u.to_le_bytes());
+        }
+        buf
+    })
+}
+
+/// Queries sent (for tests).
+#[cfg(test)]
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Hands Everything one request (`build` gets our reply window) and waits
+/// for its answer.
+fn exchange(kind: usize, build: impl FnOnce(u32) -> Vec<u8>) -> Result<Asked, String> {
     let everything = ipc_window();
     if everything.is_null() {
         return Ok(Asked::NotRunning);
     }
     let reply = ReplyWindow::new()?;
     REPLY.set(None);
-    // EVERYTHING_IPC_QUERY2: seven DWORDs, then the search text.
-    let mut buf: Vec<u8> = Vec::new();
-    for v in [reply.0 as usize as u32, REPLY_ID as u32, if regex { SEARCH_REGEX } else { 0 }, 0, max, flags, sort] {
-        buf.extend(v.to_le_bytes());
-    }
-    for u in wide(search) {
-        buf.extend(u.to_le_bytes());
-    }
-    let cds = COPYDATASTRUCT { dwData: COPYDATA_QUERY2W, cbData: buf.len() as u32, lpData: buf.as_mut_ptr().cast() };
+    let mut buf = build(reply.0 as usize as u32);
+    let cds = COPYDATASTRUCT { dwData: kind, cbData: buf.len() as u32, lpData: buf.as_mut_ptr().cast() };
     let mut accepted = 0usize;
     // Takes as long as Everything is busy with an earlier query; it still
     // gets this one if we time out, so wait the whole TIMEOUT, don't resend.
@@ -239,9 +255,10 @@ fn filetime(ft: u64) -> Option<SystemTime> {
     (ft != 0 && ft != u64::MAX && ft > UNIX_1601).then(|| UNIX_EPOCH + Duration::from_nanos((ft - UNIX_1601) * 100))
 }
 
-fn parse(b: &[u8]) -> Option<Vec<Raw>> {
+/// The results, and how many matched in all.
+fn parse(b: &[u8]) -> Option<(Vec<Raw>, u32)> {
     let mut head = Reader { b, at: 0 };
-    let (_total, count, _offset, flags, _sort) = (head.u32()?, head.u32()?, head.u32()?, head.u32()?, head.u32()?);
+    let (total, count, _offset, flags, _sort) = (head.u32()?, head.u32()?, head.u32()?, head.u32()?, head.u32()?);
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
         let mut entry = Reader { b, at: 20 + i * 8 };
@@ -274,7 +291,7 @@ fn parse(b: &[u8]) -> Option<Vec<Raw>> {
         }
         out.push(raw);
     }
-    Some(out)
+    Some((out, total))
 }
 
 /// Everything marks the matched parts with `*`; `**` is a literal star.
@@ -362,19 +379,32 @@ fn boost(path: &str, run_count: u32) -> f32 {
     b + (4. * (1. + run_count as f32).ln()).min(12.) // opened through Everything before
 }
 
+/// One of Everything's answers, kept to narrow down.
+struct Answer {
+    search: String,
+    items: Vec<Item>,
+    /// Everything returned every match (fewer than it was allowed to), so a
+    /// narrower search's matches are all in `items`.
+    complete: bool,
+    at: Instant,
+}
+
 /// Everything's latest answers, newest last, to narrow while it works on the
 /// next one. That is how its own window feels instant: each keystroke
 /// filters what the last one found instead of scanning the whole index.
-static RECENT: std::sync::Mutex<std::collections::VecDeque<(String, Vec<Item>)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+static RECENT: std::sync::Mutex<std::collections::VecDeque<Answer>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 const RECENT_MAX: usize = 8;
+/// How long a complete answer stands in for asking Everything again: files
+/// made since won't show, but a query is typed in a few seconds.
+const FRESH: Duration = Duration::from_secs(10);
 
-fn remember(search: &str, items: &[Item]) {
+fn remember(search: &str, items: &[Item], complete: bool) {
     let mut recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
-    recent.retain(|(s, _)| s != search);
+    recent.retain(|a| a.search != search);
     if recent.len() >= RECENT_MAX {
         recent.pop_front();
     }
-    recent.push_back((search.to_string(), items.to_vec()));
+    recent.push_back(Answer { search: search.to_string(), items: items.to_vec(), complete, at: Instant::now() });
 }
 
 /// Search terms, if `text` is plain words (Everything ANDs them, each a
@@ -394,32 +424,69 @@ fn narrows(old: &[String], new: &[String]) -> bool {
     old.iter().all(|o| new.iter().any(|n| n.contains(o.as_str())))
 }
 
-/// The closest earlier answer, filtered down to `text`. Incomplete when that
-/// answer was cut at CANDIDATES; Everything's real one replaces it.
-fn narrowed(text: &str) -> Option<Vec<Item>> {
+/// Narrowed down from an earlier answer.
+struct Narrowed {
+    items: Vec<Item>,
+    /// Exactly Everything's answer: what the bar may show as final.
+    exact: bool,
+}
+
+/// The closest earlier answer, filtered down to `text`. Exact when that
+/// answer was complete, fresh, and our filter surely agrees with
+/// Everything's (ASCII search; nothing dropped that a looser reading
+/// would keep); otherwise Everything's real answer replaces it.
+fn narrowed(text: &str) -> Option<Narrowed> {
     let terms = plain_terms(text)?;
     let recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
-    let (_, items) = recent
+    let usable = |a: &Answer| a.complete && a.at.elapsed() < FRESH;
+    // A usable answer over a closer one: it can stand in for Everything.
+    let a = recent
         .iter()
-        .filter_map(|(s, items)| Some((plain_terms(s)?, items)))
+        .filter_map(|a| Some((plain_terms(&a.search)?, a)))
         .filter(|(old, _)| narrows(old, &terms))
-        .max_by_key(|(old, _)| old.iter().map(String::len).sum::<usize>())?;
-    let keep = |it: &Item| {
+        .max_by_key(|(old, a)| (usable(a), old.iter().map(String::len).sum::<usize>()))?
+        .1;
+    let ascii = text.is_ascii() && !text.contains('/');
+    let mut exact = usable(a) && ascii;
+    let has_path = terms.iter().any(|t| t.contains('\\'));
+    let mut out = Vec::new();
+    for it in &a.items {
         let (name, path) = (it.title.to_lowercase(), it.id.to_lowercase());
-        terms.iter().all(|t| if t.contains('\\') { path.contains(t.as_str()) } else { name.contains(t.as_str()) })
-    };
-    let out: Vec<Item> = items
-        .iter()
-        .filter(|it| keep(it))
-        .enumerate()
-        .map(|(rank, it)| {
+        if terms.iter().all(|t| if t.contains('\\') { path.contains(t.as_str()) } else { name.contains(t.as_str()) }) {
             let mut it = it.clone();
-            it.source_rank = rank;
-            it.highlights.clear(); // marks were for the old query; the ranker redoes them
-            it
-        })
-        .collect();
-    Some(out)
+            it.source_rank = out.len();
+            // Everything's marks were for the old query.
+            it.highlights = if ascii { marks(&it.title, &terms) } else { Vec::new() };
+            out.push(it);
+        } else if exact {
+            // Everything folds case beyond ASCII (and accents, for searches
+            // that have them), and may match every term against the path
+            // once one has a `\`.
+            let looser = has_path && terms.iter().all(|t| path.contains(t.as_str()));
+            let folded = if has_path { !it.id.is_ascii() } else { !it.title.is_ascii() };
+            if looser || folded {
+                exact = false;
+            }
+        }
+    }
+    Some(Narrowed { items: out, exact })
+}
+
+/// Where each plain term first appears in `name`, as Everything marks it.
+/// Empty if none do, so the ranker marks its own.
+fn marks(name: &str, terms: &[String]) -> Vec<Range<usize>> {
+    let lower = name.to_ascii_lowercase(); // same byte offsets as `name`
+    let mut out: Vec<Range<usize>> = terms.iter().filter(|t| !t.contains('\\')).filter_map(|t| lower.find(t.as_str()).map(|i| i..i + t.len())).collect();
+    out.sort_by_key(|r| r.start);
+    out.dedup_by(|b, a| {
+        if b.start <= a.end {
+            a.end = a.end.max(b.end);
+            true
+        } else {
+            false
+        }
+    });
+    out
 }
 
 impl Source for Everything {
@@ -446,6 +513,13 @@ impl Source for Everything {
             None => (text.to_string(), false),
         };
         let sort = SORT_NAME_ASCENDING;
+        // An earlier complete answer already holds every match: no need to
+        // ask Everything at all (~200 ms saved per keystroke).
+        let ask_always = cfg!(test) && std::env::var_os("DRAWER_ASK_ALWAYS").is_some();
+        let exact = || narrowed(text).filter(|n| !regex && !ask_always && n.exact).map(|n| n.items);
+        if let Some(items) = exact() {
+            return Ok(items);
+        }
         // One query at a time: Everything 1.4 answers them in turn, so while
         // one runs a newer one just waits here (or gives up if replaced),
         // instead of stale searches piling up in Everything.
@@ -460,7 +534,16 @@ impl Source for Everything {
                 Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             }
         };
-        let bytes = match ask(&search, regex, sort, CANDIDATES.max(query.limit as u32 * 6))? {
+        // The query we waited on may have been complete and broader.
+        if let Some(items) = exact() {
+            return Ok(items);
+        }
+        // Matching accents exactly halves Everything's time on a big index
+        // (~190 -> ~100 ms, measured): it can compare plain bytes. The cost:
+        // an ASCII search no longer finds accented names ("cafe" misses
+        // "café"); a search with accents still folds them.
+        let flags = if regex { SEARCH_REGEX } else if search.is_ascii() { SEARCH_MATCH_DIACRITICS } else { 0 };
+        let bytes = match ask(&search, flags, sort, CANDIDATES.max(query.limit as u32 * 6))? {
             Asked::Reply(b) => b,
             Asked::NotRunning => {
                 let mut fix = Item::new(NAME, "plain", "everything:start".into(), "Everything isn't running".into(), "Press Enter to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(self.exe.clone())));
@@ -468,7 +551,7 @@ impl Source for Everything {
                 return Ok(vec![fix]);
             }
         };
-        let raws = parse(&bytes).ok_or("Everything's reply couldn't be read.")?;
+        let (raws, total) = parse(&bytes).ok_or("Everything's reply couldn't be read.")?;
         let mut items = Vec::with_capacity(raws.len());
         for (rank, raw) in raws.into_iter().enumerate() {
             let path = PathBuf::from(&raw.path);
@@ -485,7 +568,7 @@ impl Source for Everything {
             items.push(item);
         }
         if !regex {
-            remember(&search, &items);
+            remember(&search, &items, items.len() as u32 >= total);
         }
         Ok(items)
     }
@@ -495,7 +578,7 @@ impl Source for Everything {
         if text.starts_with('@') || text.as_bytes().get(1) == Some(&b':') {
             return None; // regex, or a path (listed from disk, already fast)
         }
-        narrowed(text)
+        narrowed(text).map(|n| n.items)
     }
 
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
@@ -601,11 +684,24 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             Item::new(NAME, KIND, p.into(), name, String::new(), 0, Arc::new(()))
         };
-        remember("zqxnarrowtest", &[file(r"C:\a\zqxnarrowtest-one.txt"), file(r"C:\src\zqxnarrowtest-two.rs"), file(r"C:\b\zqxnarrowtest-three.txt")]);
-        let got: Vec<String> = narrowed("zqxnarrowtest-t").unwrap().into_iter().map(|i| i.title).collect();
-        assert_eq!(got, ["zqxnarrowtest-two.rs", "zqxnarrowtest-three.txt"]);
-        let got: Vec<String> = narrowed(r"zqxnarrowtest src\").unwrap().into_iter().map(|i| i.title).collect();
-        assert_eq!(got, ["zqxnarrowtest-two.rs"]);
+        let titles = |n: Option<Narrowed>| n.unwrap().items.into_iter().map(|i| i.title).collect::<Vec<_>>();
+        remember("zqxnarrowtest", &[file(r"C:\a\zqxnarrowtest-one.txt"), file(r"C:\src\zqxnarrowtest-two.rs"), file(r"C:\b\zqxnarrowtest-three.txt")], false);
+        assert_eq!(titles(narrowed("zqxnarrowtest-t")), ["zqxnarrowtest-two.rs", "zqxnarrowtest-three.txt"]);
+        assert_eq!(titles(narrowed(r"zqxnarrowtest src\")), ["zqxnarrowtest-two.rs"]);
+        assert!(!narrowed("zqxnarrowtest-t").unwrap().exact, "cut answers aren't exact");
+        assert!(narrowed("unrelatedzz").is_none());
+        // complete answers stand in for Everything, when nothing is in doubt
+        remember("zqxexact", &[file(r"C:\a\zqxexact-one.txt"), file(r"C:\a\zqxexact-two.txt"), file(r"C:\x\zqxexact-thrée.txt")], true);
+        let n = narrowed("zqxexact-o").unwrap();
+        assert!(!n.exact, "a non-ASCII name was dropped: Everything may fold é to e");
+        remember("zqxexact", &[file(r"C:\a\zqxexact-one.txt"), file(r"C:\a\zqxexact-two.txt"), file(r"C:\x\zqxexact-three.txt")], true);
+        let n = narrowed("ZQXexact-t").unwrap();
+        assert!(n.exact);
+        assert_eq!(n.items.iter().map(|i| (i.title.as_str(), i.source_rank, i.highlights.clone())).collect::<Vec<_>>(), [("zqxexact-two.txt", 0, vec![0..10]), ("zqxexact-three.txt", 1, vec![0..10])]);
+        assert!(narrowed(r"zqxexact a\ t").unwrap().exact);
+        remember("zqxpath", &[file(r"C:\a\zqxpath-one.txt"), file(r"C:\a\one\zqxpath-two.txt")], true);
+        assert!(!narrowed(r"zqxpath a\ one").unwrap().exact, "Everything may match `one` against the path too");
+        assert!(!narrowed("zqxexact-t/").unwrap().exact);
         assert!(narrowed("unrelatedzz").is_none());
     }
 
@@ -620,31 +716,202 @@ mod tests {
         assert!(found.iter().any(|i| i.title.eq_ignore_ascii_case("notepad.exe")));
     }
 
-    /// Typing fast: a search per keystroke on its own thread, each one
-    /// cancelling the last, as the bar does.
+    /// Typing as the bar sees it: a keystroke every `gap`, each one
+    /// cancelling the last, waiting the bar's debounce, showing the
+    /// provisional answer, then the real one. Prints, per word, how long
+    /// after the last keystroke the final answer came and how many queries
+    /// Everything got; `DRAWER_ASK_ALWAYS=1` turns off answering from
+    /// complete earlier answers, for comparison.
+    /// cargo test --release everything_typing -- --ignored --nocapture
     #[test]
     #[ignore]
     fn everything_typing() {
         let src = Arc::new(Everything::new(r"C:\Program Files\Everything\Everything.exe"));
-        let word = "invoice";
-        let mut prev: Option<Arc<AtomicBool>> = None;
-        let mut handles = vec![];
-        for n in 1..=word.len() {
-            if let Some(c) = prev.take() { c.store(true, Ordering::Relaxed); }
-            let cancel = Arc::new(AtomicBool::new(false));
-            prev = Some(cancel.clone());
-            let (src, q) = (src.clone(), word[..n].to_string());
-            handles.push(std::thread::spawn(move || {
-                let t = Instant::now();
-                let r = src.search(&Query { text: q.clone(), limit: 50 }, &cancel).map(|v| v.len());
-                println!("{q:?} -> {r:?} in {:?} (cancelled={})", t.elapsed(), cancel.load(Ordering::Relaxed));
-                r
-            }));
-            std::thread::sleep(Duration::from_millis(70));
+        let debounce = Duration::from_millis(60);
+        let mut finals = vec![];
+        for gap in [90u64, 160] {
+            for word in ["invoice", "readme.md", "notepad.exe", "cargo.toml", "drawer src", "screenshot"] {
+                RECENT.lock().unwrap().clear();
+                let asked = ASKED.load(Ordering::Relaxed);
+                let mut prev: Option<Arc<AtomicBool>> = None;
+                let mut handles = vec![];
+                for n in 1..=word.len() {
+                    if let Some(c) = prev.take() {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    prev = Some(cancel.clone());
+                    let (src, q) = (src.clone(), word[..n].to_string());
+                    handles.push(std::thread::spawn(move || {
+                        let t = Instant::now();
+                        std::thread::sleep(debounce);
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let query = Query { text: q, limit: 50 };
+                        let early = src.provisional(&query).filter(|v| !v.is_empty()).map(|_| t.elapsed());
+                        let r = src.search(&query, &cancel).map(|v| v.len());
+                        Some((early, t.elapsed(), r))
+                    }));
+                    std::thread::sleep(Duration::from_millis(gap));
+                }
+                let last = handles.pop().unwrap().join().unwrap().unwrap();
+                for h in handles {
+                    let _ = h.join();
+                }
+                let sent = ASKED.load(Ordering::Relaxed) - asked;
+                println!("{gap:3} ms/key {word:12?}: first shown {:>9?}, final {:>9?} ({:?} items), {sent} queries sent", last.0, last.1, last.2);
+                finals.push(last.1);
+            }
         }
-        let last = handles.pop().unwrap().join().unwrap();
-        for h in handles { let _ = h.join(); }
-        assert!(last.unwrap() > 0);
+        println!("final answer after the last keystroke: {}", stats(finals));
+    }
+
+    /// One raw query; (time, results returned, total matches).
+    fn timed(kind: usize, search: &str, flags: u32, sort: u32, max: u32, fields: u32) -> (Duration, u32, u32) {
+        let t = Instant::now();
+        let answer = exchange(kind, |reply| {
+            let mut buf = Vec::new();
+            let head: Vec<u32> = if kind == COPYDATA_QUERY2W { vec![reply, REPLY_ID as u32, flags, 0, max, fields, sort] } else { vec![reply, REPLY_ID as u32, flags, 0, max] };
+            for v in head {
+                buf.extend(v.to_le_bytes());
+            }
+            for u in wide(search) {
+                buf.extend(u.to_le_bytes());
+            }
+            buf
+        });
+        let b = match answer {
+            Ok(Asked::Reply(b)) => b,
+            Ok(Asked::NotRunning) => panic!("Everything isn't running"),
+            Err(e) => {
+                // Everything stalls now and then (busy taking in file
+                // changes, e.g. during a build); count it as a timeout.
+                println!("   {search:?}: {e}");
+                return (TIMEOUT, 0, 0);
+            }
+        };
+        let el = t.elapsed();
+        let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        // LIST2: total, count, ...; LISTW (v1): folders, files, total, numfolders, numfiles, count, ...
+        if kind == COPYDATA_QUERY2W { (el, w(1), w(0)) } else { (el, w(5), w(2)) }
+    }
+
+    fn stats(mut v: Vec<Duration>) -> String {
+        v.sort();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        let mean = v.iter().map(|d| ms(*d)).sum::<f64>() / v.len() as f64;
+        format!("median {:6.1} ms  mean {:6.1}  p90 {:6.1}  max {:6.1}", ms(v[v.len() / 2]), mean, ms(v[v.len() * 9 / 10]), ms(v[v.len() - 1]))
+    }
+
+    const QUERIES: [&str; 12] = ["inv", "invo", "invoice", "note", "notepad", "dra", "drawer", "read", "readme", "cargo", "main.rs", "src main"];
+
+    /// Waits until Everything answers promptly again after a stall.
+    fn settle() {
+        for _ in 0..60 {
+            if timed(COPYDATA_QUERY2W, "zqxj settle", 0, 1, 1, REQUEST_FULL_PATH_AND_FILE_NAME).0 < Duration::from_millis(1000) {
+                return;
+            }
+        }
+    }
+
+    /// What makes Everything answer sooner: query kind, sort, fields, size,
+    /// search flags. Configs take turns on each query, so Everything's
+    /// stalls (it stops answering while it takes in a burst of file
+    /// changes, e.g. a build) hit them all alike; medians are what count.
+    /// cargo test --release everything_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn everything_bench() {
+        const FULL: u32 = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
+        const PATH: u32 = REQUEST_FULL_PATH_AND_FILE_NAME;
+        const COPYDATA_QUERYW: usize = 2;
+        const MATCH_DIACRITICS: u32 = 0x10;
+        let configs: [(&str, usize, u32, u32, u32, u32); 11] = [
+            ("q2 name 300 full (now)", COPYDATA_QUERY2W, 0, 1, 300, FULL),
+            ("q2 name 30 path only", COPYDATA_QUERY2W, 0, 1, 30, PATH),
+            ("q2 name 0 (count only)", COPYDATA_QUERY2W, 0, 1, 0, PATH),
+            ("q2 name 1000 full", COPYDATA_QUERY2W, 0, 1, 1000, FULL),
+            ("q2 name 3000 full", COPYDATA_QUERY2W, 0, 1, 3000, FULL),
+            ("q2 path asc 300 full", COPYDATA_QUERY2W, 0, 3, 300, FULL),
+            ("q2 date desc 300 full", COPYDATA_QUERY2W, 0, 14, 300, FULL),
+            ("q2 name 300 diacritics", COPYDATA_QUERY2W, MATCH_DIACRITICS, 1, 300, FULL),
+            ("q2 name 300 match case", COPYDATA_QUERY2W, 0x1, 1, 300, FULL),
+            ("q2 name 300 no highlight", COPYDATA_QUERY2W, 0, 1, 300, FULL & !REQUEST_HIGHLIGHTED_FILE_NAME),
+            ("q1 300 (v1 query)", COPYDATA_QUERYW, 0, 0, 300, 0),
+        ];
+        settle();
+        let mut times: Vec<Vec<Duration>> = vec![vec![]; configs.len()];
+        let mut got = vec![0u32; configs.len()];
+        let rounds = 3;
+        for _ in 0..rounds {
+            for q in QUERIES {
+                for (i, &(_, kind, flags, sort, max, fields)) in configs.iter().enumerate() {
+                    let (d, n, _) = timed(kind, q, flags, sort, max, fields);
+                    if d >= TIMEOUT {
+                        settle();
+                    }
+                    times[i].push(d);
+                    got[i] += n;
+                }
+            }
+        }
+        for (i, (label, ..)) in configs.iter().enumerate() {
+            println!("{label:26} {}  ({} results avg)", stats(times[i].clone()), got[i] / (rounds * QUERIES.len() as u32));
+        }
+        for q in QUERIES {
+            let (_, _, total) = timed(COPYDATA_QUERY2W, q, 0, 1, 0, PATH);
+            println!("{q:?} matches {total}");
+        }
+    }
+
+    /// Does Everything reuse the last answer when the next query narrows it?
+    /// "invo" right after "inv" vs after an unrelated query; and two queries
+    /// at once vs one.
+    #[test]
+    #[ignore]
+    fn everything_refine() {
+        const FULL: u32 = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
+        let q = |s: &str| timed(COPYDATA_QUERY2W, s, 0, 1, 300, FULL).0;
+        let (mut warm, mut cold, mut same) = (vec![], vec![], vec![]);
+        for _ in 0..4 {
+            for (a, b) in [("inv", "invo"), ("dra", "draw"), ("read", "readm"), ("carg", "cargo"), ("note", "notep")] {
+                q("zqxj");
+                cold.push(q(b));
+                q(a);
+                warm.push(q(b));
+                same.push(q(b));
+            }
+        }
+        println!("narrowing, cold:        {}", stats(cold));
+        println!("narrowing, after prefix: {}", stats(warm));
+        println!("same query again:        {}", stats(same));
+        let (mut one, mut two) = (vec![], vec![]);
+        for s in QUERIES {
+            one.push(q(s));
+            let t = Instant::now();
+            let h = std::thread::spawn(move || timed(COPYDATA_QUERY2W, s, 0, 1, 300, FULL).0);
+            q(&format!("{s} "));
+            h.join().unwrap();
+            two.push(t.elapsed());
+        }
+        println!("one query:               {}", stats(one));
+        println!("two at once (both done): {}", stats(two));
+    }
+
+    /// The first query after Everything sat idle, vs right after another.
+    /// cargo test --release everything_idle -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn everything_idle() {
+        let q = |s: &str| timed(COPYDATA_QUERY2W, s, SEARCH_MATCH_DIACRITICS, 1, 300, REQUEST_FULL_PATH_AND_FILE_NAME).0;
+        for idle in [0u64, 5, 20, 60] {
+            std::thread::sleep(Duration::from_secs(idle));
+            let first = q("invoice");
+            let second = q("notepad");
+            let third = q("cargo");
+            println!("after {idle:2} s idle: {first:?}, then {second:?}, {third:?}");
+        }
     }
 
     /// Against the running Everything: cargo test everything_live -- --ignored --nocapture
