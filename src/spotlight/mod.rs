@@ -19,9 +19,10 @@
 //! shows / hides it on the shortcut; it hides itself when it loses focus.
 
 mod bar;
+pub(crate) mod bias;
 mod engine;
 pub(crate) mod fuzzy;
-mod history;
+pub(crate) mod history;
 mod item;
 mod rank;
 mod source;

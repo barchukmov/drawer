@@ -9,7 +9,8 @@
 use crate::settings::{self, Engine, Hotkey, Secret, Settings};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Theme, WindowExt as _,
-    button::Button,
+    button::{Button, ButtonVariants as _},
+    Disableable as _, Sizable as _,
     h_flex, v_flex,
     input::{Input, InputEvent, InputState},
     notification::Notification,
@@ -284,6 +285,240 @@ fn hotkey_field(id: usize, description: &'static str) -> SettingItem {
     .description(description)
 }
 
+// ------------------------------------------------------- search page ----
+
+use crate::spotlight::{bias, history};
+
+/// Saves a change to the bias list and redraws; a failure is logged and shown.
+fn change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut bias::Bias)) {
+    if let Err(e) = bias::update(f) {
+        crate::log!("search bias: {e}");
+        window.push_notification(Notification::error(e), cx);
+    }
+    window.refresh();
+}
+
+/// A pin being dragged: its place in the list.
+#[derive(Clone)]
+struct DragPin(usize, SharedString);
+
+impl Render for DragPin {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().px_3().py_1().rounded(cx.theme().radius).border_1().border_color(cx.theme().ring).bg(cx.theme().background).text_sm().child(self.1.clone())
+    }
+}
+
+/// A small icon-only button.
+fn tool(id: String, name: &str, tip: &str) -> Button {
+    Button::new(SharedString::from(id)).ghost().small().icon(icon(name)).tooltip(tip.to_string())
+}
+
+/// A list row: title, a muted line under it, optional tags, buttons at the end.
+fn list_row(title: String, sub: String, tags: Vec<String>, buttons: Vec<Button>) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().truncate().child(title))
+                .when(!sub.is_empty(), |d| d.child(div().text_xs().truncate().text_color(gpui::hsla(0., 0., 0.5, 1.)).child(sub)))
+                .when(!tags.is_empty(), |d| {
+                    d.child(h_flex().gap_1().flex_wrap().children(tags.into_iter().map(|t| {
+                        div().px_1p5().rounded_sm().bg(gpui::hsla(0., 0., 0.5, 0.2)).text_xs().child(t)
+                    })))
+                }),
+        )
+        .children(buttons)
+}
+
+fn empty_note(text: &'static str) -> SettingItem {
+    SettingItem::render(move |_, _, cx| div().text_sm().text_color(cx.theme().muted_foreground).child(text))
+}
+
+/// The folder picker (native dialog); `add` gets the chosen folder.
+fn pick_folder(window: &mut Window, cx: &mut App, add: fn(&mut bias::Bias, &str)) {
+    let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+    window
+        .spawn(cx, async move |cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.first() {
+                    let p = p.display().to_string();
+                    let _ = cx.update(|window, cx| change(window, cx, |b| add(b, &p)));
+                }
+            }
+        })
+        .detach();
+}
+
+fn add_favorite(b: &mut bias::Bias, p: &str) {
+    if !b.is_favorite_folder(p) {
+        b.toggle_favorite_folder(p);
+    }
+}
+
+/// The "Search" page: the bias list, as the search bar and this page edit it.
+fn search_page() -> SettingPage {
+    let b = bias::current();
+
+    let pinned: Vec<SettingItem> = if b.pinned.is_empty() {
+        vec![empty_note("Nothing pinned yet. Select a result in the search bar and press Ctrl+P.")]
+    } else {
+        let last = b.pinned.len() - 1;
+        b.pinned
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (title, id, sub) = (p.title.clone(), p.id.clone(), p.id.clone());
+                let tags: Vec<String> = b.nicks_of(&p.id).map(str::to_string).collect();
+                SettingItem::render(move |_, _, _| {
+                    let row = list_row(
+                        format!("{}. {}", i + 1, title),
+                        sub.clone(),
+                        tags.clone(),
+                        vec![
+                            tool(format!("pin-up-{id}"), "arrow-up", "Move up").disabled(i == 0).on_click(move |_, w, cx| change(w, cx, |b| b.move_pin(i, i - 1))),
+                            tool(format!("pin-down-{id}"), "arrow-down", "Move down").disabled(i == last).on_click(move |_, w, cx| change(w, cx, |b| b.move_pin(i, i + 1))),
+                            tool(format!("pin-off-{id}"), "pin-off", "Unpin").on_click({
+                                let item = bias::current().pinned.get(i).cloned();
+                                move |_, w, cx| {
+                                    if let Some(item) = item.clone() {
+                                        change(w, cx, |b| b.toggle_pin(item));
+                                    }
+                                }
+                            }),
+                        ],
+                    );
+                    div()
+                        .id(SharedString::from(format!("pin-row-{id}")))
+                        .w_full()
+                        .on_drag(DragPin(i, SharedString::from(title.clone())), |d, _, _, cx| cx.new(|_| d.clone()))
+                        .on_drop(move |d: &DragPin, w, cx| {
+                            let from = d.0;
+                            change(w, cx, |b| b.move_pin(from, i));
+                        })
+                        .child(row)
+                })
+            })
+            .collect()
+    };
+
+    let nicks: Vec<SettingItem> = if b.nicks.is_empty() {
+        vec![empty_note("No nicknames yet. Select a result in the search bar and press Ctrl+N.")]
+    } else {
+        b.nicks
+            .iter()
+            .map(|n| {
+                let (nick, title, id) = (n.nick.clone(), n.item.title.clone(), n.item.id.clone());
+                SettingItem::render(move |_, _, _| {
+                    let nick2 = nick.clone();
+                    list_row(
+                        format!("{nick} \u{2192} {title}"),
+                        id.clone(),
+                        vec![],
+                        vec![tool(format!("nick-rm-{nick}"), "x", "Remove nickname").on_click(move |_, w, cx| change(w, cx, |b| b.remove_nick(&nick2)))],
+                    )
+                })
+            })
+            .collect()
+    };
+
+    let folder_rows = |list: &[String], prefix: &'static str, remove: fn(&mut bias::Bias, usize)| -> Vec<SettingItem> {
+        list.iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let f = f.clone();
+                SettingItem::render(move |_, _, _| {
+                    list_row(f.clone(), String::new(), vec![], vec![tool(format!("{prefix}-{i}-{f}"), "x", "Remove").on_click(move |_, w, cx| change(w, cx, |b| remove(b, i)))])
+                })
+            })
+            .collect()
+    };
+
+    let mut favorites = folder_rows(&b.favorite_folders, "fav-rm", |b, i| {
+        if i < b.favorite_folders.len() {
+            b.favorite_folders.remove(i);
+        }
+    });
+    if favorites.is_empty() {
+        favorites.push(empty_note("No favorite folders. Results inside them rise."));
+    }
+    favorites.push(SettingItem::render(|_, _, _| {
+        h_flex().justify_end().child(Button::new("fav-add").outline().icon(icon("folder-plus")).label("Add folder\u{2026}").on_click(|_, w, cx| pick_folder(w, cx, add_favorite)))
+    }));
+
+    let mut buried = folder_rows(&b.buried_folders, "bury-rm", |b, i| {
+        if i < b.buried_folders.len() {
+            b.buried_folders.remove(i);
+        }
+    });
+    if buried.is_empty() {
+        buried.push(empty_note("No folders pushed down."));
+    }
+    buried.push(SettingItem::render(|_, window, cx| {
+        let input = window.use_keyed_state(SharedString::from("bury-pattern"), cx, |window, cx| cx.new(|cx| InputState::new(window, cx).placeholder("node_modules or %TEMP%"))).read(cx).clone();
+        let field = input.clone();
+        h_flex()
+            .gap_2()
+            .justify_end()
+            .child(Input::new(&input).w_64())
+            .child(Button::new("bury-add-text").outline().label("Add").on_click(move |_, w, cx| {
+                let v = field.read(cx).value().trim().to_string();
+                if !v.is_empty() {
+                    field.update(cx, |st, cx| st.set_value("", w, cx));
+                    change(w, cx, |b| b.add_buried_folder(&v));
+                }
+            }))
+            .child(Button::new("bury-add-folder").outline().icon(icon("folder-plus")).label("Add folder\u{2026}").on_click(|_, w, cx| pick_folder(w, cx, |b, p| b.add_buried_folder(p))))
+            .child(Button::new("bury-defaults").outline().icon(icon("rotate-ccw")).label("Restore defaults").on_click(|_, w, cx| {
+                change(w, cx, |b| b.buried_folders = bias::DEFAULT_BURIED.iter().map(|s| s.to_string()).collect())
+            }))
+    }));
+
+    let items: Vec<SettingItem> = if b.buried_items.is_empty() {
+        vec![empty_note("Nothing pushed down. Select a result in the search bar and press Ctrl+B.")]
+    } else {
+        b.buried_items
+            .iter()
+            .map(|s| {
+                let (title, id) = (s.title.clone(), s.id.clone());
+                SettingItem::render(move |_, _, _| {
+                    let id2 = id.clone();
+                    list_row(
+                        title.clone(),
+                        id.clone(),
+                        vec![],
+                        vec![tool(format!("item-unbury-{id}"), "x", "Bring back").on_click(move |_, w, cx| change(w, cx, |b| b.buried_items.retain(|s| s.id != id2)))],
+                    )
+                })
+            })
+            .collect()
+    };
+
+    SettingPage::new("Search")
+        .icon(icon("search"))
+        .description("Pin, nickname and push down items from the search bar itself: select a result and press Ctrl+P (pin), Ctrl+N (nickname), Ctrl+B (push down) or Ctrl+R (reset its rank). Here you reorder and remove.")
+        .groups([
+            SettingGroup::new().title("Pinned").description("Hard favorites: they stay on top while what you type still matches them. Drag a row or use the arrows to reorder.").items(pinned),
+            SettingGroup::new().title("Nicknames").description("Type a nickname in full and its item comes first.").items(nicks),
+            SettingGroup::new().title("Favorite folders").description("Results inside these folders rise.").items(favorites),
+            SettingGroup::new()
+                .title("Pushed-down folders")
+                .description("Results inside these folders sink. A plain name matches a folder of that name anywhere; a path or a %VAR% matches that folder.")
+                .items(buried),
+            SettingGroup::new().title("Pushed-down items").description("Single items that sink in the results.").items(items),
+            SettingGroup::new().title("Ranking").description("Every item you pick ranks a little higher next time.").items([SettingItem::render(|_, _, _| {
+                h_flex().justify_end().child(Button::new("reset-ranks").outline().icon(icon("rotate-ccw")).label("Reset all ranks").on_click(|_, w, cx| {
+                    history::reset_all();
+                    w.refresh();
+                    let _ = cx;
+                }))
+            })]),
+        ])
+}
+
 // ------------------------------------------------------------- pages ----
 
 fn pages(cx: &App) -> Vec<SettingPage> {
@@ -340,6 +575,7 @@ fn pages(cx: &App) -> Vec<SettingPage> {
                 text_field("Claude model", |s| s.anthropic_model.clone(), |s, v| s.anthropic_model = v),
             ]),
         ]),
+        search_page(),
         SettingPage::new("Tools").icon(icon("wrench")).groups([SettingGroup::new().items([
             path_field("Everything", |s| s.everything_exe.clone(), |s, v| s.everything_exe = v),
             path_field("7-Zip (7zG.exe)", |s| s.seven_zip.clone(), |s, v| s.seven_zip = v),

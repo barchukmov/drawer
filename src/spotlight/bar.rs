@@ -2,6 +2,7 @@
 //! layers together: `engine` (sources + ranker) finds and orders, `views`
 //! draw.
 
+use super::bias;
 use super::engine;
 use super::item::{Item, Query};
 use futures::StreamExt as _;
@@ -29,6 +30,29 @@ const LIMIT: usize = 50;
 /// Wait for a pause in typing before searching.
 const DEBOUNCE: Duration = Duration::from_millis(60);
 
+/// What the user can say about a result, from its buttons or Ctrl+key.
+#[derive(Clone, Copy)]
+enum BiasAction {
+    /// Ctrl+P: a hard favorite, first while the query matches it.
+    Pin,
+    /// Ctrl+N: a short name that brings it up.
+    Nickname,
+    /// Ctrl+B: to the back of the list.
+    Bury,
+    /// Ctrl+F: everything in its folder rises.
+    FavoriteFolder,
+    /// Ctrl+R: forget how often it was picked.
+    ResetRank,
+}
+
+/// The folder a result's "favorite folder" means: a folder itself, or a
+/// file's parent. None for things that aren't files.
+fn folder_of(item: &Item) -> Option<String> {
+    let hit = item.data::<super::sources::everything::FileHit>()?;
+    let dir = if hit.is_dir { Some(hit.path.as_path()) } else { hit.path.parent() };
+    dir.map(|d| d.display().to_string())
+}
+
 struct Bar {
     input: Entity<InputState>,
     ranker: Arc<dyn Ranker>,
@@ -45,6 +69,8 @@ struct Bar {
     cancel: Arc<AtomicBool>,
     _search: Option<Task<()>>,
     scroll: ScrollHandle,
+    /// Typing a nickname for this item (Ctrl+N); the query to go back to.
+    naming: Option<(Item, String)>,
     _subs: Vec<Subscription>,
 }
 
@@ -54,7 +80,11 @@ impl Bar {
         let subs = vec![
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::Change = ev {
-                    this.query_changed(window, cx);
+                    if this.naming.is_some() {
+                        cx.notify(); // typing a nickname, not a search
+                    } else {
+                        this.query_changed(window, cx);
+                    }
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -66,6 +96,9 @@ impl Bar {
                 } else {
                     // Clicked away or opened something: get out of the way.
                     this.expanded = None;
+                    if let Some((_, query)) = this.naming.take() {
+                        this.input.update(cx, |s, cx| s.set_value(query, window, cx));
+                    }
                     super::hide();
                     this.fit(window);
                 }
@@ -85,6 +118,7 @@ impl Bar {
             cancel: Arc::new(AtomicBool::new(false)),
             _search: None,
             scroll: ScrollHandle::new(),
+            naming: None,
             _subs: subs,
         }
     }
@@ -226,9 +260,116 @@ impl Bar {
         }
     }
 
+    /// Orders the shown results again (after the bias changed), keeping the
+    /// selection on the same item.
+    fn rerank(&mut self, cx: &mut Context<Self>) {
+        let keep = self.items.get(self.selected).map(|i| i.id.clone());
+        self.ranker.rank(&self.shown_for, &mut self.items);
+        self.selected = keep.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
+        self.scroll.scroll_to_item(self.selected);
+        cx.notify();
+    }
+
+    fn bias_action(&mut self, ix: usize, action: BiasAction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(ix).cloned() else { return };
+        self.selected = ix;
+        let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
+        let done = match action {
+            BiasAction::Pin => bias::update(|b| b.toggle_pin(saved)),
+            BiasAction::Bury => bias::update(|b| b.toggle_buried(saved)),
+            BiasAction::FavoriteFolder => match folder_of(&item) {
+                Some(f) => bias::update(|b| b.toggle_favorite_folder(&f)),
+                None => Err(format!("{} isn't in a folder.", item.title)),
+            },
+            BiasAction::ResetRank => {
+                super::history::reset(&item.id);
+                Ok(())
+            }
+            BiasAction::Nickname => {
+                // The query box takes the nickname; Enter saves, Esc cancels.
+                let query = self.query(cx);
+                let current = bias::current().nicks_of(&item.id).next().unwrap_or_default().to_string();
+                self.naming = Some((item, query));
+                self.input.update(cx, |s, cx| {
+                    s.set_value(current, window, cx);
+                    s.focus(window, cx);
+                    s.select_all(window, cx);
+                });
+                cx.notify();
+                return;
+            }
+        };
+        match done {
+            Ok(()) => {
+                self.errors.clear();
+                self.fit(window);
+                self.rerank(cx);
+            }
+            Err(e) => self.show_error(e, window, cx),
+        }
+    }
+
+    fn show_error(&mut self, e: String, window: &mut Window, cx: &mut Context<Self>) {
+        crate::log!("spotlight: {e}");
+        self.errors = vec![e];
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Ends nickname typing: saves it (if `save`) and brings the query back.
+    fn finish_naming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((item, query)) = self.naming.take() else { return };
+        let mut result = Ok(());
+        if save {
+            let nick = self.query(cx);
+            let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
+            let mut named = Ok(());
+            let saving = bias::update(|b| {
+                if nick.trim().is_empty() {
+                    // An empty name removes the item's nicknames.
+                    b.nicks.retain(|n| n.item.id != saved.id);
+                } else {
+                    named = b.set_nick(&nick, saved);
+                }
+            });
+            result = saving.and(named);
+        }
+        self.input.update(cx, |s, cx| s.set_value(query, window, cx));
+        match result {
+            Ok(()) => self.rerank(cx),
+            Err(e) => self.show_error(e, window, cx),
+        }
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = &ks.modifiers;
+        if self.naming.is_some() {
+            match ks.key.as_str() {
+                "enter" => self.finish_naming(true, window, cx),
+                "escape" => self.finish_naming(false, window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if m.control && !m.shift && !m.alt {
+            let bias = match ks.key.as_str() {
+                "p" => Some(BiasAction::Pin),
+                "n" => Some(BiasAction::Nickname),
+                "b" => Some(BiasAction::Bury),
+                "f" => Some(BiasAction::FavoriteFolder),
+                "r" => Some(BiasAction::ResetRank),
+                _ => None,
+            };
+            if let Some(a) = bias {
+                if let Some(ix) = (!self.items.is_empty()).then_some(self.selected) {
+                    self.bias_action(ix, a, window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
         let handled = match ks.key.as_str() {
             "down" => {
                 self.select(self.selected + 1, cx);
@@ -276,7 +417,54 @@ impl Bar {
         }
     }
 
-    fn render_row(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Marks for what the user said about an item (nickname, pinned,
+    /// pushed down) and, on the selected row, buttons to change it.
+    fn bias_controls(&self, ix: usize, item: &Item, b: &bias::Bias, selected: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let pinned = b.pin_index(&item.id).is_some();
+        let buried = b.is_buried(&item.id);
+        let nicks: Vec<String> = b.nicks_of(&item.id).map(str::to_string).collect();
+        let fav_folder = folder_of(item).map(|f| b.is_favorite_folder(&f));
+        let picked = selected && super::history::total(&item.id) > 0;
+        let tag_bg = cx.theme().secondary;
+        let mut row = h_flex().gap_1().items_center().flex_shrink_0();
+        for n in nicks.iter().take(2) {
+            row = row.child(div().px_1p5().rounded(px(4.)).bg(tag_bg).text_xs().text_color(muted).child(n.clone()));
+        }
+        if !selected {
+            return row
+                .when(pinned, |d| d.child(super::views::icon("pin").size(px(13.)).text_color(muted)))
+                .when(buried, |d| d.child(super::views::icon("arrow-down").size(px(13.)).text_color(muted)));
+        }
+        let button = |id: &'static str, icon: &'static str, on: bool, tip: &'static str, action: BiasAction, cx: &mut Context<Self>| {
+            div()
+                .id((id, ix))
+                .p_1()
+                .rounded(px(4.))
+                .when(on, |d| d.bg(gpui_kit::black().opacity(0.08)))
+                .hover(|s| s.bg(gpui_kit::black().opacity(0.12)))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                .child(super::views::icon(icon).size(px(14.)).text_color(muted))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.bias_action(ix, action, window, cx);
+                    cx.stop_propagation();
+                }))
+        };
+        row = row
+            .child(button("nick", "tag", !nicks.is_empty(), "Nickname (Ctrl+N)", BiasAction::Nickname, cx))
+            .child(button("pin", if pinned { "pin-off" } else { "pin" }, pinned, if pinned { "Unpin (Ctrl+P)" } else { "Pin to the top (Ctrl+P)" }, BiasAction::Pin, cx));
+        if let Some(fav) = fav_folder {
+            row = row.child(button("folder", "folder-heart", fav, if fav { "Stop favoring its folder (Ctrl+F)" } else { "Favor its folder (Ctrl+F)" }, BiasAction::FavoriteFolder, cx));
+        }
+        row = row.child(button("bury", "arrow-down", buried, if buried { "Stop pushing down (Ctrl+B)" } else { "Push to the back (Ctrl+B)" }, BiasAction::Bury, cx));
+        if picked {
+            row = row.child(button("reset", "rotate-ccw", false, "Reset its rank (Ctrl+R)", BiasAction::ResetRank, cx));
+        }
+        row
+    }
+
+    fn render_row(&self, ix: usize, item: &Item, b: &bias::Bias, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let controls = self.bias_controls(ix, item, b, ix == self.selected, cx);
         let theme = cx.theme();
         let view = self.views.get(item.kind);
         let selected = ix == self.selected;
@@ -303,6 +491,7 @@ impl Bar {
                     .gap_2()
                     .items_center()
                     .child(view.row(item, cx))
+                    .child(controls)
                     .when(expandable, |d| {
                         d.child(
                             div()
@@ -339,7 +528,9 @@ impl Bar {
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list_h = self.list_height();
-        let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, cx).into_any_element()).collect();
+        let b = bias::current();
+        let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, &b, cx).into_any_element()).collect();
+        let naming = self.naming.as_ref().map(|(item, _)| item.title.clone());
         let messages: Vec<_> = self
             .errors
             .iter()
@@ -363,8 +554,12 @@ impl Render for Bar {
                     .px_4()
                     .gap_3()
                     .items_center()
-                    .child(super::views::icon("search").size(px(20.)).text_color(theme.muted_foreground))
-                    .child(Input::new(&self.input).appearance(false).large().flex_1()),
+                    .child(super::views::icon(if naming.is_some() { "tag" } else { "search" }).size(px(20.)).text_color(theme.muted_foreground))
+                    .when_some(naming.clone(), |d, title| {
+                        d.child(div().flex_shrink_0().max_w(px(260.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.secondary).text_sm().child(format!("Nickname for {title}")))
+                    })
+                    .child(Input::new(&self.input).appearance(false).large().flex_1())
+                    .when(naming.is_some(), |d| d.child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child("Enter saves · Esc cancels"))),
             )
             .when(list_h > 0., |d| {
                 d.child(div().h(px(1.)).flex_shrink_0().bg(theme.border)).child(
