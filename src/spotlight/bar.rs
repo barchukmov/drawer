@@ -386,6 +386,8 @@ pub fn run(show: bool) {
     if !super::find().is_null() {
         return; // already running
     }
+    // Read the installed apps now, so they're ready by the first search.
+    super::sources::apps::prewarm();
     application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         init(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
