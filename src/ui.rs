@@ -103,6 +103,27 @@ mod logo_tests {
         }
     }
 
+    /// Renders every SVG in $LOGO_DIR at tray sizes, for choosing a logo.
+    #[test]
+    #[ignore]
+    fn preview_logos() {
+        let dir = std::path::PathBuf::from(std::env::var("LOGO_DIR").unwrap());
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "svg") {
+                continue;
+            }
+            let svg = std::fs::read_to_string(&p).unwrap().replace("#TILE", "#2563EB");
+            let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+            for size in [16u32, 20, 24, 32, 128] {
+                let mut pm = resvg::tiny_skia::Pixmap::new(size, size).unwrap();
+                let k = size as f32 / tree.size().width();
+                resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
+                pm.save_png(dir.join(format!("{}-{size}.png", p.file_stem().unwrap().to_string_lossy()))).unwrap();
+            }
+        }
+    }
+
     /// Regenerates assets/drawer.ico (embedded in the exe by build.rs) and
     /// assets/logo.png from assets/logo.svg.
     /// Run: cargo test write_logo_assets -- --ignored

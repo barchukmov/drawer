@@ -458,16 +458,19 @@ impl Bar {
             row = row.child(div().px_1p5().rounded(px(4.)).bg(tag_bg).text_xs().text_color(muted).child(n.clone()));
         }
         // `mark`: stays visible when the row is neither selected nor hovered.
+        // `on` (pinned, favored, pushed down) draws in the accent colour, so
+        // it reads at a glance on any row, selected or not.
+        let accent = cx.theme().primary;
         let button = |id: &'static str, icon: &'static str, on: bool, mark: bool, tip: &'static str, action: BiasAction, cx: &mut Context<Self>| {
             div()
                 .id((id, ix))
                 .p_1()
                 .rounded(px(4.))
-                .when(on, |d| d.bg(gpui_kit::black().opacity(0.08)))
+                .when(on, |d| d.bg(accent.opacity(0.18)))
                 .hover(|s| s.bg(gpui_kit::black().opacity(0.12)))
                 .when(!selected && !mark, |d| d.opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)))
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
-                .child(super::views::icon(icon).size(px(14.)).text_color(muted))
+                .child(super::views::icon(icon).size(px(14.)).text_color(if on { accent } else { muted }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.bias_action(ix, action, window, cx);
                     cx.stop_propagation();
