@@ -27,4 +27,10 @@ pub trait Source: Send + Sync {
     }
     /// Opens one of this source's items.
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String>;
+    /// One of this source's items again, by its id, without a search: for
+    /// pinned and nicknamed items, shown the moment the query matches them.
+    /// Must be quick. None if it's gone.
+    fn resolve(&self, _id: &str) -> Option<Item> {
+        None
+    }
 }

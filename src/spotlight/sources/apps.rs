@@ -141,19 +141,7 @@ impl Source for Apps {
                 (None, Some(s)) => (s * 0.7, Vec::new(), BOOST + s * 0.4),
                 (None, None) => continue,
             };
-            let hit = AppHit {
-                parsing: app.parsing.clone(),
-                target: app.target.clone(),
-                package_dir: app.package_dir.clone(),
-                store: app.store(),
-                icon: icon(&app.parsing),
-            };
-            let subtitle = match (&app.target, hit.store) {
-                (Some(t), _) => t.clone(),
-                (None, true) => "Microsoft Store app".into(),
-                (None, false) => app.parsing.clone(),
-            };
-            let mut item = Item::new(NAME, KIND, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), subtitle, 0, Arc::new(hit));
+            let mut item = app_item(app);
             item.highlights = highlights;
             item.boost = boost;
             found.push((score, item));
@@ -168,6 +156,14 @@ impl Source for Apps {
                 item
             })
             .collect())
+    }
+
+    fn resolve(&self, id: &str) -> Option<Item> {
+        let parsing = id.strip_prefix(APPS_FOLDER)?;
+        let index = index()?;
+        let mut item = app_item(index.apps.iter().find(|a| a.parsing == parsing)?);
+        item.boost = BOOST;
+        Some(item)
     }
 
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
@@ -195,6 +191,17 @@ impl Source for Apps {
             }
         }
     }
+}
+
+/// An app's row, without match marks or boost.
+fn app_item(app: &Entry) -> Item {
+    let hit = AppHit { parsing: app.parsing.clone(), target: app.target.clone(), package_dir: app.package_dir.clone(), store: app.store(), icon: icon(&app.parsing) };
+    let subtitle = match (&app.target, hit.store) {
+        (Some(t), _) => t.clone(),
+        (None, true) => "Microsoft Store app".into(),
+        (None, false) => app.parsing.clone(),
+    };
+    Item::new(NAME, KIND, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), subtitle, 0, Arc::new(hit))
 }
 
 fn is_file_path(s: &str) -> bool {

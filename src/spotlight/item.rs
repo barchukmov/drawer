@@ -31,6 +31,9 @@ pub struct Item {
     /// opened files up. Roughly -60..+30.
     pub boost: f32,
     pub score: f32,
+    /// Brought back from the bias list's cache rather than found by this
+    /// search; the source's fresh copy, when it comes, replaces it.
+    pub cached: bool,
     /// The source's own data, for its view and its activation.
     pub data: Arc<dyn Any + Send + Sync>,
 }
@@ -38,7 +41,7 @@ pub struct Item {
 impl Item {
     /// An item with no highlights, boost or score yet.
     pub fn new(source: &'static str, kind: &'static str, id: String, title: String, subtitle: String, source_rank: usize, data: Arc<dyn Any + Send + Sync>) -> Item {
-        Item { source, kind, id, title, subtitle, highlights: Vec::new(), source_rank, boost: 0., score: 0., data }
+        Item { source, kind, id, title, subtitle, highlights: Vec::new(), source_rank, boost: 0., score: 0., cached: false, data }
     }
 
     pub fn data<T: 'static>(&self) -> Option<&T> {

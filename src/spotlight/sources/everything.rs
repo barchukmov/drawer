@@ -45,9 +45,6 @@ const ITEM_DRIVE: u32 = 0x2;
 /// Our id on replies, so a stray WM_COPYDATA isn't taken for one.
 const REPLY_ID: usize = 0x4452_5752;
 
-/// Path parts that are almost never what the user is looking for.
-const NOISE: &[&str] = &["\\appdata\\", "\\$recycle.bin\\", "\\windows\\winsxs\\", "\\node_modules\\", "\\.git\\", "\\target\\", "\\.cargo\\registry\\"];
-
 /// What the view shows about a hit.
 pub struct FileHit {
     pub path: PathBuf,
@@ -359,10 +356,8 @@ fn list_dir(dir: &Path, filter: &str, cancel: &AtomicBool) -> Result<Vec<Item>, 
 
 fn boost(path: &str, run_count: u32) -> f32 {
     let p = path.to_lowercase() + "\\";
+    // Noisy folders (node_modules, temp...) are the bias's buried folders now.
     let mut b = 0.;
-    if NOISE.iter().any(|n| p.contains(n)) {
-        b -= 60.;
-    }
     b -= p.matches('\\').count() as f32 * 0.5; // shallower first
     b + (4. * (1. + run_count as f32).ln()).min(12.) // opened through Everything before
 }
@@ -520,6 +515,18 @@ impl Source for Everything {
             inc_run_count(&hit.path);
         }
         done
+    }
+
+    fn resolve(&self, id: &str) -> Option<Item> {
+        let path = PathBuf::from(id);
+        let meta = std::fs::metadata(&path).ok()?;
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| id.to_string());
+        let subtitle = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let mut item = Item::new(NAME, KIND, id.to_string(), title, subtitle, 0, Arc::new(()));
+        item.boost = boost(id, 0);
+        let is_dir = meta.is_dir();
+        item.data = Arc::new(FileHit { size: (!is_dir).then(|| meta.len()), modified: meta.modified().ok(), is_dir, path, run_count: 0 });
+        Some(item)
     }
 }
 
