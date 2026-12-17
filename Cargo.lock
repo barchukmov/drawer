@@ -1378,6 +1378,7 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "gpui-kit",
+ "png",
  "serde_json",
  "windows-sys 0.59.0",
 ]

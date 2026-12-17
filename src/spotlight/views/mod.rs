@@ -1,12 +1,13 @@
 //! The views the bar knows. Register a view for a new item kind here.
 
+mod app;
 mod file;
 mod plain;
 
 use super::view::Views;
 
 pub fn standard() -> Views {
-    Views::new(plain::Plain).with(super::sources::everything::KIND, file::File)
+    Views::new(plain::Plain).with(super::sources::everything::KIND, file::File).with(super::sources::apps::KIND, app::App)
 }
 
 /// A lucide icon from gpui-kit's bundled set.

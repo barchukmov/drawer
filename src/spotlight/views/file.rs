@@ -52,7 +52,7 @@ pub fn ago(t: SystemTime) -> String {
     }
 }
 
-fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement {
+pub(super) fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement {
     h_flex()
         .gap_3()
         .min_w_0()
@@ -60,7 +60,7 @@ fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement {
         .child(div().min_w_0().truncate().child(value))
 }
 
-fn key_hint(keys: &'static str, what: &'static str, cx: &App) -> impl IntoElement {
+pub(super) fn key_hint(keys: &'static str, what: &'static str, cx: &App) -> impl IntoElement {
     h_flex()
         .gap_1()
         .child(div().px_1().rounded(px(4.)).bg(cx.theme().muted).text_color(cx.theme().foreground).child(keys))
