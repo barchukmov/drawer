@@ -9,6 +9,6 @@ pub struct Plain;
 
 impl ItemView for Plain {
     fn row(&self, item: &Item, cx: &App) -> AnyElement {
-        h_flex().flex_1().min_w_0().child(super::two_lines(&item.title, &item.subtitle, cx)).into_any_element()
+        h_flex().flex_1().min_w_0().child(super::two_lines(item, cx)).into_any_element()
     }
 }

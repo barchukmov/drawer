@@ -20,6 +20,8 @@
 
 mod bar;
 mod engine;
+mod fuzzy;
+mod history;
 mod item;
 mod rank;
 mod source;

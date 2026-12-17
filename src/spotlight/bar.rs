@@ -47,7 +47,7 @@ struct Bar {
 
 impl Bar {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files and folders"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps, files and folders"));
         let subs = vec![
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::Change = ev {
@@ -194,6 +194,7 @@ impl Bar {
         let Some(src) = sources.iter().find(|s| s.name() == item.source) else { return };
         match src.activate(&item, how) {
             Ok(()) => {
+                super::history::record(&self.shown_for, &item.id);
                 self.expanded = None;
                 self.fit(window);
                 super::hide();
@@ -228,7 +229,12 @@ impl Bar {
                 true
             }
             "enter" => {
-                self.activate(if m.control { Activation::Reveal } else { Activation::Open }, window, cx);
+                let how = match (m.control, m.shift) {
+                    (true, true) => Activation::Admin,
+                    (true, false) => Activation::Reveal,
+                    _ => Activation::Open,
+                };
+                self.activate(how, window, cx);
                 true
             }
             "tab" => {

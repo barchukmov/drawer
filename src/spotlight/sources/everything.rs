@@ -126,7 +126,7 @@ impl Source for Everything {
                 is_dir,
                 path,
             };
-            items.push(Item { source: NAME, kind: KIND, id: p, title, subtitle, source_rank: rank, score: 0., data: Arc::new(hit) });
+            items.push(Item::new(NAME, KIND, p, title, subtitle, rank, Arc::new(hit)));
         }
         Ok(items)
     }
@@ -134,7 +134,7 @@ impl Source for Everything {
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
         let hit = item.data::<FileHit>().ok_or("not a file")?;
         match how {
-            Activation::Open => open(&hit.path),
+            Activation::Open | Activation::Admin => open(&hit.path),
             Activation::Reveal => Command::new("explorer.exe")
                 .raw_arg(format!("/select,\"{}\"", hit.path.display()))
                 .spawn()

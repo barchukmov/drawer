@@ -3,12 +3,14 @@
 use super::item::{Item, Query};
 use std::sync::atomic::AtomicBool;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Activation {
     /// Enter: open the item.
     Open,
     /// Ctrl+Enter: show it in its folder.
     Reveal,
+    /// Ctrl+Shift+Enter: open it as administrator (where that means anything).
+    Admin,
 }
 
 pub trait Source: Send + Sync {

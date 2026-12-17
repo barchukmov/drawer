@@ -81,7 +81,7 @@ impl ItemView for File {
             .gap_3()
             .items_center()
             .child(super::icon(icon_name(hit)).size(px(18.)).text_color(cx.theme().muted_foreground))
-            .child(super::two_lines(&item.title, &item.subtitle, cx))
+            .child(super::two_lines(item, cx))
             .child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(right))
             .into_any_element()
     }
