@@ -10,6 +10,19 @@ pub trait Ranker: Send + Sync {
     fn rank(&self, query: &str, items: &mut Vec<Item>);
 }
 
+/// What an app earns on top of its own boost for matching the query well. Files
+/// get a title match, a run count and a shallow path going for them; without
+/// this, "chrome" put chrome.exe (a better title match than "Google Chrome")
+/// and the Chrome cache folder above the app. A weak match earns nothing, so a
+/// file that fits much better still wins.
+const APP_PRIORITY: f32 = 35.;
+
+/// The priority an app gets for a title match of this score (0..100): none for
+/// loose fuzzy matches, all of it from a word-start match upwards.
+pub fn app_priority(match_score: f32) -> f32 {
+    APP_PRIORITY * ((match_score - 40.) / 30.).clamp(0., 1.)
+}
+
 /// How well the title matches (0..100), plus the source's boost, plus what
 /// the user picked before, plus the user's bias (pins, nicknames, favorite
 /// and buried folders), with the source's own order breaking ties.
@@ -29,7 +42,8 @@ impl Relevance {
         }
         let (for_query, ever) = history::picks(query, &item.id);
         let picked = (12. * for_query as f32).min(36.) + (3. * ever as f32).min(15.);
-        title + item.boost + picked + 5. / (1. + item.source_rank as f32) + bias.score(query, &item.id, &item.title)
+        let apps = if item.source == "apps" { app_priority(title) } else { 0. };
+        title + apps + item.boost + picked + 5. / (1. + item.source_rank as f32) + bias.score(query, &item.id, &item.title)
     }
 }
 
@@ -51,6 +65,62 @@ impl Ranker for Relevance {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn app(title: &str, rank: usize) -> Item {
+        let mut it = Item::new("apps", "app", format!("shell:AppsFolder\\{title}"), title.into(), String::new(), rank, Arc::new(()));
+        it.boost = 15.; // what the apps source sets
+        it
+    }
+
+    /// A file as the Everything source would boost it.
+    fn file(path: &str, run_count: u32, rank: usize) -> Item {
+        let title = path.rsplit('\\').next().unwrap().to_string();
+        let mut it = Item::new("files", "file", path.into(), title, String::new(), rank, Arc::new(()));
+        let depth = path.matches('\\').count() as f32;
+        it.boost = -0.5 * (depth + 1.) + (4. * (1. + run_count as f32).ln()).min(12.);
+        it
+    }
+
+    fn order(query: &str, mut items: Vec<Item>) -> Vec<String> {
+        Relevance.rank(query, &mut items);
+        items.into_iter().map(|i| i.title).collect()
+    }
+
+    #[test]
+    fn app_beats_files_of_the_same_name() {
+        let items = vec![
+            file(r"C:\Users\me\AppData\Local\Google\Chrome", 0, 0),
+            file(r"D:\old\backup\chrome.exe", 9, 1),
+            file(r"C:\Program Files\Google\Chrome\Application\chrome.exe", 40, 2),
+            app("Google Chrome", 0),
+        ];
+        assert_eq!(order("chrome", items)[0], "Google Chrome");
+    }
+
+    #[test]
+    fn note_finds_notepad_before_notes_txt() {
+        let items = vec![file(r"C:\Windows\notepad.exe", 30, 0), file(r"C:\Users\me\notes.txt", 5, 1), app("Notepad", 0)];
+        assert_eq!(order("note", items)[0], "Notepad");
+        let items = vec![file(r"C:\Windows\System32\mspaint.exe", 20, 0), app("Paint", 0)];
+        assert_eq!(order("paint", items)[0], "Paint");
+    }
+
+    #[test]
+    fn exact_file_name_beats_a_loosely_matching_app() {
+        // "report.pdf" doesn't match the app at all; a loose subsequence match
+        // ("rpt" in "Reporter") earns no priority against an exact name.
+        let items = vec![app("Reporter", 0), file(r"C:\Users\me\report.pdf", 0, 0)];
+        assert_eq!(order("report.pdf", items)[0], "report.pdf");
+        let items = vec![app("Reporter", 0), file(r"C:\Users\me\rpt", 0, 0)];
+        assert_eq!(order("rpt", items)[0], "rpt");
+    }
+
+    #[test]
+    fn priority_fades_with_match_quality() {
+        assert_eq!(app_priority(20.), 0.);
+        assert_eq!(app_priority(90.), APP_PRIORITY);
+        assert!(app_priority(55.) > 0. && app_priority(55.) < APP_PRIORITY);
+    }
 
     fn item(title: &str, boost: f32, rank: usize) -> Item {
         let mut it = Item::new("t", "t", format!("test-only\\{title}\\{rank}"), title.into(), String::new(), rank, Arc::new(()));

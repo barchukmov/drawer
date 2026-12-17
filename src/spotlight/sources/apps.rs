@@ -10,6 +10,7 @@
 //! COM is used through raw vtables, as in `tools.rs`: windows-sys has no COM
 //! wrappers and the `windows` crate would rebuild GPUI's copy.
 
+use crate::spotlight::rank::app_priority;
 use crate::spotlight::fuzzy::fuzzy;
 use crate::spotlight::item::{Item, Query};
 use crate::spotlight::source::{Activation, Source};
@@ -25,7 +26,8 @@ use windows_sys::core::GUID;
 /// The view that draws these items.
 pub const KIND: &str = "app";
 const NAME: &str = "apps";
-/// Apps beat files that match equally well.
+/// Apps beat files that match equally well (the ranker adds `app_priority`
+/// on top for good matches).
 const BOOST: f32 = 15.;
 /// A search re-reads the list (in the background) when it is older than this.
 const STALE: Duration = Duration::from_secs(60);
@@ -137,8 +139,9 @@ impl Source for Apps {
             let (score, highlights, boost) = match (by_name, by_exe) {
                 (Some(m), _) => (m.score, m.ranges, BOOST),
                 // Only the exe matched: the ranker sees no title match, so carry
-                // part of the exe's score in the boost.
-                (None, Some(s)) => (s * 0.7, Vec::new(), BOOST + s * 0.4),
+                // part of the exe's score in the boost, with the same priority a
+                // name match would get.
+                (None, Some(s)) => (s * 0.7, Vec::new(), BOOST + s * 0.4 + app_priority(s)),
                 (None, None) => continue,
             };
             let mut item = app_item(app);
