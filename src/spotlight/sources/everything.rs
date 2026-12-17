@@ -21,10 +21,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const KIND: &str = "file";
 const NAME: &str = "everything";
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// Everything returns this many candidates, which the ranker then orders;
-/// more than the bar shows, so the best names aren't cut by Everything's sort.
-/// Sorted by name: on a big index, sorting by date costs Everything ~200 ms
-/// more per search (measured), and the ranker reorders anyway.
+/// Everything returns this many candidates, newest first, which the ranker
+/// then orders; more than the bar shows. Newest first so that when a search
+/// matches more than this, the recently changed files are the ones kept.
+/// It costs Everything ~130 ms more than name order on a big index
+/// (measured), mostly saved by answering narrower searches locally.
 const CANDIDATES: u32 = 300;
 /// Shorter queries aren't sent to Everything.
 const MIN_CHARS: usize = 2;
@@ -34,13 +35,14 @@ const IPC_CLASSES: [&str; 2] = ["EVERYTHING_TASKBAR_NOTIFICATION", "EVERYTHING_T
 const COPYDATA_QUERY2W: usize = 18;
 const COPYDATA_INC_RUN_COUNTW: usize = 24;
 const SEARCH_REGEX: u32 = 0x8;
+#[cfg(test)]
 const SEARCH_MATCH_DIACRITICS: u32 = 0x10;
 const REQUEST_FULL_PATH_AND_FILE_NAME: u32 = 0x4;
 const REQUEST_SIZE: u32 = 0x10;
 const REQUEST_DATE_MODIFIED: u32 = 0x40;
 const REQUEST_RUN_COUNT: u32 = 0x400;
 const REQUEST_HIGHLIGHTED_FILE_NAME: u32 = 0x2000;
-const SORT_NAME_ASCENDING: u32 = 1;
+const SORT_DATE_MODIFIED_DESCENDING: u32 = 14;
 const ITEM_FOLDER: u32 = 0x1;
 const ITEM_DRIVE: u32 = 0x2;
 /// Our id on replies, so a stray WM_COPYDATA isn't taken for one.
@@ -358,13 +360,13 @@ fn list_dir(dir: &Path, filter: &str, cancel: &AtomicBool) -> Result<Vec<Item>, 
         let path = e.path();
         let mut item = Item::new(NAME, KIND, path.display().to_string(), name, dir.display().to_string(), 0, Arc::new(()));
         item.highlights = hl;
-        // folders first, then by name (the ranker sees an empty title score
-        // when there's no filter)
+        // folders first, then newest first (the ranker sees an empty title
+        // score when there's no filter)
         item.boost = if is_dir { 10. } else { 0. };
         item.data = Arc::new(FileHit { size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()), modified: meta.as_ref().and_then(|m| m.modified().ok()), is_dir, path, run_count: 0 });
         items.push(item);
     }
-    items.sort_by_key(|i| i.title.to_lowercase());
+    items.sort_by_key(|i| std::cmp::Reverse(i.data::<FileHit>().and_then(|h| h.modified)));
     for (rank, it) in items.iter_mut().enumerate() {
         it.source_rank = rank;
     }
@@ -440,14 +442,15 @@ fn narrowed(text: &str) -> Option<Narrowed> {
     let recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
     let usable = |a: &Answer| a.complete && a.at.elapsed() < FRESH;
     // A usable answer over a closer one: it can stand in for Everything.
-    let a = recent
+    let (old, a) = recent
         .iter()
         .filter_map(|a| Some((plain_terms(&a.search)?, a)))
         .filter(|(old, _)| narrows(old, &terms))
-        .max_by_key(|(old, a)| (usable(a), old.iter().map(String::len).sum::<usize>()))?
-        .1;
+        .max_by_key(|(old, a)| (usable(a), old.iter().map(String::len).sum::<usize>()))?;
     let ascii = text.is_ascii() && !text.contains('/');
-    let mut exact = usable(a) && ascii;
+    // The same search again is asked anew: whoever repeats it may be
+    // looking for a file made since. Only narrower ones are answered here.
+    let mut exact = usable(a) && ascii && old != terms;
     let has_path = terms.iter().any(|t| t.contains('\\'));
     let mut out = Vec::new();
     for it in &a.items {
@@ -512,7 +515,7 @@ impl Source for Everything {
             Some(re) => (re.to_string(), true),
             None => (text.to_string(), false),
         };
-        let sort = SORT_NAME_ASCENDING;
+        let sort = SORT_DATE_MODIFIED_DESCENDING;
         // An earlier complete answer already holds every match: no need to
         // ask Everything at all (~200 ms saved per keystroke).
         let ask_always = cfg!(test) && std::env::var_os("DRAWER_ASK_ALWAYS").is_some();
@@ -538,11 +541,9 @@ impl Source for Everything {
         if let Some(items) = exact() {
             return Ok(items);
         }
-        // Matching accents exactly halves Everything's time on a big index
-        // (~190 -> ~100 ms, measured): it can compare plain bytes. The cost:
-        // an ASCII search no longer finds accented names ("cafe" misses
-        // "café"); a search with accents still folds them.
-        let flags = if regex { SEARCH_REGEX } else if search.is_ascii() { SEARCH_MATCH_DIACRITICS } else { 0 };
+        // Accents fold ("cafe" finds "café"). Matching them exactly would
+        // halve Everything's time (~190 -> ~100 ms, measured), but miss those.
+        let flags = if regex { SEARCH_REGEX } else { 0 };
         let bytes = match ask(&search, flags, sort, CANDIDATES.max(query.limit as u32 * 6))? {
             Asked::Reply(b) => b,
             Asked::NotRunning => {
@@ -825,20 +826,14 @@ mod tests {
     fn everything_bench() {
         const FULL: u32 = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
         const PATH: u32 = REQUEST_FULL_PATH_AND_FILE_NAME;
-        const COPYDATA_QUERYW: usize = 2;
         const MATCH_DIACRITICS: u32 = 0x10;
-        let configs: [(&str, usize, u32, u32, u32, u32); 11] = [
-            ("q2 name 300 full (now)", COPYDATA_QUERY2W, 0, 1, 300, FULL),
-            ("q2 name 30 path only", COPYDATA_QUERY2W, 0, 1, 30, PATH),
-            ("q2 name 0 (count only)", COPYDATA_QUERY2W, 0, 1, 0, PATH),
-            ("q2 name 1000 full", COPYDATA_QUERY2W, 0, 1, 1000, FULL),
-            ("q2 name 3000 full", COPYDATA_QUERY2W, 0, 1, 3000, FULL),
-            ("q2 path asc 300 full", COPYDATA_QUERY2W, 0, 3, 300, FULL),
-            ("q2 date desc 300 full", COPYDATA_QUERY2W, 0, 14, 300, FULL),
-            ("q2 name 300 diacritics", COPYDATA_QUERY2W, MATCH_DIACRITICS, 1, 300, FULL),
-            ("q2 name 300 match case", COPYDATA_QUERY2W, 0x1, 1, 300, FULL),
-            ("q2 name 300 no highlight", COPYDATA_QUERY2W, 0, 1, 300, FULL & !REQUEST_HIGHLIGHTED_FILE_NAME),
-            ("q1 300 (v1 query)", COPYDATA_QUERYW, 0, 0, 300, 0),
+        let configs: [(&str, usize, u32, u32, u32, u32); 6] = [
+            ("name asc, folds accents", COPYDATA_QUERY2W, 0, 1, 300, FULL),
+            ("date desc, folds accents", COPYDATA_QUERY2W, 0, 14, 300, FULL),
+            ("date asc, folds accents", COPYDATA_QUERY2W, 0, 13, 300, FULL),
+            ("date desc, 100 results", COPYDATA_QUERY2W, 0, 14, 100, FULL),
+            ("name asc, exact accents", COPYDATA_QUERY2W, MATCH_DIACRITICS, 1, 300, FULL),
+            ("date desc, exact accents", COPYDATA_QUERY2W, MATCH_DIACRITICS, 14, 300, FULL),
         ];
         settle();
         let mut times: Vec<Vec<Duration>> = vec![vec![]; configs.len()];
@@ -912,6 +907,33 @@ mod tests {
             let third = q("cargo");
             println!("after {idle:2} s idle: {first:?}, then {second:?}, {third:?}");
         }
+    }
+
+    /// Accents fold and results come newest first, against the running
+    /// Everything: cargo test --release everything_accents_order -- --ignored
+    #[test]
+    #[ignore]
+    fn everything_accents_order() {
+        let src = Everything::new(r"C:\Program Files\Everything\Everything.exe");
+        let cancel = AtomicBool::new(false);
+        let f = std::env::temp_dir().join("drawer-caf\u{e9}-accent-test.txt");
+        std::fs::write(&f, "x").unwrap();
+        // Everything takes a moment to index it.
+        let mut found = Vec::new();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(500));
+            found = src.search(&Query { text: "drawer-cafe-accent".into(), limit: 50 }, &cancel).unwrap();
+            if !found.is_empty() {
+                break;
+            }
+        }
+        let _ = std::fs::remove_file(&f);
+        assert!(found.iter().any(|i| i.title.contains("caf\u{e9}")), "cafe should find caf\u{e9}");
+        let items = src.search(&Query { text: "cargo".into(), limit: 50 }, &cancel).unwrap();
+        let dates: Vec<SystemTime> = items.iter().filter_map(|i| i.data::<FileHit>()?.modified).collect();
+        assert!(dates.len() > 10);
+        assert!(dates.windows(2).all(|w| w[0] >= w[1]), "newest first");
+        println!("ok: {} results, newest {:?}", items.len(), dates[0]);
     }
 
     /// Against the running Everything: cargo test everything_live -- --ignored --nocapture
