@@ -16,6 +16,7 @@ mod spotlight;
 mod toast;
 mod tools;
 mod ui;
+mod update;
 
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -40,6 +41,7 @@ pub const HOTKEY_ZIP: i32 = 8;
 pub const HOTKEY_SPOTLIGHT: i32 = 9;
 /// Checks whether the cleanup model has been idle long enough to stop it.
 const TIMER_IDLE: usize = 1;
+const TIMER_UPDATE: usize = 0x5550;
 /// Starts a calibration; wParam 1 = silent (no dialogs, saves the result).
 pub const WM_CALIBRATE: u32 = WM_APP + 2;
 /// From the settings window: wParam 1 = pause the shortcuts (a shortcut box
@@ -397,6 +399,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ui::check_settings_closed();
             0
         }
+        WM_TIMER if wp == TIMER_UPDATE => {
+            update::check(hwnd);
+            0
+        }
         WM_TIMER if wp == TIMER_IDLE => {
             cleanup::idle_check(&settings::get());
             0
@@ -512,6 +518,9 @@ fn main() {
     // sign-in Run entry passes --background so it starts quietly in the tray.
     let background = args.iter().any(|a| a == "--background");
     let open_settings = args.iter().any(|a| a == "--settings") || (!background && !calibrate);
+    if args.iter().any(|a| a == update::AFTER_UPDATE) {
+        update::wait_for_old(|| !find_running().is_null());
+    }
     let h = find_running();
     if !h.is_null() {
         log!("already running");
@@ -545,6 +554,8 @@ fn main() {
         TASKBAR_CREATED.set(RegisterWindowMessageW(tc.as_ptr()));
         ui::add_tray(hwnd);
         SetTimer(hwnd, TIMER_IDLE, 60_000, None);
+        SetTimer(hwnd, TIMER_UPDATE, update::INTERVAL_MS, None);
+        update::remove_old();
         if let Err(e) = register_hotkeys(hwnd) {
             log!("{e}");
             ui::open_settings(); // let the user pick a free shortcut
