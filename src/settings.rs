@@ -66,6 +66,8 @@ pub struct Settings {
     pub everything: Hotkey,
     /// 7-Zip: extract selected archives / zip selected folders in Explorer.
     pub zip: Hotkey,
+    /// Show / hide the spotlight search bar.
+    pub spotlight: Hotkey,
     /// How long to wait for the app to put the selection on the clipboard.
     pub copy_ms: u64,
     /// Max wait for the app to pick up our text before pasting.
@@ -96,6 +98,8 @@ pub struct Settings {
     pub anthropic_model: String,
 
     pub everything_exe: String,
+    /// Everything's command-line client; empty = next to Everything.exe, else PATH.
+    pub es_exe: String,
     pub seven_zip: String,
     /// Apps (exe names, comma-separated) that keep the terminal shortcut for themselves.
     pub terminal_skip: String,
@@ -117,6 +121,7 @@ impl Default for Settings {
             terminal: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'T' as u32 },
             everything: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 },
             zip: Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'X' as u32 },
+            spotlight: Hotkey { mods: MOD_ALT, vk: VK_SPACE as u32 },
             copy_ms: 400,
             ready_ms: 400,
             post_ms: 300,
@@ -134,6 +139,7 @@ impl Default for Settings {
             anthropic_key: Secret::default(),
             anthropic_model: "claude-haiku-5-5".into(),
             everything_exe: crate::tools::default_everything(),
+            es_exe: String::new(),
             seven_zip: crate::tools::default_seven_zip(),
             terminal_skip: "AfterFX.exe".into(),
         }
@@ -199,6 +205,8 @@ pub fn load() -> Settings {
                 "terminal_hotkey" => s.terminal = parse_hotkey(v).unwrap_or(s.terminal),
                 "everything_hotkey" => s.everything = parse_hotkey(v).unwrap_or(s.everything),
                 "zip_hotkey" => s.zip = parse_hotkey(v).unwrap_or(s.zip),
+                "spotlight_hotkey" => s.spotlight = parse_hotkey(v).unwrap_or(s.spotlight),
+                "es_exe" => s.es_exe = v.into(),
                 "everything_exe" if !v.is_empty() => s.everything_exe = v.into(),
                 "seven_zip" if !v.is_empty() => s.seven_zip = v.into(),
                 "terminal_skip" => s.terminal_skip = v.into(),
@@ -255,7 +263,10 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
         + &format!(
             "everything_exe={}\nseven_zip={}\n; apps that keep the terminal shortcut, comma-separated exe names\nterminal_skip={}\n",
             s.everything_exe, s.seven_zip, s.terminal_skip
-        );
+        )
+        + "\n; Search bar. es_exe empty = es.exe next to Everything.exe, else on PATH.\n"
+        + &hk("spotlight_hotkey", s.spotlight)
+        + &format!("es_exe={}\n", s.es_exe);
     std::fs::write(path(), text)
 }
 

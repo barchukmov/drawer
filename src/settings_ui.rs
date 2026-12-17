@@ -198,7 +198,8 @@ fn set_hotkey(s: &mut Settings, id: usize, h: Hotkey) {
         4 => &mut s.ocr_clean,
         5 => &mut s.terminal,
         6 => &mut s.everything,
-        _ => &mut s.zip,
+        7 => &mut s.zip,
+        _ => &mut s.spotlight,
     };
     *slot = h;
 }
@@ -304,6 +305,7 @@ fn pages(cx: &App) -> Vec<SettingPage> {
                 hotkey_field(6, "Open or focus Everything"),
                 hotkey_field(7, "Extract selected archives / zip selected folders with 7-Zip"),
             ]),
+            SettingGroup::new().title("Search").items([hotkey_field(8, "Show or hide the search bar")]),
         ]),
         SettingPage::new("OCR").icon(icon("scan-text")).description("Google Cloud Vision reads typed and handwritten text.").groups([
             SettingGroup::new().title("Google Cloud Vision").items([
@@ -340,6 +342,8 @@ fn pages(cx: &App) -> Vec<SettingPage> {
         ]),
         SettingPage::new("Tools").icon(icon("wrench")).groups([SettingGroup::new().items([
             path_field("Everything", |s| s.everything_exe.clone(), |s, v| s.everything_exe = v),
+            path_field("Everything CLI (es.exe)", |s| s.es_exe.clone(), |s, v| s.es_exe = v)
+                .description("Used by the search bar. Empty = es.exe next to Everything.exe, or on PATH."),
             path_field("7-Zip (7zG.exe)", |s| s.seven_zip.clone(), |s, v| s.seven_zip = v),
             text_field("Apps that keep the terminal shortcut", |s| s.terminal_skip.clone(), |s, v| s.terminal_skip = v)
                 .description("Comma-separated exe names, e.g. AfterFX.exe"),
