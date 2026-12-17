@@ -1,0 +1,34 @@
+//! What passes between the layers: a query in, items out.
+
+use std::any::Any;
+use std::sync::Arc;
+
+pub struct Query {
+    pub text: String,
+    /// Max items to show; sources may return up to this many each.
+    pub limit: usize,
+}
+
+/// One result. Sources fill everything but `score`; the ranker sets that.
+#[derive(Clone)]
+pub struct Item {
+    /// The source that made it, which also opens it.
+    pub source: &'static str,
+    /// Which view draws it.
+    pub kind: &'static str,
+    /// Stable across searches (e.g. the full path), to keep a row expanded.
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    /// Position in the source's own order (0 = its best).
+    pub source_rank: usize,
+    pub score: f32,
+    /// The source's own data, for its view and its activation.
+    pub data: Arc<dyn Any + Send + Sync>,
+}
+
+impl Item {
+    pub fn data<T: 'static>(&self) -> Option<&T> {
+        self.data.downcast_ref()
+    }
+}

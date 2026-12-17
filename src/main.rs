@@ -12,6 +12,7 @@ mod ocr;
 mod settings;
 mod settings_ui;
 mod snip;
+mod spotlight;
 mod toast;
 mod tools;
 mod ui;
@@ -36,6 +37,7 @@ pub const HOTKEY_OCR_CLEAN: i32 = 5;
 pub const HOTKEY_TERMINAL: i32 = 6;
 pub const HOTKEY_EVERYTHING: i32 = 7;
 pub const HOTKEY_ZIP: i32 = 8;
+pub const HOTKEY_SPOTLIGHT: i32 = 9;
 /// Checks whether the cleanup model has been idle long enough to stop it.
 const TIMER_IDLE: usize = 1;
 /// Starts a calibration; wParam 1 = silent (no dialogs, saves the result).
@@ -68,7 +70,7 @@ thread_local! {
     pub static PENDING_HOTKEY: Cell<(i32, isize)> = const { Cell::new((0, 0)) };
 }
 
-pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static str); 8] {
+pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static str); 9] {
     [
         (HOTKEY_LANG, s.lang, "language swap"),
         (HOTKEY_CAPS, s.caps, "caps swap"),
@@ -78,6 +80,7 @@ pub fn hotkey_list(s: &settings::Settings) -> [(i32, settings::Hotkey, &'static 
         (HOTKEY_TERMINAL, s.terminal, "terminal"),
         (HOTKEY_EVERYTHING, s.everything, "Everything"),
         (HOTKEY_ZIP, s.zip, "7-Zip"),
+        (HOTKEY_SPOTLIGHT, s.spotlight, "search bar"),
     ]
 }
 
@@ -104,7 +107,7 @@ pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
 
 pub fn unregister_hotkeys(hwnd: HWND) {
     unsafe {
-        for id in HOTKEY_LANG..=HOTKEY_ZIP {
+        for id in HOTKEY_LANG..=HOTKEY_SPOTLIGHT {
             UnregisterHotKey(hwnd, id);
         }
     }
@@ -424,6 +427,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             ui::close_settings();
+            spotlight::close();
             cleanup::stop_server();
             ui::remove_tray(hwnd);
             PostQuitMessage(0);
@@ -465,6 +469,10 @@ fn main() {
 
     if args.iter().any(|a| a == "--settings-ui") {
         settings_ui::run();
+        return;
+    }
+    if args.iter().any(|a| a == "--spotlight") {
+        spotlight::run(args.iter().any(|a| a == "--show"));
         return;
     }
     if args.iter().any(|a| a == "--quit") {
@@ -533,6 +541,7 @@ fn main() {
             log!("{e}");
             ui::open_settings(); // let the user pick a free shortcut
         }
+        spotlight::prewarm();
         log!("drawer started");
         if args.iter().any(|a| a == "--settings") {
             ui::open_settings();

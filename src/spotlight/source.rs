@@ -1,0 +1,22 @@
+//! Sourcing: where results come from.
+
+use super::item::{Item, Query};
+use std::sync::atomic::AtomicBool;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Activation {
+    /// Enter: open the item.
+    Open,
+    /// Ctrl+Enter: show it in its folder.
+    Reveal,
+}
+
+pub trait Source: Send + Sync {
+    /// Unique; items carry it so activation finds their source again.
+    fn name(&self) -> &'static str;
+    /// Runs on a worker thread. `cancel` turns true once a newer query has
+    /// replaced this one: stop early and return anything.
+    fn search(&self, query: &Query, cancel: &AtomicBool) -> Result<Vec<Item>, String>;
+    /// Opens one of this source's items.
+    fn activate(&self, item: &Item, how: Activation) -> Result<(), String>;
+}
