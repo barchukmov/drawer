@@ -1,5 +1,4 @@
-//! Installed apps: the app's own icon, name over where it lives, an "App"
-//! tag; expanded, its AUMID or path and what the keys do.
+//! Installed apps: the app's own icon, name over where it lives; expanded, its AUMID or path and what the keys do.
 
 use super::file::{fact, key_hint};
 use crate::spotlight::item::Item;
@@ -31,7 +30,6 @@ impl ItemView for App {
             .items_center()
             .child(icon)
             .child(super::two_lines(item, cx))
-            .child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child("App"))
             .into_any_element()
     }
 

@@ -70,8 +70,8 @@ pub(super) fn key_hint(keys: &'static str, what: &'static str, cx: &App) -> impl
 impl ItemView for File {
     fn row(&self, item: &Item, cx: &App) -> AnyElement {
         let Some(hit) = item.data::<FileHit>() else { return super::plain::Plain.row(item, cx) };
+        // The icon already says folder or file; files get their size.
         let right = match (hit.is_dir, hit.size) {
-            (true, _) => "Folder".to_string(),
             (false, Some(n)) => size_text(n),
             _ => String::new(),
         };

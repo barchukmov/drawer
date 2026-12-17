@@ -14,21 +14,26 @@ pub(crate) use crate::icons::icon;
 
 /// Title over a muted subtitle, both cut with "…" when too long. The
 /// item's matched parts of the title are drawn bold in the accent colour.
+/// Found by a nickname, the nickname is the title and the real name the
+/// subtitle.
 pub(crate) fn two_lines(item: &crate::spotlight::item::Item, cx: &gpui_kit::App) -> gpui_kit::Div {
     use gpui_kit::component::{v_flex, ActiveTheme as _};
     use gpui_kit::prelude::FluentBuilder as _;
     use gpui_kit::*;
     let style = HighlightStyle { font_weight: Some(FontWeight::BOLD), color: Some(cx.theme().primary), ..Default::default() };
-    let len = item.title.len();
-    let marks: Vec<_> = item
-        .highlights
-        .iter()
-        .filter(|r| r.start < r.end && r.end <= len && item.title.is_char_boundary(r.start) && item.title.is_char_boundary(r.end))
-        .map(|r| (r.clone(), style))
+    let (title, ranges, subtitle) = match &item.alias {
+        Some((nick, n)) => (nick, vec![0..*n], &item.title),
+        None => (&item.title, item.highlights.clone(), &item.subtitle),
+    };
+    let len = title.len();
+    let marks: Vec<_> = ranges
+        .into_iter()
+        .filter(|r| r.start < r.end && r.end <= len && title.is_char_boundary(r.start) && title.is_char_boundary(r.end))
+        .map(|r| (r, style))
         .collect();
     v_flex()
         .flex_1()
         .min_w_0()
-        .child(div().text_sm().truncate().child(StyledText::new(item.title.clone()).with_highlights(marks)))
-        .when(!item.subtitle.is_empty(), |d| d.child(div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(item.subtitle.clone())))
+        .child(div().text_sm().truncate().child(StyledText::new(title.clone()).with_highlights(marks)))
+        .when(!subtitle.is_empty(), |d| d.child(div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(subtitle.clone())))
 }

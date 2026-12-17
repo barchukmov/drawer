@@ -56,6 +56,7 @@ impl Ranker for Relevance {
         let bias = bias::current();
         for item in items.iter_mut() {
             item.score = Self::score(query, item, &bias);
+            item.alias = bias.nick_for(query, &item.id);
         }
         items.sort_by(|a, b| b.score.total_cmp(&a.score));
     }

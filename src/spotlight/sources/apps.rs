@@ -201,7 +201,7 @@ fn app_item(app: &Entry) -> Item {
     let hit = AppHit { parsing: app.parsing.clone(), target: app.target.clone(), package_dir: app.package_dir.clone(), store: app.store(), icon: icon(&app.parsing) };
     let subtitle = match (&app.target, hit.store) {
         (Some(t), _) => t.clone(),
-        (None, true) => "Microsoft Store app".into(),
+        (None, true) => String::new(), // no path to show; the icon says it's an app
         (None, false) => app.parsing.clone(),
     };
     Item::new(NAME, KIND, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), subtitle, 0, Arc::new(hit))

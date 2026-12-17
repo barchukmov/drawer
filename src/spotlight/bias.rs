@@ -96,6 +96,16 @@ impl Bias {
         }
     }
 
+    /// The item's nickname this query finds it by: the one it spells in full,
+    /// else the shortest it starts. With how many bytes the query covers.
+    pub fn nick_for(&self, query: &str, item_id: &str) -> Option<(String, usize)> {
+        let q = norm(query);
+        if q.is_empty() {
+            return None;
+        }
+        self.nicks_of(item_id).filter(|n| n.starts_with(&q)).min_by_key(|n| n.len()).map(|n| (n.to_string(), q.len()))
+    }
+
     /// Everything the bias adds to an item's score for this query.
     pub fn score(&self, query: &str, item_id: &str, title: &str) -> f32 {
         let q = norm(query);
@@ -433,6 +443,13 @@ mod tests {
         assert_eq!(b.score("b3.1", id, "blender-launcher.exe"), NICK_EXACT);
         assert_eq!(b.score("b3", id, "blender-launcher.exe"), NICK_PREFIX);
         assert_eq!(b.score("x", id, "blender-launcher.exe"), 0.);
+        // the row shows the nickname it was found by
+        assert_eq!(b.nick_for("B3", id), Some(("b3.1".to_string(), 2)));
+        assert_eq!(b.nick_for("blender", id), None);
+        let mut two = Bias::default();
+        two.set_nick("b3.1", launcher.clone()).unwrap();
+        two.set_nick("b3", launcher.clone()).unwrap();
+        assert_eq!(two.nick_for("b3", id), Some(("b3".to_string(), 2))); // the one it spells
         assert_eq!(b.wanted("b3")[0].id, id);
         // one name, one item
         b.set_nick("b3.1", saved("other", "other")).unwrap();
