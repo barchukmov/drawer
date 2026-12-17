@@ -185,8 +185,8 @@ pub fn add_tray(hwnd: HWND) {
     let s = settings::get();
     let busy = BUSY_TEXT.with_borrow(|b| b.clone());
     let tip = match &busy {
-        Some(t) => format!("drawer — {t}"),
-        None => format!("drawer — {} language, {} caps", settings::describe(s.lang), settings::describe(s.caps)),
+        Some(t) => format!("Drawer — {t}"),
+        None => format!("Drawer — {} language, {} caps", settings::describe(s.lang), settings::describe(s.caps)),
     };
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();

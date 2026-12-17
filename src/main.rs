@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "DrawerMsgWindow";
 /// The settings window's title, used to find and focus it.
-pub const SETTINGS_TITLE: &str = "drawer settings";
+pub const SETTINGS_TITLE: &str = "Drawer Settings";
 const HOTKEY_LANG: i32 = 1;
 const HOTKEY_CAPS: i32 = 2;
 pub const HOTKEY_CLEAN: i32 = 3;

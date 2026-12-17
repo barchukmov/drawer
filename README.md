@@ -1,17 +1,17 @@
-# drawer
+# Drawer
 
 *Formerly langswap.*
 
 A tiny Windows tray app that fixes text typed in the wrong keyboard layout.
 
-Typed `akuo` when you meant `שלום`? Select it and press the shortcut — drawer
+Typed `akuo` when you meant `שלום`? Select it and press the shortcut — Drawer
 retypes it on the other layout (Hebrew ⇄ English). A second shortcut flips text
 typed with Caps Lock on by mistake.
 
 It also does OCR (snip any part of the screen, get the text on the clipboard),
 cleans up messy text with a local or cloud LLM, and has a few Explorer shortcuts.
 
-drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
+Drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
 Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/langswap/issues).
 
 ## Shortcuts
@@ -29,9 +29,9 @@ Issues and suggestions are welcome — [open an issue](https://github.com/barchu
 
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
 or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
-and [gpui-kit](https://gpui-kit.com/); changes save as you make them. Click a shortcut
+and [gpui-kit](https://gpui-kit.com/), with a title bar modeled on [Zed](https://zed.dev/)'s; changes save as you make them. Click a shortcut
 and press the new keys (Backspace turns it off). If an older AutoHotkey script still holds one of these
-keys, quit it first or pick another shortcut. While drawer is working the tray icon
+keys, quit it first or pick another shortcut. While Drawer is working the tray icon
 turns orange; results and errors show as notifications.
 
 ## OCR (Google Cloud Vision)
@@ -46,7 +46,7 @@ handwritten English and Hebrew well.
 
 **Cost:** the first 1,000 images a month are free; after that Google bills per
 1,000 images. Google requires a billing account on the project even for the
-free tier. drawer counts its own calls in `drawer-usage.ini` and stops at the
+free tier. Drawer counts its own calls in `drawer-usage.ini` and stops at the
 monthly limit set in Settings (default 1,000) so you don't get billed by accident.
 *OCR languages* (default `en,iw`) are hints; leave it empty to let Vision detect.
 
@@ -61,7 +61,7 @@ Cleanup runs locally by default, with no internet and no cost:
   Download llama.cpp's Windows CPU build from its
   [releases](https://github.com/ggml-org/llama.cpp/releases) (`llama-*-bin-win-cpu-x64.zip`),
   unzip it anywhere, and point Settings → *llama-server.exe* at it (or put it in a
-  `llama\` folder next to `drawer.exe`). drawer starts the server hidden on first
+  `llama\` folder next to `drawer.exe`). Drawer starts the server hidden on first
   use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits.
 - **Cloud** — Gemini (`gemini-2.5-flash`) or Claude (`claude-haiku-5-5`) with an API
   key from [Google AI Studio](https://aistudio.google.com/apikey) or the
@@ -71,9 +71,9 @@ Cleanup runs locally by default, with no internet and no cost:
 cloud when a cloud key is set (the small local model barely edits Hebrew). **local
 model only** / **cloud only** force one.
 
-**Licensing:** drawer does not include any model or llama.cpp binary. FluidVoice's
+**Licensing:** Drawer does not include any model or llama.cpp binary. FluidVoice's
 model is licensed for personal, non-commercial use, so it's only used from your own
-FluidVoice install. Don't redistribute it with drawer.
+FluidVoice install. Don't redistribute it with Drawer.
 
 API keys are stored in plain text in `drawer.ini`. They're masked in Settings and
 never written to the log; keep the ini private.
@@ -87,16 +87,16 @@ terminal shortcut for themselves.
 
 ## How it works
 
-drawer copies the selection, maps each character through the keyboard layouts,
+Drawer copies the selection, maps each character through the keyboard layouts,
 pastes the result, and then restores your clipboard. Some apps are slow to copy or
-paste; the timings in Settings control how long drawer waits. **Calibrate timings…**
+paste; the timings in Settings control how long Drawer waits. **Calibrate timings…**
 in the tray menu measures them for the app you're using.
 
 Settings are saved to `drawer.ini` next to the exe (an existing `langswap.ini` is read
 the first time); a log goes to `drawer.log`.
 
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
-Esc, a right click, or pressing another drawer shortcut cancels. drawer reads the
+Esc, a right click, or pressing another Drawer shortcut cancels. Drawer reads the
 pixels from its own capture, so the clipboard is only touched to hand you the text.
 
 ## Build

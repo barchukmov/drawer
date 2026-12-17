@@ -8,7 +8,7 @@
 
 use crate::settings::{self, Engine, Hotkey, Secret, Settings};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Theme, TitleBar, WindowExt as _,
+    ActiveTheme as _, Icon, Theme, WindowExt as _,
     button::Button,
     h_flex, v_flex,
     input::{Input, InputEvent, InputState},
@@ -325,7 +325,7 @@ fn pages(cx: &App) -> Vec<SettingPage> {
                 ),
             )
             .description("Auto uses the local model, but sends Hebrew to the cloud when a cloud key is set.")]),
-            SettingGroup::new().title("Local model").description("llama.cpp's llama-server runs the model; drawer starts it when needed.").items([
+            SettingGroup::new().title("Local model").description("llama.cpp's llama-server runs the model; Drawer starts it when needed.").items([
                 path_field("llama-server.exe", |s| s.llama_server.clone(), |s, v| s.llama_server = v),
                 path_field("Model (.gguf)", |s| s.fluid_model.clone(), |s, v| s.fluid_model = v),
                 number_field("Unload after (minutes)", 1440., |s| s.fluid_idle_min as u64, |s, v| s.fluid_idle_min = v as u32)
@@ -344,7 +344,7 @@ fn pages(cx: &App) -> Vec<SettingPage> {
             text_field("Apps that keep the terminal shortcut", |s| s.terminal_skip.clone(), |s, v| s.terminal_skip = v)
                 .description("Comma-separated exe names, e.g. AfterFX.exe"),
         ])]),
-        SettingPage::new("Timing").icon(icon("timer")).description("How long drawer waits for apps to copy and paste.").groups([SettingGroup::new().items([
+        SettingPage::new("Timing").icon(icon("timer")).description("How long Drawer waits for apps to copy and paste.").groups([SettingGroup::new().items([
             number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),
             number_field("Wait for app before paste, max (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
             number_field("Wait after paste if read early (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
@@ -370,22 +370,110 @@ struct SettingsView;
 static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/logo.png").to_vec())));
 
-fn header(cx: &App) -> impl IntoElement {
-    TitleBar::new().child(
+// The title bar, built the way Zed builds its Windows one
+// (zed: crates/platform_title_bar): the system caption is hidden
+// (`appears_transparent`), and every part we draw is tagged with a
+// `WindowControlArea`, so Windows itself still drags, double-click maximizes,
+// snaps, shows the system menu on right click, and pops Snap Layouts over
+// the maximize button. The buttons use Windows' own icon font.
+
+/// Zed's Windows title bar height.
+const TITLE_BAR_HEIGHT: Pixels = px(32.);
+
+/// Segoe Fluent Icons on Windows 11 (build 22000+), Segoe MDL2 Assets on 10.
+fn caption_font() -> &'static str {
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+    }
+    static FONT: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let mut v: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+        v.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+        let ok = unsafe { RtlGetVersion(&mut v) } == 0;
+        if ok && v.dwBuildNumber >= 22000 { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Caption {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+impl Caption {
+    fn render(self, cx: &App) -> impl IntoElement {
+        let (id, glyph, area) = match self {
+            Self::Minimize => ("minimize", "\u{e921}", WindowControlArea::Min),
+            Self::Maximize => ("maximize", "\u{e922}", WindowControlArea::Max),
+            Self::Restore => ("restore", "\u{e923}", WindowControlArea::Max),
+            Self::Close => ("close", "\u{e8bb}", WindowControlArea::Close),
+        };
+        let (hover_bg, hover_fg, active_bg, active_fg) = match self {
+            Self::Close => {
+                // Windows' own close red.
+                let red: Hsla = rgb(0xE81120).into();
+                (red, white(), red.opacity(0.8), white().opacity(0.8))
+            }
+            _ => (cx.theme().secondary_hover, cx.theme().foreground, cx.theme().secondary_active, cx.theme().foreground),
+        };
         h_flex()
-            .gap_2()
-            .child(img(LOGO.clone()).size(px(18.)))
-            .child(div().text_sm().font_semibold().child("drawer"))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Settings")),
-    )
+            .id(id)
+            .justify_center()
+            .items_center()
+            .occlude()
+            .w(px(36.))
+            .h_full()
+            .text_size(px(10.))
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .active(move |s| s.bg(active_bg).text_color(active_fg))
+            .window_control_area(area)
+            .child(glyph)
+    }
+}
+
+fn title_bar(window: &Window, cx: &App) -> impl IntoElement {
+    let fg = if window.is_window_active() { cx.theme().foreground } else { cx.theme().muted_foreground };
+    h_flex()
+        .id("title-bar")
+        .window_control_area(WindowControlArea::Drag)
+        .flex_shrink_0()
+        .w_full()
+        .h(TITLE_BAR_HEIGHT)
+        .justify_between()
+        .items_center()
+        .bg(cx.theme().title_bar)
+        .border_b_1()
+        .border_color(cx.theme().title_bar_border)
+        .text_color(fg)
+        .child(
+            h_flex()
+                .pl_3()
+                .gap_2()
+                .items_center()
+                .child(img(LOGO.clone()).size(px(16.)))
+                .child(div().text_xs().font_semibold().child("Drawer"))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Settings")),
+        )
+        .child(
+            h_flex()
+                .h_full()
+                .font_family(caption_font())
+                .child(Caption::Minimize.render(cx))
+                .child(if window.is_maximized() { Caption::Restore } else { Caption::Maximize }.render(cx))
+                .child(Caption::Close.render(cx)),
+        )
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .child(header(cx))
+            .child(title_bar(window, cx))
             .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").sidebar_width(px(200.)).pages(pages(cx))))
     }
 }
@@ -397,7 +485,9 @@ pub fn run() {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(920.), px(640.)), cx)),
-            ..TitleBar::window_options()
+            // Hide the system caption; `title_bar` draws ours (see above).
+            titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: None }),
+            ..Default::default()
         };
         open_window(options, cx, |window, cx| {
             // The tray finds this window by its title (to focus or close it).

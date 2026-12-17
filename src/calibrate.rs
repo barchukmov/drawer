@@ -45,7 +45,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let (t, c) = (wide(text), wide("drawer calibration"));
+    let (t, c) = (wide(text), wide("Drawer calibration"));
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags | MB_SETFOREGROUND | MB_TOPMOST) }
 }
 

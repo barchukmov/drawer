@@ -98,7 +98,7 @@ fn reserve_call(limit: u32) -> Result<u32, String> {
     let old = crate::settings::read_with_legacy("drawer-usage.ini", "langswap-usage.ini").ok_or(()).unwrap_or_default();
     let mut lines: Vec<String> = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != month)).map(str::to_string).collect();
     if lines.is_empty() {
-        lines.push("; Google Cloud Vision calls per month, counted by drawer".into());
+        lines.push("; Google Cloud Vision calls per month, counted by Drawer".into());
     }
     lines.push(format!("{month}={}", used + 1));
     let _ = std::fs::write(usage_path(), lines.join("\n") + "\n");
