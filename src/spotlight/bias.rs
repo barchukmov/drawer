@@ -103,7 +103,7 @@ impl Bias {
         if q.is_empty() {
             return None;
         }
-        self.nicks_of(item_id).filter(|n| n.starts_with(&q)).min_by_key(|n| n.len()).map(|n| (n.to_string(), q.len()))
+        self.nicks_of(item_id).filter(|n| n.to_lowercase().starts_with(&q)).min_by_key(|n| n.len()).map(|n| (n.to_string(), q.len()))
     }
 
     /// Everything the bias adds to an item's score for this query.
@@ -118,6 +118,7 @@ impl Bias {
         }
         let mut nick = 0f32;
         for n in self.nicks_of(item_id) {
+            let n = n.to_lowercase();
             if n == q {
                 nick = nick.max(NICK_EXACT);
             } else if n.starts_with(&q) {
@@ -142,7 +143,7 @@ impl Bias {
         }
         let mut out: Vec<Saved> = Vec::new();
         for n in &self.nicks {
-            if n.nick.starts_with(&q) && !out.iter().any(|s| s.id == n.item.id) {
+            if n.nick.to_lowercase().starts_with(&q) && !out.iter().any(|s| s.id == n.item.id) {
                 out.push(n.item.clone());
             }
         }
@@ -185,23 +186,25 @@ impl Bias {
         }
     }
 
-    /// Sets a nickname; a nickname names one item, so it moves if taken.
+    /// Sets a nickname, kept as typed (matched ignoring case); a nickname
+    /// names one item, so it moves if taken.
     pub fn set_nick(&mut self, nick: &str, item: Saved) -> Result<(), String> {
-        let nick = norm(nick);
+        let nick = tidy(nick);
         if nick.is_empty() {
             return Err("A nickname can't be empty.".into());
         }
         if nick.contains(['\t', '\n']) {
             return Err("A nickname can't have tabs or line breaks.".into());
         }
-        self.nicks.retain(|n| n.nick != nick);
+        let key = nick.to_lowercase();
+        self.nicks.retain(|n| n.nick.to_lowercase() != key);
         self.nicks.push(Nick { nick, item });
         Ok(())
     }
 
     pub fn remove_nick(&mut self, nick: &str) {
         let nick = norm(nick);
-        self.nicks.retain(|n| n.nick != nick);
+        self.nicks.retain(|n| n.nick.to_lowercase() != nick);
     }
 
     pub fn toggle_favorite_folder(&mut self, folder: &str) {
@@ -276,8 +279,14 @@ impl Bias {
     }
 }
 
+/// Single spaces, case kept.
+fn tidy(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Single spaces, lower case: for comparing.
 fn norm(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    tidy(s).to_lowercase()
 }
 
 fn is_path(id: &str) -> bool {
@@ -444,7 +453,7 @@ mod tests {
         assert_eq!(b.score("b3", id, "blender-launcher.exe"), NICK_PREFIX);
         assert_eq!(b.score("x", id, "blender-launcher.exe"), 0.);
         // the row shows the nickname it was found by
-        assert_eq!(b.nick_for("B3", id), Some(("b3.1".to_string(), 2)));
+        assert_eq!(b.nick_for("b3", id), Some(("B3.1".to_string(), 2))); // kept as typed
         assert_eq!(b.nick_for("blender", id), None);
         let mut two = Bias::default();
         two.set_nick("b3.1", launcher.clone()).unwrap();
