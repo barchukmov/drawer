@@ -12,7 +12,7 @@ It also does OCR (snip any part of the screen, get the text on the clipboard),
 cleans up messy text with a local or cloud LLM, and has a few Explorer shortcuts.
 
 Drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
-Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/langswap/issues).
+Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/drawer/issues).
 
 ## Shortcuts
 
