@@ -4,6 +4,7 @@ mod calibrate;
 mod cleanup;
 mod clip;
 mod http;
+mod icons;
 mod jobs;
 mod keys;
 mod layout;

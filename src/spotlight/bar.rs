@@ -29,6 +29,8 @@ const LIST_PAD: f32 = 6.;
 const LIMIT: usize = 50;
 /// Wait for a pause in typing before searching.
 const DEBOUNCE: Duration = Duration::from_millis(60);
+/// Group name of a result row, so its buttons can show on hover.
+const ROW_GROUP: &str = "result-row";
 
 /// What the user can say about a result, from its buttons or Ctrl+key.
 #[derive(Clone, Copy)]
@@ -60,6 +62,10 @@ struct Bar {
     items: Vec<Item>,
     errors: Vec<String>,
     selected: usize,
+    /// The user moved the selection (keys, click, a row's button) since the
+    /// query last changed. Until then it stays on the top result as later
+    /// results merge in; after, it follows the item they picked.
+    moved: bool,
     /// The expanded item's id.
     expanded: Option<String>,
     /// The query the shown results are for.
@@ -112,6 +118,7 @@ impl Bar {
             items: Vec::new(),
             errors: Vec::new(),
             selected: 0,
+            moved: false,
             expanded: None,
             shown_for: String::new(),
             pending: false,
@@ -133,6 +140,9 @@ impl Bar {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         let text = self.query(cx);
+        if text != self.shown_for {
+            self.moved = false;
+        }
         if text.trim().is_empty() {
             self._search = None;
             self.show(text, engine::Outcome { items: Vec::new(), errors: Vec::new() }, false, window, cx);
@@ -183,8 +193,9 @@ impl Bar {
         for e in &outcome.errors {
             crate::log!("spotlight: {e}");
         }
-        // Keep the selection on the same item when later results arrive.
-        let keep = (query == self.shown_for).then(|| self.items.get(self.selected).map(|i| i.id.clone())).flatten();
+        // Later results for the same query: keep the selection on the item
+        // the user moved to; otherwise the top result stays selected.
+        let keep = (self.moved && query == self.shown_for).then(|| self.items.get(self.selected).map(|i| i.id.clone())).flatten();
         self.items = outcome.items;
         self.errors = outcome.errors;
         self.shown_for = query;
@@ -234,6 +245,7 @@ impl Bar {
             return;
         }
         self.selected = ix.min(self.items.len() - 1);
+        self.moved = true;
         self.scroll.scroll_to_item(self.selected);
         cx.notify();
     }
@@ -281,6 +293,7 @@ impl Bar {
     fn bias_action(&mut self, ix: usize, action: BiasAction, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.items.get(ix).cloned() else { return };
         self.selected = ix;
+        self.moved = true;
         let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
         let done = match action {
             BiasAction::Pin => bias::update(|b| b.toggle_pin(saved)),
@@ -425,32 +438,32 @@ impl Bar {
         }
     }
 
-    /// Marks for what the user said about an item (nickname, pinned,
-    /// pushed down) and, on the selected row, buttons to change it.
+    /// Buttons for what the user can say about an item (nickname, pin,
+    /// favorite folder, push down, reset rank), shown on the selected row and
+    /// on the row under the mouse. Elsewhere only the ones that are on stay
+    /// visible, as marks. Hidden buttons keep their space, so hovering or
+    /// selecting a row doesn't shift its title.
     fn bias_controls(&self, ix: usize, item: &Item, b: &bias::Bias, selected: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let pinned = b.pin_index(&item.id).is_some();
         let buried = b.is_buried(&item.id);
         let nicks: Vec<String> = b.nicks_of(&item.id).map(str::to_string).collect();
         let fav_folder = folder_of(item).map(|f| b.is_favorite_folder(&f));
-        let picked = selected && super::history::total(&item.id) > 0;
+        let picked = super::history::total(&item.id) > 0;
         let tag_bg = cx.theme().secondary;
         let mut row = h_flex().gap_1().items_center().flex_shrink_0();
         for n in nicks.iter().take(2) {
             row = row.child(div().px_1p5().rounded(px(4.)).bg(tag_bg).text_xs().text_color(muted).child(n.clone()));
         }
-        if !selected {
-            return row
-                .when(pinned, |d| d.child(super::views::icon("pin").size(px(13.)).text_color(muted)))
-                .when(buried, |d| d.child(super::views::icon("arrow-down").size(px(13.)).text_color(muted)));
-        }
-        let button = |id: &'static str, icon: &'static str, on: bool, tip: &'static str, action: BiasAction, cx: &mut Context<Self>| {
+        // `mark`: stays visible when the row is neither selected nor hovered.
+        let button = |id: &'static str, icon: &'static str, on: bool, mark: bool, tip: &'static str, action: BiasAction, cx: &mut Context<Self>| {
             div()
                 .id((id, ix))
                 .p_1()
                 .rounded(px(4.))
                 .when(on, |d| d.bg(gpui_kit::black().opacity(0.08)))
                 .hover(|s| s.bg(gpui_kit::black().opacity(0.12)))
+                .when(!selected && !mark, |d| d.opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)))
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
                 .child(super::views::icon(icon).size(px(14.)).text_color(muted))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -459,14 +472,14 @@ impl Bar {
                 }))
         };
         row = row
-            .child(button("nick", "tag", !nicks.is_empty(), "Nickname (Ctrl+N)", BiasAction::Nickname, cx))
-            .child(button("pin", if pinned { "pin-off" } else { "pin" }, pinned, if pinned { "Unpin (Ctrl+P)" } else { "Pin to the top (Ctrl+P)" }, BiasAction::Pin, cx));
+            .child(button("nick", "tag", !nicks.is_empty(), false, "Nickname (Ctrl+N)", BiasAction::Nickname, cx))
+            .child(button("pin", "pin", pinned, pinned, if pinned { "Unpin (Ctrl+P)" } else { "Pin to the top (Ctrl+P)" }, BiasAction::Pin, cx));
         if let Some(fav) = fav_folder {
-            row = row.child(button("folder", "folder-heart", fav, if fav { "Stop favoring its folder (Ctrl+F)" } else { "Favor its folder (Ctrl+F)" }, BiasAction::FavoriteFolder, cx));
+            row = row.child(button("folder", "folder-heart", fav, fav, if fav { "Stop favoring its folder (Ctrl+F)" } else { "Favor its folder (Ctrl+F)" }, BiasAction::FavoriteFolder, cx));
         }
-        row = row.child(button("bury", "arrow-down", buried, if buried { "Stop pushing down (Ctrl+B)" } else { "Push to the back (Ctrl+B)" }, BiasAction::Bury, cx));
+        row = row.child(button("bury", "arrow-down", buried, buried, if buried { "Stop pushing down (Ctrl+B)" } else { "Push to the back (Ctrl+B)" }, BiasAction::Bury, cx));
         if picked {
-            row = row.child(button("reset", "rotate-ccw", false, "Reset its rank (Ctrl+R)", BiasAction::ResetRank, cx));
+            row = row.child(button("reset", "rotate-ccw", false, false, "Reset its rank (Ctrl+R)", BiasAction::ResetRank, cx));
         }
         row
     }
@@ -482,6 +495,7 @@ impl Bar {
         let (sel_bg, hover_bg, muted) = (theme.accent, theme.accent.opacity(0.5), theme.muted_foreground);
         v_flex()
             .id(ix)
+            .group(ROW_GROUP)
             .mx(px(LIST_PAD))
             .rounded(px(8.))
             .when(selected, |d| d.bg(sel_bg))
@@ -591,7 +605,7 @@ pub fn run(show: bool) {
     }
     // Read the installed apps now, so they're ready by the first search.
     super::sources::apps::prewarm();
-    application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    application().with_assets(crate::icons::Assets).run(move |cx| {
         init(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let options = WindowOptions {
@@ -609,7 +623,14 @@ pub fn run(show: bool) {
         open_window(options, cx, move |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
             window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
-            cx.new(|cx| Bar::new(window, cx))
+            let bar = cx.new(|cx| Bar::new(window, cx));
+            // A window opened hidden is created at Windows' default size
+            // (CW_USEDEFAULT, most of the screen wide); GPUI only applies the
+            // bounds asked for above when it activates the window itself. We
+            // show it with our own SetWindowPos (`super::show`), which keeps
+            // the size, so size it now or the first show comes up wide.
+            bar.read(cx).fit(window);
+            bar
         })
         .detach_and_log_err(cx);
         if show {

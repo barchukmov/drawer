@@ -8,7 +8,7 @@
 
 use crate::settings::{self, Engine, Hotkey, Secret, Settings};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Theme, WindowExt as _,
+    ActiveTheme as _, Theme, WindowExt as _,
     button::{Button, ButtonVariants as _},
     Disableable as _, Sizable as _,
     h_flex, v_flex,
@@ -51,9 +51,7 @@ fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     tell_tray(crate::WM_RELOAD_SETTINGS, 0);
 }
 
-fn icon(name: &str) -> Icon {
-    Icon::default().path(format!("icons/{name}.svg"))
-}
+use crate::icons::icon;
 
 // ------------------------------------------------------------ fields ----
 
@@ -717,7 +715,7 @@ impl Render for SettingsView {
 }
 
 pub fn run() {
-    application().with_assets(assets::Assets).run(|cx| {
+    application().with_assets(crate::icons::Assets).run(|cx| {
         init(cx);
         cx.set_global(Current(settings::load()));
         cx.on_window_closed(|cx, _| cx.quit()).detach();
