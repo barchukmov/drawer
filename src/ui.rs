@@ -31,59 +31,40 @@ fn wide(s: &str) -> Vec<u16> {
 
 // ---------------------------------------------------------------- icon ----
 
-// Tray icons are drawn at runtime from `logo_pixels`.
+/// The logo, drawn once as paths in assets/logo.svg (`#TILE` is the tile
+/// colour) and rasterized at whatever size is needed.
+const LOGO_SVG: &str = include_str!("../assets/logo.svg");
+
 /// drawer's logo, a white "D" on a rounded tile, as top-down 0xAARRGGBB
-/// pixels. The same drawing is the tray icon, the exe/taskbar icon
-/// (assets/drawer.ico, made by the `write_logo_assets` test) and the toast's.
+/// pixels with straight (not premultiplied) alpha. The same drawing is the
+/// tray icon, the exe/taskbar icon (assets/drawer.ico, made by the
+/// `write_logo_assets` test) and the toast's.
 pub fn logo_pixels(size: i32, (bg_r, bg_g, bg_b): (u32, u32, u32)) -> Vec<u32> {
-    unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = size;
-        bi.bmiHeader.biHeight = -size;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        let old = SelectObject(dc, color);
-        // white glyph on black = coverage mask
-        let face = wide("Segoe UI");
-        let font = CreateFontW(-(size * 4 / 5), 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, ANTIALIASED_QUALITY as u32, 0, face.as_ptr());
-        let oldf = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0x00FFFFFF);
-        let mut rc = RECT { left: 0, top: 0, right: size, bottom: size - size / 16 };
-        let glyph = wide("D");
-        DrawTextW(dc, glyph.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        GdiFlush();
-        let px = std::slice::from_raw_parts(bits as *const u32, (size * size) as usize);
-        let r = size as f32 / 4.0;
-        let mut out = vec![0u32; px.len()];
-        for y in 0..size {
-            for x in 0..size {
-                let i = (y * size + x) as usize;
-                let cov = (px[i] >> 8) & 0xFF;
-                // rounded corners, with a softened edge
-                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let dx = (r - cx).max(cx - (size as f32 - r)).max(0.0);
-                let dy = (r - cy).max(cy - (size as f32 - r)).max(0.0);
-                let edge = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-                if edge <= 0.0 {
-                    continue;
-                }
-                let a = (edge * 255.0) as u32;
-                let mix = |bg: u32| (bg * (255 - cov) + 255 * cov) / 255;
-                out[i] = (a << 24) | (mix(bg_r) << 16) | (mix(bg_g) << 8) | mix(bg_b);
-            }
-        }
-        SelectObject(dc, oldf);
-        DeleteObject(font);
-        SelectObject(dc, old);
-        DeleteObject(color);
-        DeleteDC(dc);
-        out
-    }
+    let svg = LOGO_SVG.replace("#TILE", &format!("#{bg_r:02X}{bg_g:02X}{bg_b:02X}"));
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).expect("assets/logo.svg parses");
+    let n = size.max(1) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(n, n).expect("icon size");
+    let k = n as f32 / tree.size().width();
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
+    pixmap
+        .pixels()
+        .iter()
+        .map(|p| {
+            let c = p.demultiply();
+            (c.alpha() as u32) << 24 | (c.red() as u32) << 16 | (c.green() as u32) << 8 | c.blue() as u32
+        })
+        .collect()
+}
+
+/// The logo as a PNG (for assets/logo.png and the 256 px icon entry).
+#[cfg(test)]
+fn logo_png(size: i32) -> Vec<u8> {
+    let svg = LOGO_SVG.replace("#TILE", "#2563EB");
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size as u32, size as u32).unwrap();
+    let k = size as f32 / tree.size().width();
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
+    pixmap.encode_png().unwrap()
 }
 
 /// The logo as an icon handle (alpha-blended edges).
@@ -110,7 +91,6 @@ pub fn make_icon(size: i32, bg: (u32, u32, u32)) -> HICON {
 
 #[cfg(test)]
 mod logo_tests {
-    /// Regenerates assets/drawer.ico (embedded in the exe by build.rs) and
     /// Dumps the tray icon at common sizes, for looking at.
     /// Run: cargo test dump_tray_icons -- --ignored
     #[test]
@@ -123,35 +103,40 @@ mod logo_tests {
         }
     }
 
-    /// assets/logo-*.rgba from the same drawing as the tray icon.
+    /// Regenerates assets/drawer.ico (embedded in the exe by build.rs) and
+    /// assets/logo.png from assets/logo.svg.
     /// Run: cargo test write_logo_assets -- --ignored
     #[test]
     #[ignore]
     fn write_logo_assets() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         std::fs::create_dir_all(&dir).unwrap();
-        let sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
-        // ICO with 32-bit BMP entries
+        let sizes = [16, 20, 24, 32, 40, 48, 64, 256];
         let mut ico = Vec::new();
         ico.extend([0u8, 0, 1, 0]);
         ico.extend((sizes.len() as u16).to_le_bytes());
         let mut images = Vec::new();
         for &s in &sizes {
-            let px = super::logo_pixels(s, super::BLUE);
-            let mut img = Vec::new();
-            img.extend(40u32.to_le_bytes());
-            img.extend((s as i32).to_le_bytes());
-            img.extend((s as i32 * 2).to_le_bytes());
-            img.extend(1u16.to_le_bytes());
-            img.extend(32u16.to_le_bytes());
-            img.extend([0u8; 24]);
-            for y in (0..s).rev() {
-                for x in 0..s {
-                    img.extend(px[(y * s + x) as usize].to_le_bytes());
+            let img = if s >= 256 {
+                super::logo_png(s) // PNG-compressed
+            } else {
+                let px = super::logo_pixels(s, super::BLUE);
+                let mut img = Vec::new();
+                img.extend(40u32.to_le_bytes());
+                img.extend((s as i32).to_le_bytes());
+                img.extend((s as i32 * 2).to_le_bytes());
+                img.extend(1u16.to_le_bytes());
+                img.extend(32u16.to_le_bytes());
+                img.extend([0u8; 24]);
+                for y in (0..s).rev() {
+                    for x in 0..s {
+                        img.extend(px[(y * s + x) as usize].to_le_bytes());
+                    }
                 }
-            }
-            let row = ((s + 31) / 32 * 4) as usize;
-            img.extend(vec![0u8; row * s as usize]); // AND mask: alpha decides
+                let row = ((s + 31) / 32 * 4) as usize;
+                img.extend(vec![0u8; row * s as usize]); // AND mask: alpha decides
+                img
+            };
             images.push((s, img));
         }
         let mut offset = 6 + 16 * sizes.len() as u32;
@@ -168,10 +153,23 @@ mod logo_tests {
             ico.extend(img);
         }
         std::fs::write(dir.join("drawer.ico"), ico).unwrap();
-        // raw pixels for the PNG used in the settings header
-        let px = super::logo_pixels(128, super::BLUE);
-        let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
-        std::fs::write(std::env::temp_dir().join("drawer-logo-128.bgra"), bytes).unwrap();
+        std::fs::write(dir.join("logo.png"), super::logo_png(128)).unwrap();
+    }
+
+    /// Writes a comparison sheet of the renders at tray sizes, scaled up.
+    /// Run: cargo test dump_logo_sheet -- --ignored
+    #[test]
+    #[ignore]
+    fn dump_logo_sheet() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let mut out = String::new();
+        for s in [16, 20, 24, 32] {
+            let px = super::logo_pixels(s, super::BLUE);
+            let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
+            std::fs::write(dir.join(format!("logo-new-{s}.bgra")), bytes).unwrap();
+            out.push_str(&format!("{s} "));
+        }
+        println!("{out}");
     }
 }
 
