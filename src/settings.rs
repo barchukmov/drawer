@@ -52,34 +52,34 @@ impl Engine {
     }
 }
 
-/// Drawer's shortcuts are off while this program is focused, so the program
-/// gets the keys itself.
+/// One shortcut is off while this program is focused, so the program gets
+/// the keys itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffRule {
     /// Exe name, e.g. `AfterFX.exe` (compared ignoring case).
     pub exe: String,
-    /// The item (`Binding::item.id`) whose shortcut is off; None = all.
-    pub item: Option<String>,
+    /// The item (`Binding::item.id`) whose shortcut is off.
+    pub item: String,
 }
 
 impl OffRule {
-    /// A `shortcut_off=` value: `<exe>\t<item id, or empty for all>`.
+    /// A `shortcut_off=` value: `<exe>\t<item id>`.
     fn parse(v: &str) -> Option<OffRule> {
-        let (exe, item) = v.split_once('\t').unwrap_or((v, ""));
+        let (exe, item) = v.split_once('\t')?;
         let (exe, item) = (exe.trim(), item.trim());
-        (!exe.is_empty()).then(|| OffRule { exe: exe.into(), item: (!item.is_empty()).then(|| item.into()) })
+        (!exe.is_empty() && !item.is_empty()).then(|| OffRule { exe: exe.into(), item: item.into() })
     }
 
     /// The rules `terminal_skip=` meant: comma-separated exe names that
     /// kept the terminal shortcut.
     fn from_terminal_skip(v: &str) -> Vec<OffRule> {
-        v.split(',').filter_map(OffRule::parse).map(|r| OffRule { item: Some("action:terminal".into()), ..r }).collect()
+        v.split(',').map(str::trim).filter(|exe| !exe.is_empty()).map(|exe| OffRule { exe: exe.into(), item: "action:terminal".into() }).collect()
     }
 }
 
 /// Whether `item`'s shortcut is off while `exe` is focused.
 pub fn is_off(rules: &[OffRule], exe: &str, item: &str) -> bool {
-    rules.iter().any(|r| r.exe.eq_ignore_ascii_case(exe) && r.item.as_deref().is_none_or(|i| i == item))
+    rules.iter().any(|r| r.exe.eq_ignore_ascii_case(exe) && r.item == item)
 }
 
 #[derive(Clone, Debug)]
@@ -234,8 +234,8 @@ fn parse(text: &str) -> Settings {
     for b in s.bindings.iter_mut().filter(|b| b.item.id == bindings::OLD_EVERYTHING) {
         b.item = everything.clone();
     }
-    for r in s.shortcuts_off.iter_mut().filter(|r| r.item.as_deref() == Some(bindings::OLD_EVERYTHING)) {
-        r.item = Some(everything.id.clone());
+    for r in s.shortcuts_off.iter_mut().filter(|r| r.item == bindings::OLD_EVERYTHING) {
+        r.item = everything.id.clone();
     }
     s
 }
@@ -261,10 +261,11 @@ fn to_text(s: &Settings) -> String {
     for b in &s.bindings {
         shortcuts += &format!("; {}\n{}={}\n", describe(b.hotkey), bindings::KEY, bindings::format(b));
     }
-    shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id, or empty for all>\nshortcuts_off_saved=1\n";
-    for r in &s.shortcuts_off {
+    shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id>\nshortcuts_off_saved=1\n";
+    // A removed shortcut takes its programs with it, wherever it was removed.
+    for r in s.shortcuts_off.iter().filter(|r| bindings::of(&s.bindings, &r.item).is_some()) {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        shortcuts += &format!("shortcut_off={}\t{}\n", clean(&r.exe), clean(r.item.as_deref().unwrap_or("")));
+        shortcuts += &format!("shortcut_off={}\t{}\n", clean(&r.exe), clean(&r.item));
     }
     text
         + "\n; OCR + text cleanup. API keys are stored here in plain text: keep this file private.\n"
@@ -394,16 +395,19 @@ mod tests {
 
     #[test]
     fn off_rules_migrate_and_round_trip() {
-        let rule = |exe: &str, item: Option<&str>| OffRule { exe: exe.into(), item: item.map(Into::into) };
+        let rule = |exe: &str, item: &str| OffRule { exe: exe.into(), item: item.into() };
         // new install, and the old terminal-only list
-        assert_eq!(parse("").shortcuts_off, vec![rule("AfterFX.exe", Some("action:terminal"))]);
+        assert_eq!(parse("").shortcuts_off, vec![rule("AfterFX.exe", "action:terminal")]);
         let mut s = parse("terminal_skip=AfterFX.exe, Blender.exe\n");
-        assert_eq!(s.shortcuts_off, vec![rule("AfterFX.exe", Some("action:terminal")), rule("Blender.exe", Some("action:terminal"))]);
-        s.shortcuts_off.push(rule("game.exe", None));
+        assert_eq!(s.shortcuts_off, vec![rule("AfterFX.exe", "action:terminal"), rule("Blender.exe", "action:terminal")]);
+        s.shortcuts_off.push(rule("game.exe", "action:ocr"));
         assert_eq!(parse(&to_text(&s)).shortcuts_off, s.shortcuts_off);
         assert!(is_off(&s.shortcuts_off, "GAME.EXE", "action:ocr"));
         assert!(is_off(&s.shortcuts_off, "afterfx.exe", "action:terminal"));
         assert!(!is_off(&s.shortcuts_off, "afterfx.exe", "action:ocr"));
+        // a shortcut that's gone takes its rules with it, and only its own
+        bindings::remove(&mut s.bindings, "action:terminal");
+        assert_eq!(parse(&to_text(&s)).shortcuts_off, vec![rule("game.exe", "action:ocr")]);
         // emptied stays empty
         s.shortcuts_off.clear();
         assert!(parse(&to_text(&s)).shortcuts_off.is_empty());

@@ -15,6 +15,8 @@ const TIMER_HIDE: usize = 1;
 const TIMER_DOTS: usize = 2;
 const DONE_MS: u32 = 2200;
 const ERROR_MS: u32 = 6000;
+/// News nobody is waiting for needs longer to be noticed.
+const NEWS_MS: u32 = 6000;
 /// Logo size, at 96 dpi.
 const LOGO: i32 = 20;
 
@@ -23,6 +25,8 @@ pub enum Kind {
     /// Work in progress: stays up, with animated dots, until replaced.
     Progress,
     Done,
+    /// Something that happened by itself (an update).
+    News,
     Error,
 }
 
@@ -194,6 +198,9 @@ pub fn show(text: &str, kind: Kind) {
         let x = mi.rcWork.right - w - margin;
         let y = mi.rcWork.bottom - h - margin;
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if kind == Kind::News {
+            crate::log!("toast {text:?} at {x},{y} {w}x{h}, visible: {}", IsWindowVisible(hwnd) != 0);
+        }
         let r = scale(10, dpi);
         SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r), 1);
         InvalidateRect(hwnd, std::ptr::null(), 1);
@@ -206,6 +213,9 @@ pub fn show(text: &str, kind: Kind) {
             }
             Kind::Done => {
                 SetTimer(hwnd, TIMER_HIDE, DONE_MS, None);
+            }
+            Kind::News => {
+                SetTimer(hwnd, TIMER_HIDE, NEWS_MS, None);
             }
             Kind::Error => {
                 SetTimer(hwnd, TIMER_HIDE, ERROR_MS, None);

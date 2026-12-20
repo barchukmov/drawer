@@ -20,15 +20,15 @@
 
 mod bar;
 pub(crate) mod bias;
-mod engine;
+pub(crate) mod engine;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
-mod item;
-mod rank;
-mod source;
+pub(crate) mod item;
+pub(crate) mod rank;
+pub(crate) mod source;
 pub(crate) mod sources;
-mod view;
-mod views;
+pub(crate) mod view;
+pub(crate) mod views;
 
 pub use bar::run;
 

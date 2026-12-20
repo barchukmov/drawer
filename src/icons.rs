@@ -30,12 +30,13 @@ gpui_kit::assets::icon_assets!(
         RotateCcw,
         Tag,
         // settings
+        Ban,
         FolderPlus,
+        GripVertical,
         PinOff,
         ScanText,
         Sparkles,
-        Timer,
-        Wrench,
+        SquareTerminal,
         X,
     ]
 );
@@ -144,7 +145,14 @@ mod tests {
     #[test]
     fn every_icon_used_is_bundled() {
         let sources = [
-            include_str!("settings_ui.rs"),
+            include_str!("settings_ui/fields.rs"),
+            include_str!("settings_ui/mod.rs"),
+            include_str!("settings_ui/picker.rs"),
+            include_str!("settings_ui/rows.rs"),
+            include_str!("settings_ui/search.rs"),
+            include_str!("settings_ui/shortcuts.rs"),
+            include_str!("settings_ui/title_bar.rs"),
+            include_str!("settings_ui/tools.rs"),
             include_str!("spotlight/bar.rs"),
             include_str!("spotlight/views/mod.rs"),
             include_str!("spotlight/views/app.rs"),
@@ -153,7 +161,7 @@ mod tests {
             include_str!("spotlight/views/action.rs"),
         ];
         // Literals that happen to be icon names but aren't used as icons.
-        let not_icons = ["cloud", "expand", "space"];
+        let not_icons = ["cloud", "expand", "grip", "space"];
         let mut missing = Vec::new();
         for src in sources {
             for lit in src.split('"').skip(1).step_by(2) {

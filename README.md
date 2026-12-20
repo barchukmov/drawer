@@ -66,7 +66,7 @@ handwritten English and Hebrew well.
 1. In the [Google Cloud console](https://console.cloud.google.com/), create a project,
    enable the **Cloud Vision API**, and create an **API key** (APIs & Services →
    Credentials). Restricting the key to the Vision API is a good idea.
-2. Paste it into Settings → *Google Vision API key*.
+2. Paste it into Settings → OCR → *API key*.
 
 **Cost:** the first 1,000 images a month are free; after that Google bills per
 1,000 images. Google requires a billing account on the project even for the

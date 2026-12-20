@@ -764,7 +764,7 @@ fn main() {
         log!("drawer started");
         if args.iter().any(|a| a == update::AFTER_UPDATE) {
             // The old copy quit for this one; say so, or the restart is silent.
-            ui::notify("Drawer updated to the latest build", ui::Kind::Info);
+            toast::show("Drawer updated to the latest build", toast::Kind::News);
         }
         if open_settings {
             ui::open_settings();
