@@ -50,6 +50,9 @@ pub struct Nick {
     /// As typed, lowercased.
     pub nick: String,
     pub item: Saved,
+    /// Its picture: `lucide:<name>` or the full path of an image file.
+    /// None = the item's own icon.
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -197,9 +200,23 @@ impl Bias {
             return Err("A nickname can't have tabs or line breaks.".into());
         }
         let key = nick.to_lowercase();
+        let icon = self.nicks.iter().find(|n| n.nick.to_lowercase() == key && n.item.id == item.id).and_then(|n| n.icon.clone());
         self.nicks.retain(|n| n.nick.to_lowercase() != key);
-        self.nicks.push(Nick { nick, item });
+        self.nicks.push(Nick { nick, item, icon });
         Ok(())
+    }
+
+    /// Sets a nickname's icon (see [`Nick::icon`]), or removes it.
+    pub fn set_nick_icon(&mut self, nick: &str, icon: Option<String>) {
+        let key = norm(nick);
+        if let Some(n) = self.nicks.iter_mut().find(|n| n.nick.to_lowercase() == key) {
+            n.icon = icon;
+        }
+    }
+
+    /// The icon of the item's first nickname that has one.
+    pub fn icon_of(&self, id: &str) -> Option<&str> {
+        self.nicks.iter().filter(|n| n.item.id == id).find_map(|n| n.icon.as_deref())
     }
 
     pub fn remove_nick(&mut self, nick: &str) {
@@ -245,7 +262,8 @@ impl Bias {
                 "bury" => b.buried_items.extend(saved(1)),
                 "nick" => {
                     if let (Some(n), Some(item)) = (f.get(1), saved(2)) {
-                        b.nicks.push(Nick { nick: n.to_string(), item });
+                        let icon = f.get(5).filter(|s| !s.is_empty()).map(|s| s.to_string());
+                        b.nicks.push(Nick { nick: n.to_string(), item, icon });
                     }
                 }
                 "favorite-folder" => b.favorite_folders.extend(f.get(1).map(|s| s.to_string())),
@@ -264,7 +282,11 @@ impl Bias {
             out += &format!("pin\t{}\n", saved(s));
         }
         for n in &self.nicks {
-            out += &format!("nick\t{}\t{}\n", clean(&n.nick), saved(&n.item));
+            out += &format!("nick\t{}\t{}", clean(&n.nick), saved(&n.item));
+            if let Some(icon) = &n.icon {
+                out += &format!("\t{}", clean(icon));
+            }
+            out.push('\n');
         }
         for s in &self.buried_items {
             out += &format!("bury\t{}\n", saved(s));

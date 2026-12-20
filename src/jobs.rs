@@ -186,8 +186,8 @@ fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows Terminal in the active Explorer folder. Apps listed in
-/// `terminal_skip` keep the shortcut: it's passed through to them. (Picked
+/// Windows Terminal in the active Explorer folder. Apps with a
+/// `shortcuts_off` rule keep the shortcut: it's passed through to them. (Picked
 /// in the search bar, there's no shortcut to pass.)
 pub fn terminal(c: &Ctx) -> Result<(), String> {
     let cfg = settings::get();
@@ -196,7 +196,7 @@ pub fn terminal(c: &Ctx) -> Result<(), String> {
     unsafe { GetWindowThreadProcessId(fg, &mut pid) };
     let app = process_name(pid);
     if let Some((id, hk)) = c.via {
-        if cfg.terminal_skip.split(',').map(str::trim).any(|s| !s.is_empty() && s.eq_ignore_ascii_case(&app)) {
+        if settings::is_off(&cfg.shortcuts_off, &app, "action:terminal") {
             log!("{app}: passing the terminal shortcut through");
             unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(c.hwnd, id) };
             keys::send_hotkey(hk.mods, hk.vk);

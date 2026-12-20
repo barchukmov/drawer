@@ -52,6 +52,36 @@ impl Engine {
     }
 }
 
+/// Drawer's shortcuts are off while this program is focused, so the program
+/// gets the keys itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffRule {
+    /// Exe name, e.g. `AfterFX.exe` (compared ignoring case).
+    pub exe: String,
+    /// The item (`Binding::item.id`) whose shortcut is off; None = all.
+    pub item: Option<String>,
+}
+
+impl OffRule {
+    /// A `shortcut_off=` value: `<exe>\t<item id, or empty for all>`.
+    fn parse(v: &str) -> Option<OffRule> {
+        let (exe, item) = v.split_once('\t').unwrap_or((v, ""));
+        let (exe, item) = (exe.trim(), item.trim());
+        (!exe.is_empty()).then(|| OffRule { exe: exe.into(), item: (!item.is_empty()).then(|| item.into()) })
+    }
+
+    /// The rules `terminal_skip=` meant: comma-separated exe names that
+    /// kept the terminal shortcut.
+    fn from_terminal_skip(v: &str) -> Vec<OffRule> {
+        v.split(',').filter_map(OffRule::parse).map(|r| OffRule { item: Some("action:terminal".into()), ..r }).collect()
+    }
+}
+
+/// Whether `item`'s shortcut is off while `exe` is focused.
+pub fn is_off(rules: &[OffRule], exe: &str, item: &str) -> bool {
+    rules.iter().any(|r| r.exe.eq_ignore_ascii_case(exe) && r.item.as_deref().is_none_or(|i| i == item))
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
@@ -88,8 +118,8 @@ pub struct Settings {
     pub everything_exe: String,
     pub seven_zip: String,
     pub zed_exe: String,
-    /// Apps (exe names, comma-separated) that keep the terminal shortcut for themselves.
-    pub terminal_skip: String,
+    /// Shortcuts that are off while a program is focused.
+    pub shortcuts_off: Vec<OffRule>,
 }
 
 pub fn default_model_path() -> String {
@@ -120,7 +150,7 @@ impl Default for Settings {
             everything_exe: crate::tools::default_everything(),
             seven_zip: crate::tools::default_seven_zip(),
             zed_exe: crate::tools::default_zed(),
-            terminal_skip: "AfterFX.exe".into(),
+            shortcuts_off: OffRule::from_terminal_skip("AfterFX.exe"),
         }
     }
 }
@@ -159,6 +189,8 @@ fn parse(text: &str) -> Settings {
     // Old per-job `*_hotkey` keys, for `bindings::migrate`.
     let mut legacy = HashMap::new();
     let mut migrated = false;
+    let mut off = Vec::new();
+    let mut off_saved = false;
     for line in text.lines().filter(|l| !l.trim_start().starts_with(';')) {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
@@ -187,9 +219,15 @@ fn parse(text: &str) -> Settings {
             "zed_exe" if !v.is_empty() => s.zed_exe = v.into(),
             "everything_exe" if !v.is_empty() => s.everything_exe = v.into(),
             "seven_zip" if !v.is_empty() => s.seven_zip = v.into(),
-            "terminal_skip" => s.terminal_skip = v.into(),
+            "shortcut_off" => off.extend(OffRule::parse(v)),
+            "shortcuts_off_saved" => off_saved = true,
+            // before rules for any shortcut, only the terminal one had them
+            "terminal_skip" => s.shortcuts_off = OffRule::from_terminal_skip(v),
             _ => {}
         }
+    }
+    if off_saved || !off.is_empty() {
+        s.shortcuts_off = off;
     }
     s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy) };
     s
@@ -216,6 +254,11 @@ fn to_text(s: &Settings) -> String {
     for b in &s.bindings {
         shortcuts += &format!("; {}\n{}={}\n", describe(b.hotkey), bindings::KEY, bindings::format(b));
     }
+    shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id, or empty for all>\nshortcuts_off_saved=1\n";
+    for r in &s.shortcuts_off {
+        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        shortcuts += &format!("shortcut_off={}\t{}\n", clean(&r.exe), clean(r.item.as_deref().unwrap_or("")));
+    }
     text
         + "\n; OCR + text cleanup. API keys are stored here in plain text: keep this file private.\n"
         + &format!(
@@ -238,8 +281,8 @@ fn to_text(s: &Settings) -> String {
         )
         + "\n; Tools\n"
         + &format!(
-            "everything_exe={}\nseven_zip={}\nzed_exe={}\n; apps that keep the terminal shortcut, comma-separated exe names\nterminal_skip={}\n",
-            s.everything_exe, s.seven_zip, s.zed_exe, s.terminal_skip
+            "everything_exe={}\nseven_zip={}\nzed_exe={}\n",
+            s.everything_exe, s.seven_zip, s.zed_exe
         )
         + &shortcuts
 }
@@ -323,6 +366,23 @@ mod tests {
         // all removed stays removed (no defaults coming back)
         s.bindings.clear();
         assert!(parse(&to_text(&s)).bindings.is_empty());
+    }
+
+    #[test]
+    fn off_rules_migrate_and_round_trip() {
+        let rule = |exe: &str, item: Option<&str>| OffRule { exe: exe.into(), item: item.map(Into::into) };
+        // new install, and the old terminal-only list
+        assert_eq!(parse("").shortcuts_off, vec![rule("AfterFX.exe", Some("action:terminal"))]);
+        let mut s = parse("terminal_skip=AfterFX.exe, Blender.exe\n");
+        assert_eq!(s.shortcuts_off, vec![rule("AfterFX.exe", Some("action:terminal")), rule("Blender.exe", Some("action:terminal"))]);
+        s.shortcuts_off.push(rule("game.exe", None));
+        assert_eq!(parse(&to_text(&s)).shortcuts_off, s.shortcuts_off);
+        assert!(is_off(&s.shortcuts_off, "GAME.EXE", "action:ocr"));
+        assert!(is_off(&s.shortcuts_off, "afterfx.exe", "action:terminal"));
+        assert!(!is_off(&s.shortcuts_off, "afterfx.exe", "action:ocr"));
+        // emptied stays empty
+        s.shortcuts_off.clear();
+        assert!(parse(&to_text(&s)).shortcuts_off.is_empty());
     }
 
     fn bias_item(source: &str, id: &str, title: &str) -> crate::spotlight::bias::Saved {
