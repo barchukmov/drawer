@@ -45,8 +45,9 @@ Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
 | `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
 | `Alt+Space` | Show or hide the search bar |
+| `Ctrl+Alt+V` | Clipboard history |
 
-The search bar's own keys (Enter opens, Ctrl+P pins, and so on) work only while it's open.
+The search bar's and the clipboard history's own keys (Enter opens or pastes, Ctrl+P pins, and so on) work only while that window is open.
 
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
 or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
@@ -105,6 +106,16 @@ FluidVoice install. Don't redistribute it with Drawer.
 
 API keys are stored in plain text in `drawer.ini`. They're masked in Settings and
 never written to the log; keep the ini private.
+
+## Clipboard history
+
+Drawer keeps what you copy: text (with its formatting), links, colours, files and images.
+`Ctrl+Alt+V` opens the list, newest first under the pinned; Enter pastes into the window
+you were in, Shift+Enter pastes plain text, and an image's text can be copied out with OCR.
+It doesn't keep what password managers mark as private, nor the text Drawer itself
+borrows the clipboard for. The history stays on this PC, unencrypted, in `clipboard\`
+next to `drawer.exe`; Settings → Clipboard turns it off, sets how many copies to keep
+(500 by default; images up to 1 GB in all) and clears it. Pinned copies are never dropped.
 
 ## Opening programs, zip and unzip
 

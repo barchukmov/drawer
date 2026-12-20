@@ -174,19 +174,26 @@ impl Clipboard {
         }
         match store::read(&dir) {
             Ok(all) => {
+                // Where the selection was, before the list it's found in changes.
+                let was = self.at();
                 self.all = Rc::new(all);
                 self.read_at = written;
-                self.arrange(cx);
+                self.place(was, cx);
             }
             Err(e) => crate::log!("clipboard window: {e}"), // the next look may do
         }
     }
 
     fn arrange(&mut self, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value().to_string();
         let was = self.at();
+        self.place(was, cx);
+    }
+
+    /// Lists what matches. If the selection is gone (removed, filtered out),
+    /// selects the one now at its place `was`.
+    fn place(&mut self, was: Option<usize>, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value().to_string();
         self.shown = matching(&self.all, self.filter, &query);
-        // Gone (removed, filtered out): the one now in its place.
         let there = self.selected.as_ref().is_some_and(|id| self.shown.iter().any(|&i| &self.all[i].id == id));
         if !there {
             let ix = was.unwrap_or(0).min(self.shown.len().saturating_sub(1));

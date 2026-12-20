@@ -787,14 +787,15 @@ pub fn run(show: bool, show_clipboard: bool) {
         crate::clipboard::window::create(show_clipboard, cx);
         if show || show_clipboard {
             // Place it once the window exists.
-            cx.spawn(async move |_| {
-                for _ in 0..50 {
+            // Waiting without blocking: the windows are made on this thread.
+            cx.spawn(async move |cx| {
+                for _ in 0..300 {
                     let h = if show { super::find() } else { crate::clipboard::find() };
                     if !h.is_null() {
                         super::show(h);
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    cx.background_executor().timer(Duration::from_millis(10)).await;
                 }
             })
             .detach();
