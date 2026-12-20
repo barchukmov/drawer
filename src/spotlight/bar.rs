@@ -7,6 +7,7 @@ use super::engine;
 use crate::bindings::{self, Binding, Recorded};
 use crate::settings::{describe, Hotkey};
 use super::item::Item;
+use super::keys::{self, Command};
 use super::rank::{Ranker, Relevance};
 use super::source::Activation;
 use super::view::Views;
@@ -30,23 +31,6 @@ const LIST_PAD: f32 = 6.;
 const LIMIT: usize = 50;
 /// Group name of a result row, so its buttons can show on hover.
 const ROW_GROUP: &str = "result-row";
-
-/// What the user can say about a result, from its buttons or Ctrl+key.
-#[derive(Clone, Copy)]
-enum BiasAction {
-    /// Ctrl+P: a hard favorite, first while the query matches it.
-    Pin,
-    /// Ctrl+N: a short name that brings it up.
-    Nickname,
-    /// Ctrl+B: to the back of the list.
-    Bury,
-    /// Ctrl+F: everything in its folder rises.
-    FavoriteFolder,
-    /// Ctrl+R: forget how often it was picked.
-    ResetRank,
-    /// Ctrl+K: a keyboard shortcut that opens it from anywhere.
-    Shortcut,
-}
 
 /// The folder a result's "favorite folder" means: a folder itself, or a
 /// file's parent. None for things that aren't files.
@@ -80,9 +64,9 @@ struct Bar {
     cancel: Arc<AtomicBool>,
     _search: Option<Task<()>>,
     scroll: ScrollHandle,
-    /// Typing a nickname for this item (Ctrl+N); the query to go back to.
+    /// Typing a nickname for this item; the query to go back to.
     naming: Option<(Item, String)>,
-    /// Recording a shortcut for this item (Ctrl+K). The keys go to `focus`
+    /// Recording a shortcut for this item. The keys go to `focus`
     /// (the window), not the query box.
     recording: Option<Item>,
     focus: FocusHandle,
@@ -96,7 +80,13 @@ struct Bar {
 impl Bar {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps, files and folders"));
+        let bar = cx.weak_entity();
         let subs = vec![
+            // Before the key bindings of gpui-kit's widgets, which would take
+            // some of ours (Tab moves the focus).
+            cx.intercept_keystrokes(move |ev, window, cx| {
+                let _ = bar.update(cx, |this, cx| this.on_key(&ev.keystroke, window, cx));
+            }),
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::Change = ev {
                     if this.naming.is_some() {
@@ -108,7 +98,7 @@ impl Bar {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    this.bindings = crate::settings::load().bindings;
+                    this.read_shortcuts();
                     this.input.update(cx, |s, cx| {
                         s.focus(window, cx);
                         s.select_all(window, cx);
@@ -128,7 +118,7 @@ impl Bar {
             }),
         ];
         input.update(cx, |s, cx| s.focus(window, cx));
-        Bar {
+        let mut bar = Bar {
             input,
             ranker: Arc::new(Relevance),
             views: super::views::standard(),
@@ -147,10 +137,18 @@ impl Bar {
             naming: None,
             recording: None,
             focus: cx.focus_handle(),
-            bindings: crate::settings::load().bindings,
+            bindings: Vec::new(),
             notice: None,
             _subs: subs,
-        }
+        };
+        bar.read_shortcuts();
+        bar
+    }
+
+    fn read_shortcuts(&mut self) {
+        let s = crate::settings::load();
+        self.bindings = s.bindings;
+        keys::set_current(s.search_bindings);
     }
 
     fn query(&self, cx: &App) -> String {
@@ -343,27 +341,27 @@ impl Bar {
         cx.notify();
     }
 
-    fn bias_action(&mut self, ix: usize, action: BiasAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn bias_action(&mut self, ix: usize, action: Command, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.items.get(ix).cloned() else { return };
         self.selected = ix;
         self.moved = true;
         let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
         let done = match action {
-            BiasAction::Pin => bias::update(|b| b.toggle_pin(saved)),
-            BiasAction::Bury => bias::update(|b| b.toggle_buried(saved)),
-            BiasAction::FavoriteFolder => match folder_of(&item) {
+            Command::Pin => bias::update(|b| b.toggle_pin(saved)),
+            Command::Bury => bias::update(|b| b.toggle_buried(saved)),
+            Command::FavoriteFolder => match folder_of(&item) {
                 Some(f) => bias::update(|b| b.toggle_favorite_folder(&f)),
                 None => Err(format!("{} isn't in a folder.", item.title)),
             },
-            BiasAction::ResetRank => {
+            Command::ResetRank => {
                 super::history::reset(&item.id);
                 Ok(())
             }
-            BiasAction::Shortcut => {
+            Command::Shortcut => {
                 self.start_recording(item, window, cx);
                 return;
             }
-            BiasAction::Nickname => {
+            Command::Nickname => {
                 // The query box takes the nickname; Enter saves, Esc cancels.
                 let query = self.query(cx);
                 let current = bias::current().nicks_of(&item.id).next().unwrap_or_default().to_string();
@@ -376,6 +374,8 @@ impl Bar {
                 cx.notify();
                 return;
             }
+            // Not about the bias: `run` does these.
+            Command::Open | Command::Reveal | Command::Admin | Command::Details => return,
         };
         match done {
             Ok(()) => {
@@ -417,25 +417,25 @@ impl Bar {
             }
             let mut s = crate::settings::load();
             let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
-            let taken = match hotkey {
-                Some(h) => bindings::assign(&mut s.bindings, h, saved),
+            let bound = match hotkey {
+                Some(h) => s.bind(h, saved),
                 None => {
-                    bindings::remove(&mut s.bindings, &item.id);
-                    None
+                    s.unbind(&saved);
+                    Ok(None)
                 }
             };
-            match crate::settings::save(&s) {
-                Ok(()) => {
+            match bound.and_then(|taken| crate::settings::save(&s).map(|()| taken).map_err(|e| format!("Saving the shortcut failed: {e}"))) {
+                Ok(taken) => {
                     self.errors.clear();
                     self.notice = Some(match (hotkey, taken) {
                         (Some(h), Some(old)) => format!("{} now opens {} (it was {}'s).", describe(h), item.title, old.title),
                         (Some(h), None) => format!("{} now opens {}.", describe(h), item.title),
                         (None, _) => format!("{} has no shortcut now.", item.title),
                     });
-                    self.bindings = s.bindings;
+                    self.read_shortcuts();
                     crate::tell_tray(crate::WM_RELOAD_SETTINGS, 0);
                 }
-                Err(e) => self.errors = vec![format!("Saving the shortcut failed: {e}")],
+                Err(e) => self.errors = vec![e],
             }
         }
         // After the reload, so the tray registers the new set.
@@ -477,12 +477,23 @@ impl Bar {
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
+    /// Does what one of the bar's shortcuts is for, to the selected result.
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::Open => self.enter(Activation::Open, window, cx),
+            Command::Reveal => self.enter(Activation::Reveal, window, cx),
+            Command::Admin => self.enter(Activation::Admin, window, cx),
+            Command::Details => self.toggle_expanded(window, cx),
+            _ if self.items.is_empty() => {}
+            _ => self.bias_action(self.selected, command, window, cx),
+        }
+    }
+
+    fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ks.modifiers;
         if self.recording.is_some() {
             cx.stop_propagation();
-            match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform) {
+            match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, false) {
                 Recorded::Wait => {}
                 Recorded::Cancel => self.finish_recording(None, false, window, cx),
                 Recorded::Clear => self.finish_recording(None, true, window, cx),
@@ -500,23 +511,11 @@ impl Bar {
             cx.stop_propagation();
             return;
         }
-        if m.control && !m.shift && !m.alt {
-            let bias = match ks.key.as_str() {
-                "p" => Some(BiasAction::Pin),
-                "n" => Some(BiasAction::Nickname),
-                "b" => Some(BiasAction::Bury),
-                "f" => Some(BiasAction::FavoriteFolder),
-                "r" => Some(BiasAction::ResetRank),
-                "k" => Some(BiasAction::Shortcut),
-                _ => None,
-            };
-            if let Some(a) = bias {
-                if let Some(ix) = (!self.items.is_empty()).then_some(self.selected) {
-                    self.bias_action(ix, a, window, cx);
-                }
-                cx.stop_propagation();
-                return;
-            }
+        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(keys::pressed);
+        if let Some(command) = command {
+            self.run(command, window, cx);
+            cx.stop_propagation();
+            return;
         }
         let handled = match ks.key.as_str() {
             "down" => {
@@ -533,19 +532,6 @@ impl Bar {
             }
             "pageup" => {
                 self.select(self.selected.saturating_sub(MAX_ROWS), cx);
-                true
-            }
-            "enter" => {
-                let how = match (m.control, m.shift) {
-                    (true, true) => Activation::Admin,
-                    (true, false) => Activation::Reveal,
-                    _ => Activation::Open,
-                };
-                self.enter(how, window, cx);
-                true
-            }
-            "tab" => {
-                self.toggle_expanded(window, cx);
                 true
             }
             "escape" => {
@@ -590,7 +576,8 @@ impl Bar {
         // `on` (pinned, favored, pushed down) draws in the accent colour, so
         // it reads at a glance on any row, selected or not.
         let accent = cx.theme().primary;
-        let button = |id: &'static str, icon: &'static str, on: bool, mark: bool, tip: &'static str, action: BiasAction, cx: &mut Context<Self>| {
+        let button = |id: &'static str, icon: &'static str, on: bool, mark: bool, what: &'static str, action: Command, cx: &mut Context<Self>| {
+            let tip = SharedString::from(keys::hint(action).map_or(what.to_string(), |keys| format!("{what} ({keys})")));
             div()
                 .id((id, ix))
                 .p_1()
@@ -598,7 +585,7 @@ impl Bar {
                 .when(on, |d| d.bg(accent.opacity(0.18)))
                 .hover(|s| s.bg(gpui_kit::black().opacity(0.12)))
                 .when(!selected && !mark, |d| d.opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .child(super::views::icon(icon).size(px(14.)).text_color(if on { accent } else { muted }))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.bias_action(ix, action, window, cx);
@@ -606,23 +593,23 @@ impl Bar {
                 }))
         };
         row = row
-            .child(button("nick", "tag", !nicks.is_empty(), false, "Nickname (Ctrl+N)", BiasAction::Nickname, cx))
-            .child(button("pin", "pin", pinned, pinned, if pinned { "Unpin (Ctrl+P)" } else { "Pin to the top (Ctrl+P)" }, BiasAction::Pin, cx))
+            .child(button("nick", "tag", !nicks.is_empty(), false, "Nickname", Command::Nickname, cx))
+            .child(button("pin", "pin", pinned, pinned, if pinned { "Unpin" } else { "Pin to the top" }, Command::Pin, cx))
             .child(button(
                 "shortcut",
                 "keyboard",
                 bound.is_some(),
                 bound.is_some(),
-                if bound.is_some() { "Change or remove its shortcut (Ctrl+K)" } else { "Set a shortcut (Ctrl+K)" },
-                BiasAction::Shortcut,
+                if bound.is_some() { "Change or remove its shortcut" } else { "Set a shortcut" },
+                Command::Shortcut,
                 cx,
             ));
         if let Some(fav) = fav_folder {
-            row = row.child(button("folder", "folder-heart", fav, fav, if fav { "Stop favoring its folder (Ctrl+F)" } else { "Favor its folder (Ctrl+F)" }, BiasAction::FavoriteFolder, cx));
+            row = row.child(button("folder", "folder-heart", fav, fav, if fav { "Stop favoring its folder" } else { "Favor its folder" }, Command::FavoriteFolder, cx));
         }
-        row = row.child(button("bury", "arrow-down", buried, buried, if buried { "Stop pushing down (Ctrl+B)" } else { "Push to the back (Ctrl+B)" }, BiasAction::Bury, cx));
+        row = row.child(button("bury", "arrow-down", buried, buried, if buried { "Stop pushing down" } else { "Push to the back" }, Command::Bury, cx));
         if picked {
-            row = row.child(button("reset", "rotate-ccw", false, false, "Reset its rank (Ctrl+R)", BiasAction::ResetRank, cx));
+            row = row.child(button("reset", "rotate-ccw", false, false, "Reset its rank", Command::ResetRank, cx));
         }
         row
     }
@@ -714,7 +701,6 @@ impl Render for Bar {
             .rounded(px(12.))
             .overflow_hidden()
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::on_key))
             .child(
                 h_flex()
                     .h(px(BAR_H))

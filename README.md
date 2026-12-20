@@ -46,6 +46,8 @@ Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
 | `Alt+Space` | Show or hide the search bar |
 
+The search bar's own keys (Enter opens, Ctrl+P pins, and so on) work only while it's open.
+
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
 or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
 and [gpui-kit](https://gpui-kit.com/), with a title bar modeled on [Zed](https://zed.dev/)'s; changes save as you make them. Click a shortcut
@@ -55,7 +57,7 @@ turns orange; results and errors show as notifications. Opening something never 
 that: programs start in the background, several at once if you like, and one that takes
 long to appear doesn't take the focus from a window you've gone to meanwhile.
 
-Any shortcut, or all of them, can be off while a given program is focused. Drawer lets go
+Any shortcut that works anywhere can be off while a given program is focused. Drawer lets go
 of the keys there, so the program gets them itself.
 
 ## OCR (Google Cloud Vision)

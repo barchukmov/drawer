@@ -58,15 +58,20 @@ fn add_row(what: &'static str, label: &'static str, name: &'static str, add: fn(
         .keywords([what, label])
 }
 
-/// A list of saved items: pinned or pushed down.
-fn item_rows(list: &'static str, items: &[Saved], off: (&'static str, &'static str), mv: fn(&mut Bias, usize, usize), of: fn(&mut Bias) -> &mut Vec<Saved>) -> Vec<SettingItem> {
+/// A list of saved items: pinned or pushed down. `mv` reorders it, if its
+/// order counts.
+fn item_rows(list: &'static str, items: &[Saved], off: (&'static str, &'static str), mv: Option<fn(&mut Bias, usize, usize)>, of: fn(&mut Bias) -> &mut Vec<Saved>) -> Vec<SettingItem> {
     let each = |(i, item): (usize, &Saved)| {
         let item = item.clone();
         let (id, keywords) = (SharedString::from(format!("{list}-{}", item.id)), [list.to_string(), item.title.clone()]);
         SettingItem::render(move |_, _, cx| {
             let gone = item.id.clone();
             let remove = tool("remove", off.0, off.1).on_click(move |_, w, cx| change(w, cx, |b| of(b).retain(|s| s.id != gone)));
-            row(list, Some(i), &item.title, move |from, to, w, cx| change(w, cx, |b| mv(b, from, to)), titled(&item.title, &item.id, [remove]), cx)
+            let content = titled(&item.title, &item.id, [remove]);
+            match mv {
+                Some(mv) => row(list, Some(i), &item.title, move |from, to, w, cx| change(w, cx, |b| mv(b, from, to)), content, cx),
+                None => content.w_full().into_any_element(),
+            }
         })
         .id(id)
         .keywords(keywords)
@@ -76,7 +81,7 @@ fn item_rows(list: &'static str, items: &[Saved], off: (&'static str, &'static s
 
 fn pinned_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Pinned";
-    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.pinned, ("pin-off", "Unpin"), Bias::move_pin, |b| &mut b.pinned)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
+    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.pinned, ("pin-off", "Unpin"), Some(Bias::move_pin), |b| &mut b.pinned)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
             change(w, cx, |b| {
                 if b.pin_index(&item.id).is_none() {
@@ -89,7 +94,7 @@ fn pinned_group(b: &Bias) -> SettingGroup {
 
 fn buried_items_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Pushed-down items";
-    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.buried_items, ("x", "Bring back"), |b, from, to| move_to(&mut b.buried_items, from, to), |b| &mut b.buried_items)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
+    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.buried_items, ("x", "Bring back"), None, |b| &mut b.buried_items)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
             change(w, cx, |b| {
                 if !b.is_buried(&item.id) {
@@ -201,7 +206,8 @@ fn icon_button(n: &Nick, cx: &App) -> impl IntoElement {
         change(w, cx, |b| b.set_nick_icon(nick, icon));
     }
     let (nick, has_own) = (n.nick.clone(), n.icon.is_some());
-    Button::new("icon").ghost().small().size_8().child(picture(&n.item, n.icon.as_deref(), cx)).tooltip("Icon").dropdown_menu(move |menu, _, _| {
+    // No padding: it would leave 16 of the 32 px, and cut the picture.
+    Button::new("icon").ghost().small().size_8().p_0().child(picture(&n.item, n.icon.as_deref(), cx)).tooltip("Icon").dropdown_menu(move |menu, _, _| {
         let (program, file, own) = (nick.clone(), nick.clone(), nick.clone());
         menu.item(PopupMenuItem::new("From a program…").on_click(move |_, window, cx| {
             let nick = program.clone();
@@ -307,18 +313,18 @@ fn nicknames_group(b: &Bias, cx: &App) -> SettingGroup {
 // ----------------------------------------------------------- folders ----
 
 fn folder_rows(list: &'static str, folders: &[String], of: fn(&mut Bias) -> &mut Vec<String>) -> Vec<SettingItem> {
-    let each = |(i, folder): (usize, &String)| {
+    let each = |folder: &String| {
         let folder = folder.clone();
         let (id, keywords) = (SharedString::from(format!("{list}-{folder}")), [list.to_string(), folder.clone()]);
-        SettingItem::render(move |_, _, cx| {
+        SettingItem::render(move |_, _, _| {
             let gone = folder.clone();
             let remove = tool("remove", "x", "Remove").on_click(move |_, w, cx| change(w, cx, |b| of(b).retain(|f| *f != gone)));
-            row(list, Some(i), &folder, move |from, to, w, cx| change(w, cx, |b| move_to(of(b), from, to)), titled(&folder, "", [remove]), cx)
+            titled(&folder, "", [remove]).w_full()
         })
         .id(id)
         .keywords(keywords)
     };
-    folders.iter().enumerate().map(each).collect()
+    folders.iter().map(each).collect()
 }
 
 fn favorites_group(b: &Bias) -> SettingGroup {

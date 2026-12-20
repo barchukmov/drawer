@@ -2,6 +2,7 @@
 //! full path, size, age and what the keys do.
 
 use crate::spotlight::item::Item;
+use crate::spotlight::keys::{self, Command};
 use crate::spotlight::sources::everything::FileHit;
 use crate::spotlight::view::ItemView;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
@@ -60,11 +61,11 @@ pub(super) fn fact(label: &'static str, value: String, cx: &App) -> impl IntoEle
         .child(div().min_w_0().truncate().child(value))
 }
 
-pub(super) fn key_hint(keys: &'static str, what: &'static str, cx: &App) -> impl IntoElement {
-    h_flex()
-        .gap_1()
-        .child(div().px_1().rounded(px(4.)).bg(cx.theme().muted).text_color(cx.theme().foreground).child(keys))
-        .child(what)
+/// The keys for a command, if it has any.
+pub(super) fn key_hint(command: Command, what: &'static str, cx: &App) -> Option<Div> {
+    let keys = keys::hint(command)?;
+    let keys = div().px_1().rounded(px(4.)).bg(cx.theme().muted).text_color(cx.theme().foreground).child(keys);
+    Some(h_flex().gap_1().child(keys).child(what))
 }
 
 impl ItemView for File {
@@ -80,7 +81,7 @@ impl ItemView for File {
             .min_w_0()
             .gap_3()
             .items_center()
-            .child(super::lead(item, px(18.), cx, || super::icon(icon_name(hit)).size(px(18.)).text_color(cx.theme().muted_foreground).into_any_element()))
+            .child(super::lead(item, cx, || super::icon(icon_name(hit)).size(px(18.)).text_color(cx.theme().muted_foreground).into_any_element()))
             .child(super::two_lines(item, cx))
             .child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(right))
             .into_any_element()
@@ -108,10 +109,10 @@ impl ItemView for File {
                     h_flex()
                         .gap_4()
                         .text_color(cx.theme().muted_foreground)
-                        .child(key_hint("Enter", "Open", cx))
-                        .child(key_hint("Ctrl+Enter", "Show in folder", cx))
-                        .child(key_hint("Ctrl+Shift+Enter", "As admin", cx))
-                        .child(key_hint("Tab", "Collapse", cx)),
+                        .children(key_hint(Command::Open, "Open", cx))
+                        .children(key_hint(Command::Reveal, "Show in folder", cx))
+                        .children(key_hint(Command::Admin, "As admin", cx))
+                        .children(key_hint(Command::Details, "Collapse", cx)),
                 )
                 .into_any_element(),
         )

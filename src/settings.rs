@@ -1,6 +1,8 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
 use crate::bindings::{self, Binding};
+use crate::spotlight::bias::Saved;
+use crate::spotlight::keys;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -86,6 +88,8 @@ pub fn is_off(rules: &[OffRule], exe: &str, item: &str) -> bool {
 pub struct Settings {
     /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
     pub bindings: Vec<Binding>,
+    /// The search bar's own (`spotlight::keys`), only while it's open.
+    pub search_bindings: Vec<Binding>,
     /// How long to wait for the app to put the selection on the clipboard.
     pub copy_ms: u64,
     /// Max wait for the app to pick up our text before pasting.
@@ -122,6 +126,35 @@ pub struct Settings {
     pub shortcuts_off: Vec<OffRule>,
 }
 
+impl Settings {
+    fn list_of(&mut self, item: &Saved) -> &mut Vec<Binding> {
+        if item.source == keys::SOURCE { &mut self.search_bindings } else { &mut self.bindings }
+    }
+
+    /// The shortcut of an item, by id.
+    pub fn shortcut_of(&self, id: &str) -> Option<Hotkey> {
+        bindings::of(&self.bindings, id).or_else(|| bindings::of(&self.search_bindings, id)).map(|b| b.hotkey)
+    }
+
+    /// Gives `item` a shortcut. Returns the item that had it and lost it. A
+    /// key of the search bar can't take one that works anywhere: that one
+    /// would go off in the bar too.
+    pub fn bind(&mut self, hotkey: Hotkey, item: Saved) -> Result<Option<Saved>, String> {
+        if item.source == keys::SOURCE {
+            if let Some(b) = self.bindings.iter().find(|b| b.hotkey == hotkey) {
+                return Err(format!("{} is the shortcut for {} everywhere.", describe(hotkey), b.item.title));
+            }
+            return Ok(bindings::assign(&mut self.search_bindings, hotkey, item));
+        }
+        let in_search = self.search_bindings.iter().position(|b| b.hotkey == hotkey).map(|i| self.search_bindings.remove(i).item);
+        Ok(bindings::assign(&mut self.bindings, hotkey, item).or(in_search))
+    }
+
+    pub fn unbind(&mut self, item: &Saved) {
+        bindings::remove(self.list_of(item), &item.id);
+    }
+}
+
 pub fn default_model_path() -> String {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
     format!("{base}\\FluidVoice\\FluidIntelligence\\Models\\fluid-1.1-pico-q4_k_m.gguf")
@@ -131,6 +164,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             bindings: bindings::migrate(&HashMap::new(), &crate::tools::default_everything()),
+            search_bindings: keys::defaults(),
             copy_ms: 400,
             ready_ms: 400,
             post_ms: 300,
@@ -189,6 +223,8 @@ fn parse(text: &str) -> Settings {
     // Old per-job `*_hotkey` keys, for `bindings::migrate`.
     let mut legacy = HashMap::new();
     let mut migrated = false;
+    let mut search = Vec::new();
+    let mut search_saved = false;
     let mut off = Vec::new();
     let mut off_saved = false;
     for line in text.lines().filter(|l| !l.trim_start().starts_with(';')) {
@@ -197,6 +233,8 @@ fn parse(text: &str) -> Settings {
         match k.trim() {
             bindings::KEY => found.extend(bindings::parse(v)),
             bindings::SAVED_KEY => migrated = true,
+            "search_shortcut" => search.extend(bindings::parse(v).filter(|b| keys::exists(&b.item.id))),
+            "search_shortcuts_saved" => search_saved = true,
             k if k.ends_with("_hotkey") => {
                 legacy.insert(k.to_string(), v.to_string());
             }
@@ -229,6 +267,9 @@ fn parse(text: &str) -> Settings {
     if off_saved || !off.is_empty() {
         s.shortcuts_off = off;
     }
+    if search_saved {
+        s.search_bindings = search;
+    }
     s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, &s.everything_exe) };
     let everything = bindings::everything(&s.everything_exe);
     for b in s.bindings.iter_mut().filter(|b| b.item.id == bindings::OLD_EVERYTHING) {
@@ -260,6 +301,10 @@ fn to_text(s: &Settings) -> String {
     shortcuts += &format!("{}=1\n", bindings::SAVED_KEY);
     for b in &s.bindings {
         shortcuts += &format!("; {}\n{}={}\n", describe(b.hotkey), bindings::KEY, bindings::format(b));
+    }
+    shortcuts += "\n; The search bar's own shortcuts\nsearch_shortcuts_saved=1\n";
+    for b in &s.search_bindings {
+        shortcuts += &format!("; {}\nsearch_shortcut={}\n", describe(b.hotkey), bindings::format(b));
     }
     shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id>\nshortcuts_off_saved=1\n";
     // A removed shortcut takes its programs with it, wherever it was removed.
@@ -391,6 +436,27 @@ mod tests {
         // all removed stays removed (no defaults coming back)
         s.bindings.clear();
         assert!(parse(&to_text(&s)).bindings.is_empty());
+    }
+
+    #[test]
+    fn search_keys_are_shortcuts_too() {
+        let key = |i: usize| keys::ALL[i].saved();
+        let ctrl = |c: char| Hotkey { mods: MOD_CONTROL, vk: c as u32 };
+        let mut s = parse("shortcuts_saved=1\n"); // from before they could change
+        assert_eq!(s.search_bindings, keys::defaults());
+        assert_eq!(s.shortcut_of(&key(4).id), Some(ctrl('P')));
+        // one key takes another's, as anywhere
+        assert_eq!(s.bind(ctrl('N'), key(4)), Ok(Some(key(5))));
+        s.unbind(&key(9));
+        let again = parse(&to_text(&s));
+        assert_eq!(again.search_bindings, s.search_bindings);
+        assert_eq!((again.shortcut_of(&key(4).id), again.shortcut_of(&key(5).id), again.shortcut_of(&key(9).id)), (Some(ctrl('N')), None, None));
+        assert!(again.bindings.is_empty()); // the tray doesn't get them
+        // one that works anywhere takes a search key's, but not the reverse
+        let app = bias_item("apps", "x", "X");
+        assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(Some(key(8))));
+        assert!(s.bind(ctrl('F'), key(8)).is_err());
+        assert_eq!(s.shortcut_of("x"), Some(ctrl('F')));
     }
 
     #[test]

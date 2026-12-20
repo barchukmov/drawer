@@ -24,6 +24,7 @@ pub(crate) mod engine;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
 pub(crate) mod item;
+pub(crate) mod keys;
 pub(crate) mod rank;
 pub(crate) mod source;
 pub(crate) mod sources;

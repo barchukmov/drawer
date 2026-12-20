@@ -2,6 +2,7 @@
 
 use super::file::{fact, key_hint};
 use crate::spotlight::item::Item;
+use crate::spotlight::keys::Command;
 use crate::spotlight::sources::apps::AppHit;
 use crate::spotlight::view::ItemView;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
@@ -12,7 +13,7 @@ pub struct App;
 impl ItemView for App {
     fn row(&self, item: &Item, cx: &gpui_kit::App) -> AnyElement {
         let Some(hit) = item.data::<AppHit>() else { return super::plain::Plain.row(item, cx) };
-        let icon = super::lead(item, px(24.), cx, || match &hit.icon {
+        let icon = super::lead(item, cx, || match &hit.icon {
             Some(image) => img(image.clone()).size(px(24.)).flex_shrink_0().into_any_element(),
             None => div()
                 .size(px(24.))
@@ -52,9 +53,9 @@ impl ItemView for App {
                     h_flex()
                         .gap_4()
                         .text_color(cx.theme().muted_foreground)
-                        .child(key_hint("Enter", "Open", cx))
-                        .child(key_hint("Ctrl+Shift+Enter", "Run as admin", cx))
-                        .child(key_hint("Ctrl+Enter", "Show in folder", cx)),
+                        .children(key_hint(Command::Open, "Open", cx))
+                        .children(key_hint(Command::Admin, "Run as admin", cx))
+                        .children(key_hint(Command::Reveal, "Show in folder", cx)),
                 )
                 .into_any_element(),
         )

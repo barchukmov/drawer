@@ -595,7 +595,7 @@ impl Source for Everything {
         let bytes = match ask(&search, flags, sort, CANDIDATES.max(query.limit as u32 * 6))? {
             Asked::Reply(b) => b,
             Asked::NotRunning => {
-                let mut fix = Item::new(NAME, "plain", "everything:start".into(), "Everything isn't running".into(), "Press Enter to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(self.exe.clone())));
+                let mut fix = Item::new(NAME, "plain", "everything:start".into(), "Everything isn't running".into(), "Open this to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(self.exe.clone())));
                 fix.boost = 500.; // above everything else
                 return Ok(vec![fix]);
             }

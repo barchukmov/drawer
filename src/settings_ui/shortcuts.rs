@@ -1,21 +1,21 @@
-//! Settings → Shortcuts: the ones that work anywhere (recorded here, each
-//! with the programs it's off in) and the search bar's own keys.
+//! Settings → Shortcuts: the ones that work anywhere (each with the programs
+//! it's off in) and the search bar's own, all recorded the same way.
 
 use super::fields::button_row;
-use super::rows::{chips, row, tool};
+use super::rows::{chips, tool};
 use super::{cfg, picker, reveal, update};
 use crate::actions;
 use crate::bindings::{self, Binding, Recorded};
 use crate::icons::icon;
 use crate::settings::{self, Hotkey, OffRule};
 use crate::spotlight::bias::Saved;
+use crate::spotlight::keys;
 use crate::tell_tray;
 use gpui_kit::component::{
     button::Button,
     h_flex,
-    kbd::Kbd,
     notification::Notification,
-    setting::{SettingField, SettingGroup, SettingItem, SettingPage},
+    setting::{SettingGroup, SettingItem, SettingPage},
     v_flex, ActiveTheme as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -41,6 +41,14 @@ impl Global for Recorder {}
 pub fn init(cx: &mut App) {
     let focus = cx.focus_handle();
     cx.set_global(Recorder { item: None, focus, drawn: Rc::default() });
+    // Before the key bindings of gpui-kit's widgets, which would take Tab.
+    cx.intercept_keystrokes(|ev, window, cx| {
+        let r = cx.global::<Recorder>();
+        if let Some(item) = r.item.clone().filter(|_| r.focus.is_focused(window)) {
+            on_record_key(&item, &ev.keystroke, window, cx);
+        }
+    })
+    .detach();
 }
 
 /// Records a shortcut for `item`. The tray's shortcuts pause meanwhile, so
@@ -103,8 +111,15 @@ fn set_shortcut(item: &Saved, h: Hotkey, window: &mut Window, cx: &mut App) -> b
         window.push_notification(Notification::error(e), cx);
         return false;
     }
-    let mut taken = None;
-    update(cx, |s| taken = bindings::assign(&mut s.bindings, h, item.clone()));
+    let mut bound = Ok(None);
+    update(cx, |s| bound = s.bind(h, item.clone()));
+    let taken = match bound {
+        Ok(taken) => taken,
+        Err(e) => {
+            window.push_notification(Notification::error(e), cx);
+            return false;
+        }
+    };
     if let Some(old) = taken {
         let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), old.title, item.title);
         window.push_notification(Notification::warning(msg), cx);
@@ -113,20 +128,19 @@ fn set_shortcut(item: &Saved, h: Hotkey, window: &mut Window, cx: &mut App) -> b
 }
 
 /// The shortcut goes, and with it the programs it was off in (on saving).
-fn remove_shortcut(id: &str, cx: &mut App) {
-    update(cx, |s| bindings::remove(&mut s.bindings, id));
+fn remove_shortcut(item: &Saved, cx: &mut App) {
+    update(cx, |s| s.unbind(item));
 }
 
-fn on_record_key(item: &Saved, ev: &KeyDownEvent, window: &mut Window, cx: &mut App) {
-    let ks = &ev.keystroke;
+fn on_record_key(item: &Saved, ks: &Keystroke, window: &mut Window, cx: &mut App) {
     let m = &ks.modifiers;
     cx.stop_propagation();
-    match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform) {
+    match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, item.source == keys::SOURCE) {
         Recorded::Wait => {}
         Recorded::Cancel => stop(window, cx),
         Recorded::Refused(why) => window.push_notification(Notification::warning(why), cx),
         Recorded::Clear => {
-            remove_shortcut(&item.id, cx);
+            remove_shortcut(item, cx);
             stop(window, cx);
         }
         Recorded::Set(h) => {
@@ -155,7 +169,7 @@ fn remove_rule(rules: &mut Vec<OffRule>, id: &str, exe: &str) {
     rules.retain(|r| !(r.item == id && r.exe.eq_ignore_ascii_case(exe)));
 }
 
-// ---------------------------------------------------------- anywhere ----
+// -------------------------------------------------------------- rows ----
 
 fn row_id(item_id: &str) -> SharedString {
     format!("shortcut-{item_id}").into()
@@ -191,25 +205,25 @@ fn hotkey_box(item: &Saved, current: Option<Hotkey>, cx: &App) -> impl IntoEleme
         .child(label)
         .map(|d| {
             if recording {
-                d.track_focus(&focus).on_key_down(move |ev: &KeyDownEvent, window, cx| on_record_key(&item, ev, window, cx)).on_mouse_down_out(|_, window, cx| stop(window, cx))
+                d.track_focus(&focus).on_mouse_down_out(|_, window, cx| stop(window, cx))
             } else {
                 d.on_click(move |_, window, cx| record(item.clone(), window, cx))
             }
         })
 }
 
-/// `at`: the shortcut's place in the list; None while the item has none.
-fn hotkey_row(item: Saved, at: Option<usize>) -> SettingItem {
-    let mut keywords = vec![item.title.clone(), "Anywhere".into()];
+fn hotkey_row(item: Saved) -> SettingItem {
+    let in_search = item.source == keys::SOURCE;
+    let mut keywords = vec![item.title.clone(), if in_search { IN_SEARCH } else { ANYWHERE }.into()];
     if let Some(a) = actions::by_item_id(&item.id) {
         keywords.extend([a.subtitle.to_string(), a.keywords.to_string()]);
     }
     let id = row_id(&item.id);
     SettingItem::render(move |_, _, cx| {
         let s = cfg(cx);
-        let current = bindings::of(&s.bindings, &item.id).map(|b| b.hotkey);
+        let current = s.shortcut_of(&item.id);
         let off = if current.is_some() { off_in(&s.shortcuts_off, &item.id) } else { Vec::new() };
-        let (chip_id, add_id, rm_id) = (item.id.clone(), item.id.clone(), item.id.clone());
+        let (chip_id, add_id, gone) = (item.id.clone(), item.id.clone(), item.clone());
         let title = v_flex()
             .flex_1()
             .min_w_0()
@@ -220,33 +234,42 @@ fn hotkey_row(item: Saved, at: Option<usize>) -> SettingItem {
             let id = add_id.clone();
             picker::pick_program(window, cx, move |exe, _, cx| update(cx, |s| add_rule(&mut s.shortcuts_off, &id, &exe)));
         });
-        let remove = tool("hotkey-rm", "x", "Remove the shortcut").on_click(move |_, _, cx| remove_shortcut(&rm_id, cx));
+        let remove = tool("hotkey-rm", "x", "Remove the shortcut").on_click(move |_, _, cx| remove_shortcut(&gone, cx));
         // Without a shortcut the buttons keep their space, so the boxes line up.
         let button = |b: Button| div().flex_shrink_0().when(current.is_none(), |d| d.invisible()).child(b);
-        let content = h_flex().flex_1().min_w_0().gap_1().items_center().child(title).child(button(disable)).child(hotkey_box(&item, current, cx)).child(button(remove));
-        row("shortcuts", at, &item.title, |from, to, _, cx| update(cx, |s| bindings::move_to(&mut s.bindings, from, to)), content, cx)
+        h_flex()
+            .w_full()
+            .gap_1()
+            .items_center()
+            .child(title)
+            // In the search bar no other program is focused.
+            .when(!in_search, |d| d.child(button(disable)))
+            .child(hotkey_box(&item, current, cx))
+            .child(button(remove))
     })
     .id(id)
     .keywords(keywords)
 }
 
-/// What the list shows, with the place of those that have a shortcut: these
-/// in their order, then an item being recorded for the first time (it stays
-/// there once bound), then the actions without one.
-fn anywhere(bound: &[Binding], recording: Option<&Saved>) -> Vec<(Saved, Option<usize>)> {
-    let mut rows: Vec<(Saved, Option<usize>)> = Vec::new();
-    let recording = recording.filter(|i| i.source != actions::SOURCE).cloned();
-    let all = bound.iter().enumerate().map(|(i, b)| (b.item.clone(), Some(i)));
-    for (item, at) in all.chain(recording.map(|i| (i, None))).chain(actions::ALL.iter().map(|a| (actions::saved(a), None))) {
-        if !rows.iter().any(|(i, _)| i.id == item.id) {
-            rows.push((item, at));
+const ANYWHERE: &str = "Anywhere";
+const IN_SEARCH: &str = "In search";
+
+/// What the list shows: what has a shortcut, then an item being recorded
+/// for the first time (it stays there once bound), then the actions without
+/// one.
+fn anywhere(bound: &[Binding], recording: Option<&Saved>) -> Vec<Saved> {
+    let mut rows: Vec<Saved> = Vec::new();
+    let recording = recording.filter(|i| i.source != actions::SOURCE && i.source != keys::SOURCE).cloned();
+    for item in bound.iter().map(|b| b.item.clone()).chain(recording).chain(actions::ALL.iter().map(actions::saved)) {
+        if !rows.iter().any(|i| i.id == item.id) {
+            rows.push(item);
         }
     }
     rows
 }
 
 fn anywhere_group(cx: &App) -> SettingGroup {
-    let rows = anywhere(&cfg(cx).bindings, cx.global::<Recorder>().item.as_ref()).into_iter().map(|(item, at)| hotkey_row(item, at));
+    let rows = anywhere(&cfg(cx).bindings, cx.global::<Recorder>().item.as_ref()).into_iter().map(hotkey_row);
     let add = SettingItem::render(|_, _, _| {
         button_row(Button::new("shortcut-add").outline().icon(icon("plus")).label("Add shortcut").on_click(|_, window, cx| {
             picker::pick_item(|_| true, window, cx, |item, window, cx| {
@@ -256,28 +279,11 @@ fn anywhere_group(cx: &App) -> SettingGroup {
             });
         }))
     });
-    SettingGroup::new().title("Anywhere").items(rows).item(add.id("add-shortcut").keywords(["Add shortcut", "Anywhere"]))
+    SettingGroup::new().title(ANYWHERE).items(rows).item(add.id("add-shortcut").keywords(["Add shortcut", ANYWHERE]))
 }
 
-// --------------------------------------------------------- in search ----
-
-/// The search bar's fixed keys (`on_key` in spotlight/bar.rs).
-const IN_SEARCH: [(&str, &str); 10] = [
-    ("Open", "Enter"),
-    ("Show in folder", "Ctrl+Enter"),
-    ("Open as administrator", "Ctrl+Shift+Enter"),
-    ("Show details", "Tab"),
-    ("Pin", "Ctrl+P"),
-    ("Nickname", "Ctrl+N"),
-    ("Shortcut", "Ctrl+K"),
-    ("Push down", "Ctrl+B"),
-    ("Favorite folder", "Ctrl+F"),
-    ("Reset rank", "Ctrl+R"),
-];
-
 fn in_search_group() -> SettingGroup {
-    let rows = IN_SEARCH.map(|(what, keys)| SettingItem::new(what, SettingField::render(move |_, _, _| Kbd::label(keys))).keywords([keys, "In search"]));
-    SettingGroup::new().title("In search").items(rows)
+    SettingGroup::new().title(IN_SEARCH).items(keys::ALL.iter().map(|k| hotkey_row(k.saved())))
 }
 
 pub fn page(cx: &App) -> SettingPage {
@@ -308,13 +314,14 @@ mod tests {
         let list = [bound(app("x")), bound(action.clone())];
         let rows = anywhere(&list, None);
         assert_eq!(rows.len(), n + 1);
-        assert_eq!(rows[..2], [(app("x"), Some(0)), (action.clone(), Some(1))]);
-        assert!(rows[2..].iter().all(|(_, at)| at.is_none()));
+        assert_eq!(rows[..2], [app("x"), action.clone()]);
         // an item picked to record shows before it's bound, where it will stay
-        assert_eq!(anywhere(&list, Some(&app("y")))[2], (app("y"), None));
+        assert_eq!(anywhere(&list, Some(&app("y")))[2], app("y"));
         // one that's listed already doesn't show twice or move
         assert_eq!(anywhere(&list, Some(&app("x"))), rows);
         assert_eq!(anywhere(&list, Some(&actions::saved(&actions::ALL[5]))), rows);
+        // nor does one of the other list
+        assert_eq!(anywhere(&list, Some(&crate::spotlight::keys::ALL[0].saved())), rows);
     }
 
     #[test]

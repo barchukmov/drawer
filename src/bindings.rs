@@ -150,9 +150,21 @@ pub enum Recorded {
     Refused(&'static str),
 }
 
+/// GPUI's modifiers as MOD_* flags.
+fn mod_flags(ctrl: bool, alt: bool, shift: bool, win: bool) -> u32 {
+    [(ctrl, MOD_CONTROL), (alt, MOD_ALT), (shift, MOD_SHIFT), (win, MOD_WIN)].into_iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum()
+}
+
+/// A key press as a shortcut. None for a modifier alone, or a key we can't bind.
+pub fn pressed(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<Hotkey> {
+    Some(Hotkey { mods: mod_flags(ctrl, alt, shift, win), vk: vk_for(key)? })
+}
+
 /// GPUI key name + modifiers -> what to do. Shared by the Settings window
-/// and the search bar, so both record the same way.
-pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Recorded {
+/// and the search bar, so both record the same way. `in_search`: for a key
+/// of the search bar itself, where Enter and Tab can be used alone, but not
+/// what types, moves or edits in its box.
+pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool, in_search: bool) -> Recorded {
     if matches!(key, "control" | "alt" | "shift" | "platform" | "function" | "capslock") {
         return Recorded::Wait;
     }
@@ -163,17 +175,20 @@ pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Recor
     if plain && matches!(key, "backspace" | "delete") {
         return Recorded::Clear;
     }
-    let Some(vk) = vk_for(key) else { return Recorded::Wait };
-    let mut mods = 0;
-    for (on, flag) in [(ctrl, MOD_CONTROL), (alt, MOD_ALT), (shift, MOD_SHIFT), (win, MOD_WIN)] {
-        if on {
-            mods |= flag;
+    let Some(h) = pressed(key, ctrl, alt, shift, win) else { return Recorded::Wait };
+    let function = (VK_F1 as u32..=VK_F24 as u32).contains(&h.vk);
+    if in_search {
+        let alone = function || [VK_RETURN as u32, VK_TAB as u32].contains(&h.vk);
+        if (h.mods == 0 || h.mods == MOD_SHIFT) && !alone {
+            return Recorded::Refused("Add Ctrl, Alt or Win to the key.");
         }
-    }
-    if mods == 0 && !(VK_F1 as u32..=VK_F24 as u32).contains(&vk) {
+        if h.mods == MOD_CONTROL && [VK_A, VK_C, VK_V, VK_X, VK_Y, VK_Z].contains(&(h.vk as u16)) {
+            return Recorded::Refused("The search box uses that to edit its text.");
+        }
+    } else if h.mods == 0 && !function {
         return Recorded::Refused("Add Ctrl, Alt, Shift or Win to the key.");
     }
-    Recorded::Set(Hotkey { mods, vk })
+    Recorded::Set(h)
 }
 
 /// Maps a GPUI key name to a Windows virtual key.
@@ -288,11 +303,19 @@ mod tests {
 
     #[test]
     fn recording() {
-        assert_eq!(record("control", true, false, false, false), Recorded::Wait);
-        assert_eq!(record("escape", false, false, false, false), Recorded::Cancel);
-        assert_eq!(record("backspace", false, false, false, false), Recorded::Clear);
-        assert_eq!(record("t", true, true, false, false), Recorded::Set(Hotkey { mods: CTRL_ALT, vk: 'T' as u32 }));
-        assert_eq!(record("f9", false, false, false, false), Recorded::Set(Hotkey { mods: 0, vk: VK_F9 as u32 }));
-        assert!(matches!(record("t", false, false, false, false), Recorded::Refused(_)));
+        assert_eq!(record("control", true, false, false, false, false), Recorded::Wait);
+        assert_eq!(record("escape", false, false, false, false, false), Recorded::Cancel);
+        assert_eq!(record("backspace", false, false, false, false, false), Recorded::Clear);
+        assert_eq!(record("t", true, true, false, false, false), Recorded::Set(Hotkey { mods: CTRL_ALT, vk: 'T' as u32 }));
+        assert_eq!(record("f9", false, false, false, false, false), Recorded::Set(Hotkey { mods: 0, vk: VK_F9 as u32 }));
+        assert!(matches!(record("t", false, false, false, false, false), Recorded::Refused(_)));
+        // the search bar's own keys
+        let k = |key, ctrl, shift| record(key, ctrl, false, shift, false, true);
+        assert_eq!(k("enter", false, false), Recorded::Set(Hotkey { mods: 0, vk: VK_RETURN as u32 }));
+        assert_eq!(k("tab", false, true), Recorded::Set(Hotkey { mods: MOD_SHIFT, vk: VK_TAB as u32 }));
+        assert_eq!(k("p", true, false), Recorded::Set(Hotkey { mods: MOD_CONTROL, vk: 'P' as u32 }));
+        for refused in [k("p", false, false), k("p", false, true), k("down", false, false), k("v", true, false)] {
+            assert!(matches!(refused, Recorded::Refused(_)), "{refused:?}");
+        }
     }
 }

@@ -17,7 +17,7 @@ impl ItemView for Action {
             .min_w_0()
             .gap_3()
             .items_center()
-            .child(super::lead(item, px(24.), cx, || {
+            .child(super::lead(item, cx, || {
                 div()
                     .size(px(24.))
                     .flex_shrink_0()

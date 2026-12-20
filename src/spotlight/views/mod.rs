@@ -40,10 +40,12 @@ pub(crate) fn two_lines(item: &crate::spotlight::item::Item, cx: &gpui_kit::App)
 }
 
 /// The row's leading icon: the item's nickname icon if it has one, else
-/// what `own` draws, in a box of `size` either way so titles stay aligned.
-pub(crate) fn lead(item: &crate::spotlight::item::Item, size: gpui_kit::Pixels, cx: &gpui_kit::App, own: impl FnOnce() -> gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+/// what `own` draws, in the same box either way so titles line up.
+pub(crate) fn lead(item: &crate::spotlight::item::Item, cx: &gpui_kit::App, own: impl FnOnce() -> gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+    use gpui_kit::*;
+    let size = px(24.);
     match &item.nick_icon {
         Some(icon) => crate::icons::nick_icon(icon, size, cx),
-        None => own(),
+        None => div().size(size).flex_shrink_0().flex().items_center().justify_center().child(own()).into_any_element(),
     }
 }
