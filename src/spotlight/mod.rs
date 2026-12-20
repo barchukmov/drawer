@@ -26,6 +26,7 @@ pub(crate) mod history;
 pub(crate) mod item;
 pub(crate) mod keys;
 pub(crate) mod rank;
+mod recent;
 pub(crate) mod source;
 pub(crate) mod sources;
 pub(crate) mod view;
@@ -94,6 +95,7 @@ pub fn toggle_window(h: HWND, flag: &str) -> Result<(), String> {
     if h.is_null() {
         return spawn(Some(flag));
     }
+    crate::log!("{flag}: {:?} visible {}, in front {:?}", h, unsafe { IsWindowVisible(h) } != 0, fg);
     unsafe {
         if IsWindowVisible(h) != 0 && fg == h {
             ShowWindow(h, SW_HIDE);

@@ -131,6 +131,7 @@ impl Clipboard {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                crate::log!("clipboard window {}, in front: {}", if window.is_window_active() { "active" } else { "inactive" }, in_front());
                 if window.is_window_active() {
                     this.opened(window, cx);
                 } else {
@@ -465,7 +466,21 @@ fn open(e: &Entry) -> Option<Result<(), String>> {
     Some(crate::spotlight::sources::everything::reveal(std::path::Path::new(first)))
 }
 
+/// The window in front and its program, for the log.
+fn in_front() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
+    unsafe {
+        let h = GetForegroundWindow();
+        let mut buf = [0u16; 80];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), 80).max(0) as usize;
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        format!("{:?} \"{}\" ({})", h, String::from_utf16_lossy(&buf[..n]), crate::process_name(pid))
+    }
+}
+
 fn hide() {
+    crate::log!("clipboard window hides");
     crate::spotlight::hide_window(super::find());
 }
 

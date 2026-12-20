@@ -74,7 +74,23 @@ struct Bar {
     bindings: Vec<Binding>,
     /// A line about what just happened (a shortcut set or moved).
     notice: Option<String>,
+    /// Going through recent searches with Up and Down, as in a shell.
+    browsing: Option<Recall>,
+    /// Where browsing was left without typing since: Up goes on from there.
+    left: Option<Recall>,
+    /// Where the mouse was last seen over a result.
+    pointer: Option<Point<Pixels>>,
     _subs: Vec<Subscription>,
+}
+
+/// A recent search in the box, recalled with Up.
+#[derive(Clone)]
+struct Recall {
+    /// Its place among the recent searches, newest 0.
+    at: usize,
+    text: String,
+    /// What was in the box before; Down past the newest brings it back.
+    draft: String,
 }
 
 impl Bar {
@@ -96,11 +112,17 @@ impl Bar {
                     if this.naming.is_some() {
                         cx.notify(); // typing a nickname, not a search
                     } else {
+                        // Typed: browsing ends, and next time starts from the newest.
+                        let value = this.query(cx);
+                        if [&this.browsing, &this.left].iter().any(|r| r.as_ref().is_some_and(|r| r.text != value)) {
+                            (this.browsing, this.left) = (None, None);
+                        }
                         this.query_changed(window, cx);
                     }
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
+                (this.browsing, this.left) = (None, None);
                 if window.is_window_active() {
                     this.read_shortcuts();
                     this.input.update(cx, |s, cx| {
@@ -143,6 +165,9 @@ impl Bar {
             focus: cx.focus_handle(),
             bindings: Vec::new(),
             notice: None,
+            browsing: None,
+            left: None,
+            pointer: None,
             _subs: subs,
         };
         bar.read_shortcuts();
@@ -155,6 +180,69 @@ impl Bar {
 
     fn query(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
+    }
+
+    /// Up and Down while browsing recent searches, or Up on the first result
+    /// to start. Whether the key was taken.
+    fn browse(&mut self, up: bool, ctrl: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(mut r) = self.browsing.clone() else {
+            if !up || ctrl || self.selected > 0 {
+                return false;
+            }
+            let recent = super::recent::list();
+            let r = match self.left.take() {
+                Some(r) if r.at + 1 < recent.len() => Recall { at: r.at + 1, text: recent[r.at + 1].clone(), draft: r.draft },
+                Some(r) => r, // the oldest already
+                None => match recent.first() {
+                    Some(text) => Recall { at: 0, text: text.clone(), draft: self.query(cx) },
+                    None => return false,
+                },
+            };
+            self.recall(r, window, cx);
+            return true;
+        };
+        if ctrl {
+            // Down into the results.
+            if !up {
+                self.left = self.browsing.take();
+            }
+            return !up;
+        }
+        let recent = super::recent::list();
+        if up {
+            match recent.get(r.at + 1) {
+                Some(text) => (r.at, r.text) = (r.at + 1, text.clone()),
+                None => return true,
+            }
+        } else if r.at == 0 || recent.is_empty() {
+            // Past the newest: what was typed.
+            self.browsing = None;
+            self.set_query(r.draft, window, cx);
+            return true;
+        } else {
+            r.at = (r.at - 1).min(recent.len() - 1);
+            r.text = recent[r.at].clone();
+        }
+        self.recall(r, window, cx);
+        true
+    }
+
+    fn recall(&mut self, r: Recall, window: &mut Window, cx: &mut Context<Self>) {
+        let text = r.text.clone();
+        self.browsing = Some(r);
+        self.set_query(text, window, cx);
+    }
+
+    fn set_query(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.query_changed(window, cx);
+    }
+
+    /// The mouse went over a result: it's about the results now.
+    fn stop_browsing(&mut self) {
+        if let Some(r) = self.browsing.take() {
+            self.left = Some(r);
+        }
     }
 
     fn query_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -320,6 +408,8 @@ impl Bar {
         match src.activate(&item, how) {
             Ok(()) => {
                 super::history::record(&self.shown_for, &item.id);
+                super::recent::remember(&self.shown_for);
+                (self.browsing, self.left) = (None, None);
                 self.expanded = None;
                 self.fit(window);
                 super::hide();
@@ -519,6 +609,10 @@ impl Bar {
             cx.stop_propagation();
             return;
         }
+        if matches!(ks.key.as_str(), "up" | "down") && !m.alt && !m.shift && self.browse(ks.key == "up", m.control, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let handled = match ks.key.as_str() {
             "down" => {
                 self.select(self.selected + 1, cx);
@@ -537,6 +631,7 @@ impl Bar {
                 true
             }
             "escape" => {
+                (self.browsing, self.left) = (None, None);
                 // Like Spotlight: the first Esc clears, the next one closes.
                 if self.query(cx).is_empty() {
                     super::hide();
@@ -632,9 +727,19 @@ impl Bar {
             .rounded(px(8.))
             .when(selected, |d| d.bg(sel_bg))
             .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                // Only if it moved: Windows says so, too, when the bar resizes under it.
+                if this.pointer.replace(ev.position).is_some_and(|p| p != ev.position) {
+                    this.stop_browsing();
+                }
+            }))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.select(ix, cx);
-                if ev.click_count() >= 2 {
+                let m = ev.modifiers();
+                if m.control {
+                    // As Ctrl+Enter and Ctrl+Shift+Enter.
+                    this.activate(if m.shift { Activation::Admin } else { Activation::Reveal }, window, cx);
+                } else if ev.click_count() >= 2 {
                     this.activate(Activation::Open, window, cx);
                 }
             }))
