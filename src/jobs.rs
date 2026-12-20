@@ -224,11 +224,16 @@ fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
         return Err("Set a Google Cloud Vision API key in Settings first".into());
     }
     let Some(png) = snip()? else { return Ok(()) };
+    ocr_png(hwnd, png, clean, cfg)
+}
+
+/// Reads the text in an image, puts it on the clipboard and says so.
+pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<(), String> {
     ui::progress("Reading text…");
     let c = cfg.clone();
     let text = background(move || ocr::vision(&png, &c))?;
     if text.is_empty() {
-        ui::notify("No text found in the snip", Kind::Info);
+        ui::notify("No text found in the image", Kind::Info);
         return Ok(());
     }
     log!("OCR: {} chars", text.chars().count());

@@ -657,7 +657,7 @@ impl Source for Everything {
             Activation::Open if is_everything(&hit.path, &self.exe.to_string_lossy()) && focus_window() => Ok(()),
             Activation::Open => shell(None, &hit.path, None),
             Activation::Admin => shell(Some("runas"), &hit.path, None),
-            Activation::Reveal => shell(None, Path::new("explorer.exe"), Some(&format!("/select,\"{}\"", hit.path.display()))),
+            Activation::Reveal => reveal(&hit.path),
         };
         if done.is_ok() && how != Activation::Reveal {
             inc_run_count(&hit.path);
@@ -702,6 +702,11 @@ fn run_count(path: &Path) -> usize {
     let mut r = 0usize;
     unsafe { SendMessageTimeoutW(ipc_window(), WM_COPYDATA, 0, &cds as *const _ as LPARAM, SMTO_NORMAL, 500, &mut r) };
     r
+}
+
+/// Shows a file in its folder.
+pub(crate) fn reveal(path: &Path) -> Result<(), String> {
+    shell(None, Path::new("explorer.exe"), Some(&format!("/select,\"{}\"", path.display())))
 }
 
 /// Opens a file or folder the way double-clicking it in Explorer would

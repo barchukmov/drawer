@@ -1,6 +1,6 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
-use crate::bindings::{self, Binding};
+use crate::bindings::{self, Binding, Where};
 use crate::spotlight::bias::Saved;
 use crate::spotlight::keys;
 use std::collections::HashMap;
@@ -90,6 +90,12 @@ pub struct Settings {
     pub bindings: Vec<Binding>,
     /// The search bar's own (`spotlight::keys`), only while it's open.
     pub search_bindings: Vec<Binding>,
+    /// The clipboard history's own, only in its window.
+    pub clip_bindings: Vec<Binding>,
+    /// Keep what's copied, for the clipboard history.
+    pub clip_history: bool,
+    /// Copies kept, besides the pinned.
+    pub clip_keep: u32,
     /// How long to wait for the app to put the selection on the clipboard.
     pub copy_ms: u64,
     /// Max wait for the app to pick up our text before pasting.
@@ -128,26 +134,38 @@ pub struct Settings {
 
 impl Settings {
     fn list_of(&mut self, item: &Saved) -> &mut Vec<Binding> {
-        if item.source == keys::SOURCE { &mut self.search_bindings } else { &mut self.bindings }
+        match keys::place(&item.source) {
+            Where::Anywhere => &mut self.bindings,
+            Where::Search => &mut self.search_bindings,
+            Where::Clipboard => &mut self.clip_bindings,
+        }
     }
 
     /// The shortcut of an item, by id.
     pub fn shortcut_of(&self, id: &str) -> Option<Hotkey> {
-        bindings::of(&self.bindings, id).or_else(|| bindings::of(&self.search_bindings, id)).map(|b| b.hotkey)
+        [&self.bindings, &self.search_bindings, &self.clip_bindings].into_iter().find_map(|l| bindings::of(l, id)).map(|b| b.hotkey)
+    }
+
+    /// The shortcuts of Drawer's own windows.
+    pub fn window_bindings(&self) -> Vec<Binding> {
+        self.search_bindings.iter().chain(&self.clip_bindings).cloned().collect()
     }
 
     /// Gives `item` a shortcut. Returns the item that had it and lost it. A
-    /// key of the search bar can't take one that works anywhere: that one
-    /// would go off in the bar too.
+    /// key of one of our windows can't take one that works anywhere: that
+    /// one would go off in the window too.
     pub fn bind(&mut self, hotkey: Hotkey, item: Saved) -> Result<Option<Saved>, String> {
-        if item.source == keys::SOURCE {
+        if keys::place(&item.source) != Where::Anywhere {
             if let Some(b) = self.bindings.iter().find(|b| b.hotkey == hotkey) {
                 return Err(format!("{} is the shortcut for {} everywhere.", describe(hotkey), b.item.title));
             }
-            return Ok(bindings::assign(&mut self.search_bindings, hotkey, item));
+            return Ok(bindings::assign(self.list_of(&item), hotkey, item));
         }
-        let in_search = self.search_bindings.iter().position(|b| b.hotkey == hotkey).map(|i| self.search_bindings.remove(i).item);
-        Ok(bindings::assign(&mut self.bindings, hotkey, item).or(in_search))
+        let mut lost = None;
+        for list in [&mut self.search_bindings, &mut self.clip_bindings] {
+            lost = list.iter().position(|b| b.hotkey == hotkey).map(|i| list.remove(i).item).or(lost);
+        }
+        Ok(bindings::assign(&mut self.bindings, hotkey, item).or(lost))
     }
 
     pub fn unbind(&mut self, item: &Saved) {
@@ -164,7 +182,10 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             bindings: bindings::migrate(&HashMap::new(), &crate::tools::default_everything()),
-            search_bindings: keys::defaults(),
+            search_bindings: keys::defaults(keys::SEARCH),
+            clip_bindings: keys::defaults(keys::CLIPBOARD),
+            clip_history: true,
+            clip_keep: 500,
             copy_ms: 400,
             ready_ms: 400,
             post_ms: 300,
@@ -225,6 +246,8 @@ fn parse(text: &str) -> Settings {
     let mut migrated = false;
     let mut search = Vec::new();
     let mut search_saved = false;
+    let mut clip = Vec::new();
+    let mut clip_saved = false;
     let mut off = Vec::new();
     let mut off_saved = false;
     for line in text.lines().filter(|l| !l.trim_start().starts_with(';')) {
@@ -233,8 +256,12 @@ fn parse(text: &str) -> Settings {
         match k.trim() {
             bindings::KEY => found.extend(bindings::parse(v)),
             bindings::SAVED_KEY => migrated = true,
-            "search_shortcut" => search.extend(bindings::parse(v).filter(|b| keys::exists(&b.item.id))),
+            "search_shortcut" => search.extend(bindings::parse(v).filter(|b| keys::exists(&b.item))),
             "search_shortcuts_saved" => search_saved = true,
+            "clipboard_shortcut" => clip.extend(bindings::parse(v).filter(|b| keys::exists(&b.item))),
+            "clipboard_shortcuts_saved" => clip_saved = true,
+            "clipboard_history" => s.clip_history = v == "1",
+            "clipboard_keep" => s.clip_keep = v.parse().unwrap_or(s.clip_keep),
             k if k.ends_with("_hotkey") => {
                 legacy.insert(k.to_string(), v.to_string());
             }
@@ -271,6 +298,15 @@ fn parse(text: &str) -> Settings {
         s.search_bindings = search;
     }
     s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, &s.everything_exe) };
+    if clip_saved {
+        s.clip_bindings = clip;
+    } else if let Some(a) = crate::actions::find("clipboard") {
+        // Saved before there was a clipboard history: its shortcut is new
+        // too, unless the keys are taken.
+        if let Some((_, h)) = a.legacy.filter(|(_, h)| s.bindings.iter().all(|b| b.hotkey != *h)) {
+            let _ = s.bind(h, crate::actions::saved(a));
+        }
+    }
     let everything = bindings::everything(&s.everything_exe);
     for b in s.bindings.iter_mut().filter(|b| b.item.id == bindings::OLD_EVERYTHING) {
         b.item = everything.clone();
@@ -306,6 +342,10 @@ fn to_text(s: &Settings) -> String {
     for b in &s.search_bindings {
         shortcuts += &format!("; {}\nsearch_shortcut={}\n", describe(b.hotkey), bindings::format(b));
     }
+    shortcuts += "\n; The clipboard history's own shortcuts\nclipboard_shortcuts_saved=1\n";
+    for b in &s.clip_bindings {
+        shortcuts += &format!("; {}\nclipboard_shortcut={}\n", describe(b.hotkey), bindings::format(b));
+    }
     shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id>\nshortcuts_off_saved=1\n";
     // A removed shortcut takes its programs with it, wherever it was removed.
     for r in s.shortcuts_off.iter().filter(|r| bindings::of(&s.bindings, &r.item).is_some()) {
@@ -334,8 +374,8 @@ fn to_text(s: &Settings) -> String {
         )
         + "\n; Tools\n"
         + &format!(
-            "everything_exe={}\nseven_zip={}\nzed_exe={}\n",
-            s.everything_exe, s.seven_zip, s.zed_exe
+            "everything_exe={}\nseven_zip={}\nzed_exe={}\nclipboard_history={}\nclipboard_keep={}\n",
+            s.everything_exe, s.seven_zip, s.zed_exe, s.clip_history as u8, s.clip_keep
         )
         + &shortcuts
 }
@@ -387,7 +427,8 @@ mod tests {
         assert_eq!(hotkey_of(&s, "settings"), None);
         let everything = bindings::everything(&crate::tools::default_everything());
         assert_eq!(s.bindings.iter().find(|b| b.item == everything).map(|b| b.hotkey), Some(Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }));
-        assert_eq!(s.bindings.len(), 10);
+        assert_eq!(hotkey_of(&s, "clipboard"), Some(Hotkey { mods: CTRL_ALT, vk: 'V' as u32 }));
+        assert_eq!(s.bindings.len(), 11);
     }
 
     #[test]
@@ -413,7 +454,7 @@ mod tests {
         let exe = r"D:\Apps\Everything\Everything.exe";
         let program = bias_item("everything", exe, "Everything");
         // From a saved binding, wherever its path is in the file...
-        let s = parse(&format!("shortcuts_saved=1\nshortcut=3,70\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\neverything_exe={exe}\n"));
+        let s = parse(&format!("shortcuts_saved=1\nclipboard_shortcuts_saved=1\nshortcut=3,70\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\neverything_exe={exe}\n"));
         assert_eq!(s.bindings, vec![Binding { hotkey: Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }, item: program.clone() }]);
         assert!(is_off(&s.shortcuts_off, "game.exe", exe));
         assert_eq!(parse(&to_text(&s)).bindings, s.bindings);
@@ -442,8 +483,8 @@ mod tests {
     fn search_keys_are_shortcuts_too() {
         let key = |i: usize| keys::ALL[i].saved();
         let ctrl = |c: char| Hotkey { mods: MOD_CONTROL, vk: c as u32 };
-        let mut s = parse("shortcuts_saved=1\n"); // from before they could change
-        assert_eq!(s.search_bindings, keys::defaults());
+        let mut s = parse("shortcuts_saved=1\nclipboard_shortcuts_saved=1\n"); // from before they could change
+        assert_eq!(s.search_bindings, keys::defaults(keys::SEARCH));
         assert_eq!(s.shortcut_of(&key(4).id), Some(ctrl('P')));
         // one key takes another's, as anywhere
         assert_eq!(s.bind(ctrl('N'), key(4)), Ok(Some(key(5))));
@@ -457,6 +498,23 @@ mod tests {
         assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(Some(key(8))));
         assert!(s.bind(ctrl('F'), key(8)).is_err());
         assert_eq!(s.shortcut_of("x"), Some(ctrl('F')));
+    }
+
+    #[test]
+    fn the_clipboard_history_gets_its_shortcut_once() {
+        let h = Hotkey { mods: CTRL_ALT, vk: 'V' as u32 };
+        // saved before there was one
+        let mut s = parse("shortcuts_saved=1\n");
+        assert_eq!(hotkey_of(&s, "clipboard"), Some(h));
+        assert_eq!(s.clip_bindings, keys::defaults(keys::CLIPBOARD));
+        s.unbind(&actions::saved(actions::find("clipboard").unwrap()));
+        s.unbind(&keys::of(keys::CLIPBOARD).next().unwrap().saved());
+        (s.clip_history, s.clip_keep) = (false, 20);
+        let s = parse(&to_text(&s));
+        assert_eq!((hotkey_of(&s, "clipboard"), s.clip_bindings.len(), s.clip_history, s.clip_keep), (None, 7, false, 20));
+        // not from something the user gave these keys
+        let s = parse(&format!("shortcut={},{}\tapps\tx\tX\n", h.mods, h.vk));
+        assert_eq!((hotkey_of(&s, "clipboard"), s.shortcut_of("x")), (None, Some(h)));
     }
 
     #[test]

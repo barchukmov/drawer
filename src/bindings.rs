@@ -150,6 +150,17 @@ pub enum Recorded {
     Refused(&'static str),
 }
 
+/// Where a shortcut works.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Where {
+    Anywhere,
+    /// Only in the search bar, or the clipboard history's window. Enter and
+    /// Tab can be used alone there, but not what types, moves or edits in
+    /// its box.
+    Search,
+    Clipboard,
+}
+
 /// GPUI's modifiers as MOD_* flags.
 fn mod_flags(ctrl: bool, alt: bool, shift: bool, win: bool) -> u32 {
     [(ctrl, MOD_CONTROL), (alt, MOD_ALT), (shift, MOD_SHIFT), (win, MOD_WIN)].into_iter().filter(|(on, _)| *on).map(|(_, flag)| flag).sum()
@@ -161,10 +172,8 @@ pub fn pressed(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Opti
 }
 
 /// GPUI key name + modifiers -> what to do. Shared by the Settings window
-/// and the search bar, so both record the same way. `in_search`: for a key
-/// of the search bar itself, where Enter and Tab can be used alone, but not
-/// what types, moves or edits in its box.
-pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool, in_search: bool) -> Recorded {
+/// and the search bar, so both record the same way.
+pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool, at: Where) -> Recorded {
     if matches!(key, "control" | "alt" | "shift" | "platform" | "function" | "capslock") {
         return Recorded::Wait;
     }
@@ -172,17 +181,20 @@ pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool, in_searc
     if plain && key == "escape" {
         return Recorded::Cancel;
     }
-    if plain && matches!(key, "backspace" | "delete") {
+    // Delete removes a copy in the clipboard history, so there it's a key.
+    if plain && (key == "backspace" || key == "delete" && at != Where::Clipboard) {
         return Recorded::Clear;
     }
     let Some(h) = pressed(key, ctrl, alt, shift, win) else { return Recorded::Wait };
     let function = (VK_F1 as u32..=VK_F24 as u32).contains(&h.vk);
-    if in_search {
-        let alone = function || [VK_RETURN as u32, VK_TAB as u32].contains(&h.vk);
+    if at != Where::Anywhere {
+        let alone = function || [VK_RETURN as u32, VK_TAB as u32, VK_DELETE as u32].contains(&h.vk);
         if (h.mods == 0 || h.mods == MOD_SHIFT) && !alone {
             return Recorded::Refused("Add Ctrl, Alt or Win to the key.");
         }
-        if h.mods == MOD_CONTROL && [VK_A, VK_C, VK_V, VK_X, VK_Y, VK_Z].contains(&(h.vk as u16)) {
+        // Ctrl+C copies what's selected in the history.
+        let copy = at == Where::Clipboard && h.vk == VK_C as u32;
+        if h.mods == MOD_CONTROL && !copy && [VK_A, VK_C, VK_V, VK_X, VK_Y, VK_Z].contains(&(h.vk as u16)) {
             return Recorded::Refused("The search box uses that to edit its text.");
         }
     } else if h.mods == 0 && !function {
@@ -303,14 +315,14 @@ mod tests {
 
     #[test]
     fn recording() {
-        assert_eq!(record("control", true, false, false, false, false), Recorded::Wait);
-        assert_eq!(record("escape", false, false, false, false, false), Recorded::Cancel);
-        assert_eq!(record("backspace", false, false, false, false, false), Recorded::Clear);
-        assert_eq!(record("t", true, true, false, false, false), Recorded::Set(Hotkey { mods: CTRL_ALT, vk: 'T' as u32 }));
-        assert_eq!(record("f9", false, false, false, false, false), Recorded::Set(Hotkey { mods: 0, vk: VK_F9 as u32 }));
-        assert!(matches!(record("t", false, false, false, false, false), Recorded::Refused(_)));
+        assert_eq!(record("control", true, false, false, false, Where::Anywhere), Recorded::Wait);
+        assert_eq!(record("escape", false, false, false, false, Where::Anywhere), Recorded::Cancel);
+        assert_eq!(record("backspace", false, false, false, false, Where::Anywhere), Recorded::Clear);
+        assert_eq!(record("t", true, true, false, false, Where::Anywhere), Recorded::Set(Hotkey { mods: CTRL_ALT, vk: 'T' as u32 }));
+        assert_eq!(record("f9", false, false, false, false, Where::Anywhere), Recorded::Set(Hotkey { mods: 0, vk: VK_F9 as u32 }));
+        assert!(matches!(record("t", false, false, false, false, Where::Anywhere), Recorded::Refused(_)));
         // the search bar's own keys
-        let k = |key, ctrl, shift| record(key, ctrl, false, shift, false, true);
+        let k = |key, ctrl, shift| record(key, ctrl, false, shift, false, Where::Search);
         assert_eq!(k("enter", false, false), Recorded::Set(Hotkey { mods: 0, vk: VK_RETURN as u32 }));
         assert_eq!(k("tab", false, true), Recorded::Set(Hotkey { mods: MOD_SHIFT, vk: VK_TAB as u32 }));
         assert_eq!(k("p", true, false), Recorded::Set(Hotkey { mods: MOD_CONTROL, vk: 'P' as u32 }));

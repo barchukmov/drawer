@@ -1,0 +1,464 @@
+//! What was copied: a list in `clipboard\history.jsonl` next to the exe, one
+//! entry a line, newest first, and beside it the files of entries that need
+//! them (images, formatted or long text). Only the tray writes here; the
+//! window reads the list and asks the tray for changes.
+
+use super::picture::Picture;
+use serde_json::{json, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Longer text goes to a file; the list keeps its start, to show and search.
+const INLINE: usize = 16 << 10;
+/// The images together take no more than this; the oldest go first.
+const MAX_IMAGE_BYTES: u64 = 1 << 30;
+/// Every file an entry can have is `<id>.` and one of these.
+const FILES: [&str; 6] = ["txt", "html", "rtf", "png", "view.png", "icon.png"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Text,
+    Files,
+    Image,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub id: String,
+    pub kind: Kind,
+    /// Seconds since 1970.
+    pub time: u64,
+    /// The program it was copied in.
+    pub app: String,
+    pub pinned: bool,
+    /// The text, or its start if `long`.
+    pub text: String,
+    pub long: bool,
+    pub chars: usize,
+    pub files: Vec<String>,
+    /// An image's.
+    pub size: (u32, u32),
+    pub bytes: u64,
+    hash: u64,
+}
+
+/// What can be told from the text alone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Look {
+    Plain,
+    Link,
+    Color(u32),
+}
+
+fn now() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
+/// Only what `new_id` makes, as ids name files.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+impl Entry {
+    pub fn when(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(self.time)
+    }
+
+    pub fn look(&self) -> Look {
+        if self.kind != Kind::Text || self.long {
+            return Look::Plain;
+        }
+        let t = self.text.trim();
+        let link = t.starts_with("https://") || t.starts_with("http://");
+        if link && !t.contains(char::is_whitespace) {
+            return Look::Link;
+        }
+        color(t).map_or(Look::Plain, Look::Color)
+    }
+
+    fn to_line(&self) -> String {
+        let kind = match self.kind {
+            Kind::Text => "text",
+            Kind::Files => "files",
+            Kind::Image => "image",
+        };
+        json!({
+            "id": self.id, "kind": kind, "time": self.time, "app": self.app, "pinned": self.pinned, "text": self.text, "long": self.long,
+            "chars": self.chars, "files": self.files, "w": self.size.0, "h": self.size.1, "bytes": self.bytes, "hash": self.hash,
+        })
+        .to_string()
+    }
+
+    fn from_line(line: &str) -> Option<Entry> {
+        let v: Value = serde_json::from_str(line).ok()?;
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        let id = s("id");
+        if !is_id(&id) {
+            return None;
+        }
+        Some(Entry {
+            id,
+            kind: match v["kind"].as_str()? {
+                "text" => Kind::Text,
+                "files" => Kind::Files,
+                "image" => Kind::Image,
+                _ => return None,
+            },
+            time: n("time"),
+            app: s("app"),
+            pinned: v["pinned"].as_bool().unwrap_or(false),
+            text: s("text"),
+            long: v["long"].as_bool().unwrap_or(false),
+            chars: n("chars") as usize,
+            files: v["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            size: (n("w") as u32, n("h") as u32),
+            bytes: n("bytes"),
+            hash: n("hash"),
+        })
+    }
+}
+
+/// `#RGB` or `#RRGGBB` as 0xRRGGBB.
+fn color(t: &str) -> Option<u32> {
+    let h = t.strip_prefix('#')?;
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u32::from_str_radix(h, 16).ok()?;
+    match h.len() {
+        6 => Some(n),
+        3 => Some((n >> 8 & 15) * 0x110000 | (n >> 4 & 15) * 0x1100 | (n & 15) * 0x11),
+        _ => None,
+    }
+}
+
+/// Something copied, as it came off the clipboard.
+pub enum Copied {
+    Text { text: String, html: Option<Vec<u8>>, rtf: Option<Vec<u8>> },
+    Files(Vec<String>),
+    Image { png: Vec<u8>, picture: Picture },
+}
+
+impl Copied {
+    fn hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        match self {
+            Copied::Text { text, .. } => (0, text).hash(&mut h),
+            Copied::Files(f) => (1, f).hash(&mut h),
+            Copied::Image { png, .. } => (2, png).hash(&mut h),
+        }
+        h.finish()
+    }
+}
+
+pub struct Store {
+    dir: PathBuf,
+    entries: Vec<Entry>,
+    ids: u64,
+}
+
+pub fn dir() -> PathBuf {
+    std::env::current_exe().map(|p| p.with_file_name("clipboard")).unwrap_or_else(|_| "clipboard".into())
+}
+
+pub fn list_path(dir: &Path) -> PathBuf {
+    dir.join("history.jsonl")
+}
+
+/// The list as saved; empty if there's none yet.
+pub fn read(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    match std::fs::read_to_string(list_path(dir)) {
+        Ok(t) => Ok(t.lines().filter_map(Entry::from_line).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {
+    dir.join(format!("{id}.{what}"))
+}
+
+impl Store {
+    /// Fails if there's a list that can't be read, rather than start an
+    /// empty one over it.
+    pub fn open(dir: PathBuf) -> Result<Store, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let entries = read(&dir).map_err(|e| format!("Could not read the clipboard history: {e}"))?;
+        let s = Store { dir, entries, ids: 0 };
+        s.sweep();
+        Ok(s)
+    }
+
+    /// Deletes files no entry has: Drawer was stopped between writing them
+    /// and the list. Only names we make.
+    fn sweep(&self) {
+        for f in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Some((id, what)) = name.split_once('.') else { continue };
+            if FILES.contains(&what) && is_id(id) && self.get(id).is_none() {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let text: String = self.entries.iter().map(|e| e.to_line() + "\n").collect();
+        // Renamed into place, so the window never reads half a list.
+        let tmp = self.dir.join("history.tmp");
+        let mut saved = std::fs::write(&tmp, text);
+        for _ in 0..10 {
+            saved = saved.and_then(|()| std::fs::rename(&tmp, list_path(&self.dir)));
+            if saved.is_ok() || !tmp.exists() {
+                break;
+            }
+            // The window may be reading it just now.
+            std::thread::sleep(Duration::from_millis(10));
+            saved = Ok(());
+        }
+        saved.map_err(|e| format!("Could not save the clipboard history: {e}"))?;
+        if tmp.exists() { Err("Could not save the clipboard history.".into()) } else { Ok(()) }
+    }
+
+    fn new_id(&mut self) -> String {
+        self.ids += 1;
+        format!("{}-{}", now().as_millis(), self.ids)
+    }
+
+    fn delete_files(&self, e: &Entry) {
+        for what in FILES {
+            let _ = std::fs::remove_file(file(&self.dir, &e.id, what));
+        }
+    }
+
+    /// Puts what was copied first. Copied before: the same entry moves up,
+    /// still pinned if it was. Then drops the oldest past `keep`.
+    pub fn add(&mut self, new: Copied, app: String, keep: usize) -> Result<(), String> {
+        let hash = new.hash();
+        let time = now().as_secs();
+        let old = self.entries.iter().position(|e| e.hash == hash).map(|i| self.entries.remove(i));
+        let entry = match old {
+            Some(mut e) => {
+                e.time = time;
+                e.app = app;
+                // Formatted this time: keep the newer formatting.
+                if let Copied::Text { html, rtf, .. } = &new {
+                    self.write_formats(&e.id, html, rtf);
+                }
+                e
+            }
+            None => {
+                let mut e =
+                    Entry { id: self.new_id(), kind: Kind::Text, time, app, pinned: false, text: String::new(), long: false, chars: 0, files: Vec::new(), size: (0, 0), bytes: 0, hash };
+                match new {
+                    Copied::Text { text, html, rtf } => {
+                        e.chars = text.chars().count();
+                        e.bytes = text.len() as u64;
+                        if text.len() > INLINE {
+                            self.write(&e.id, "txt", text.as_bytes())?;
+                            e.long = true;
+                            let mut end = INLINE;
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            e.text = text[..end].into();
+                        } else {
+                            e.text = text;
+                        }
+                        self.write_formats(&e.id, &html, &rtf);
+                    }
+                    Copied::Files(files) => {
+                        e.kind = Kind::Files;
+                        e.files = files;
+                    }
+                    Copied::Image { png, picture } => {
+                        e.kind = Kind::Image;
+                        e.size = (picture.w, picture.h);
+                        e.bytes = png.len() as u64;
+                        // Sharp at 200% in the window's preview and rows.
+                        let small = |p: Picture| p.to_png().ok_or("Could not scale the copied image");
+                        self.write(&e.id, "png", &png)?;
+                        self.write(&e.id, "view.png", &small(picture.fit(760, 720))?)?;
+                        self.write(&e.id, "icon.png", &small(picture.square(64))?)?;
+                    }
+                }
+                e
+            }
+        };
+        self.entries.insert(0, entry);
+        for gone in self.trim(keep) {
+            self.delete_files(&gone);
+        }
+        self.save()
+    }
+
+    fn write(&self, id: &str, what: &str, bytes: &[u8]) -> Result<(), String> {
+        std::fs::write(file(&self.dir, id, what), bytes).map_err(|e| format!("Could not save what was copied: {e}"))
+    }
+
+    /// Without them the text is still there, so a failure isn't one.
+    fn write_formats(&self, id: &str, html: &Option<Vec<u8>>, rtf: &Option<Vec<u8>>) {
+        for (what, bytes) in [("html", html), ("rtf", rtf)] {
+            if let Some(Err(e)) = bytes.as_ref().map(|b| self.write(id, what, b)) {
+                crate::log!("{e}");
+            }
+        }
+    }
+
+    /// Takes out the oldest past `keep` entries or the images' share of the
+    /// disk. Pinned ones stay and don't count.
+    fn trim(&mut self, keep: usize) -> Vec<Entry> {
+        let (mut n, mut images) = (0, 0);
+        let (stay, go) = std::mem::take(&mut self.entries).into_iter().partition(|e| {
+            if e.pinned {
+                return true;
+            }
+            n += 1;
+            if e.kind == Kind::Image {
+                images += e.bytes;
+            }
+            // The one just copied stays, however big.
+            n == 1 || (n <= keep && (e.kind != Kind::Image || images <= MAX_IMAGE_BYTES))
+        });
+        self.entries = stay;
+        go
+    }
+
+    /// Used again: to the front.
+    pub fn touch(&mut self, id: &str) -> Result<(), String> {
+        let Some(i) = self.entries.iter().position(|e| e.id == id) else { return Ok(()) };
+        let mut e = self.entries.remove(i);
+        e.time = now().as_secs();
+        self.entries.insert(0, e);
+        self.save()
+    }
+
+    pub fn toggle_pin(&mut self, id: &str) -> Result<(), String> {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.pinned = !e.pinned;
+        }
+        self.save()
+    }
+
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        self.drop_where(|e| e.id == id)
+    }
+
+    /// Everything but the pinned.
+    pub fn clear(&mut self) -> Result<(), String> {
+        self.drop_where(|e| !e.pinned)
+    }
+
+    fn drop_where(&mut self, gone: impl Fn(&Entry) -> bool) -> Result<(), String> {
+        let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(gone);
+        self.entries = stay;
+        for e in &go {
+            self.delete_files(e);
+        }
+        self.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp(name: &str) -> (Temp, Store) {
+        let dir = std::env::temp_dir().join(format!("drawer-test-clip-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Temp(dir.clone()), Store::open(dir).unwrap())
+    }
+
+    fn text(t: &str) -> Copied {
+        Copied::Text { text: t.into(), html: None, rtf: None }
+    }
+
+    fn image(shade: u8) -> Copied {
+        let picture = Picture { w: 40, h: 30, rgba: [shade, 0, 0, 255].repeat(1200) };
+        Copied::Image { png: picture.to_png().unwrap(), picture }
+    }
+
+    fn texts(s: &Store) -> Vec<&str> {
+        s.entries.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn saved_and_read_back() {
+        let (_t, mut s) = temp("saved");
+        s.add(text("one\nשתיים\t\"3\""), "Zed".into(), 10).unwrap();
+        s.add(Copied::Files(vec!["C:\\a b\\ג.mov".into(), "D:\\".into()]), "Explorer".into(), 10).unwrap();
+        s.add(image(9), "Blender".into(), 10).unwrap();
+        let back = Store::open(s.dir().into()).unwrap();
+        assert_eq!(back.entries, s.entries);
+        assert_eq!(back.entries[0].size, (40, 30));
+        assert!(file(s.dir(), &back.entries[0].id, "icon.png").exists()); // the sweep left it
+    }
+
+    #[test]
+    fn copied_again_moves_up_and_keeps_pin_and_formatting() {
+        let (_t, mut s) = temp("again");
+        s.add(Copied::Text { text: "a".into(), html: Some(b"<b>a</b>".to_vec()), rtf: None }, "X".into(), 10).unwrap();
+        let id = s.entries[0].id.clone();
+        s.toggle_pin(&id).unwrap();
+        s.add(text("b"), "X".into(), 10).unwrap();
+        s.add(text("a"), "Y".into(), 10).unwrap();
+        assert_eq!(texts(&s), ["a", "b"]);
+        assert_eq!((s.entries[0].id.as_str(), s.entries[0].pinned, s.entries[0].app.as_str()), (id.as_str(), true, "Y"));
+        assert!(file(s.dir(), &id, "html").exists());
+        s.touch(&s.entries[1].id.clone()).unwrap();
+        assert_eq!(texts(&s), ["b", "a"]);
+    }
+
+    #[test]
+    fn oldest_go_but_not_the_pinned() {
+        let (_t, mut s) = temp("trim");
+        s.add(image(1), "X".into(), 3).unwrap();
+        s.add(text("pin"), "X".into(), 3).unwrap();
+        s.toggle_pin(&s.entries[0].id.clone()).unwrap();
+        for t in ["1", "2", "3"] {
+            s.add(text(t), "X".into(), 3).unwrap();
+        }
+        assert_eq!(texts(&s), ["3", "2", "1", "pin"]);
+        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 1); // the image's files went with it
+        s.clear().unwrap();
+        assert_eq!(texts(&s), ["pin"]);
+        s.remove(&s.entries[0].id.clone()).unwrap();
+        assert!(Store::open(s.dir().into()).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn long_text_goes_to_a_file() {
+        let (_t, mut s) = temp("long");
+        let t = format!("x{}", "א".repeat(INLINE));
+        s.add(text(&t), "X".into(), 10).unwrap();
+        let e = &s.entries[0];
+        assert!(e.long && e.text.len() <= INLINE && e.chars == INLINE + 1);
+        assert_eq!(std::fs::read_to_string(file(s.dir(), &e.id, "txt")).unwrap(), t);
+    }
+
+    #[test]
+    fn links_and_colors() {
+        let look = |t: &str| Entry::from_line(&json!({"id": "1", "kind": "text", "text": t}).to_string()).unwrap().look();
+        assert_eq!(look("https://a.b/c?d=e"), Look::Link);
+        assert_eq!(look("https://a.b and more"), Look::Plain);
+        assert_eq!((look("#E87D0D"), look("#fa0"), look("#12"), look("#zzz")), (Look::Color(0xE87D0D), Look::Color(0xFFAA00), Look::Plain, Look::Plain));
+        // a doctored id can't name a file elsewhere
+        assert!(Entry::from_line(r#"{"id":"..\\x","kind":"text"}"#).is_none());
+    }
+}

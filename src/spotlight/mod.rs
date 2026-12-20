@@ -48,24 +48,26 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// The bar's window, if its process is running.
 pub fn find() -> HWND {
-    let title = wide(TITLE);
+    find_titled(TITLE)
+}
+
+pub fn find_titled(title: &str) -> HWND {
+    let title = wide(title);
     unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
 }
 
-fn spawn(show: bool) -> Result<(), String> {
+/// `show`: the flag that shows one of the process's windows once it's up.
+fn spawn(show: Option<&str>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--spotlight");
-    if show {
-        cmd.arg("--show");
-    }
+    cmd.arg("--spotlight").args(show);
     cmd.spawn().map(|_| ()).map_err(|e| format!("Could not start the search bar: {e}"))
 }
 
 /// Starts the bar's process hidden, so the first shortcut press is instant.
 pub fn prewarm() {
     if find().is_null() {
-        if let Err(e) = spawn(false) {
+        if let Err(e) = spawn(None) {
             crate::log!("{e}");
         }
     }
@@ -77,13 +79,20 @@ static BEFORE: AtomicIsize = AtomicIsize::new(0);
 
 /// From the tray's shortcut: shows the bar, or hides it if it has focus.
 pub fn toggle() -> Result<(), String> {
-    let h = find();
+    toggle_window(find(), "--show")
+}
+
+/// Shows or hides `h`, one of the bar's process's windows (the clipboard
+/// history is the other). Null if the process isn't running: then it starts
+/// with `flag`, which shows the window.
+pub fn toggle_window(h: HWND, flag: &str) -> Result<(), String> {
     let fg = unsafe { GetForegroundWindow() };
-    if h.is_null() || fg != h {
+    // From one of ours to the other, they're still for the window below.
+    if fg.is_null() || ![find(), crate::clipboard::find()].contains(&fg) {
         BEFORE.store(fg as isize, Ordering::Relaxed);
     }
     if h.is_null() {
-        return spawn(true);
+        return spawn(Some(flag));
     }
     unsafe {
         if IsWindowVisible(h) != 0 && fg == h {
@@ -104,21 +113,26 @@ pub fn opened_over() -> HWND {
 /// In the tray, before running a job picked in the bar that works on the
 /// window in front (a launch takes `opened_over` and doesn't wait): waits
 /// for the bar to hide and puts the window it opened over back in front (the
-/// bar allowed us to take the foreground).
-pub fn give_focus_back() {
-    let bar = find();
-    crate::pump_until(1000, || bar.is_null() || unsafe { IsWindowVisible(bar) } == 0);
+/// bar allowed us to take the foreground). Whether that window is in front now.
+pub fn give_focus_back() -> bool {
+    let ours = [find(), crate::clipboard::find()];
+    crate::pump_until(1000, || ours.iter().all(|&h| h.is_null() || unsafe { IsWindowVisible(h) } == 0));
     let before = opened_over();
     unsafe {
-        if before.is_null() || GetForegroundWindow() == before {
-            return;
+        if before.is_null() {
+            return false;
+        }
+        if GetForegroundWindow() == before {
+            return true;
         }
         SetForegroundWindow(before);
     }
-    if !crate::pump_until(500, || unsafe { GetForegroundWindow() } == before) {
+    let there = crate::pump_until(500, || unsafe { GetForegroundWindow() } == before);
+    if !there {
         crate::log!("could not give the focus back to the window under the search bar");
     }
     crate::pump_for(30); // let it settle its own focus (the edit box) too
+    there
 }
 
 /// Opens an item a shortcut is bound to, through the source that found it,
@@ -147,6 +161,14 @@ pub fn prepare_shortcuts(bindings: &[crate::bindings::Binding]) {
     if bindings.iter().any(|b| b.item.source == sources::apps::NAME) {
         sources::apps::prewarm();
     }
+}
+
+/// In the bar's process, when one of its windows shows: reads its keys
+/// again. Returns the shortcuts that work anywhere.
+pub fn read_shortcuts() -> Vec<crate::bindings::Binding> {
+    let s = crate::settings::load();
+    keys::set_current(s.window_bindings());
+    s.bindings
 }
 
 /// Closes the bar's process (the tray is exiting).
@@ -180,7 +202,10 @@ pub fn show(h: HWND) {
 
 /// Hides the bar (from inside its own process).
 pub fn hide() {
-    let h = find();
+    hide_window(find());
+}
+
+pub fn hide_window(h: HWND) {
     if !h.is_null() {
         unsafe { ShowWindow(h, SW_HIDE) };
     }

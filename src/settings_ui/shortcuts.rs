@@ -5,7 +5,7 @@ use super::fields::button_row;
 use super::rows::{chips, tool};
 use super::{cfg, picker, reveal, update};
 use crate::actions;
-use crate::bindings::{self, Binding, Recorded};
+use crate::bindings::{self, Binding, Recorded, Where};
 use crate::icons::icon;
 use crate::settings::{self, Hotkey, OffRule};
 use crate::spotlight::bias::Saved;
@@ -135,7 +135,7 @@ fn remove_shortcut(item: &Saved, cx: &mut App) {
 fn on_record_key(item: &Saved, ks: &Keystroke, window: &mut Window, cx: &mut App) {
     let m = &ks.modifiers;
     cx.stop_propagation();
-    match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, item.source == keys::SOURCE) {
+    match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, keys::place(&item.source)) {
         Recorded::Wait => {}
         Recorded::Cancel => stop(window, cx),
         Recorded::Refused(why) => window.push_notification(Notification::warning(why), cx),
@@ -213,8 +213,8 @@ fn hotkey_box(item: &Saved, current: Option<Hotkey>, cx: &App) -> impl IntoEleme
 }
 
 fn hotkey_row(item: Saved) -> SettingItem {
-    let in_search = item.source == keys::SOURCE;
-    let mut keywords = vec![item.title.clone(), if in_search { IN_SEARCH } else { ANYWHERE }.into()];
+    let place = keys::place(&item.source);
+    let mut keywords = vec![item.title.clone(), place_name(place).into()];
     if let Some(a) = actions::by_item_id(&item.id) {
         keywords.extend([a.subtitle.to_string(), a.keywords.to_string()]);
     }
@@ -242,8 +242,8 @@ fn hotkey_row(item: Saved) -> SettingItem {
             .gap_1()
             .items_center()
             .child(title)
-            // In the search bar no other program is focused.
-            .when(!in_search, |d| d.child(button(disable)))
+            // In our own windows no other program is focused.
+            .when(place == Where::Anywhere, |d| d.child(button(disable)))
             .child(hotkey_box(&item, current, cx))
             .child(button(remove))
     })
@@ -251,15 +251,20 @@ fn hotkey_row(item: Saved) -> SettingItem {
     .keywords(keywords)
 }
 
-const ANYWHERE: &str = "Anywhere";
-const IN_SEARCH: &str = "In search";
+fn place_name(place: Where) -> &'static str {
+    match place {
+        Where::Anywhere => "Anywhere",
+        Where::Search => "In search",
+        Where::Clipboard => "In clipboard history",
+    }
+}
 
 /// What the list shows: what has a shortcut, then an item being recorded
 /// for the first time (it stays there once bound), then the actions without
 /// one.
 fn anywhere(bound: &[Binding], recording: Option<&Saved>) -> Vec<Saved> {
     let mut rows: Vec<Saved> = Vec::new();
-    let recording = recording.filter(|i| i.source != actions::SOURCE && i.source != keys::SOURCE).cloned();
+    let recording = recording.filter(|i| i.source != actions::SOURCE && keys::place(&i.source) == Where::Anywhere).cloned();
     for item in bound.iter().map(|b| b.item.clone()).chain(recording).chain(actions::ALL.iter().map(actions::saved)) {
         if !rows.iter().any(|i| i.id == item.id) {
             rows.push(item);
@@ -279,15 +284,16 @@ fn anywhere_group(cx: &App) -> SettingGroup {
             });
         }))
     });
-    SettingGroup::new().title(ANYWHERE).items(rows).item(add.id("add-shortcut").keywords(["Add shortcut", ANYWHERE]))
+    SettingGroup::new().title(place_name(Where::Anywhere)).items(rows).item(add.id("add-shortcut").keywords(["Add shortcut", place_name(Where::Anywhere)]))
 }
 
-fn in_search_group() -> SettingGroup {
-    SettingGroup::new().title(IN_SEARCH).items(keys::ALL.iter().map(|k| hotkey_row(k.saved())))
+/// The shortcuts of one of our windows.
+fn window_group(source: &'static str) -> SettingGroup {
+    SettingGroup::new().title(place_name(keys::place(source))).items(keys::of(source).map(|k| hotkey_row(k.saved())))
 }
 
 pub fn page(cx: &App) -> SettingPage {
-    SettingPage::new("Shortcuts").icon(icon("keyboard")).groups([anywhere_group(cx), in_search_group()])
+    SettingPage::new("Shortcuts").icon(icon("keyboard")).groups([anywhere_group(cx), window_group(keys::SEARCH), window_group(keys::CLIPBOARD)])
 }
 
 #[cfg(test)]

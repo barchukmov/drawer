@@ -5,6 +5,7 @@ mod bindings;
 mod calibrate;
 mod cleanup;
 mod clip;
+mod clipboard;
 mod elevate;
 mod http;
 mod icons;
@@ -50,6 +51,9 @@ pub const WM_RELOAD_SETTINGS: u32 = WM_APP + 5;
 const WM_RUN_ACTION: u32 = WM_APP + 6;
 /// From a launch's thread: it failed (`jobs::show_failures`).
 pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
+/// From the tray itself: the clipboard window asked for something
+/// (`clipboard::next_request`).
+pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
 /// WM_PAUSE_HOTKEYS wParam from the search bar: paused while it records a
 /// shortcut. Resumed when it says so, or when the bar is no longer shown.
 pub const PAUSE_FOR_BAR: usize = 2;
@@ -228,17 +232,26 @@ fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, prepare: impl FnO
         jobs::run(a, ctx);
         return;
     }
+    exclusive(ctx.hwnd, a.id, || {
+        prepare();
+        jobs::run(a, ctx);
+    });
+}
+
+/// Runs a job that uses the clipboard, keyboard or screen, unless another
+/// one is running.
+fn exclusive(hwnd: HWND, what: &str, job: impl FnOnce()) {
     if BUSY.get() {
         // Say so rather than dropping the press silently.
-        log!("{} ignored: busy", a.id);
+        log!("{what} ignored: busy");
         ui::notify("Still working on the previous shortcut…", ui::Kind::Info);
         return;
     }
     BUSY.set(true);
-    prepare();
-    jobs::run(a, ctx);
+    job();
+    clip::give_back();
     BUSY.set(false);
-    run_pending(ctx.hwnd);
+    run_pending(hwnd);
 }
 
 pub fn lang_swap(c: &actions::Ctx) -> Result<(), String> {
@@ -512,12 +525,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COPYDATA => {
             // From the search bar: run an action. Checked against the list,
             // then run from our own queue so the bar isn't kept waiting.
-            match actions::from_copydata(lp) {
-                Some(ix) => {
-                    PostMessageW(hwnd, WM_RUN_ACTION, ix, 0);
-                    1
-                }
-                None => 0,
+            // The clipboard window has requests of its own.
+            match actions::copydata(lp) {
+                Some((clipboard::COPYDATA, bytes)) => clipboard::asked(hwnd, bytes) as LRESULT,
+                Some((actions::COPYDATA_RUN, bytes)) => match actions::asked(bytes) {
+                    Some(ix) => {
+                        PostMessageW(hwnd, WM_RUN_ACTION, ix, 0);
+                        1
+                    }
+                    None => 0,
+                },
+                _ => 0,
             }
         }
         WM_RUN_ACTION => {
@@ -525,7 +543,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // It's for the window the bar was over. A launch is told which;
             // a job acts on the one in front, so that one goes there first.
             let ctx = actions::Ctx { hwnd, target: spotlight::opened_over(), vk: VK_RETURN as u32 };
-            run_action(action, &ctx, spotlight::give_focus_back);
+            run_action(action, &ctx, || {
+                spotlight::give_focus_back();
+            });
+            0
+        }
+        WM_CLIPBOARD_ASKED => {
+            let Some(request) = clipboard::next_request() else { return 0 };
+            exclusive(hwnd, "clipboard", || {
+                let result = clipboard::run(hwnd, request);
+                ui::set_busy(None);
+                if let Err(e) = result {
+                    let e = cleanup::redact(&e, &settings::get());
+                    log!("clipboard: {e}");
+                    ui::notify(&e, ui::Kind::Error);
+                }
+            });
             0
         }
         WM_LAUNCH_FAILED => {
@@ -668,7 +701,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--spotlight") {
-        spotlight::run(args.iter().any(|a| a == "--show"));
+        spotlight::run(args.iter().any(|a| a == "--show"), args.iter().any(|a| a == clipboard::SHOW));
         return;
     }
     if args.iter().any(|a| a == "--quit") {
@@ -761,6 +794,7 @@ fn main() {
             log!("can't follow the focus; shortcuts go off in a program at their first press");
         }
         spotlight::prewarm();
+        clipboard::capture::start();
         log!("drawer started");
         if args.iter().any(|a| a == update::AFTER_UPDATE) {
             // The old copy quit for this one; say so, or the restart is silent.

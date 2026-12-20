@@ -23,6 +23,26 @@ fn post_and_close(msg: u32, window: &mut Window) {
     window.remove_window();
 }
 
+pub fn clipboard() -> SettingPage {
+    let clear = SettingItem::render(|_, _, _| {
+        button_row(Button::new("clear-clipboard").outline().label("Clear history…").on_click(|_, window, cx| {
+            window.open_alert_dialog(cx, |dialog, _, _| {
+                dialog.confirm().title("Clear the clipboard history?").description("Pinned copies stay. The others can't be brought back.").ok_text("Clear").on_ok(|_, window, cx| {
+                    if let Err(e) = crate::clipboard::ask(crate::clipboard::Do::Clear, "") {
+                        window.push_notification(Notification::error(e), cx);
+                    }
+                    true
+                })
+            });
+        }))
+    });
+    SettingPage::new("Clipboard").icon(icon("clipboard-list")).groups([SettingGroup::new().items([
+        SettingItem::new("Remember what's copied", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, |s| s.clip_history = v))),
+        number_field("Copies to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
+        clear.keywords(["Clear history"]),
+    ])])
+}
+
 pub fn language() -> SettingPage {
     SettingPage::new("Reverse language").icon(icon("languages")).groups([SettingGroup::new().title("Timing").items([
         number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),

@@ -1,17 +1,27 @@
-//! The search bar's own shortcuts: what can be done with the selected
-//! result, and the keys for it. They are bindings like the ones that work
-//! anywhere (recorded, saved and removed the same way), but only the bar
-//! listens to them, while it's open.
+//! The shortcuts of Drawer's own windows, the search bar and the clipboard
+//! history: what can be done with what's selected there, and the keys for
+//! it. They are bindings like the ones that work anywhere (recorded, saved
+//! and removed the same way), but only their window listens to them.
 
 use super::bias::Saved;
-use crate::bindings::{self, Binding};
+use crate::bindings::{self, Binding, Where};
 use crate::settings::{describe, Hotkey};
 use std::sync::Mutex;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-/// The source name of these in a binding; `Settings` keeps them in a list
-/// of their own by it.
-pub const SOURCE: &str = "search";
+/// The source names of these in a binding: one for each window. `Settings`
+/// keeps a list for each.
+pub const SEARCH: &str = "search";
+pub const CLIPBOARD: &str = "clipboard";
+
+/// Where an item's shortcut works, by its source.
+pub fn place(source: &str) -> Where {
+    match source {
+        SEARCH => Where::Search,
+        CLIPBOARD => Where::Clipboard,
+        _ => Where::Anywhere,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -32,10 +42,25 @@ pub enum Command {
     FavoriteFolder,
     /// Forget how often it was picked.
     ResetRank,
+    // in the clipboard history
+    Paste,
+    /// Text without its formatting; files as their paths.
+    PastePlain,
+    CopyAgain,
+    /// A link, or the folder of files.
+    OpenCopy,
+    /// OCR: an image's text goes to the clipboard.
+    ReadImage,
+    PinCopy,
+    Remove,
+    /// All, text, links, …
+    NextType,
 }
 
 pub struct Key {
     pub command: Command,
+    /// The window it's for.
+    pub source: &'static str,
     /// The binding's item id. Saved in drawer.ini: don't change one.
     id: &'static str,
     pub title: &'static str,
@@ -43,10 +68,14 @@ pub struct Key {
 }
 
 const fn key(command: Command, id: &'static str, title: &'static str, mods: u32, vk: u16) -> Key {
-    Key { command, id, title, default: Hotkey { mods, vk: vk as u32 } }
+    Key { command, source: SEARCH, id, title, default: Hotkey { mods, vk: vk as u32 } }
 }
 
-pub static ALL: [Key; 10] = [
+const fn clip(command: Command, id: &'static str, title: &'static str, mods: u32, vk: u16) -> Key {
+    Key { command, source: CLIPBOARD, id, title, default: Hotkey { mods, vk: vk as u32 } }
+}
+
+pub static ALL: [Key; 18] = [
     key(Command::Open, "search:open", "Open", 0, VK_RETURN),
     key(Command::Reveal, "search:reveal", "Show in folder", MOD_CONTROL, VK_RETURN),
     key(Command::Admin, "search:admin", "Open as administrator", MOD_CONTROL | MOD_SHIFT, VK_RETURN),
@@ -57,37 +86,50 @@ pub static ALL: [Key; 10] = [
     key(Command::Bury, "search:push-down", "Push down", MOD_CONTROL, VK_B),
     key(Command::FavoriteFolder, "search:favorite-folder", "Favorite folder", MOD_CONTROL, VK_F),
     key(Command::ResetRank, "search:reset-rank", "Reset rank", MOD_CONTROL, VK_R),
+    clip(Command::Paste, "clipboard:paste", "Paste", 0, VK_RETURN),
+    clip(Command::PastePlain, "clipboard:paste-plain", "Paste as plain text", MOD_SHIFT, VK_RETURN),
+    clip(Command::CopyAgain, "clipboard:copy", "Copy", MOD_CONTROL, VK_C),
+    clip(Command::OpenCopy, "clipboard:open", "Open link or folder", MOD_CONTROL, VK_RETURN),
+    clip(Command::ReadImage, "clipboard:read-image", "Copy text from image", MOD_CONTROL, VK_T),
+    clip(Command::PinCopy, "clipboard:pin", "Pin", MOD_CONTROL, VK_P),
+    clip(Command::Remove, "clipboard:remove", "Remove", 0, VK_DELETE),
+    clip(Command::NextType, "clipboard:next-type", "Next type", 0, VK_TAB),
 ];
 
 impl Key {
     pub fn saved(&self) -> Saved {
-        Saved { source: SOURCE.into(), id: self.id.into(), title: self.title.into() }
+        Saved { source: self.source.into(), id: self.id.into(), title: self.title.into() }
     }
 }
 
-pub fn defaults() -> Vec<Binding> {
-    ALL.iter().map(|k| Binding { hotkey: k.default, item: k.saved() }).collect()
+/// A window's, in the order Settings lists them.
+pub fn of(source: &str) -> impl Iterator<Item = &'static Key> + use<'_> {
+    ALL.iter().filter(move |k| k.source == source)
 }
 
-pub fn exists(id: &str) -> bool {
-    ALL.iter().any(|k| k.id == id)
+pub fn defaults(source: &str) -> Vec<Binding> {
+    of(source).map(|k| Binding { hotkey: k.default, item: k.saved() }).collect()
 }
 
-/// The command `hotkey` is for.
-pub fn command(list: &[Binding], hotkey: Hotkey) -> Option<Command> {
-    let id = &list.iter().find(|b| b.hotkey == hotkey)?.item.id;
+pub fn exists(item: &Saved) -> bool {
+    of(&item.source).any(|k| k.id == item.id)
+}
+
+/// The command `hotkey` is for in the window of `source`.
+pub fn command(list: &[Binding], source: &str, hotkey: Hotkey) -> Option<Command> {
+    let id = &list.iter().find(|b| b.item.source == source && b.hotkey == hotkey)?.item.id;
     ALL.iter().find(|k| k.id == id).map(|k| k.command)
 }
 
-/// In the bar's process: the keys in use, read again whenever it shows.
+/// In the windows' process: the keys in use, read again whenever one shows.
 static CURRENT: Mutex<Vec<Binding>> = Mutex::new(Vec::new());
 
 pub fn set_current(list: Vec<Binding>) {
     *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = list;
 }
 
-pub fn pressed(hotkey: Hotkey) -> Option<Command> {
-    command(&CURRENT.lock().unwrap_or_else(|p| p.into_inner()), hotkey)
+pub fn pressed(source: &str, hotkey: Hotkey) -> Option<Command> {
+    command(&CURRENT.lock().unwrap_or_else(|p| p.into_inner()), source, hotkey)
 }
 
 /// The keys for a command as text, for hints. None if it has none.
@@ -102,7 +144,8 @@ mod tests {
 
     #[test]
     fn keys_find_their_command() {
-        let mut list = defaults();
+        let command = |list: &[Binding], h| super::command(list, SEARCH, h);
+        let mut list = defaults(SEARCH);
         assert_eq!(command(&list, Hotkey { mods: 0, vk: VK_RETURN as u32 }), Some(Command::Open));
         assert_eq!(command(&list, Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_RETURN as u32 }), Some(Command::Admin));
         assert_eq!(command(&list, Hotkey { mods: MOD_SHIFT, vk: VK_RETURN as u32 }), None);
@@ -110,5 +153,9 @@ mod tests {
         bindings::assign(&mut list, f7, ALL[4].saved());
         assert_eq!(command(&list, f7), Some(Command::Pin));
         assert_eq!(command(&list, ALL[4].default), None);
+        // the other window has its own for the same keys
+        list.extend(defaults(CLIPBOARD));
+        let enter = Hotkey { mods: 0, vk: VK_RETURN as u32 };
+        assert_eq!((command(&list, enter), super::command(&list, CLIPBOARD, enter)), (Some(Command::Open), Some(Command::Paste)));
     }
 }

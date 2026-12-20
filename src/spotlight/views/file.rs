@@ -62,7 +62,7 @@ pub(super) fn fact(label: &'static str, value: String, cx: &App) -> impl IntoEle
 }
 
 /// The keys for a command, if it has any.
-pub(super) fn key_hint(command: Command, what: &'static str, cx: &App) -> Option<Div> {
+pub(crate) fn key_hint(command: Command, what: &'static str, cx: &App) -> Option<Div> {
     let keys = keys::hint(command)?;
     let keys = div().px_1().rounded(px(4.)).bg(cx.theme().muted).text_color(cx.theme().foreground).child(keys);
     Some(h_flex().gap_1().child(keys).child(what))

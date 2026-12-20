@@ -71,7 +71,7 @@ const fn hk(mods: u32, vk: u32) -> Hotkey {
 const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
 const CTRL_SHIFT: u32 = MOD_CONTROL | MOD_SHIFT;
 
-pub static ALL: [Action; 10] = [
+pub static ALL: [Action; 11] = [
     Action {
         id: "layout-swap",
         title: "Swap keyboard language",
@@ -172,6 +172,17 @@ pub static ALL: [Action; 10] = [
         run: crate::jobs::search_bar,
     },
     Action {
+        id: "clipboard",
+        title: "Clipboard history",
+        subtitle: "Find and paste what was copied before",
+        keywords: "clipboard history paste copied images files text",
+        icon: "clipboard-list",
+        how: How::Instant,
+        legacy: Some(("clipboard_hotkey", hk(CTRL_ALT, 'V' as u32))),
+        in_bar: true,
+        run: crate::clipboard::toggle,
+    },
+    Action {
         id: "settings",
         title: "Open Drawer settings",
         subtitle: "Shortcuts, OCR, cleanup and search settings",
@@ -207,38 +218,45 @@ pub fn saved(a: &Action) -> crate::spotlight::bias::Saved {
 /// window that was in front before the bar opened. The bar hides right
 /// after; the tray waits for that and gives the focus back before running.
 pub fn ask_tray(a: &Action) -> Result<(), String> {
+    if send_tray(COPYDATA_RUN, a.id.as_bytes())? { Ok(()) } else { Err(format!("Drawer didn't take \"{}\".", a.title)) }
+}
+
+/// Sends the tray a tagged message, and lets it choose the window in front
+/// next. Returns whether the tray took it.
+pub fn send_tray(tag: usize, bytes: &[u8]) -> Result<bool, String> {
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let tray = crate::find_running();
     if tray.is_null() {
-        return Err("Drawer isn't running, so it can't run actions.".into());
+        return Err("Drawer isn't running, so it can't do that.".into());
     }
     unsafe {
         // We're in front now; let the tray hand the focus back.
         let mut pid = 0;
         GetWindowThreadProcessId(tray, &mut pid);
         AllowSetForegroundWindow(pid);
-        let cds = COPYDATASTRUCT { dwData: COPYDATA_RUN, cbData: a.id.len() as u32, lpData: a.id.as_ptr() as *mut _ };
+        let cds = COPYDATASTRUCT { dwData: tag, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut _ };
         let mut r = 0usize;
         let sent = SendMessageTimeoutW(tray, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r);
-        if sent == 0 || r == 0 {
-            return Err(format!("Drawer didn't take \"{}\".", a.title));
-        }
+        Ok(sent != 0 && r != 0)
     }
-    Ok(())
 }
 
-/// In the tray: the action a WM_COPYDATA from the bar asks for, checked
-/// against the list (any process can send one).
+/// In the tray: a WM_COPYDATA's tag and (short) content.
 ///
 /// # Safety
 /// `lp` must be the LPARAM of a WM_COPYDATA message being handled.
-pub unsafe fn from_copydata(lp: isize) -> Option<usize> {
+pub unsafe fn copydata<'a>(lp: isize) -> Option<(usize, &'a [u8])> {
     let cds = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
-    if cds.dwData != COPYDATA_RUN || cds.lpData.is_null() || cds.cbData > 64 {
+    if cds.lpData.is_null() || cds.cbData > 64 {
         return None;
     }
-    let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+    Some((cds.dwData, std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)))
+}
+
+/// In the tray: the action the bar asks for, checked against the list (any
+/// process can send one).
+pub fn asked(bytes: &[u8]) -> Option<usize> {
     let id = std::str::from_utf8(bytes).ok()?;
     ALL.iter().position(|a| a.id == id)
 }
@@ -275,7 +293,7 @@ mod tests {
         let launches: Vec<&str> = ALL.iter().filter(|a| a.how == How::Launch).map(|a| a.id).collect();
         assert_eq!(launches, ["terminal", "7zip", "zed"]);
         // These show a window of ours; a cleanup must not hold them up.
-        for id in ["search-bar", "settings"] {
+        for id in ["search-bar", "clipboard", "settings"] {
             assert_eq!(find(id).unwrap().how, How::Instant);
         }
     }

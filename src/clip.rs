@@ -26,7 +26,24 @@ pub static TARGET_READ: AtomicBool = AtomicBool::new(false);
 /// Set once anyone has fetched our text. After that it sits on the clipboard
 /// as plain data and further reads go unnoticed.
 pub static RENDERED: AtomicBool = AtomicBool::new(false);
+/// From `save` until the clipboard is given back: what's on it meanwhile is
+/// nobody's copy, and the history leaves it alone.
+static BORROWED: AtomicBool = AtomicBool::new(false);
+/// The sequence number after we last put something back.
+static RESTORED: AtomicU32 = AtomicU32::new(0);
 
+pub fn borrowed() -> bool {
+    BORROWED.load(Ordering::SeqCst)
+}
+
+pub fn restored() -> u32 {
+    RESTORED.load(Ordering::SeqCst)
+}
+
+/// Also when a job ends, however it ended.
+pub fn give_back() {
+    BORROWED.store(false, Ordering::SeqCst);
+}
 
 pub struct Saved(Vec<(u32, Vec<u8>)>);
 
@@ -73,6 +90,36 @@ fn open(hwnd: HWND) -> Option<Open> {
     None
 }
 
+/// Like `open`, for the history's thread: sleeps between tries, as pumping
+/// there would handle the next copy inside this one.
+pub fn open_waiting(hwnd: HWND) -> Option<impl Drop> {
+    for _ in 0..40 {
+        if unsafe { OpenClipboard(hwnd) } != 0 {
+            return Some(Open);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    crate::log!("a copy wasn't kept: the clipboard stayed open");
+    None
+}
+
+/// A format's bytes, if it's there, with the clipboard open.
+pub fn data(fmt: u32) -> Option<Vec<u8>> {
+    unsafe {
+        if IsClipboardFormatAvailable(fmt) == 0 {
+            return None;
+        }
+        global_bytes(GetClipboardData(fmt))
+    }
+}
+
+/// CF_UNICODETEXT's bytes as text, up to its zero.
+pub fn text_of(b: &[u8]) -> String {
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..end])
+}
+
 unsafe fn global_bytes(h: HANDLE) -> Option<Vec<u8>> {
     if h.is_null() {
         return None;
@@ -100,6 +147,7 @@ unsafe fn global_from(bytes: &[u8]) -> HANDLE {
 
 pub fn save(hwnd: HWND) -> Option<Saved> {
     let _o = open(hwnd)?;
+    BORROWED.store(true, Ordering::SeqCst);
     let mut v = Vec::new();
     let mut fmt = 0;
     loop {
@@ -119,13 +167,28 @@ pub fn save(hwnd: HWND) -> Option<Saved> {
 }
 
 pub fn restore(hwnd: HWND, s: &Saved) {
-    let Some(_o) = open(hwnd) else { return };
-    unsafe {
-        EmptyClipboard();
-        for (fmt, b) in &s.0 {
-            SetClipboardData(*fmt, global_from(b));
+    put(hwnd, &s.0);
+    give_back();
+}
+
+/// Puts these formats on the clipboard, not as a new copy for the history.
+pub fn put(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
+    {
+        let Some(_o) = open(hwnd) else { return false };
+        unsafe {
+            EmptyClipboard();
+            for (fmt, b) in formats {
+                SetClipboardData(*fmt, global_from(b));
+            }
         }
+        // Noted before anyone hears of the change, which is on closing.
+        RESTORED.store(seq(), Ordering::SeqCst);
     }
+    // Closing counts too if a format was made from another (CF_TEXT).
+    if unsafe { GetClipboardOwner() } == hwnd {
+        RESTORED.store(seq(), Ordering::SeqCst);
+    }
+    true
 }
 
 pub fn clear(hwnd: HWND) -> u32 {
@@ -159,12 +222,10 @@ pub fn read(hwnd: HWND) -> Option<(String, Vec<(String, Vec<u8>)>)> {
         }
     }
     let b = unsafe { global_bytes(GetClipboardData(CF_UNICODETEXT)) }?;
-    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-    Some((String::from_utf16_lossy(&w[..end]), others))
+    Some((text_of(&b), others))
 }
 
-fn register(name: &str) -> u32 {
+pub fn register(name: &str) -> u32 {
     let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
     unsafe { RegisterClipboardFormatW(w.as_ptr()) }
 }
@@ -235,6 +296,7 @@ pub fn forget() {
 /// borrows the clipboard for one paste). Visible to clipboard history.
 pub fn set_text(hwnd: HWND, text: &str) -> bool {
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect();
+    give_back();
     let Some(_o) = open(hwnd) else { return false };
     unsafe {
         EmptyClipboard();

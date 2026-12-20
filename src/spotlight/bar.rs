@@ -4,7 +4,7 @@
 
 use super::bias;
 use super::engine;
-use crate::bindings::{self, Binding, Recorded};
+use crate::bindings::{self, Binding, Recorded, Where};
 use crate::settings::{describe, Hotkey};
 use super::item::Item;
 use super::keys::{self, Command};
@@ -81,11 +81,15 @@ impl Bar {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps, files and folders"));
         let bar = cx.weak_entity();
+        let own = window.window_handle();
         let subs = vec![
             // Before the key bindings of gpui-kit's widgets, which would take
             // some of ours (Tab moves the focus).
             cx.intercept_keystrokes(move |ev, window, cx| {
-                let _ = bar.update(cx, |this, cx| this.on_key(&ev.keystroke, window, cx));
+                // The clipboard history's window is in this process too.
+                if window.window_handle() == own {
+                    let _ = bar.update(cx, |this, cx| this.on_key(&ev.keystroke, window, cx));
+                }
             }),
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::Change = ev {
@@ -146,9 +150,7 @@ impl Bar {
     }
 
     fn read_shortcuts(&mut self) {
-        let s = crate::settings::load();
-        self.bindings = s.bindings;
-        keys::set_current(s.search_bindings);
+        self.bindings = super::read_shortcuts();
     }
 
     fn query(&self, cx: &App) -> String {
@@ -374,8 +376,8 @@ impl Bar {
                 cx.notify();
                 return;
             }
-            // Not about the bias: `run` does these.
-            Command::Open | Command::Reveal | Command::Admin | Command::Details => return,
+            // Not about the bias.
+            _ => return,
         };
         match done {
             Ok(()) => {
@@ -493,7 +495,7 @@ impl Bar {
         let m = &ks.modifiers;
         if self.recording.is_some() {
             cx.stop_propagation();
-            match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, false) {
+            match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, Where::Anywhere) {
                 Recorded::Wait => {}
                 Recorded::Cancel => self.finish_recording(None, false, window, cx),
                 Recorded::Clear => self.finish_recording(None, true, window, cx),
@@ -511,7 +513,7 @@ impl Bar {
             cx.stop_propagation();
             return;
         }
-        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(keys::pressed);
+        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(keys::SEARCH, h));
         if let Some(command) = command {
             self.run(command, window, cx);
             cx.stop_propagation();
@@ -746,8 +748,9 @@ impl Render for Bar {
     }
 }
 
-/// `drawer.exe --spotlight [--show]`: runs the bar until the tray closes it.
-pub fn run(show: bool) {
+/// `drawer.exe --spotlight [--show | --show-clipboard]`: runs the bar, and
+/// the clipboard history's window, until the tray closes it.
+pub fn run(show: bool, show_clipboard: bool) {
     if !super::find().is_null() {
         return; // already running
     }
@@ -781,11 +784,12 @@ pub fn run(show: bool) {
             bar
         })
         .detach_and_log_err(cx);
-        if show {
+        crate::clipboard::window::create(show_clipboard, cx);
+        if show || show_clipboard {
             // Place it once the window exists.
             cx.spawn(async move |_| {
                 for _ in 0..50 {
-                    let h = super::find();
+                    let h = if show { super::find() } else { crate::clipboard::find() };
                     if !h.is_null() {
                         super::show(h);
                         break;

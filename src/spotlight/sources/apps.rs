@@ -226,7 +226,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn shell_execute(verb: &str, file: &str, dir: Option<&str>) -> Result<(), String> {
+pub(crate) fn shell_execute(verb: &str, file: &str, dir: Option<&str>) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let (verb_w, file_w) = (wide(verb), wide(file));
