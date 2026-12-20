@@ -165,6 +165,9 @@ impl ListDelegate for Items {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
+                if items.is_empty() && !p.done {
+                    continue; // keep the rows until there are others
+                }
                 let _ = list.update_in(cx, |list, window, cx| {
                     Self::show(list, items, window, cx);
                     let d = list.delegate_mut();

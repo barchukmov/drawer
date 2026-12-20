@@ -25,6 +25,11 @@ pub trait Source: Send + Sync {
     fn provisional(&self, _query: &Query) -> Option<Vec<Item>> {
         None
     }
+    /// A cheaper, smaller search to show while `search` runs, for a source
+    /// that takes long. Runs on a worker thread; `search` follows it.
+    fn first(&self, _query: &Query, _cancel: &AtomicBool) -> Option<Vec<Item>> {
+        None
+    }
     /// Answers from memory, within a frame or two. The others (Everything)
     /// are what a search waits for.
     fn quick(&self) -> bool {

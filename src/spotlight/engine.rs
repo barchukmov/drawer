@@ -3,7 +3,8 @@
 //!
 //! Sources take from under a millisecond (apps) to most of a second (files).
 //! Showing each as it came made the list jump, so a search holds its results
-//! until every source has something, for `HOLD` at most.
+//! until every source has something, for `HOLD` at most. A slow source has a
+//! cheaper `first` answer for that; the rest of its results join later.
 
 use super::fuzzy::fuzzy;
 use super::item::{Item, Query};
@@ -17,14 +18,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Wait for a pause in typing before searching.
-const DEBOUNCE: Duration = Duration::from_millis(60);
+const DEBOUNCE: Duration = Duration::from_millis(30);
 /// The longest results are held for a slow source, from the last keystroke.
-/// Everything answered within it in 9 of 10 searches (0.3-1.2 s, measured
-/// with `everything_typing`).
-const HOLD: Duration = Duration::from_millis(1000);
+/// Everything's first answer takes ~200 ms, unless it's busy.
+const HOLD: Duration = Duration::from_millis(400);
+/// A slow source's whole search waits this long after the keystroke: once
+/// asked, Everything can't be stopped, and would hold up the next one's.
+const SETTLE: Duration = Duration::from_millis(200);
 
 /// A slot per source, empty until it has something.
 pub type Answers = Vec<Option<Result<Vec<Item>, String>>>;
+
+enum Event {
+    /// `HOLD` is over.
+    TimeUp,
+    /// A slow source's `first` answer.
+    First(usize, Option<Vec<Item>>),
+    Answer(usize, Result<Vec<Item>, String>),
+}
+
+/// `more` added to `items`, except the ones already there.
+fn join(mut items: Vec<Item>, more: Vec<Item>) -> Vec<Item> {
+    let have: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+    items.extend(more.into_iter().filter(|i| !have.contains(&i.id)));
+    items
+}
 
 /// Where a search is, each time something changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +64,14 @@ fn progress(answers: &Answers, quick: &[bool], left: usize, time_up: bool) -> Pr
     }
 }
 
+impl Progress {
+    /// Whether to put `found` in place of the rows shown now. Nothing found
+    /// yet is no reason to blank them: only once every source is done.
+    pub fn replaces(&self, found: &Outcome) -> bool {
+        self.show && (self.done || !found.items.is_empty() || !found.errors.is_empty())
+    }
+}
+
 /// One search, from the keystroke that asked for it.
 pub struct Search {
     sources: Vec<Arc<dyn Source>>,
@@ -54,8 +80,10 @@ pub struct Search {
     limit: usize,
     cancel: Arc<AtomicBool>,
     bg: BackgroundExecutor,
-    /// Answers as they come; None when `HOLD` is over.
-    running: FuturesUnordered<Task<Option<(usize, Result<Vec<Item>, String>)>>>,
+    running: FuturesUnordered<Task<Event>>,
+    /// What the slow sources' `first` found.
+    firsts: Vec<Vec<Item>>,
+    settled: Option<Task<()>>,
     pub answers: Answers,
     started: bool,
     left: usize,
@@ -69,11 +97,13 @@ impl Search {
         let timer = bg.timer(HOLD);
         running.push(bg.spawn(async move {
             timer.await;
-            None
+            Event::TimeUp
         }));
         Search {
             quick: sources.iter().map(|s| s.quick()).collect(),
             answers: sources.iter().map(|_| None).collect(),
+            firsts: sources.iter().map(|_| Vec::new()).collect(),
+            settled: Some(bg.timer(SETTLE)),
             left: sources.len(),
             sources,
             text,
@@ -100,7 +130,13 @@ impl Search {
                 // real answer comes, unless nothing is left of it.
                 self.answers[i] = src.provisional(&query).filter(|items| !items.is_empty()).map(Ok);
                 let cancel = self.cancel.clone();
-                self.running.push(self.bg.spawn(async move { Some((i, src.search(&query, &cancel))) }));
+                self.running.push(self.bg.spawn(async move {
+                    if src.quick() {
+                        Event::Answer(i, src.search(&query, &cancel))
+                    } else {
+                        Event::First(i, src.first(&query, &cancel))
+                    }
+                }));
             }
         }
         if self.left == 0 {
@@ -111,11 +147,36 @@ impl Search {
             return None;
         }
         match next {
-            Some((i, answer)) => {
-                self.answers[i] = Some(answer);
+            Event::TimeUp => self.time_up = true,
+            Event::First(i, found) => {
+                // Without one, `search` has the answer at hand: no waiting.
+                let settled = self.settled.take().filter(|_| found.is_some());
+                if let Some(found) = found.filter(|f| !f.is_empty()) {
+                    self.firsts[i] = found.clone();
+                    let narrowed = self.answers[i].take().and_then(Result::ok).unwrap_or_default();
+                    self.answers[i] = Some(Ok(join(found, narrowed)));
+                }
+                let (src, cancel) = (self.sources[i].clone(), self.cancel.clone());
+                let query = Query { text: self.text.clone(), limit: self.limit };
+                self.running.push(self.bg.spawn(async move {
+                    if let Some(settled) = settled {
+                        settled.await;
+                    }
+                    Event::Answer(i, src.search(&query, &cancel))
+                }));
+            }
+            Event::Answer(i, answer) => {
+                let first = std::mem::take(&mut self.firsts[i]);
+                self.answers[i] = Some(match answer {
+                    Ok(items) => Ok(join(items, first)),
+                    Err(e) if !first.is_empty() => {
+                        crate::log!("spotlight, only the first files: {e}");
+                        Ok(first)
+                    }
+                    Err(e) => Err(e),
+                });
                 self.left -= 1;
             }
-            None => self.time_up = true,
         }
         Some(progress(&self.answers, &self.quick, self.left, self.time_up))
     }
@@ -156,7 +217,7 @@ pub fn merge<'a>(query: &str, answered: impl IntoIterator<Item = &'a Result<Vec<
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{progress, sure, Answers, Item};
+    use super::{progress, sure, Answers, Item, Outcome};
     use std::sync::Arc;
 
     #[test]
@@ -174,6 +235,17 @@ mod tests {
         let all: Answers = vec![Some(Ok(vec![])), Some(Ok(vec![])), Some(Err("busy".into()))];
         assert!(progress(&all, &quick, 1, false).show);
         assert!(progress(&all, &quick, 0, false).done);
+    }
+
+    #[test]
+    fn rows_stay_until_there_are_others() {
+        let found = |n: usize| Outcome { items: (0..n).map(|i| Item::new("everything", "file", i.to_string(), "x".into(), String::new(), i, Arc::new(()))).collect(), errors: vec![] };
+        let slow: Answers = vec![Some(Ok(vec![])), None];
+        let time_up = progress(&slow, &[true, false], 1, true);
+        assert!(!time_up.replaces(&found(0))); // no apps, files still to come
+        assert!(time_up.replaces(&found(1)));
+        let all: Answers = vec![Some(Ok(vec![])), Some(Ok(vec![]))];
+        assert!(progress(&all, &[true, false], 0, false).replaces(&found(0))); // "No results"
     }
 
     #[test]

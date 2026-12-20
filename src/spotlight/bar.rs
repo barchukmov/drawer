@@ -195,7 +195,7 @@ impl Bar {
         if query != self.query(cx) {
             return;
         }
-        if p.show {
+        if p.replaces(&outcome) {
             self.held = None;
             self.show(query, outcome, !p.done, window, cx);
             if p.done || engine::sure(&self.shown_for, &self.items) {

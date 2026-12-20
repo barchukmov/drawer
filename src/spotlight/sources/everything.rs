@@ -24,8 +24,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Everything returns this many candidates, newest first, which the ranker
 /// then orders; more than the bar shows. Newest first so that when a search
 /// matches more than this, the recently changed files are the ones kept.
-/// It costs Everything ~130 ms more than name order on a big index
-/// (measured), mostly saved by answering narrower searches locally.
+/// It costs Everything ~200 ms more than name order on a big index
+/// (measured), so `first` has something to show meanwhile.
 const CANDIDATES: u32 = 300;
 /// Shorter queries aren't sent to Everything.
 const MIN_CHARS: usize = 2;
@@ -37,7 +37,6 @@ const WINDOW_CLASSES: [&str; 2] = ["EVERYTHING", "EVERYTHING_(1.5a)"];
 const COPYDATA_QUERY2W: usize = 18;
 const COPYDATA_INC_RUN_COUNTW: usize = 24;
 const SEARCH_REGEX: u32 = 0x8;
-#[cfg(test)]
 const SEARCH_MATCH_DIACRITICS: u32 = 0x10;
 const REQUEST_FULL_PATH_AND_FILE_NAME: u32 = 0x4;
 const REQUEST_SIZE: u32 = 0x10;
@@ -516,6 +515,44 @@ fn marks(name: &str, terms: &[String]) -> Vec<Range<usize>> {
     out
 }
 
+/// Waits for this query's turn. One at a time: Everything 1.4 answers them in
+/// turn, so while one runs a newer one just waits here (or gives up if
+/// replaced: None), instead of stale searches piling up in Everything.
+fn turn(cancel: &AtomicBool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        match ONE.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// The items in a reply, and how many matched in all.
+fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
+    let (raws, total) = parse(&bytes).ok_or("Everything's reply couldn't be read.")?;
+    let mut items = Vec::with_capacity(raws.len());
+    for (rank, raw) in raws.into_iter().enumerate() {
+        let path = PathBuf::from(&raw.path);
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| raw.path.clone());
+        let subtitle = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let mut item = Item::new(NAME, KIND, raw.path.clone(), title, subtitle, rank, Arc::new(()));
+        if let Some((plain, marks)) = raw.highlighted_name.as_deref().map(highlights) {
+            if plain == item.title {
+                item.highlights = marks;
+            }
+        }
+        item.boost = boost(&raw.path, raw.run_count);
+        item.data = Arc::new(FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified, run_count: raw.run_count });
+        items.push(item);
+    }
+    Ok((items, total))
+}
+
 impl Source for Everything {
     fn name(&self) -> &'static str {
         NAME
@@ -547,20 +584,7 @@ impl Source for Everything {
         if let Some(items) = exact() {
             return Ok(items);
         }
-        // One query at a time: Everything 1.4 answers them in turn, so while
-        // one runs a newer one just waits here (or gives up if replaced),
-        // instead of stale searches piling up in Everything.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _turn = loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(Vec::new());
-            }
-            match ONE.try_lock() {
-                Ok(g) => break g,
-                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        };
+        let Some(_turn) = turn(cancel) else { return Ok(Vec::new()) };
         // The query we waited on may have been complete and broader.
         if let Some(items) = exact() {
             return Ok(items);
@@ -576,22 +600,7 @@ impl Source for Everything {
                 return Ok(vec![fix]);
             }
         };
-        let (raws, total) = parse(&bytes).ok_or("Everything's reply couldn't be read.")?;
-        let mut items = Vec::with_capacity(raws.len());
-        for (rank, raw) in raws.into_iter().enumerate() {
-            let path = PathBuf::from(&raw.path);
-            let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| raw.path.clone());
-            let subtitle = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
-            let mut item = Item::new(NAME, KIND, raw.path.clone(), title, subtitle, rank, Arc::new(()));
-            if let Some((plain, marks)) = raw.highlighted_name.as_deref().map(highlights) {
-                if plain == item.title {
-                    item.highlights = marks;
-                }
-            }
-            item.boost = boost(&raw.path, raw.run_count);
-            item.data = Arc::new(FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified, run_count: raw.run_count });
-            items.push(item);
-        }
+        let (items, total) = read(&bytes)?;
         if !regex {
             remember(&search, &items, items.len() as u32 >= total);
         }
@@ -604,6 +613,32 @@ impl Source for Everything {
             return None; // regex, or a path (listed from disk, already fast)
         }
         narrowed(text).map(|n| n.items)
+    }
+
+    /// Names that start with the query, accents as typed: ~190 ms, where the
+    /// whole search takes ~560 (`everything_first`). Everything sends each
+    /// answer in one piece, so asking twice is the only way to have something
+    /// sooner. Newest first like the whole search: name order takes half the
+    /// time, but put old files on top that the newest then had to push down.
+    fn first(&self, query: &Query, cancel: &AtomicBool) -> Option<Vec<Item>> {
+        let text = query.text.trim();
+        let terms = plain_terms(text)?;
+        if text.chars().count() < MIN_CHARS || text.starts_with('@') || text.contains(['\\', '/']) || terms.is_empty() {
+            return None;
+        }
+        let known = || narrowed(text).is_some_and(|n| n.exact); // `search` is instant
+        if known() {
+            return None;
+        }
+        let _turn = turn(cancel)?;
+        if known() {
+            return None;
+        }
+        // A failure is `search`'s to report.
+        let Ok(Asked::Reply(bytes)) = ask(&format!("startwith:{text}"), SEARCH_MATCH_DIACRITICS, SORT_DATE_MODIFIED_DESCENDING, CANDIDATES) else { return None };
+        let (items, _) = read(&bytes).ok()?;
+        remember(text, &items, false); // to narrow down for the next keystroke
+        Some(items)
     }
 
     fn quick(&self) -> bool {
@@ -776,7 +811,7 @@ mod tests {
     #[ignore]
     fn everything_typing() {
         let src = Arc::new(Everything::new(r"C:\Program Files\Everything\Everything.exe"));
-        let debounce = Duration::from_millis(60);
+        let (debounce, settle) = (Duration::from_millis(30), Duration::from_millis(200));
         let mut finals = vec![];
         for gap in [90u64, 160] {
             for word in ["invoice", "readme.md", "notepad.exe", "cargo.toml", "drawer src", "screenshot"] {
@@ -798,7 +833,11 @@ mod tests {
                             return None;
                         }
                         let query = Query { text: q, limit: 50 };
-                        let early = src.provisional(&query).filter(|v| !v.is_empty()).map(|_| t.elapsed());
+                        let mut early = src.provisional(&query).filter(|v| !v.is_empty()).map(|_| t.elapsed());
+                        if let Some(found) = src.first(&query, &cancel) {
+                            early = early.or((!found.is_empty()).then(|| t.elapsed()));
+                            std::thread::sleep(settle.saturating_sub(t.elapsed()));
+                        }
                         let r = src.search(&query, &cancel).map(|v| v.len());
                         Some((early, t.elapsed(), r))
                     }));
@@ -905,6 +944,43 @@ mod tests {
         for q in QUERIES {
             let (_, _, total) = timed(COPYDATA_QUERY2W, q, 0, 1, 0, PATH);
             println!("{q:?} matches {total}");
+        }
+    }
+
+    /// Candidates for the first, quick question, per query.
+    /// cargo test --release everything_first -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn everything_first() {
+        const FULL: u32 = REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_SIZE | REQUEST_DATE_MODIFIED | REQUEST_RUN_COUNT | REQUEST_HIGHLIGHTED_FILE_NAME;
+        const EXACT: u32 = SEARCH_MATCH_DIACRITICS;
+        let configs: [(&str, &str, u32, u32, u32); 7] = [
+            ("as now: date, folds", "", 0, 14, FULL),
+            ("name, folds", "", 0, 1, FULL),
+            ("name, exact", "", EXACT, 1, FULL),
+            ("name, exact, path only", "", EXACT, 1, REQUEST_FULL_PATH_AND_FILE_NAME),
+            ("date, exact", "", EXACT, 14, FULL),
+            ("starts with, date, exact", "startwith:", EXACT, 14, FULL),
+            ("starts with, name, exact", "startwith:", EXACT, 1, FULL),
+        ];
+        settle();
+        let mut all: Vec<Vec<Duration>> = vec![vec![]; configs.len()];
+        for q in ["invoice", "notepad", "cargo", "drawer", "read", "ph"] {
+            for (i, (label, prefix, flags, sort, fields)) in configs.iter().enumerate() {
+                let mut t = vec![];
+                let mut total = 0;
+                for _ in 0..4 {
+                    let r = timed(COPYDATA_QUERY2W, &format!("{prefix}{q}"), *flags, *sort, 300, *fields);
+                    t.push(r.0);
+                    total = r.2;
+                }
+                all[i].extend(&t);
+                t.sort();
+                println!("{q:8} {label:26} {:>7.1} ms  {total} matches", t[1].as_secs_f64() * 1000.);
+            }
+        }
+        for (i, c) in configs.iter().enumerate() {
+            println!("all      {:26} {}", c.0, stats(all[i].clone()));
         }
     }
 
