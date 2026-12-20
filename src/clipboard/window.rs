@@ -308,8 +308,7 @@ impl Clipboard {
         let theme = cx.theme();
         let (muted, sel, hover) = (theme.muted_foreground, theme.accent, theme.accent.opacity(0.5));
         let selected = self.selected.as_ref() == Some(&e.id);
-        let when = ago(e.when());
-        let below = if e.app.is_empty() { when } else { format!("{} · {when}", e.app) };
+        let below = [e.app.clone(), e.when().map(ago).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         div()
             .id(ix)
             .w_full()

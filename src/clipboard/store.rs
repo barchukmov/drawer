@@ -27,7 +27,7 @@ pub enum Kind {
 pub struct Entry {
     pub id: String,
     pub kind: Kind,
-    /// Seconds since 1970.
+    /// Seconds since 1970; 0 if not known (brought from elsewhere).
     pub time: u64,
     /// The program it was copied in.
     pub app: String,
@@ -61,8 +61,8 @@ fn is_id(id: &str) -> bool {
 }
 
 impl Entry {
-    pub fn when(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(self.time)
+    pub fn when(&self) -> Option<SystemTime> {
+        (self.time > 0).then(|| UNIX_EPOCH + Duration::from_secs(self.time))
     }
 
     pub fn look(&self) -> Look {
@@ -256,49 +256,75 @@ impl Store {
                 }
                 e
             }
-            None => {
-                let mut e =
-                    Entry { id: self.new_id(), kind: Kind::Text, time, app, pinned: false, text: String::new(), long: false, chars: 0, files: Vec::new(), size: (0, 0), bytes: 0, hash };
-                match new {
-                    Copied::Text { text, html, rtf } => {
-                        e.chars = text.chars().count();
-                        e.bytes = text.len() as u64;
-                        if text.len() > INLINE {
-                            self.write(&e.id, "txt", text.as_bytes())?;
-                            e.long = true;
-                            let mut end = INLINE;
-                            while !text.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            e.text = text[..end].into();
-                        } else {
-                            e.text = text;
-                        }
-                        self.write_formats(&e.id, &html, &rtf);
-                    }
-                    Copied::Files(files) => {
-                        e.kind = Kind::Files;
-                        e.files = files;
-                    }
-                    Copied::Image { png, picture } => {
-                        e.kind = Kind::Image;
-                        e.size = (picture.w, picture.h);
-                        e.bytes = png.len() as u64;
-                        // Sharp at 200% in the window's preview and rows.
-                        let small = |p: Picture| p.to_png().ok_or("Could not scale the copied image");
-                        self.write(&e.id, "png", &png)?;
-                        self.write(&e.id, "view.png", &small(picture.fit(760, 720))?)?;
-                        self.write(&e.id, "icon.png", &small(picture.square(64))?)?;
-                    }
-                }
-                e
-            }
+            None => self.make(new, app, time, hash)?,
         };
         self.entries.insert(0, entry);
         for gone in self.trim(keep) {
             self.delete_files(&gone);
         }
         self.save()
+    }
+
+    /// Copies from elsewhere, newest first, after ours as older ones; what
+    /// we have already is left out. When they were copied isn't known.
+    /// Returns how many came in.
+    pub fn import(&mut self, items: Vec<Copied>, app: &str) -> Result<usize, String> {
+        let mut n = 0;
+        for new in items {
+            let hash = new.hash();
+            if self.entries.iter().any(|e| e.hash == hash) {
+                continue;
+            }
+            let e = self.make(new, app.into(), 0, hash)?;
+            self.entries.push(e);
+            n += 1;
+        }
+        self.save()?;
+        Ok(n)
+    }
+
+    /// Copies that `keep` counts.
+    pub fn unpinned(&self) -> usize {
+        self.entries.iter().filter(|e| !e.pinned).count()
+    }
+
+    /// A new entry, with its files written.
+    fn make(&mut self, new: Copied, app: String, time: u64, hash: u64) -> Result<Entry, String> {
+        let mut e =
+            Entry { id: self.new_id(), kind: Kind::Text, time, app, pinned: false, text: String::new(), long: false, chars: 0, files: Vec::new(), size: (0, 0), bytes: 0, hash };
+        match new {
+            Copied::Text { text, html, rtf } => {
+                e.chars = text.chars().count();
+                e.bytes = text.len() as u64;
+                if text.len() > INLINE {
+                    self.write(&e.id, "txt", text.as_bytes())?;
+                    e.long = true;
+                    let mut end = INLINE;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    e.text = text[..end].into();
+                } else {
+                    e.text = text;
+                }
+                self.write_formats(&e.id, &html, &rtf);
+            }
+            Copied::Files(files) => {
+                e.kind = Kind::Files;
+                e.files = files;
+            }
+            Copied::Image { png, picture } => {
+                e.kind = Kind::Image;
+                e.size = (picture.w, picture.h);
+                e.bytes = png.len() as u64;
+                // Sharp at 200% in the window's preview and rows.
+                let small = |p: Picture| p.to_png().ok_or("Could not scale the copied image");
+                self.write(&e.id, "png", &png)?;
+                self.write(&e.id, "view.png", &small(picture.fit(760, 720))?)?;
+                self.write(&e.id, "icon.png", &small(picture.square(64))?)?;
+            }
+        }
+        Ok(e)
     }
 
     fn write(&self, id: &str, what: &str, bytes: &[u8]) -> Result<(), String> {
@@ -408,6 +434,18 @@ mod tests {
         assert_eq!(back.entries, s.entries);
         assert_eq!(back.entries[0].size, (40, 30));
         assert!(file(s.dir(), &back.entries[0].id, "icon.png").exists()); // the sweep left it
+    }
+
+    #[test]
+    fn imported_go_after_ours_without_what_we_have() {
+        let (_t, mut s) = temp("import");
+        s.add(text("ours"), "X".into(), 10).unwrap();
+        s.add(text("both"), "X".into(), 10).unwrap();
+        assert_eq!(s.import(vec![text("new"), text("both"), image(3), text("old")], "CopyQ").unwrap(), 3);
+        assert_eq!(texts(&s), ["both", "ours", "new", "", "old"]);
+        assert_eq!((s.entries[2].when(), s.entries[0].when().is_some()), (None, true));
+        assert_eq!((s.entries[2].app.as_str(), s.unpinned()), ("CopyQ", 5));
+        assert_eq!(Store::open(s.dir().into()).unwrap().entries, s.entries);
     }
 
     #[test]

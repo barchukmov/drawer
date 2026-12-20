@@ -704,6 +704,13 @@ fn main() {
         spotlight::run(args.iter().any(|a| a == "--show"), args.iter().any(|a| a == clipboard::SHOW));
         return;
     }
+    if args.iter().any(|a| a == "--import-copyq") {
+        if let Err(e) = clipboard::ask(clipboard::Do::ImportCopyq, "") {
+            log!("--import-copyq: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--quit") {
         let h = find_running();
         if !h.is_null() {

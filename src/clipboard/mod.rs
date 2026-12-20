@@ -7,6 +7,7 @@
 //!   list or pastes: the tray alone writes, and knows the window in front.
 
 pub mod capture;
+pub mod copyq;
 mod picture;
 pub mod store;
 pub mod window;
@@ -56,9 +57,11 @@ pub enum Do {
     Pin,
     Remove,
     Clear,
+    /// CopyQ's history comes in.
+    ImportCopyq,
 }
 
-const NAMES: [(Do, &str); 7] = [
+const NAMES: [(Do, &str); 8] = [
     (Do::Paste, "paste"),
     (Do::PastePlain, "plain"),
     (Do::Copy, "copy"),
@@ -66,6 +69,7 @@ const NAMES: [(Do, &str); 7] = [
     (Do::Pin, "pin"),
     (Do::Remove, "remove"),
     (Do::Clear, "clear"),
+    (Do::ImportCopyq, "import-copyq"),
 ];
 
 /// Something to do with an entry, by id.
@@ -88,15 +92,15 @@ pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
     let Some((name, id)) = std::str::from_utf8(bytes).ok().and_then(|s| s.split_once('\t')) else { return false };
     let Some(&(what, _)) = NAMES.iter().find(|n| n.1 == name) else { return false };
     let result = with(|s| {
-        if what != Do::Clear && s.get(id).is_none() {
+        if ![Do::Clear, Do::ImportCopyq].contains(&what) && s.get(id).is_none() {
             return Err("no such entry".into());
         }
         match what {
             Do::Pin => s.toggle_pin(id),
             Do::Remove => s.remove(id),
             Do::Clear => s.clear(),
-            Do::Paste | Do::PastePlain | Do::Copy | Do::ReadImage => {
-                // From our own queue, so the window isn't kept waiting.
+            // These take a while: from our own queue, so the sender isn't kept waiting.
+            Do::Paste | Do::PastePlain | Do::Copy | Do::ReadImage | Do::ImportCopyq => {
                 REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).push_back((what, id.into()));
                 unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) };
                 Ok(())
@@ -116,6 +120,9 @@ pub fn next_request() -> Option<Request> {
 /// In the tray: pastes, copies or reads an entry. Uses the clipboard and the
 /// keyboard, so one at a time with the other jobs that do.
 pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
+    if what == Do::ImportCopyq {
+        return import_copyq();
+    }
     let (entry, dir) = with(|s| Ok((s.get(&id).cloned().ok_or("That copy is gone.")?, s.dir().to_path_buf())))?;
     if what == Do::ReadImage {
         if entry.kind != Kind::Image {
@@ -143,6 +150,24 @@ pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
     }
     crate::pump_for(30); // programs that watch the clipboard take note first
     keys::paste();
+    Ok(())
+}
+
+/// CopyQ's history, after ours. Keeps enough copies for all of it.
+fn import_copyq() -> Result<(), String> {
+    let exe = copyq::exe().ok_or("CopyQ isn't installed where Drawer looks for it.")?;
+    let dir = with(|s| Ok(s.dir().join("copyq")))?;
+    let items = background(move || copyq::items(&exe, &dir))?;
+    let found = items.len();
+    let (n, kept) = with(|s| Ok((s.import(items, "CopyQ")?, s.unpinned())))?;
+    let mut cfg = crate::settings::get();
+    if kept > cfg.clip_keep as usize {
+        cfg.clip_keep = kept.div_ceil(100) as u32 * 100;
+        crate::settings::save(&cfg).map_err(|e| format!("Could not save the settings: {e}"))?;
+        crate::settings::set(cfg);
+    }
+    crate::log!("clipboard: {n} of CopyQ's {found} copies brought over");
+    ui::notify(&format!("Brought over {n} copies from CopyQ"), Toast::Info);
     Ok(())
 }
 
