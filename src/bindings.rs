@@ -66,13 +66,25 @@ pub fn of<'a>(list: &'a [Binding], id: &str) -> Option<&'a Binding> {
 }
 
 /// Binds `hotkey` to `item`. An item has one shortcut and a shortcut one
-/// item: the item's old one goes, and an item that had this combination
-/// loses it. Returns that item, so the caller can say so.
+/// item: the item's old one goes (the new one takes its place in the list),
+/// and an item that had this combination loses it. Returns that item, so the
+/// caller can say so.
 pub fn assign(list: &mut Vec<Binding>, hotkey: Hotkey, item: Saved) -> Option<Saved> {
-    list.retain(|b| b.item.id != item.id);
-    let taken = list.iter().position(|b| b.hotkey == hotkey).map(|i| list.remove(i).item);
-    list.push(Binding { hotkey, item });
+    let taken = list.iter().position(|b| b.hotkey == hotkey && b.item.id != item.id).map(|i| list.remove(i).item);
+    match list.iter_mut().find(|b| b.item.id == item.id) {
+        Some(b) => *b = Binding { hotkey, item },
+        None => list.push(Binding { hotkey, item }),
+    }
     taken
+}
+
+/// Moves an entry to another's index, the ones between shifting over. For
+/// any list the user puts in order.
+pub fn move_to<T>(list: &mut Vec<T>, from: usize, to: usize) {
+    if from < list.len() {
+        let x = list.remove(from);
+        list.insert(to.min(list.len()), x);
+    }
 }
 
 pub fn remove(list: &mut Vec<Binding>, id: &str) {
@@ -198,12 +210,27 @@ mod tests {
         assert_eq!(assign(&mut list, k('C'), item(r"C:\a")), None);
         assert_eq!(list.len(), 2);
         assert_eq!(of(&list, r"C:\a").unwrap().hotkey, k('C'));
+        assert_eq!(list[0].item.id, r"C:\a"); // in its old place
         // a combination another item has moves, and says from where
         assert_eq!(assign(&mut list, k('B'), item(r"C:\a")).map(|s| s.id), Some(r"C:\b".to_string()));
         assert_eq!(list.len(), 1);
         assert!(of(&list, r"C:\b").is_none());
         remove(&mut list, r"C:\a");
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn moves() {
+        let moved = |from, to| {
+            let mut v = vec!['a', 'b', 'c', 'd'];
+            move_to(&mut v, from, to);
+            v.into_iter().collect::<String>()
+        };
+        assert_eq!(moved(0, 2), "bcad");
+        assert_eq!(moved(3, 1), "adbc");
+        assert_eq!(moved(1, 1), "abcd");
+        assert_eq!(moved(3, 9), "abcd"); // past the end
+        assert_eq!(moved(9, 0), "abcd");
     }
 
     #[test]
