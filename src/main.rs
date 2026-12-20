@@ -22,7 +22,9 @@ mod tools;
 mod ui;
 mod update;
 
-use std::cell::Cell;
+use actions::How;
+use bindings::Reg;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -46,6 +48,8 @@ pub const WM_PAUSE_HOTKEYS: u32 = WM_APP + 4;
 pub const WM_RELOAD_SETTINGS: u32 = WM_APP + 5;
 /// Runs `actions::ALL[wParam]`, asked for by the search bar.
 const WM_RUN_ACTION: u32 = WM_APP + 6;
+/// From a launch's thread: it failed (`jobs::show_failures`).
+pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
 /// WM_PAUSE_HOTKEYS wParam from the search bar: paused while it records a
 /// shortcut. Resumed when it says so, or when the bar is no longer shown.
 pub const PAUSE_FOR_BAR: usize = 2;
@@ -75,52 +79,166 @@ thread_local! {
 }
 
 thread_local! {
-    /// How many bindings are registered (as hotkey ids 1..=n).
-    static REGISTERED: Cell<i32> = const { Cell::new(0) };
+    /// The tray's window, for `on_foreground`.
+    static TRAY: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+    /// How each binding's hotkey (id = its place + 1) stands; empty while
+    /// the shortcuts are paused.
+    static REGISTERED: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) };
+}
+
+fn register(hwnd: HWND, ix: usize, h: settings::Hotkey) -> bool {
+    unsafe { RegisterHotKey(hwnd, ix as i32 + 1, h.mods | MOD_NOREPEAT, h.vk) != 0 }
+}
+
+/// The exe name of the program `h` belongs to; empty without a window.
+fn program_of(h: HWND) -> String {
+    let mut pid = 0;
+    if h.is_null() || unsafe { GetWindowThreadProcessId(h, &mut pid) } == 0 {
+        return String::new();
+    }
+    process_name(pid)
 }
 
 /// (Re)registers every binding; a binding's hotkey id is its place in
-/// `Settings::bindings` plus one.
+/// `Settings::bindings` plus one. Those off for the focused program wait
+/// until the focus leaves it (`follow_focus`).
 pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     unregister_hotkeys(hwnd);
     if PAUSED.get() {
         return Ok(());
     }
     let s = settings::get();
+    let exe = program_of(unsafe { GetForegroundWindow() });
     let mut errors = Vec::new();
+    let mut state = Vec::new();
     for (i, b) in s.bindings.iter().enumerate() {
         let name = &b.item.title;
-        if unsafe { RegisterHotKey(hwnd, i as i32 + 1, b.hotkey.mods | MOD_NOREPEAT, b.hotkey.vk) } == 0 {
-            errors.push(format!("{} ({name}) is already used by another app.", settings::describe(b.hotkey)));
-        } else {
+        state.push(if settings::is_off(&s.shortcuts_off, &exe, &b.item.id) {
+            log!("{} for {name} is off in {exe}", settings::describe(b.hotkey));
+            Reg::Off
+        } else if register(hwnd, i, b.hotkey) {
             log!("registered {} for {name}", settings::describe(b.hotkey));
-        }
+            Reg::On
+        } else {
+            errors.push(format!("{} ({name}) is already used by another app.", settings::describe(b.hotkey)));
+            Reg::Refused
+        });
     }
-    REGISTERED.set(s.bindings.len() as i32);
+    REGISTERED.set(state);
     if errors.is_empty() { Ok(()) } else { Err(errors.join(" ")) }
 }
 
 pub fn unregister_hotkeys(hwnd: HWND) {
-    for id in 1..=REGISTERED.replace(0) {
-        unsafe { UnregisterHotKey(hwnd, id) };
+    for id in 1..=REGISTERED.take().len() {
+        unsafe { UnregisterHotKey(hwnd, id as i32) };
     }
 }
 
+/// The focused program may have changed: unregisters the shortcuts that are
+/// off there, so it gets the keys itself (passing them on with SendInput
+/// wouldn't reach an elevated program), and registers the others again.
+fn follow_focus(hwnd: HWND) {
+    let fg = unsafe { GetForegroundWindow() };
+    let s = settings::get();
+    if PAUSED.get() || fg.is_null() || s.shortcuts_off.is_empty() {
+        return; // null is in between two windows: the next one comes soon
+    }
+    let exe = program_of(fg);
+    let changes = REGISTERED.with_borrow(|state| bindings::focus_changes(&s.bindings, state, &s.shortcuts_off, &exe));
+    for (i, on) in changes {
+        let b = &s.bindings[i];
+        let was = REGISTERED.with_borrow(|state| state[i]);
+        let now = if !on {
+            unsafe { UnregisterHotKey(hwnd, i as i32 + 1) };
+            Reg::Off
+        } else if register(hwnd, i, b.hotkey) {
+            Reg::On
+        } else {
+            Reg::Refused
+        };
+        REGISTERED.with_borrow_mut(|state| state[i] = now);
+        if now != was {
+            log!("{exe} focused: {} ({}) is {now:?}", settings::describe(b.hotkey), b.item.title);
+        }
+    }
+}
+
+/// EVENT_SYSTEM_FOREGROUND, on the tray's thread as it pumps messages.
+unsafe extern "system" fn on_foreground(_hook: HANDLE, _event: u32, _hwnd: HWND, _object: i32, _child: i32, _thread: u32, _time: u32) {
+    let tray = TRAY.get();
+    if !tray.is_null() {
+        follow_focus(tray);
+    }
+}
+
+// windows-sys gates this behind its accessibility feature, and turning a
+// feature on rebuilds GPUI.
+#[link(name = "user32", kind = "raw-dylib")]
+extern "system" {
+    fn SetWinEventHook(min: u32, max: u32, module: HMODULE, f: unsafe extern "system" fn(HANDLE, u32, HWND, i32, i32, u32, u32), process: u32, thread: u32, flags: u32) -> HANDLE;
+}
+
 /// A shortcut was pressed: run its action, or open its item.
-fn on_hotkey(hwnd: HWND, id: i32, vk: u32) {
+fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
     let s = settings::get();
     let Some(b) = s.bindings.get((id - 1) as usize) else { return };
-    if b.item.source == actions::SOURCE {
-        match actions::by_item_id(&b.item.id) {
-            Some(a) => jobs::run(a, &actions::Ctx { hwnd, vk, via: Some((id, b.hotkey)) }),
-            None => log!("shortcut {}: no action {}", settings::describe(b.hotkey), b.item.id),
+    let fg = unsafe { GetForegroundWindow() };
+    let exe = program_of(fg);
+    if settings::is_off(&s.shortcuts_off, &exe, &b.item.id) {
+        // Pressed before we heard of the focus change. Catch up, and hand
+        // this press on.
+        follow_focus(hwnd);
+        if REGISTERED.with_borrow(|state| state.get((id - 1) as usize) == Some(&Reg::Off)) {
+            log!("{exe}: passing {} through", settings::describe(b.hotkey));
+            keys::send_hotkey(b.hotkey.mods, b.hotkey.vk);
         }
         return;
     }
-    if let Err(e) = spotlight::open(&b.item) {
-        log!("shortcut {}: {e}", settings::describe(b.hotkey));
-        ui::notify(&e, ui::Kind::Error);
+    let action = (b.item.source == actions::SOURCE).then(|| actions::by_item_id(&b.item.id));
+    if let Some(None) = action {
+        log!("shortcut {}: no action {}", settings::describe(b.hotkey), b.item.id);
+        return;
     }
+    let action = action.flatten();
+    let how = action.map_or(How::Launch, |a| a.how); // any other item is opened
+    let mut target = fg;
+    if let Some(before) = jobs::waiting_for_user() {
+        // The snip is up: any shortcut cancels it. A launch needn't wait for
+        // that, only know the window under the snip; the rest run after it.
+        if how != How::Launch {
+            PENDING_HOTKEY.set((id, lp));
+            return;
+        }
+        jobs::cancel_wait();
+        target = before;
+    }
+    match action {
+        Some(a) => run_action(a, &actions::Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, || {}),
+        None => {
+            let item = b.item.clone();
+            jobs::launch(hwnd, format!("shortcut {}", settings::describe(b.hotkey)), move || spotlight::open(&item));
+        }
+    }
+}
+
+/// Runs an action now, unless it needs the clipboard, keyboard or screen and
+/// another job is using them. `prepare` runs first, for such an action only.
+fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, prepare: impl FnOnce()) {
+    if a.how != How::Exclusive {
+        jobs::run(a, ctx);
+        return;
+    }
+    if BUSY.get() {
+        // Say so rather than dropping the press silently.
+        log!("{} ignored: busy", a.id);
+        ui::notify("Still working on the previous shortcut…", ui::Kind::Info);
+        return;
+    }
+    BUSY.set(true);
+    prepare();
+    jobs::run(a, ctx);
+    BUSY.set(false);
+    run_pending(ctx.hwnd);
 }
 
 pub fn lang_swap(c: &actions::Ctx) -> Result<(), String> {
@@ -361,6 +479,12 @@ fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
     let out = layout::convert(&text, &src, caps, &dst, dst_caps);
     log!("{app}: {text:?} -> {out:?}");
 
+    if unsafe { GetForegroundWindow() } != fg {
+        // A program opened meanwhile, say; don't paste into that.
+        log!("{app}: the window changed, not pasting");
+        clip::restore(hwnd, &saved);
+        return;
+    }
     let lcid = dst_hkl as usize as u32 & 0xFFFF;
     if out != text {
         if let Some(ready) = paste_text(hwnd, &out, lcid, pid, &cfg) {
@@ -382,23 +506,7 @@ fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            let id = wp as i32;
-            let vk = (lp as usize >> 16) as u32 & 0xFFFF;
-            if BUSY.get() {
-                if jobs::waiting_for_user() {
-                    PENDING_HOTKEY.set((id, lp));
-                } else {
-                    // Still working on the previous shortcut; say so rather
-                    // than dropping the press silently.
-                    log!("shortcut {id} ignored: busy");
-                    ui::notify("Still working on the previous shortcut…", ui::Kind::Info);
-                }
-                return 0;
-            }
-            BUSY.set(true);
-            on_hotkey(hwnd, id, vk);
-            BUSY.set(false);
-            run_pending(hwnd);
+            on_hotkey(hwnd, wp as i32, lp);
             0
         }
         WM_COPYDATA => {
@@ -414,16 +522,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RUN_ACTION => {
             let Some(action) = actions::ALL.get(wp) else { return 0 };
-            if BUSY.get() {
-                ui::notify("Still working on the previous shortcut…", ui::Kind::Info);
-                return 0;
-            }
-            BUSY.set(true);
-            // The job acts on the window in front: the one the bar was over.
-            spotlight::give_focus_back();
-            jobs::run(action, &actions::Ctx { hwnd, vk: VK_RETURN as u32, via: None });
-            BUSY.set(false);
-            run_pending(hwnd);
+            // It's for the window the bar was over. A launch is told which;
+            // a job acts on the one in front, so that one goes there first.
+            let ctx = actions::Ctx { hwnd, target: spotlight::opened_over(), vk: VK_RETURN as u32 };
+            run_action(action, &ctx, spotlight::give_focus_back);
+            0
+        }
+        WM_LAUNCH_FAILED => {
+            jobs::show_failures();
             0
         }
         WM_PAUSE_HOTKEYS => {
@@ -621,10 +727,12 @@ fn main() {
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES };
         InitCommonControlsEx(&icc);
         let s = settings::load();
+        // Launch threads each have their own COM apartment, but the first one
+        // in a process also hosts other threads' old single-threaded objects:
+        // make that this thread, which stays and always pumps messages.
+        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
         spotlight::prepare_shortcuts(&s.bindings);
         settings::set(s);
-        // Explorer automation (terminal / 7-Zip shortcuts) talks COM.
-        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
 
         let inst = GetModuleHandleW(std::ptr::null());
         let class = wide(CLASS);
@@ -645,6 +753,12 @@ fn main() {
         if let Err(e) = register_hotkeys(hwnd) {
             log!("{e}");
             ui::open_settings(); // let the user pick a free shortcut
+        }
+        TRAY.set(hwnd);
+        // For shortcuts that are off in some programs. Out of context (0):
+        // called on this thread, from its message loop. Ends with the process.
+        if SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), on_foreground, 0, 0, 0).is_null() {
+            log!("can't follow the focus; shortcuts go off in a program at their first press");
         }
         spotlight::prewarm();
         log!("drawer started");

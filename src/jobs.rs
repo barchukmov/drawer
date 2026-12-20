@@ -1,36 +1,99 @@
-//! The hotkey jobs besides the layout swap: cleanup, OCR and the Explorer
-//! shortcuts. They run on the UI thread; slow network / model work goes to a
-//! worker thread through `crate::background` while messages keep flowing.
+//! The hotkey jobs besides the layout swap: cleanup, OCR and opening things.
+//! Cleanup and OCR run on the UI thread; their slow network / model work goes
+//! to a worker thread through `crate::background` while messages keep
+//! flowing. Opening something waits for other programs (Explorer, a UAC
+//! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
+use crate::actions::{Action, Ctx, How};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
 use crate::{background, cleanup, clip, keys, log, ocr, process_name, pump_for, pump_until, tools};
-use crate::actions::{Action, Ctx};
-use crate::PENDING_HOTKEY;
+use crate::{PENDING_HOTKEY, WM_LAUNCH_FAILED};
 use std::cell::Cell;
+use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+/// How long a launch's thread stays around after opening something. The shell
+/// may still be talking to the program (DDE), and that needs the thread.
+const LINGER_MS: u64 = 2000;
+
 thread_local! {
-    static WAITING: Cell<bool> = const { Cell::new(false) };
+    /// While a job waits on the user (the snip): the window it's for.
+    static WAITING: Cell<Option<HWND>> = const { Cell::new(None) };
+    static CANCEL_WAIT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// True while a job waits on the user (the snip): another hotkey then
-/// cancels the wait instead of being dropped.
-pub fn waiting_for_user() -> bool {
+/// What went wrong in launches, for the UI thread to show: toasts and the
+/// tray icon belong to it.
+static FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// While a job waits on the user (the snip), the window that was in front
+/// before: another hotkey then cancels the wait instead of being dropped.
+pub fn waiting_for_user() -> Option<HWND> {
     WAITING.get()
 }
 
-/// Runs an action on the foreground window; a failure becomes a toast.
-pub fn run(action: &Action, ctx: &Ctx) {
+/// Cancels the snip for a launch, which doesn't wait for it to be gone.
+pub fn cancel_wait() {
+    CANCEL_WAIT.set(true);
+}
+
+/// Runs an action; a failure becomes a toast.
+pub fn run(action: &'static Action, ctx: &Ctx) {
+    if action.how == How::Launch {
+        let c = *ctx;
+        return launch(c.hwnd, action.id.into(), move || {
+            let c = c; // all of it, so its Send counts
+            (action.run)(&c)
+        });
+    }
     let t = Instant::now();
     let result = (action.run)(ctx);
-    ui::set_busy(None);
+    if action.how == How::Exclusive {
+        ui::set_busy(None); // else the busy icon is another job's
+    }
     if let Err(e) = result {
-        let e = cleanup::redact(&e, &settings::get());
-        log!("{} failed after {} ms: {e}", action.id, t.elapsed().as_millis());
-        ui::notify(&e, Kind::Error);
+        ui::notify(&failed(action.id, t, &e), Kind::Error);
+    }
+}
+
+/// Logs an error and returns it fit to show.
+fn failed(what: &str, since: Instant, e: &str) -> String {
+    let e = cleanup::redact(e, &settings::get());
+    log!("{what} failed after {} ms: {e}", since.elapsed().as_millis());
+    e
+}
+
+/// Opens something on its own thread, so shortcuts and the search bar keep
+/// working meanwhile, however long it takes. `f` may use COM (Explorer, the
+/// shell); `pump_for` in it pumps that thread's own messages, as an STA must.
+/// An error comes back to the `tray` window as WM_LAUNCH_FAILED.
+pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    let tray = tray as isize;
+    let spawned = std::thread::Builder::new().name("launch".into()).spawn(move || {
+        let t = Instant::now();
+        let _com = crate::spotlight::sources::apps::ComApartment::enter();
+        match f() {
+            Ok(()) => pump_for(LINGER_MS),
+            Err(e) => {
+                let e = failed(&what, t, &e);
+                FAILURES.lock().unwrap_or_else(|p| p.into_inner()).push(e);
+                unsafe { PostMessageW(tray as HWND, WM_LAUNCH_FAILED, 0, 0) };
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        ui::notify(&format!("Could not start: {e}"), Kind::Error);
+    }
+}
+
+/// On WM_LAUNCH_FAILED. Leaves the tray icon alone: it may be another job's.
+pub fn show_failures() {
+    let errors = std::mem::take(&mut *FAILURES.lock().unwrap_or_else(|p| p.into_inner()));
+    if !errors.is_empty() {
+        ui::notify(&errors.join(" "), Kind::Error);
     }
 }
 
@@ -48,16 +111,16 @@ pub fn snip_text_clean(c: &Ctx) -> Result<(), String> {
     snip_ocr(c.hwnd, true, &settings::get())
 }
 
-pub fn everything(_: &Ctx) -> Result<(), String> {
-    tools::open_everything(&settings::get().everything_exe)
+pub fn terminal(c: &Ctx) -> Result<(), String> {
+    tools::open_terminal(c.target, &pump_for)
 }
 
-pub fn seven_zip(_: &Ctx) -> Result<(), String> {
-    tools::zip_or_extract(unsafe { GetForegroundWindow() }, &settings::get().seven_zip).map(|n| log!("7-Zip: {n} job(s) started"))
+pub fn zed(c: &Ctx) -> Result<(), String> {
+    tools::open_zed(c.target, &settings::get().zed_exe, &pump_for)
 }
 
-pub fn zed(_: &Ctx) -> Result<(), String> {
-    tools::open_zed(unsafe { GetForegroundWindow() }, &settings::get().zed_exe, &pump_for)
+pub fn seven_zip(c: &Ctx) -> Result<(), String> {
+    tools::zip_or_extract(c.target, &settings::get().seven_zip).map(|n| log!("7-Zip: {n} job(s) started"))
 }
 
 pub fn search_bar(_: &Ctx) -> Result<(), String> {
@@ -145,10 +208,12 @@ fn clean_selection(hwnd: HWND, vk: u32, cfg: &Settings) -> Result<(), String> {
 /// drawer's snip overlay. None = cancelled, or replaced by another shortcut.
 fn snip() -> Result<Option<Vec<u8>>, String> {
     ui::set_busy(Some("Select a region…"));
-    WAITING.set(true);
-    let r = crate::snip::select(|| PENDING_HOTKEY.get().0 != 0);
-    WAITING.set(false);
-    if PENDING_HOTKEY.get().0 != 0 {
+    CANCEL_WAIT.set(false);
+    WAITING.set(Some(unsafe { GetForegroundWindow() }));
+    let cancelled = || CANCEL_WAIT.get() || PENDING_HOTKEY.get().0 != 0;
+    let r = crate::snip::select(cancelled);
+    WAITING.set(None);
+    if cancelled() {
         log!("snip cancelled by another shortcut");
     }
     r
@@ -186,26 +251,37 @@ fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows Terminal in the active Explorer folder. Apps with a
-/// `shortcuts_off` rule keep the shortcut: it's passed through to them. (Picked
-/// in the search bar, there's no shortcut to pass.)
-pub fn terminal(c: &Ctx) -> Result<(), String> {
-    let cfg = settings::get();
-    let fg = unsafe { GetForegroundWindow() };
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-    let app = process_name(pid);
-    if let Some((id, hk)) = c.via {
-        if settings::is_off(&cfg.shortcuts_off, &app, "action:terminal") {
-            log!("{app}: passing the terminal shortcut through");
-            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(c.hwnd, id) };
-            keys::send_hotkey(hk.mods, hk.vk);
-            pump_for(100);
-            if let Err(e) = crate::register_hotkeys(c.hwnd) {
-                log!("{e}");
-            }
-            return Ok(());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launches_run_side_by_side_off_this_thread() {
+        use windows_sys::Win32::System::Com::{CoGetApartmentType, APTTYPE_MAINSTA, APTTYPE_STA};
+        let me = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Each waits for the other, so this only ends if neither blocks.
+        let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+        for _ in 0..2 {
+            let (tx, both) = (tx.clone(), both.clone());
+            launch(std::ptr::null_mut(), "test".into(), move || {
+                both.wait();
+                let (mut apt, mut q) = (-1, 0);
+                unsafe { CoGetApartmentType(&mut apt, &mut q) };
+                let _ = tx.send((std::thread::current().id(), apt));
+                Err("failed".into())
+            });
         }
+        for _ in 0..2 {
+            let (id, apt) = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a launch blocked");
+            assert_ne!(id, me);
+            assert!(apt == APTTYPE_STA || apt == APTTYPE_MAINSTA, "apartment {apt}");
+        }
+        // Both errors wait for the UI thread.
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while FAILURES.lock().unwrap().len() < 2 && Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::mem::take(&mut *FAILURES.lock().unwrap()), ["failed", "failed"]);
     }
-    tools::open_terminal(fg, &pump_for)
 }
