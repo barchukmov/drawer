@@ -606,6 +606,10 @@ impl Source for Everything {
         narrowed(text).map(|n| n.items)
     }
 
+    fn quick(&self) -> bool {
+        false
+    }
+
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
         if let Some(Fix::Start(exe)) = item.data::<Fix>() {
             if !exe.is_file() {

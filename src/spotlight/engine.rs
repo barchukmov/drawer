@@ -1,9 +1,137 @@
-//! Merges what the sources found and has the ranker order it. The bar runs
-//! each source on its own background task and calls `merge` as each one
-//! finishes, so fast sources (apps) show before slow ones (files).
+//! Runs the sources on background tasks, says when there is enough to show,
+//! merges what they found and has the ranker order it.
+//!
+//! Sources take from under a millisecond (apps) to most of a second (files).
+//! Showing each as it came made the list jump, so a search holds its results
+//! until every source has something, for `HOLD` at most.
 
-use super::item::Item;
+use super::fuzzy::fuzzy;
+use super::item::{Item, Query};
 use super::rank::Ranker;
+use super::source::Source;
+use futures::stream::FuturesUnordered;
+use futures::StreamExt as _;
+use gpui_kit::{BackgroundExecutor, Task};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Wait for a pause in typing before searching.
+const DEBOUNCE: Duration = Duration::from_millis(60);
+/// The longest results are held for a slow source, from the last keystroke.
+/// Everything answered within it in 9 of 10 searches (0.3-1.2 s, measured
+/// with `everything_typing`).
+const HOLD: Duration = Duration::from_millis(1000);
+
+/// A slot per source, empty until it has something.
+pub type Answers = Vec<Option<Result<Vec<Item>, String>>>;
+
+/// Where a search is, each time something changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Progress {
+    /// Show what there is: every source has something, or time is up.
+    pub show: bool,
+    /// Every quick source has answered.
+    pub quick: bool,
+    /// Every source has given its real answer.
+    pub done: bool,
+}
+
+/// `left`: sources whose real answer is still to come.
+fn progress(answers: &Answers, quick: &[bool], left: usize, time_up: bool) -> Progress {
+    Progress {
+        show: time_up || answers.iter().all(Option::is_some),
+        quick: answers.iter().zip(quick).all(|(a, quick)| a.is_some() || !quick),
+        done: left == 0,
+    }
+}
+
+/// One search, from the keystroke that asked for it.
+pub struct Search {
+    sources: Vec<Arc<dyn Source>>,
+    quick: Vec<bool>,
+    text: String,
+    limit: usize,
+    cancel: Arc<AtomicBool>,
+    bg: BackgroundExecutor,
+    /// Answers as they come; None when `HOLD` is over.
+    running: FuturesUnordered<Task<Option<(usize, Result<Vec<Item>, String>)>>>,
+    pub answers: Answers,
+    started: bool,
+    left: usize,
+    time_up: bool,
+}
+
+impl Search {
+    /// `cancel` turns true once a newer query has replaced this one.
+    pub fn new(sources: Vec<Arc<dyn Source>>, text: String, limit: usize, cancel: Arc<AtomicBool>, bg: BackgroundExecutor) -> Search {
+        let running = FuturesUnordered::new();
+        let timer = bg.timer(HOLD);
+        running.push(bg.spawn(async move {
+            timer.await;
+            None
+        }));
+        Search {
+            quick: sources.iter().map(|s| s.quick()).collect(),
+            answers: sources.iter().map(|_| None).collect(),
+            left: sources.len(),
+            sources,
+            text,
+            limit,
+            cancel,
+            bg,
+            running,
+            started: false,
+            time_up: false,
+        }
+    }
+
+    /// Waits for the next change. None once it's over or cancelled.
+    pub async fn next(&mut self) -> Option<Progress> {
+        if !self.started {
+            self.started = true;
+            self.bg.timer(DEBOUNCE).await;
+            if self.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            for (i, src) in self.sources.iter().cloned().enumerate() {
+                let query = Query { text: self.text.clone(), limit: self.limit };
+                // An earlier search narrowed down will do to show until the
+                // real answer comes, unless nothing is left of it.
+                self.answers[i] = src.provisional(&query).filter(|items| !items.is_empty()).map(Ok);
+                let cancel = self.cancel.clone();
+                self.running.push(self.bg.spawn(async move { Some((i, src.search(&query, &cancel))) }));
+            }
+        }
+        if self.left == 0 {
+            return None;
+        }
+        let next = self.running.next().await?;
+        if self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        match next {
+            Some((i, answer)) => {
+                self.answers[i] = Some(answer);
+                self.left -= 1;
+            }
+            None => self.time_up = true,
+        }
+        Some(progress(&self.answers, &self.quick, self.left, self.time_up))
+    }
+}
+
+/// Whether the top result is plainly what was typed (its nickname, or an app
+/// or action with a word starting that way), so Enter can open it without
+/// waiting for the slower sources.
+pub fn sure(query: &str, items: &[Item]) -> bool {
+    let Some(top) = items.first() else { return false };
+    let launches = matches!(top.source, super::sources::apps::NAME | crate::actions::SOURCE);
+    top.alias.is_some() || launches && fuzzy(query.trim(), &top.title).is_some_and(|m| m.score >= SURE)
+}
+
+/// A word-start match or better: where `rank::app_priority` gives its all.
+const SURE: f32 = 70.;
 
 pub struct Outcome {
     pub items: Vec<Item>,
@@ -23,4 +151,42 @@ pub fn merge<'a>(query: &str, answered: impl IntoIterator<Item = &'a Result<Vec<
     ranker.rank(query, &mut out.items);
     out.items.truncate(limit);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    // not `*`: gpui-kit has a `test` macro of its own
+    use super::{progress, sure, Answers, Item};
+    use std::sync::Arc;
+
+    #[test]
+    fn results_are_held_for_the_slow_source() {
+        let quick = [true, true, false];
+        let none: Answers = vec![None, None, None];
+        assert!(!progress(&none, &quick, 3, false).show);
+        let apps_only: Answers = vec![Some(Ok(vec![])), Some(Ok(vec![])), None];
+        let p = progress(&apps_only, &quick, 1, false);
+        assert!(!p.show && p.quick && !p.done);
+        // Time's up: show what there is, files can still follow.
+        let p = progress(&apps_only, &quick, 1, true);
+        assert!(p.show && !p.done);
+        // All have something, one only provisionally; a failure counts too.
+        let all: Answers = vec![Some(Ok(vec![])), Some(Ok(vec![])), Some(Err("busy".into()))];
+        assert!(progress(&all, &quick, 1, false).show);
+        assert!(progress(&all, &quick, 0, false).done);
+    }
+
+    #[test]
+    fn enter_is_sure_of_what_was_typed() {
+        let item = |source, title: &str| Item::new(source, "k", title.into(), title.into(), String::new(), 0, Arc::new(()));
+        let app = |title| item("apps", title);
+        assert!(sure("photoshop", &[app("Adobe Photoshop 2026")]));
+        assert!(sure("zed ", &[app("Zed")]));
+        assert!(!sure("rpt", &[app("Reporter")])); // a loose match
+        assert!(!sure("notes", &[item("everything", "notes.txt")]));
+        assert!(!sure("zed", &[]));
+        let mut named = item("everything", "blender.exe");
+        named.alias = Some(("Debug Blender".into(), vec![]));
+        assert!(sure("debug", &[named]));
+    }
 }

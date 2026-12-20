@@ -25,6 +25,11 @@ pub trait Source: Send + Sync {
     fn provisional(&self, _query: &Query) -> Option<Vec<Item>> {
         None
     }
+    /// Answers from memory, within a frame or two. The others (Everything)
+    /// are what a search waits for.
+    fn quick(&self) -> bool {
+        true
+    }
     /// Opens one of this source's items.
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String>;
     /// One of this source's items again, by its id, without a search: for

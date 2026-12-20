@@ -5,13 +5,12 @@ use super::fields::pick_path;
 use crate::icons::icon;
 use crate::spotlight::bias::Saved;
 use crate::spotlight::engine;
-use crate::spotlight::item::{Item, Query};
+use crate::spotlight::item::Item;
 use crate::spotlight::rank::Relevance;
 use crate::spotlight::source::Source;
 use crate::spotlight::sources;
 use crate::spotlight::view::Views;
 use crate::spotlight::views;
-use futures::StreamExt as _;
 use gpui_kit::component::{
     button::Button,
     h_flex,
@@ -25,11 +24,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 const LIMIT: usize = 50;
-/// Wait for a pause in typing before searching, as the bar does.
-const DEBOUNCE: Duration = Duration::from_millis(60);
 
 type Done<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
@@ -69,7 +65,7 @@ fn open<D: ListDelegate>(delegate: D, placeholder: &'static str, footer: Option<
 /// its id passes `accept` and its source can bring it back by id (the tray
 /// opens saved items that way).
 pub fn pick_item(accept: fn(&str) -> bool, window: &mut Window, cx: &mut App, done: impl Fn(Saved, &mut Window, &mut App) + 'static) {
-    let items = Items { items: Vec::new(), selected: None, views: views::standard(), accept, cancel: Arc::default(), done: Rc::new(done) };
+    let items = Items { items: Vec::new(), selected: None, views: views::standard(), accept, stale: false, enter: false, cancel: Arc::default(), done: Rc::new(done) };
     open(items, "Search apps, files and folders", None, window, cx);
 }
 
@@ -78,6 +74,10 @@ struct Items {
     selected: Option<usize>,
     views: Views,
     accept: fn(&str) -> bool,
+    /// The rows are still for the query before the one in the box.
+    stale: bool,
+    /// Enter was pressed meanwhile: pick the top result once it's there.
+    enter: bool,
     cancel: Arc<AtomicBool>,
     done: Done<Saved>,
 }
@@ -88,12 +88,9 @@ impl Drop for Items {
     }
 }
 
-/// A slot per source, empty until it answers.
-type Answers = Vec<Option<Result<Vec<Item>, String>>>;
-
 /// The best of what the sources answered so far that can be picked. Reads
 /// the disk (`resolve`): off the UI thread.
-fn best(text: &str, answered: &Answers, all: &[Arc<dyn Source>], accept: fn(&str) -> bool) -> Vec<Item> {
+fn best(text: &str, answered: &engine::Answers, all: &[Arc<dyn Source>], accept: fn(&str) -> bool) -> Vec<Item> {
     let outcome = engine::merge(text, answered.iter().flatten(), &Relevance, LIMIT);
     for e in &outcome.errors {
         crate::log!("settings, picking an item: {e}");
@@ -111,11 +108,18 @@ fn keep_selected<S: PartialEq>(old: &[S], selected: Option<usize>, new: &[S]) ->
 }
 
 impl Items {
+    fn pick(&self, ix: usize, window: &mut Window, cx: &mut App) {
+        let Some(item) = self.items.get(ix) else { return };
+        let saved = Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
+        finish(saved, &self.done, window, cx);
+    }
+
     fn show(list: &mut ListState<Self>, items: Vec<Item>, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let d = list.delegate_mut();
         let ids = |items: &[Item]| items.iter().map(|i| i.id.clone()).collect::<Vec<String>>();
         let at = keep_selected(&ids(&d.items), d.selected, &ids(&items));
         d.items = items;
+        d.stale = false;
         list.set_selected_index(at.map(|row| IndexPath::default().row(row)), window, cx);
         cx.notify();
     }
@@ -133,7 +137,9 @@ impl ListDelegate for Items {
         self.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
+        self.enter = false;
         let text = query.to_string();
+        self.stale = !text.is_empty();
         if text.is_empty() {
             self.items.clear();
             return Task::ready(());
@@ -141,49 +147,31 @@ impl ListDelegate for Items {
         let accept = self.accept;
         cx.spawn_in(window, async move |list, cx| {
             let bg = cx.background_executor().clone();
-            // As in the bar: each source's quick provisional answer at
-            // first, its real one once it comes.
             let all = sources::all(&crate::settings::load());
-            let (mut answered, items) = bg
-                .spawn({
-                    let (all, text) = (all.clone(), text.clone());
-                    async move {
-                        let answered: Answers = all.iter().map(|s| s.provisional(&Query { text: text.clone(), limit: LIMIT }).map(Ok)).collect();
-                        let items = best(&text, &answered, &all, accept);
-                        (answered, items)
-                    }
-                })
-                .await;
-            if !items.is_empty() {
-                let _ = list.update_in(cx, |list, window, cx| Self::show(list, items, window, cx));
-            }
-            bg.timer(DEBOUNCE).await;
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut running: futures::stream::FuturesUnordered<_> = all
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, src)| {
-                    let (text, cancel) = (text.clone(), cancel.clone());
-                    bg.spawn(async move { (i, src.search(&Query { text, limit: LIMIT }, &cancel)) })
-                })
-                .collect();
-            while let Some((i, r)) = running.next().await {
+            let mut search = engine::Search::new(all.clone(), text.clone(), LIMIT, cancel.clone(), bg.clone());
+            // As in the bar: shown together, once every source has something.
+            while let Some(p) = search.next().await {
+                if !p.show {
+                    continue;
+                }
+                let (all, text, answers) = (all.clone(), text.clone(), search.answers.clone());
+                let (items, sure) = bg
+                    .spawn(async move {
+                        let items = best(&text, &answers, &all, accept);
+                        let sure = engine::sure(&text, &items);
+                        (items, sure)
+                    })
+                    .await;
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                answered[i] = Some(r);
-                let (all, text) = (all.clone(), text.clone());
-                let items;
-                (answered, items) = bg
-                    .spawn(async move {
-                        let items = best(&text, &answered, &all, accept);
-                        (answered, items)
-                    })
-                    .await;
-                let _ = list.update_in(cx, |list, window, cx| Self::show(list, items, window, cx));
+                let _ = list.update_in(cx, |list, window, cx| {
+                    Self::show(list, items, window, cx);
+                    let d = list.delegate_mut();
+                    if (p.done || sure) && std::mem::take(&mut d.enter) {
+                        d.pick(0, window, cx);
+                    }
+                });
             }
         })
     }
@@ -203,9 +191,12 @@ impl ListDelegate for Items {
     }
 
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
-        let Some(item) = self.selected.and_then(|i| self.items.get(i)) else { return };
-        let saved = Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
-        finish(saved, &self.done, window, cx);
+        match self.selected {
+            // The top row, but of the query before: wait for this one's.
+            Some(0) | None if self.stale => self.enter = true,
+            Some(i) => self.pick(i, window, cx),
+            None => {}
+        }
     }
 }
 

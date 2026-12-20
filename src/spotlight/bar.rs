@@ -6,8 +6,7 @@ use super::bias;
 use super::engine;
 use crate::bindings::{self, Binding, Recorded};
 use crate::settings::{describe, Hotkey};
-use super::item::{Item, Query};
-use futures::StreamExt as _;
+use super::item::Item;
 use super::rank::{Ranker, Relevance};
 use super::source::Activation;
 use super::view::Views;
@@ -29,8 +28,6 @@ const MAX_ROWS: usize = 8;
 /// Space around the list.
 const LIST_PAD: f32 = 6.;
 const LIMIT: usize = 50;
-/// Wait for a pause in typing before searching.
-const DEBOUNCE: Duration = Duration::from_millis(60);
 /// Group name of a result row, so its buttons can show on hover.
 const ROW_GROUP: &str = "result-row";
 
@@ -76,6 +73,10 @@ struct Bar {
     shown_for: String,
     /// Some sources haven't answered yet.
     pending: bool,
+    /// Results for the query in the box, waiting for the slower sources.
+    held: Option<engine::Outcome>,
+    /// Enter was pressed before the results for the query were shown.
+    enter: Option<Activation>,
     cancel: Arc<AtomicBool>,
     _search: Option<Task<()>>,
     scroll: ScrollHandle,
@@ -116,6 +117,7 @@ impl Bar {
                     // Clicked away or opened something: get out of the way.
                     this.expanded = None;
                     this.notice = None;
+                    this.enter = None;
                     this.finish_recording(None, false, window, cx);
                     if let Some((_, query)) = this.naming.take() {
                         this.input.update(cx, |s, cx| s.set_value(query, window, cx));
@@ -137,6 +139,8 @@ impl Bar {
             expanded: None,
             shown_for: String::new(),
             pending: false,
+            held: None,
+            enter: None,
             cancel: Arc::new(AtomicBool::new(false)),
             _search: None,
             scroll: ScrollHandle::new(),
@@ -158,6 +162,8 @@ impl Bar {
         self.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
+        self.held = None;
+        self.enter = None;
         let text = self.query(cx);
         if text != self.shown_for {
             self.moved = false;
@@ -170,41 +176,62 @@ impl Bar {
         }
         let ranker = self.ranker.clone();
         self._search = Some(cx.spawn_in(window, async move |this, cx| {
-            // A slot per source: its quick provisional answer at first, its
-            // real one once it comes. Provisional answers are local and
-            // instant, so they show before the debounce and keep up with
-            // every keystroke.
             let sources = super::sources::all(&crate::settings::load());
-            let mut answered: Vec<Option<Result<Vec<Item>, String>>> = sources.iter().map(|s| s.provisional(&Query { text: text.clone(), limit: LIMIT }).map(Ok)).collect();
-            if answered.iter().any(Option::is_some) {
-                let outcome = engine::merge(&text, answered.iter().flatten(), ranker.as_ref(), LIMIT);
-                let q = text.clone();
-                let _ = this.update_in(cx, |this, window, cx| this.show(q, outcome, true, window, cx));
-            }
-            cx.background_executor().timer(DEBOUNCE).await;
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            // Each source on its own task; show results as each one answers.
-            let mut running: futures::stream::FuturesUnordered<_> = sources
-                .into_iter()
-                .enumerate()
-                .map(|(i, src)| {
-                    let (q, cancel) = (text.clone(), cancel.clone());
-                    cx.background_executor().spawn(async move { (i, src.search(&Query { text: q, limit: LIMIT }, &cancel)) })
-                })
-                .collect();
-            while let Some((i, r)) = running.next().await {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
+            let mut search = engine::Search::new(sources, text.clone(), LIMIT, cancel, cx.background_executor().clone());
+            while let Some(p) = search.next().await {
+                if !p.show && !p.quick {
+                    continue;
                 }
-                answered[i] = Some(r);
-                let outcome = engine::merge(&text, answered.iter().flatten(), ranker.as_ref(), LIMIT);
-                let pending = !running.is_empty();
+                let outcome = engine::merge(&text, search.answers.iter().flatten(), ranker.as_ref(), LIMIT);
                 let q = text.clone();
-                let _ = this.update_in(cx, |this, window, cx| this.show(q, outcome, pending, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| this.arrived(q, outcome, p, window, cx));
             }
         }));
+    }
+
+    /// Results came in: shows them, or holds them until the slower sources
+    /// answer. Enter pressed meanwhile opens the top one once it's certain.
+    fn arrived(&mut self, query: String, outcome: engine::Outcome, p: engine::Progress, window: &mut Window, cx: &mut Context<Self>) {
+        if query != self.query(cx) {
+            return;
+        }
+        if p.show {
+            self.held = None;
+            self.show(query, outcome, !p.done, window, cx);
+            if p.done || engine::sure(&self.shown_for, &self.items) {
+                if let Some(how) = self.enter.take() {
+                    self.activate(how, window, cx);
+                }
+            }
+        } else {
+            self.held = Some(outcome);
+            self.open_held(window, cx);
+        }
+    }
+
+    /// Opens the top held result if Enter was pressed and it's plainly what
+    /// was typed.
+    fn open_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if !self.held.as_ref().is_some_and(|o| engine::sure(&query, &o.items)) {
+            return;
+        }
+        let Some(how) = self.enter.take() else { return };
+        if let Some(outcome) = self.held.take() {
+            self.show(query, outcome, true, window, cx);
+            self.activate(how, window, cx);
+        }
+    }
+
+    /// Enter: the rows shown may still be for the query before this one, so
+    /// then it waits for the right ones.
+    fn enter(&mut self, how: Activation, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query(cx) == self.shown_for {
+            self.activate(how, window, cx);
+        } else {
+            self.enter = Some(how);
+            self.open_held(window, cx);
+        }
     }
 
     fn show(&mut self, query: String, outcome: engine::Outcome, pending: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,6 +245,9 @@ impl Bar {
         // Later results for the same query: keep the selection on the item
         // the user moved to; otherwise the top result stays selected.
         let keep = (self.moved && query == self.shown_for).then(|| self.items.get(self.selected).map(|i| i.id.clone())).flatten();
+        if query != self.shown_for {
+            self.moved = false; // it was in the rows this replaces
+        }
         self.items = outcome.items;
         self.errors = outcome.errors;
         self.shown_for = query;
@@ -268,6 +298,7 @@ impl Bar {
         }
         self.selected = ix.min(self.items.len() - 1);
         self.moved = true;
+        self.enter = None;
         self.scroll.scroll_to_item(self.selected);
         cx.notify();
     }
@@ -510,7 +541,7 @@ impl Bar {
                     (true, false) => Activation::Reveal,
                     _ => Activation::Open,
                 };
-                self.activate(how, window, cx);
+                self.enter(how, window, cx);
                 true
             }
             "tab" => {
