@@ -9,7 +9,8 @@ retypes it on the other layout (Hebrew ⇄ English). A second shortcut flips tex
 typed with Caps Lock on by mistake.
 
 It also does OCR (snip any part of the screen, get the text on the clipboard),
-cleans up messy text with a local or cloud LLM, and has a few Explorer shortcuts.
+cleans up messy text with a local or cloud LLM, and opens Terminal, Zed, 7-Zip or any
+program, file or folder with a shortcut.
 
 Drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
 Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/drawer/issues).
@@ -39,16 +40,23 @@ Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
 | `Ctrl+Alt+C` | Clean up the selected text in place (fillers, typos, punctuation) |
 | `Ctrl+Alt+O` | Snip a screen region → OCR → text on the clipboard |
 | `Ctrl+Alt+P` | Same, then clean the text up |
-| `Ctrl+Alt+T` | Windows Terminal in the active Explorer folder (After Effects keeps its own `Ctrl+Alt+T`) |
-| `Ctrl+Alt+F` | Open / focus [Everything](https://www.voidtools.com/) |
+| `Ctrl+Alt+T` | Windows Terminal in the active Explorer folder (off in After Effects, which has its own `Ctrl+Alt+T`) |
+| `Ctrl+Alt+Z` | [Zed](https://zed.dev/) with the files selected in Explorer, or its folder |
+| `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
+| `Alt+Space` | Show or hide the search bar |
 
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
 or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
 and [gpui-kit](https://gpui-kit.com/), with a title bar modeled on [Zed](https://zed.dev/)'s; changes save as you make them. Click a shortcut
 and press the new keys (Backspace turns it off). If an older AutoHotkey script still holds one of these
 keys, quit it first or pick another shortcut. While Drawer is working the tray icon
-turns orange; results and errors show as notifications.
+turns orange; results and errors show as notifications. Opening something never waits for
+that: programs start in the background, several at once if you like, and one that takes
+long to appear doesn't take the focus from a window you've gone to meanwhile.
+
+Any shortcut, or all of them, can be off while a given program is focused. Drawer lets go
+of the keys there, so the program gets them itself.
 
 ## OCR (Google Cloud Vision)
 
@@ -96,12 +104,11 @@ FluidVoice install. Don't redistribute it with Drawer.
 API keys are stored in plain text in `drawer.ini`. They're masked in Settings and
 never written to the log; keep the ini private.
 
-## Explorer shortcuts
+## Opening programs, zip and unzip
 
 Terminal needs [Windows Terminal](https://aka.ms/terminal); the archive shortcut needs
-[7-Zip](https://www.7-zip.org/). Paths to Everything and 7-Zip default to
-`Program Files` and can be changed in Settings, as can the list of apps that keep the
-terminal shortcut for themselves.
+[7-Zip](https://www.7-zip.org/). Paths to Everything, 7-Zip and Zed default to where they
+install themselves and can be changed in Settings.
 
 ## How it works
 
@@ -114,7 +121,7 @@ Settings are saved to `drawer.ini` next to the exe (an existing `langswap.ini` i
 the first time); a log goes to `drawer.log`.
 
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
-Esc, a right click, or pressing another Drawer shortcut cancels. Drawer reads the
+Esc, a right click, or pressing another Drawer shortcut cancels (and runs that one). Drawer reads the
 pixels from its own capture, so the clipboard is only touched to hand you the text.
 
 ## Build

@@ -1,10 +1,12 @@
-//! Explorer helper tools: Windows Terminal here, Everything, 7-Zip zip/extract.
+//! Explorer helper tools: Windows Terminal and Zed here, 7-Zip zip/extract.
 //! Explorer COM access is done through raw vtables (windows-sys has no COM wrappers).
-//! Callers are on an STA thread with COM already initialized.
+//! Callers are on an STA thread with COM already initialized (`jobs::launch`),
+//! several at once when the user opens several things.
 
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
@@ -19,7 +21,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW,
-    GetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, ASFW_ANY,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, ASFW_ANY,
     SW_RESTORE,
 };
 
@@ -140,7 +142,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
-fn windows_of_class(class: &str, visible_only: bool) -> Vec<HWND> {
+pub(crate) fn windows_of_class(class: &str, visible_only: bool) -> Vec<HWND> {
     let mut ctx = EnumCtx { class: class.to_string(), visible_only, out: Vec::new() };
     unsafe { EnumWindows(Some(enum_cb), &mut ctx as *mut EnumCtx as LPARAM) };
     ctx.out
@@ -174,7 +176,7 @@ fn spawn(cmdline: &str) -> bool {
     }
 }
 
-fn activate(hwnd: HWND) {
+pub(crate) fn activate(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -452,54 +454,126 @@ fn desktop_dir() -> Option<String> {
     }
 }
 
-/// Waits up to `secs` for a window of `class` not in `seen` that stays (a
-/// first window may be a hand-off that closes at once), then brings it forward.
-fn activate_new_window(class: &str, mut seen: Vec<HWND>, secs: u64, pump: &dyn Fn(u64)) -> bool {
+/// Where "here" is for the window `fg`: with `selection`, the files and
+/// folders selected in Explorer (or on the desktop); otherwise, or with none
+/// selected, the folder it shows. Empty for any other window.
+fn here(fg: HWND, selection: bool) -> Vec<String> {
+    let class = if fg.is_null() { String::new() } else { class_name(fg) };
+    let desktop = class == "Progman" || class == "WorkerW";
+    if !desktop && class != "CabinetWClass" {
+        return Vec::new();
+    }
+    let selected = if selection { explorer_selection(fg) } else { Vec::new() };
+    if !selected.is_empty() {
+        return selected;
+    }
+    let folder = if desktop { desktop_dir() } else { explorer_folder(fg) };
+    folder.filter(|p| is_dir(p)).into_iter().collect()
+}
+
+/// What's in front when a launched window finally appears.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Front {
+    /// Nothing, as while a UAC prompt is up on its own desktop.
+    Nothing,
+    /// What was in front when it was launched.
+    Launched,
+    /// The new window itself, or another new one of its program: a hand-off
+    /// window, or a launch right before this one.
+    New,
+    /// A UAC prompt, where it isn't on its own desktop.
+    Uac,
+    Other,
+}
+
+/// Whether a new window may come to the front. It can take long (a UAC
+/// prompt, a slow start), and by then the user may be typing elsewhere: a
+/// window they went to themselves keeps the focus, and the new one waits
+/// behind it. `launched_visible`: if the window the launch was for is closed
+/// or hidden, Windows picked the next one, not the user.
+fn may_take_front(front: Front, launched_visible: bool) -> bool {
+    front != Front::Other || !launched_visible
+}
+
+fn front(class: &str, before: &[HWND], launched_from: [HWND; 2]) -> Front {
+    let now = unsafe { GetForegroundWindow() };
+    if now.is_null() {
+        return Front::Nothing;
+    }
+    if launched_from.contains(&now) {
+        return Front::Launched;
+    }
+    let its_class = class_name(now);
+    if its_class == class && !before.contains(&now) {
+        return Front::New;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(now, &mut pid) };
+    if its_class == "Credential Dialog Xaml Host" || crate::process_name(pid).eq_ignore_ascii_case("consent.exe") {
+        return Front::Uac;
+    }
+    Front::Other
+}
+
+/// Takes a window of `now` that's neither in `before` nor already taken by
+/// another launch, so two launches at once each get their own.
+fn claim(claimed: &mut Vec<isize>, before: &[HWND], now: &[HWND]) -> Option<HWND> {
+    let h = *now.iter().find(|h| !before.contains(h) && !claimed.contains(&(**h as isize)))?;
+    claimed.push(h as isize);
+    Some(h)
+}
+
+/// Waits up to `secs` for a window of `class` not in `before` that stays (a
+/// first window may be a hand-off that closes at once), then brings it
+/// forward, unless the user has moved on. `launched_from` is the window that
+/// was in front when the launch was asked for.
+fn activate_new_window(class: &str, before: &[HWND], launched_from: HWND, secs: u64, pump: &dyn Fn(u64)) -> bool {
+    static CLAIMED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    // One at a time, or two new windows would keep taking the front from
+    // each other.
+    static FRONT: Mutex<()> = Mutex::new(());
     let deadline = Instant::now() + Duration::from_secs(secs);
+    // Picked in the search bar, the window Windows went to as the bar hid
+    // counts too. Not the bar itself: in front now, the user is in it.
+    let now = unsafe { GetForegroundWindow() };
+    let from = [launched_from, if now == crate::spotlight::find() { null_mut() } else { now }];
     while Instant::now() < deadline {
-        let now = windows_of_class(class, false);
-        if let Some(&hwnd) = now.iter().find(|h| !seen.contains(h)) {
-            seen.push(hwnd);
-            pump(400);
-            if unsafe { IsWindow(hwnd) } == 0 {
-                continue; // the hand-off window
-            }
-            for _ in 0..5 {
-                activate(hwnd);
-                pump(100);
-                if unsafe { GetForegroundWindow() } == hwnd {
-                    break;
-                }
-            }
-            return true;
+        let new = {
+            let mut claimed = CLAIMED.lock().unwrap_or_else(|p| p.into_inner());
+            claimed.retain(|&h| unsafe { IsWindow(h as HWND) } != 0);
+            claim(&mut claimed, before, &windows_of_class(class, false))
+        };
+        let Some(hwnd) = new else {
+            pump(50);
+            continue;
+        };
+        pump(400);
+        if unsafe { IsWindow(hwnd) } == 0 {
+            continue; // the hand-off window
         }
-        pump(50);
+        let _turn = FRONT.lock().unwrap_or_else(|p| p.into_inner());
+        for _ in 0..5 {
+            if !may_take_front(front(class, before, from), unsafe { IsWindowVisible(launched_from) } != 0) {
+                crate::log!("{class}: opened behind the window the user went to");
+                break;
+            }
+            activate(hwnd);
+            pump(100);
+            if unsafe { GetForegroundWindow() } == hwnd {
+                break;
+            }
+        }
+        return true;
     }
     false
 }
 
-/// Launch Windows Terminal for foreground window `fg`. `pump(ms)` waits while dispatching messages.
+/// Windows Terminal in the folder the window `fg` shows, else in the user's
+/// own. `pump(ms)` waits while dispatching messages.
 pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
     const TERMINAL: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 
-    let mut dir = env("USERPROFILE").unwrap_or_else(|| r"C:\".into());
-    if !fg.is_null() {
-        let class = class_name(fg);
-        if class == "CabinetWClass" {
-            if let Some(p) = explorer_folder(fg) {
-                if is_dir(&p) {
-                    dir = p;
-                }
-            }
-        } else if class == "Progman" || class == "WorkerW" {
-            if let Some(d) = desktop_dir() {
-                if is_dir(&d) {
-                    dir = d;
-                }
-            }
-        }
-    }
-
+    let mut dir = here(fg, false).pop().or_else(|| env("USERPROFILE")).unwrap_or_else(|| r"C:\".into());
     let seen = windows_of_class(TERMINAL, false);
     // Elevated without a UAC prompt, when that's set up in Settings.
     if !crate::elevate::launch(&crate::elevate::Launch::Terminal { dir: dir.clone() }, pump) {
@@ -520,7 +594,7 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
 
     // With an elevated profile, a first window opens and closes at once and
     // the real one follows after the UAC prompt, so wait for a window that stays.
-    if activate_new_window(TERMINAL, seen, 30, pump) {
+    if activate_new_window(TERMINAL, &seen, fg, 30, pump) {
         Ok(())
     } else {
         Err("Windows Terminal window did not appear".into())
@@ -533,29 +607,15 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
 /// Zed may be set to run as administrator, which needs ShellExecute.
 pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> Result<(), String> {
     if !file_exists(exe) {
-        return Err(format!("Zed not found: {exe} (set its path in Settings → Tools)"));
+        return Err(format!("Zed not found: {exe} (set its path in Settings → Open program here)"));
     }
-    let mut targets = Vec::new();
-    if !fg.is_null() {
-        let class = class_name(fg);
-        if class == "CabinetWClass" {
-            targets = explorer_selection(fg);
-            if targets.is_empty() {
-                targets.extend(explorer_folder(fg).filter(|p| is_dir(p)));
-            }
-        } else if class == "Progman" || class == "WorkerW" {
-            targets = explorer_selection(fg);
-            if targets.is_empty() {
-                targets.extend(desktop_dir().filter(|d| is_dir(d)));
-            }
-        }
-    }
+    let targets = here(fg, true);
     // Elevated without a UAC prompt, when that's set up in Settings. The
     // helper can't hand us the foreground, so bring its window up ourselves;
     // a running Zed may open the paths in a window it already has.
     let seen = windows_of_class("Zed::Window", false);
     if crate::elevate::launch(&crate::elevate::Launch::Zed { exe: exe.to_string(), paths: targets.clone() }, pump) {
-        activate_new_window("Zed::Window", seen, 10, pump);
+        activate_new_window("Zed::Window", &seen, fg, 10, pump);
         return Ok(());
     }
     // A trailing backslash would escape the closing quote.
@@ -569,22 +629,6 @@ pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> Result<(), String> {
     Ok(())
 }
 
-pub fn open_everything(exe: &str) -> Result<(), String> {
-    if let Some(&hwnd) = windows_of_class("EVERYTHING", true).first() {
-        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        activate(hwnd);
-        return Ok(());
-    }
-    if !file_exists(exe) {
-        return Err(format!("Everything not found: {exe}"));
-    }
-    if spawn(&format!("\"{exe}\"")) {
-        Ok(())
-    } else {
-        Err(format!("Could not start Everything: {exe}"))
-    }
-}
-
 /// Returns number of 7-Zip jobs started.
 pub fn zip_or_extract(fg: HWND, seven_zip: &str) -> Result<usize, String> {
     let sel = explorer_selection(fg);
@@ -592,7 +636,7 @@ pub fn zip_or_extract(fg: HWND, seven_zip: &str) -> Result<usize, String> {
         return Err("Select an archive or folder first".into());
     }
     if !file_exists(seven_zip) {
-        return Err(format!("7-Zip not found: {seven_zip}"));
+        return Err(format!("7-Zip not found: {seven_zip} (set its path in Settings → Zip and unzip)"));
     }
     let mut started = 0;
     for path in &sel {
@@ -613,4 +657,34 @@ pub fn zip_or_extract(fg: HWND, seven_zip: &str) -> Result<usize, String> {
         return Err(format!("Could not start 7-Zip: {seven_zip}"));
     }
     Ok(started)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_windows_dont_steal_the_focus() {
+        for f in [Front::Nothing, Front::Launched, Front::New, Front::Uac] {
+            assert!(may_take_front(f, true), "{f:?}");
+        }
+        assert!(!may_take_front(Front::Other, true)); // the user went there
+        assert!(may_take_front(Front::Other, false)); // Windows did
+    }
+
+    #[test]
+    fn launches_at_once_take_different_windows() {
+        let w = |n: usize| n as HWND;
+        let mut claimed = Vec::new();
+        let before = [w(1)];
+        assert_eq!(claim(&mut claimed, &before, &[w(1)]), None);
+        assert_eq!(claim(&mut claimed, &before, &[w(2), w(1)]), Some(w(2)));
+        assert_eq!(claim(&mut claimed, &before, &[w(2), w(1)]), None); // the other launch's
+        assert_eq!(claim(&mut claimed, &before, &[w(3), w(2), w(1)]), Some(w(3)));
+    }
+
+    #[test]
+    fn here_is_nowhere_without_explorer() {
+        assert!(here(null_mut(), true).is_empty());
+    }
 }

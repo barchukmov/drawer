@@ -7,7 +7,7 @@
 //! (or their defaults) into bindings to the matching actions once.
 
 use crate::actions;
-use crate::settings::Hotkey;
+use crate::settings::{is_off, Hotkey, OffRule};
 use crate::spotlight::bias::Saved;
 use std::collections::HashMap;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -49,15 +49,46 @@ pub fn format(b: &Binding) -> String {
 /// The bindings an ini from before bindings meant: each action's old key,
 /// or its default when the key is missing. A key set to vk 0 was turned
 /// off and stays off. `legacy` maps ini keys to their values.
-pub fn migrate(legacy: &HashMap<String, String>) -> Vec<Binding> {
-    actions::ALL
-        .iter()
-        .filter_map(|a| {
-            let (key, default) = a.legacy?;
-            let hotkey = legacy.get(key).and_then(|v| parse_hotkey(v)).unwrap_or(default);
-            (hotkey.vk != 0).then(|| Binding { hotkey, item: actions::saved(a) })
-        })
-        .collect()
+pub fn migrate(legacy: &HashMap<String, String>, everything_exe: &str) -> Vec<Binding> {
+    let binding = |(key, default): (&str, Hotkey), item: Saved| {
+        let hotkey = legacy.get(key).and_then(|v| parse_hotkey(v)).unwrap_or(default);
+        (hotkey.vk != 0).then_some(Binding { hotkey, item })
+    };
+    let find_files = ("everything_hotkey", Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 });
+    actions::ALL.iter().filter_map(|a| binding(a.legacy?, actions::saved(a))).chain(binding(find_files, everything(everything_exe))).collect()
+}
+
+/// Opening Everything was an action once; it's a program like any other.
+pub const OLD_EVERYTHING: &str = "action:everything";
+
+/// The Everything program as a bindable item.
+pub fn everything(exe: &str) -> Saved {
+    Saved { source: crate::spotlight::sources::everything::NAME.into(), id: exe.trim().trim_matches('"').into(), title: "Everything".into() }
+}
+
+// ------------------------------------------- off while focused ------------
+
+/// What a binding's RegisterHotKey is at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reg {
+    On,
+    /// A rule has it off for the focused program.
+    Off,
+    /// Another app holds the keys. Asked again as the focus moves, in case
+    /// they were let go, but reported only the first time.
+    Refused,
+}
+
+/// Which bindings to register (true) or unregister (false) now that `exe` is
+/// focused; what's right already isn't in it, so most focus changes do
+/// nothing. By place in `list`, as are `state`s.
+pub fn focus_changes(list: &[Binding], state: &[Reg], rules: &[OffRule], exe: &str) -> Vec<(usize, bool)> {
+    let changes = list.iter().zip(state).enumerate().filter_map(|(i, (b, s))| {
+        let on = !is_off(rules, exe, &b.item.id);
+        (on != (*s == Reg::On)).then_some((i, on))
+    });
+    // Refused and unwanted: nothing is registered, so nothing to undo.
+    changes.filter(|&(i, on)| on || state[i] == Reg::On).collect()
 }
 
 /// The binding of an item, by id.
@@ -204,6 +235,28 @@ mod tests {
         assert!(of(&list, r"C:\b").is_none());
         remove(&mut list, r"C:\a");
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn shortcuts_go_off_and_on_with_the_focus() {
+        let k = |c: char| Hotkey { mods: CTRL_ALT, vk: c as u32 };
+        let list: Vec<Binding> = [('A', "a"), ('B', "b"), ('C', "c")].map(|(c, id)| Binding { hotkey: k(c), item: item(id) }).into();
+        let rules = [OffRule { exe: "AfterFX.exe".into(), item: Some("b".into()) }, OffRule { exe: "game.exe".into(), item: None }];
+        use Reg::*;
+        let all_on = [On, On, On];
+        assert_eq!(focus_changes(&list, &all_on, &rules, "notepad.exe"), []);
+        assert_eq!(focus_changes(&list, &all_on, &rules, "afterfx.exe"), [(1, false)]);
+        assert_eq!(focus_changes(&list, &all_on, &rules, "game.exe"), [(0, false), (1, false), (2, false)]);
+        // between two of the program's windows, nothing; leaving it, back on
+        assert_eq!(focus_changes(&list, &[On, Off, On], &rules, "AfterFX.exe"), []);
+        assert_eq!(focus_changes(&list, &[On, Off, On], &rules, "notepad.exe"), [(1, true)]);
+        // from one program with rules to another
+        assert_eq!(focus_changes(&list, &[Off, Off, Off], &rules, "AfterFX.exe"), [(0, true), (2, true)]);
+        // another app's keys: tried again where they'd be on, left alone where off
+        assert_eq!(focus_changes(&list, &[Refused, On, On], &rules, "notepad.exe"), [(0, true)]);
+        assert_eq!(focus_changes(&list, &[On, Refused, On], &rules, "AfterFX.exe"), []);
+        // nothing registered (paused while recording): nothing to change
+        assert_eq!(focus_changes(&list, &[], &rules, "game.exe"), []);
     }
 
     #[test]

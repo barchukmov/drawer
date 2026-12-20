@@ -32,6 +32,7 @@ mod views;
 
 pub use bar::run;
 
+use sources::everything;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -93,15 +94,22 @@ pub fn toggle() -> Result<(), String> {
     Ok(())
 }
 
-/// In the tray, before running an action picked in the bar: waits for the
-/// bar to hide and puts the window it opened over back in front (the bar
-/// allowed us to take the foreground), so the job acts on that window.
+/// In the tray: the window the bar was last opened over, if it's still there.
+pub fn opened_over() -> HWND {
+    let h = BEFORE.load(Ordering::Relaxed) as HWND;
+    if unsafe { IsWindow(h) } != 0 { h } else { std::ptr::null_mut() }
+}
+
+/// In the tray, before running a job picked in the bar that works on the
+/// window in front (a launch takes `opened_over` and doesn't wait): waits
+/// for the bar to hide and puts the window it opened over back in front (the
+/// bar allowed us to take the foreground).
 pub fn give_focus_back() {
     let bar = find();
     crate::pump_until(1000, || bar.is_null() || unsafe { IsWindowVisible(bar) } == 0);
-    let before = BEFORE.load(Ordering::Relaxed) as HWND;
+    let before = opened_over();
     unsafe {
-        if before.is_null() || IsWindow(before) == 0 || GetForegroundWindow() == before {
+        if before.is_null() || GetForegroundWindow() == before {
             return;
         }
         SetForegroundWindow(before);
@@ -113,16 +121,21 @@ pub fn give_focus_back() {
 }
 
 /// Opens an item a shortcut is bound to, through the source that found it,
-/// as Enter in the bar would. Runs in the tray.
+/// as Enter in the bar would. In the tray, on a launch thread: finding the
+/// item may read the app list or touch the disk, and the shell takes its time.
 pub fn open(saved: &bias::Saved) -> Result<(), String> {
-    let all = sources::all(&crate::settings::get());
+    let cfg = crate::settings::get();
+    let all = sources::all(&cfg);
     let Some(src) = all.iter().find(|s| s.name() == saved.source).cloned() else {
         return Err(format!("{} can't be opened by a shortcut.", saved.title));
     };
-    // Finding it may read the app list or touch the disk: off the UI thread.
-    let id = saved.id.clone();
-    let finder = src.clone();
-    let item = crate::background(move || finder.resolve(&id)).ok_or_else(|| format!("{} is gone, so its shortcut does nothing.", saved.title))?;
+    let item = src.resolve(&saved.id).ok_or_else(|| {
+        if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
+            everything::not_installed(&cfg.everything_exe)
+        } else {
+            format!("{} is gone, so its shortcut does nothing.", saved.title)
+        }
+    })?;
     src.activate(&item, source::Activation::Open)
 }
 

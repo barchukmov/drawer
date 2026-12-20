@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// The view that draws these items.
 pub const KIND: &str = "file";
-const NAME: &str = "everything";
+pub const NAME: &str = "everything";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Everything returns this many candidates, newest first, which the ranker
 /// then orders; more than the bar shows. Newest first so that when a search
@@ -32,6 +32,8 @@ const MIN_CHARS: usize = 2;
 
 // ---- Everything's IPC (everything_ipc.h) ----
 const IPC_CLASSES: [&str; 2] = ["EVERYTHING_TASKBAR_NOTIFICATION", "EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)"];
+/// Its search windows.
+const WINDOW_CLASSES: [&str; 2] = ["EVERYTHING", "EVERYTHING_(1.5a)"];
 const COPYDATA_QUERY2W: usize = 18;
 const COPYDATA_INC_RUN_COUNTW: usize = 24;
 const SEARCH_REGEX: u32 = 0x8;
@@ -60,6 +62,28 @@ pub struct FileHit {
 /// A row that isn't a file: something to do about Everything itself.
 enum Fix {
     Start(PathBuf),
+}
+
+/// Whether a path is the Everything program: the one in Settings, or one
+/// with its name (a saved item may have the path from before it was changed).
+pub fn is_everything(path: &Path, configured: &str) -> bool {
+    let named = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Everything.exe") || n.eq_ignore_ascii_case("Everything64.exe"));
+    named || path.as_os_str().eq_ignore_ascii_case(configured.trim().trim_matches('"'))
+}
+
+pub fn not_installed(exe: &str) -> String {
+    format!("Everything isn't installed at {exe}. Get it from voidtools.com, or set its path in Settings → Search.")
+}
+
+/// Brings up a search window Everything already has. False without one: it
+/// isn't running, or only in the notification area, and starting it (again)
+/// opens one.
+fn focus_window() -> bool {
+    let open = WINDOW_CLASSES.iter().find_map(|c| crate::tools::windows_of_class(c, true).first().copied());
+    if let Some(h) = open {
+        crate::tools::activate(h);
+    }
+    open.is_some()
 }
 
 pub struct Everything {
@@ -585,12 +609,13 @@ impl Source for Everything {
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
         if let Some(Fix::Start(exe)) = item.data::<Fix>() {
             if !exe.is_file() {
-                return Err(format!("Everything isn't installed at {}. Get it from voidtools.com, or set its path in Settings → Tools.", exe.display()));
+                return Err(not_installed(&exe.display().to_string()));
             }
             return shell(None, exe, Some("-startup"));
         }
         let hit = item.data::<FileHit>().ok_or("not a file")?;
         let done = match how {
+            Activation::Open if is_everything(&hit.path, &self.exe.to_string_lossy()) && focus_window() => Ok(()),
             Activation::Open => shell(None, &hit.path, None),
             Activation::Admin => shell(Some("runas"), &hit.path, None),
             Activation::Reveal => shell(None, Path::new("explorer.exe"), Some(&format!("/select,\"{}\"", hit.path.display()))),
@@ -602,7 +627,10 @@ impl Source for Everything {
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
-        let path = PathBuf::from(id);
+        let mut path = PathBuf::from(id);
+        if is_everything(&path, &self.exe.to_string_lossy()) && !path.is_file() {
+            path = self.exe.clone(); // it moved, and Settings knows where to
+        }
         let meta = std::fs::metadata(&path).ok()?;
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| id.to_string());
         let subtitle = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
@@ -704,6 +732,22 @@ mod tests {
         assert!(!narrowed(r"zqxpath a\ one").unwrap().exact, "Everything may match `one` against the path too");
         assert!(!narrowed("zqxexact-t/").unwrap().exact);
         assert!(narrowed("unrelatedzz").is_none());
+    }
+
+    #[test]
+    fn knows_everything_itself() {
+        let set = r#""D:\Tools\ev.exe""#;
+        assert!(is_everything(Path::new(r"C:\Program Files\Everything\everything.EXE"), set));
+        assert!(is_everything(Path::new(r"d:\tools\EV.exe"), set));
+        assert!(!is_everything(Path::new(r"C:\Downloads\Everything-1.4.1-Setup.exe"), set));
+        assert!(!is_everything(Path::new(r"C:\Everything"), set));
+        // Saved with a path that's gone: the one in Settings is opened.
+        let me = std::env::current_exe().unwrap();
+        let gone = r"C:\gone\Everything.exe";
+        let found = Everything::new(&me.display().to_string()).resolve(gone).unwrap();
+        assert_eq!(found.id, gone);
+        assert_eq!(found.data::<FileHit>().unwrap().path, me);
+        assert!(Everything::new(r"C:\gone\too.exe").resolve(gone).is_none());
     }
 
     #[test]

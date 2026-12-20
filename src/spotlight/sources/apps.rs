@@ -358,10 +358,10 @@ fn string_prop(item2: &Com, key: &PropKey) -> Option<String> {
 }
 
 /// Initializes COM (apartment-threaded) on this thread for its lifetime.
-struct ComApartment(bool);
+pub(crate) struct ComApartment(bool);
 
 impl ComApartment {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
         ComApartment(unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) } >= 0)
     }

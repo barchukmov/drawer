@@ -2,7 +2,7 @@
 //! shortcuts (`bindings`), the search bar (its "actions" source) and the
 //! Settings window. Adding an action is adding an entry to [`ALL`].
 //!
-//! Actions run in the tray process, against the foreground window. The
+//! Actions run in the tray process, against the window in front. The
 //! search bar is another process, so it hands the tray the action's id
 //! ([`ask_tray`]); the tray checks the id against this list before running.
 
@@ -18,14 +18,32 @@ const PREFIX: &str = "action:";
 pub const COPYDATA_RUN: usize = 0x4452_4143;
 
 /// What an action runs with.
+#[derive(Clone, Copy)]
 pub struct Ctx {
     /// The tray's window (clipboard owner, hotkey window).
     pub hwnd: HWND,
+    /// The window it's for: the one in front when it was asked for, or the
+    /// one the search bar was opened over. A launch must use this, since
+    /// by the time it runs another window may be in front.
+    pub target: HWND,
     /// The key that triggered it, to wait until it's released.
     pub vk: u32,
-    /// The shortcut that triggered it (its RegisterHotKey id and keys), or
-    /// None when picked in the search bar.
-    pub via: Option<(i32, Hotkey)>,
+}
+
+// Window handles are plain ids, good on any thread.
+unsafe impl Send for Ctx {}
+
+/// How an action shares the tray with the others.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum How {
+    /// Uses the clipboard, the keyboard or the screen, on the UI thread: one
+    /// at a time, and refused while another runs.
+    Exclusive,
+    /// Opens a program on its own thread (`jobs::launch`): never refused,
+    /// and never in the way of anything else. Must not touch `ui`.
+    Launch,
+    /// Done at once on the UI thread, also while an exclusive one runs.
+    Instant,
 }
 
 pub struct Action {
@@ -37,8 +55,9 @@ pub struct Action {
     pub keywords: &'static str,
     /// A Lucide icon bundled in `icons.rs`.
     pub icon: &'static str,
-    /// Its group on Settings → Shortcuts.
+    /// The tool it belongs to: the name of its Settings page.
     pub group: &'static str,
+    pub how: How,
     /// Its drawer.ini key from before bindings, and the default it had then
     /// (also the default for a new install).
     pub legacy: Option<(&'static str, Hotkey)>,
@@ -54,14 +73,15 @@ const fn hk(mods: u32, vk: u32) -> Hotkey {
 const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
 const CTRL_SHIFT: u32 = MOD_CONTROL | MOD_SHIFT;
 
-pub static ALL: [Action; 11] = [
+pub static ALL: [Action; 10] = [
     Action {
         id: "layout-swap",
         title: "Swap keyboard language",
         subtitle: "Retype the selection on the other layout (Hebrew \u{21c4} English)",
         keywords: "hebrew english layout retype language",
         icon: "languages",
-        group: "Text",
+        group: "Reverse language",
+        how: How::Exclusive,
         legacy: Some(("lang_hotkey", hk(CTRL_SHIFT, VK_F10 as u32))),
         in_bar: true,
         run: crate::lang_swap,
@@ -72,7 +92,8 @@ pub static ALL: [Action; 11] = [
         subtitle: "Retype the selection with Caps Lock flipped",
         keywords: "caps lock case upper lower retype",
         icon: "case-sensitive",
-        group: "Text",
+        group: "Reverse language",
+        how: How::Exclusive,
         legacy: Some(("caps_hotkey", hk(CTRL_SHIFT, VK_F11 as u32))),
         in_bar: true,
         run: crate::caps_swap,
@@ -83,7 +104,8 @@ pub static ALL: [Action; 11] = [
         subtitle: "Fix typos, punctuation and filler words in place",
         keywords: "cleanup clean fix typos grammar",
         icon: "sparkles",
-        group: "Text",
+        group: "Text refinement",
+        how: How::Exclusive,
         legacy: Some(("clean_hotkey", hk(CTRL_ALT, 'C' as u32))),
         in_bar: true,
         run: crate::jobs::clean,
@@ -94,7 +116,8 @@ pub static ALL: [Action; 11] = [
         subtitle: "Snip a region; its text goes to the clipboard (OCR)",
         keywords: "ocr snip screenshot read text",
         icon: "scan-text",
-        group: "Screen text",
+        group: "OCR",
+        how: How::Exclusive,
         legacy: Some(("ocr_hotkey", hk(CTRL_ALT, 'O' as u32))),
         in_bar: true,
         run: crate::jobs::snip_text,
@@ -105,51 +128,44 @@ pub static ALL: [Action; 11] = [
         subtitle: "Snip, read and clean up the text (OCR + cleanup)",
         keywords: "ocr snip screenshot read text cleanup",
         icon: "wand-sparkles",
-        group: "Screen text",
+        group: "OCR",
+        how: How::Exclusive,
         legacy: Some(("ocr_clean_hotkey", hk(CTRL_ALT, 'P' as u32))),
         in_bar: true,
         run: crate::jobs::snip_text_clean,
     },
     Action {
         id: "terminal",
-        title: "Terminal here",
+        title: "Open Terminal here",
         subtitle: "Windows Terminal in the active Explorer folder",
         keywords: "terminal shell console cmd powershell wt",
         icon: "square-terminal",
-        group: "Explorer",
+        group: "Open program here",
+        how: How::Launch,
         legacy: Some(("terminal_hotkey", hk(CTRL_ALT, 'T' as u32))),
         in_bar: true,
         run: crate::jobs::terminal,
     },
     Action {
-        id: "everything",
-        title: "Open Everything",
-        subtitle: "Open or focus Everything",
-        keywords: "everything voidtools find files",
-        icon: "folder-search",
-        group: "Explorer",
-        legacy: Some(("everything_hotkey", hk(CTRL_ALT, 'F' as u32))),
-        in_bar: true,
-        run: crate::jobs::everything,
-    },
-    Action {
         id: "7zip",
-        title: "Zip or extract with 7-Zip",
+        title: "Zip or unzip",
         subtitle: "Extract the selected archives, or zip the selected folders",
         keywords: "7zip 7-zip zip unzip extract archive compress",
         icon: "file-archive",
-        group: "Explorer",
+        group: "Zip and unzip",
+        how: How::Launch,
         legacy: Some(("zip_hotkey", hk(CTRL_ALT, 'X' as u32))),
         in_bar: true,
         run: crate::jobs::seven_zip,
     },
     Action {
         id: "zed",
-        title: "Open in Zed",
+        title: "Open Zed here",
         subtitle: "Zed in the active Explorer folder, or with the selected files",
         keywords: "zed editor code",
         icon: "code",
-        group: "Explorer",
+        group: "Open program here",
+        how: How::Launch,
         legacy: Some(("zed_hotkey", hk(CTRL_ALT, 'Z' as u32))),
         in_bar: true,
         run: crate::jobs::zed,
@@ -161,6 +177,7 @@ pub static ALL: [Action; 11] = [
         keywords: "spotlight search launcher",
         icon: "text-search",
         group: "Drawer",
+        how: How::Instant,
         legacy: Some(("spotlight_hotkey", hk(MOD_ALT, VK_SPACE as u32))),
         in_bar: false,
         run: crate::jobs::search_bar,
@@ -172,6 +189,7 @@ pub static ALL: [Action; 11] = [
         keywords: "drawer settings preferences options config",
         icon: "settings",
         group: "Drawer",
+        how: How::Instant,
         legacy: None,
         in_bar: true,
         run: crate::jobs::open_settings,
@@ -261,6 +279,16 @@ mod tests {
         for a in &ALL {
             let path = format!("icons/{}.svg", a.icon);
             assert!(matches!(crate::icons::Assets.load(&path), Ok(Some(_))), "{} uses {}, not bundled", a.id, a.icon);
+        }
+    }
+
+    #[test]
+    fn only_launches_run_on_their_own_thread() {
+        let launches: Vec<&str> = ALL.iter().filter(|a| a.how == How::Launch).map(|a| a.id).collect();
+        assert_eq!(launches, ["terminal", "7zip", "zed"]);
+        // These show a window of ours; a cleanup must not hold them up.
+        for id in ["search-bar", "settings"] {
+            assert_eq!(find(id).unwrap().how, How::Instant);
         }
     }
 

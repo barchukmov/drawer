@@ -130,7 +130,7 @@ pub fn default_model_path() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            bindings: bindings::migrate(&HashMap::new()),
+            bindings: bindings::migrate(&HashMap::new(), &crate::tools::default_everything()),
             copy_ms: 400,
             ready_ms: 400,
             post_ms: 300,
@@ -229,7 +229,14 @@ fn parse(text: &str) -> Settings {
     if off_saved || !off.is_empty() {
         s.shortcuts_off = off;
     }
-    s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy) };
+    s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, &s.everything_exe) };
+    let everything = bindings::everything(&s.everything_exe);
+    for b in s.bindings.iter_mut().filter(|b| b.item.id == bindings::OLD_EVERYTHING) {
+        b.item = everything.clone();
+    }
+    for r in s.shortcuts_off.iter_mut().filter(|r| r.item.as_deref() == Some(bindings::OLD_EVERYTHING)) {
+        r.item = Some(everything.id.clone());
+    }
     s
 }
 
@@ -327,11 +334,13 @@ mod tests {
         let s = parse("");
         assert_eq!(hotkey_of(&s, "layout-swap"), Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F10 as u32 }));
         assert_eq!(hotkey_of(&s, "caps-swap"), Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F11 as u32 }));
-        for (id, key) in [("clean-selection", 'C'), ("ocr", 'O'), ("ocr-clean", 'P'), ("terminal", 'T'), ("everything", 'F'), ("7zip", 'X'), ("zed", 'Z')] {
+        for (id, key) in [("clean-selection", 'C'), ("ocr", 'O'), ("ocr-clean", 'P'), ("terminal", 'T'), ("7zip", 'X'), ("zed", 'Z')] {
             assert_eq!(hotkey_of(&s, id), Some(Hotkey { mods: CTRL_ALT, vk: key as u32 }), "{id}");
         }
         assert_eq!(hotkey_of(&s, "search-bar"), Some(Hotkey { mods: MOD_ALT, vk: VK_SPACE as u32 }));
         assert_eq!(hotkey_of(&s, "settings"), None);
+        let everything = bindings::everything(&crate::tools::default_everything());
+        assert_eq!(s.bindings.iter().find(|b| b.item == everything).map(|b| b.hotkey), Some(Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }));
         assert_eq!(s.bindings.len(), 10);
     }
 
@@ -351,6 +360,21 @@ mod tests {
         assert_eq!(again.bindings, s.bindings);
         assert_eq!(hotkey_of(&again, "caps-swap"), None);
         assert!(!to_text(&s).contains("_hotkey="));
+    }
+
+    #[test]
+    fn the_everything_action_becomes_the_program() {
+        let exe = r"D:\Apps\Everything\Everything.exe";
+        let program = bias_item("everything", exe, "Everything");
+        // From a saved binding, wherever its path is in the file...
+        let s = parse(&format!("shortcuts_saved=1\nshortcut=3,70\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\neverything_exe={exe}\n"));
+        assert_eq!(s.bindings, vec![Binding { hotkey: Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }, item: program.clone() }]);
+        assert!(is_off(&s.shortcuts_off, "game.exe", exe));
+        assert_eq!(parse(&to_text(&s)).bindings, s.bindings);
+        // ...and from before bindings, changed or off.
+        let s = parse(&format!("everything_hotkey=3,71\neverything_exe={exe}\n"));
+        assert_eq!(bindings::of(&s.bindings, exe).map(|b| (b.hotkey.vk, b.item.clone())), Some(('G' as u32, program)));
+        assert!(bindings::of(&parse(&format!("everything_hotkey=3,0\neverything_exe={exe}\n")).bindings, exe).is_none());
     }
 
     #[test]

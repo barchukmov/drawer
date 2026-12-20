@@ -96,11 +96,11 @@ mod tests {
 
     #[test]
     fn finds_by_title_and_keyword() {
-        assert_eq!(titles("terminal")[0], "Terminal here");
-        assert_eq!(titles("zed")[0], "Open in Zed");
+        assert_eq!(titles("terminal")[0], "Open Terminal here");
+        assert_eq!(titles("zed")[0], "Open Zed here");
         assert_eq!(titles("drawer set")[0], "Open Drawer settings");
         assert_eq!(titles("ocr").len(), 2); // by keyword, both OCR actions
-        assert_eq!(titles("7zip")[0], "Zip or extract with 7-Zip");
+        assert_eq!(titles("7zip")[0], "Zip or unzip");
         assert!(titles("hebrew").contains(&"Swap keyboard language".to_string()));
         assert!(titles("").is_empty());
         // loose letter soup finds nothing
@@ -121,6 +121,6 @@ mod tests {
         file.boost = 2.;
         items.push(file);
         Relevance.rank("terminal", &mut items);
-        assert_eq!(items[0].title, "Terminal here");
+        assert_eq!(items[0].title, "Open Terminal here");
     }
 }

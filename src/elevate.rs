@@ -202,9 +202,13 @@ fn quote(p: &str) -> String {
 /// take the request: the caller then launches the usual way (UAC prompt).
 /// `pump(ms)` waits while dispatching messages.
 pub fn launch(l: &Launch, pump: &dyn Fn(u64)) -> bool {
+    /// There's one request file, so one launch at a time writes it and waits
+    /// for it to be taken.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if status() != Status::Ready {
         return false;
     }
+    let _turn = ONE.lock().unwrap_or_else(|p| p.into_inner());
     let Some(req) = request_path() else { return false };
     let tmp = req.with_extension("tmp");
     let written = std::fs::create_dir_all(req.parent().unwrap()).and_then(|_| std::fs::write(&tmp, encode(l, now_secs()))).and_then(|_| std::fs::rename(&tmp, &req));
@@ -313,7 +317,7 @@ fn task_xml(sid: &str, helper: &str) -> String {
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Author>Drawer</Author>
-    <Description>Lets Drawer open Zed and Windows Terminal as administrator without a UAC prompt. Remove it in Drawer Settings, Tools.</Description>
+    <Description>Lets Drawer open Zed and Windows Terminal as administrator without a UAC prompt. Remove it in Drawer Settings, Open program here.</Description>
   </RegistrationInfo>
   <Triggers />
   <Principals>
