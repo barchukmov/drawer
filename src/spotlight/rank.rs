@@ -58,6 +58,9 @@ impl Ranker for Relevance {
         for item in items.iter_mut() {
             item.score = Self::score(query, item, &bias);
             item.alias = bias.nick_for(query, &item.id);
+            // A nicknamed file with no icon of its own choosing shows its real Windows icon.
+            let named = bias.nicks_of(&item.id).next().is_some();
+            item.nick_icon = bias.icon_for(query, &item.id).map(str::to_string).or_else(|| (named && item.kind == super::sources::everything::KIND).then(|| item.id.clone()));
         }
         items.sort_by(|a, b| b.score.total_cmp(&a.score));
     }

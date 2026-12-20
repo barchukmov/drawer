@@ -358,10 +358,10 @@ fn string_prop(item2: &Com, key: &PropKey) -> Option<String> {
 }
 
 /// Initializes COM (apartment-threaded) on this thread for its lifetime.
-struct ComApartment(bool);
+pub(crate) struct ComApartment(bool);
 
 impl ComApartment {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
         ComApartment(unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) } >= 0)
     }
@@ -438,11 +438,27 @@ fn read_apps() -> (Vec<Entry>, Vec<(String, Com)>) {
 fn load_icons(items: Vec<(String, Com)>) {
     let px = icon_pixels();
     for (parsing, item) in items {
-        if let Some(png) = item.qi(&IID_ISHELL_ITEM_IMAGE_FACTORY).and_then(|f| image(&f, px)) {
+        if let Some(png) = item.qi(&IID_ISHELL_ITEM_IMAGE_FACTORY).and_then(|f| image(&f, px, SIIGBF_ICONONLY)) {
             let img = Arc::new(Image::from_bytes(ImageFormat::Png, png));
             ICONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(parsing, img);
         }
     }
+}
+
+/// The Windows icon of anything the shell can name (a path, an AppsFolder
+/// id), or the picture itself for an image, as PNG bytes at `px` square.
+/// COM must be initialized on this thread.
+pub(crate) fn icon_png(parsing: &str, px: u32) -> Option<Vec<u8>> {
+    let w = wide(parsing);
+    let mut p = null_mut();
+    if unsafe { windows_sys::Win32::UI::Shell::SHCreateItemFromParsingName(w.as_ptr(), null_mut(), &IID_ISHELL_ITEM_IMAGE_FACTORY, &mut p) } < 0 {
+        return None;
+    }
+    let factory = Com::new(p)?;
+    // Images show their picture; everything else its icon, not a thumbnail.
+    let ext = std::path::Path::new(parsing).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let flags = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "heic") { 0 } else { SIIGBF_ICONONLY };
+    image(&factory, px, flags)
 }
 
 /// The icon size in device pixels for the system DPI.
@@ -452,13 +468,13 @@ fn icon_pixels() -> u32 {
 }
 
 /// IShellItemImageFactory::GetImage (slot 3) as PNG bytes.
-fn image(factory: &Com, px: u32) -> Option<Vec<u8>> {
+fn image(factory: &Com, px: u32, flags: i32) -> Option<Vec<u8>> {
     use windows_sys::Win32::Foundation::SIZE;
     use windows_sys::Win32::Graphics::Gdi::HBITMAP;
     unsafe {
         let f: extern "system" fn(*mut c_void, SIZE, i32, *mut HBITMAP) -> i32 = std::mem::transmute(factory.slot(3));
         let mut hbm: HBITMAP = null_mut();
-        if f(factory.0, SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_ICONONLY, &mut hbm) < 0 || hbm.is_null() {
+        if f(factory.0, SIZE { cx: px as i32, cy: px as i32 }, flags, &mut hbm) < 0 || hbm.is_null() {
             return None;
         }
         let rgba = bitmap_rgba(hbm);
@@ -531,6 +547,26 @@ fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_by_parsing_name() {
+        let _com = ComApartment::enter();
+        let is_png = |b: Option<Vec<u8>>| b.is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(is_png(icon_png(r"C:\Windows\notepad.exe", 48)), "exe");
+        assert!(icon_png(r"C:\Windows\no such file.exe", 48).is_none());
+        // an image gives its picture: a 2x2 red PNG
+        let dir = std::env::temp_dir().join(format!("drawer-nick-icon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("red.png");
+        std::fs::write(&file, encode_png(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap()).unwrap();
+        let png = icon_png(&file.to_string_lossy(), 48);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(is_png(png), "png");
+        // an app by its AppsFolder id
+        let (apps, _) = read_apps();
+        let app = apps.first().expect("some app");
+        assert!(is_png(icon_png(&format!("{APPS_FOLDER}{}", app.parsing), 48)), "{}", app.parsing);
+    }
 
     #[test]
     fn hides_uninstallers_and_documents() {

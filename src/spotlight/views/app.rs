@@ -12,7 +12,7 @@ pub struct App;
 impl ItemView for App {
     fn row(&self, item: &Item, cx: &gpui_kit::App) -> AnyElement {
         let Some(hit) = item.data::<AppHit>() else { return super::plain::Plain.row(item, cx) };
-        let icon = match &hit.icon {
+        let icon = super::lead(item, px(24.), cx, || match &hit.icon {
             Some(image) => img(image.clone()).size(px(24.)).flex_shrink_0().into_any_element(),
             None => div()
                 .size(px(24.))
@@ -22,7 +22,7 @@ impl ItemView for App {
                 .justify_center()
                 .child(super::icon("app-window").size(px(18.)).text_color(cx.theme().muted_foreground))
                 .into_any_element(),
-        };
+        });
         h_flex()
             .flex_1()
             .min_w_0()

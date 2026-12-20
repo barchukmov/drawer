@@ -5,7 +5,9 @@
 //!   query still matches them: pin After Effects and `a`, `af`, `after e`
 //!   all bring it up top.
 //! - A **nickname** (`b3.1` for the launcher in `Blender 3.1`) puts its
-//!   item first when typed in full, and high while being typed.
+//!   item first when typed in full, and high while being typed (from the
+//!   start, or anywhere: "2.79" finds "Blender 2.79"). A nicknamed item
+//!   also stays above every unnamed one that matches its own title.
 //! - Results inside a **favorite folder** rise; results inside a **buried
 //!   folder** (node_modules, temp...) or **buried items** sink.
 //!
@@ -14,6 +16,7 @@
 //! again when the file changes. Without a file, a few noisy folders are
 //! buried by default.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -30,6 +33,12 @@ pub const PINNED: f32 = 10_000.;
 pub const NICK_EXACT: f32 = 20_000.;
 /// The query starts an item's nickname.
 pub const NICK_PREFIX: f32 = 8_000.;
+/// The query is found inside an item's nickname, or fuzzily: below a prefix.
+pub const NICK_INSIDE: f32 = 5_000.;
+/// An item with a nickname whose own title the query matches. Well above any
+/// unnamed item's score (title 100 + boosts), under pins and nickname hits;
+/// the title match still orders the nicknamed among themselves.
+pub const NICK_TITLE: f32 = 4_000.;
 
 /// Folders buried until the user changes the list. Plain names match a
 /// folder of that name anywhere; paths (and %VARS%) match that folder.
@@ -50,8 +59,9 @@ pub struct Nick {
     /// As typed, lowercased.
     pub nick: String,
     pub item: Saved,
-    /// Its picture: `lucide:<name>` or the full path of an image file.
-    /// None = the item's own icon.
+    /// Its picture, as a shell parsing name whose Windows icon is drawn: a
+    /// path (.exe, .lnk, .ico, or an image for its picture) or
+    /// `shell:AppsFolder\...`. None = the item's own icon.
     pub icon: Option<String>,
 }
 
@@ -100,37 +110,54 @@ impl Bias {
     }
 
     /// The item's nickname this query finds it by: the one it spells in full,
-    /// else the shortest it starts. With how many bytes the query covers.
-    pub fn nick_for(&self, query: &str, item_id: &str) -> Option<(String, usize)> {
-        let q = norm(query);
+    /// else the best it starts, else the best it is found inside. With the
+    /// byte ranges of the nickname, as typed, to highlight.
+    pub fn nick_for(&self, query: &str, item_id: &str) -> Option<(String, Vec<Range<usize>>)> {
+        self.best_nick(&norm(query), item_id).map(|(n, _, ranges)| (n.nick.clone(), ranges))
+    }
+
+    /// The icon to show for the item: the matched nickname's if it has one,
+    /// else the first any of its nicknames has.
+    pub fn icon_for(&self, query: &str, item_id: &str) -> Option<&str> {
+        let matched = self.best_nick(&norm(query), item_id).and_then(|(n, ..)| n.icon.as_deref());
+        matched.or_else(|| self.icon_of(item_id))
+    }
+
+    /// The nickname of the item `q` (normalized) finds best, how well, and
+    /// where it matched.
+    fn best_nick(&self, q: &str, item_id: &str) -> Option<(&Nick, f32, Vec<Range<usize>>)> {
         if q.is_empty() {
             return None;
         }
-        self.nicks_of(item_id).filter(|n| n.to_lowercase().starts_with(&q)).min_by_key(|n| n.len()).map(|n| (n.to_string(), q.len()))
+        self.nicks
+            .iter()
+            .filter(|n| n.item.id == item_id)
+            .filter_map(|n| nick_match(q, &n.nick).map(|(tier, fuzzy_score, ranges)| (n, tier, fuzzy_score, ranges)))
+            // best tier, then the better fuzzy fit, then the shorter name
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)).then(b.0.nick.len().cmp(&a.0.nick.len())))
+            .map(|(n, tier, _, ranges)| (n, tier, ranges))
     }
 
     /// Everything the bias adds to an item's score for this query.
     pub fn score(&self, query: &str, item_id: &str, title: &str) -> f32 {
         let q = norm(query);
         let mut s = self.folder_boost(item_id);
-        if self.is_buried(item_id) {
+        let buried = self.is_buried(item_id);
+        if buried {
             s += BURIED_ITEM;
         }
         if q.is_empty() {
             return s;
         }
-        let mut nick = 0f32;
-        for n in self.nicks_of(item_id) {
-            let n = n.to_lowercase();
-            if n == q {
-                nick = nick.max(NICK_EXACT);
-            } else if n.starts_with(&q) {
-                nick = nick.max(NICK_PREFIX);
-            }
+        let mut nick = self.best_nick(&q, item_id).map_or(0., |(_, tier, _)| tier);
+        let title_match = super::fuzzy::fuzzy(&q, title).is_some();
+        // A buried item stays down unless the nickname itself was typed.
+        if nick == 0. && !buried && title_match && self.nicks_of(item_id).next().is_some() {
+            nick = NICK_TITLE;
         }
         s += nick;
         if let Some(i) = self.pin_index(item_id) {
-            if nick > 0. || super::fuzzy::fuzzy(&q, title).is_some() {
+            if nick > 0. || title_match {
                 s += PINNED - i as f32 * 10.;
             }
         }
@@ -138,21 +165,32 @@ impl Bias {
     }
 
     /// The saved items this query should bring up at once, before any
-    /// source answers: pins it matches and nicknames it starts.
+    /// source answers: nicknamed items it finds (by nickname or title) and
+    /// pins it matches.
     pub fn wanted(&self, query: &str) -> Vec<Saved> {
         let q = norm(query);
         if q.is_empty() {
             return Vec::new();
         }
         let mut out: Vec<Saved> = Vec::new();
+        let mut add = |s: &Saved| {
+            if !out.iter().any(|o| o.id == s.id) {
+                out.push(s.clone());
+            }
+        };
         for n in &self.nicks {
-            if n.nick.to_lowercase().starts_with(&q) && !out.iter().any(|s| s.id == n.item.id) {
-                out.push(n.item.clone());
+            if nick_match(&q, &n.nick).is_some() {
+                add(&n.item);
+            }
+        }
+        for n in &self.nicks {
+            if !self.is_buried(&n.item.id) && super::fuzzy::fuzzy(&q, &n.item.title).is_some() {
+                add(&n.item);
             }
         }
         for p in &self.pinned {
-            if super::fuzzy::fuzzy(&q, &p.title).is_some() && !out.iter().any(|s| s.id == p.id) {
-                out.push(p.clone());
+            if super::fuzzy::fuzzy(&q, &p.title).is_some() {
+                add(p);
             }
         }
         out
@@ -304,6 +342,37 @@ impl Bias {
 /// Single spaces, case kept.
 fn tidy(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// How a normalized query finds a nickname: its tier (the score constants),
+/// the fuzzy score for telling inside matches apart, and the byte ranges of
+/// the nickname as typed. Folding is char by char, as in `fuzzy`, so ranges
+/// stay valid where lowercasing a whole string would change byte lengths.
+fn nick_match(q: &str, nick: &str) -> Option<(f32, f32, Vec<Range<usize>>)> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let q: Vec<char> = q.chars().map(fold).collect();
+    let mut chars = nick.char_indices();
+    let mut seen = 0;
+    let mut end = 0;
+    let mut same = true;
+    for &c in &q {
+        match chars.next() {
+            Some((i, n)) if fold(n) == c => {
+                seen += 1;
+                end = i + n.len_utf8();
+            }
+            _ => {
+                same = false;
+                break;
+            }
+        }
+    }
+    if same && seen > 0 {
+        let whole = chars.next().is_none();
+        return Some((if whole { NICK_EXACT } else { NICK_PREFIX }, 100., vec![0..end]));
+    }
+    let m = super::fuzzy::fuzzy(&q.iter().collect::<String>(), nick)?;
+    Some((NICK_INSIDE, m.score, m.ranges))
 }
 
 /// Single spaces, lower case: for comparing.
@@ -473,19 +542,117 @@ mod tests {
         let id = launcher.id.as_str();
         assert_eq!(b.score("b3.1", id, "blender-launcher.exe"), NICK_EXACT);
         assert_eq!(b.score("b3", id, "blender-launcher.exe"), NICK_PREFIX);
-        assert_eq!(b.score("x", id, "blender-launcher.exe"), 0.);
+        assert_eq!(b.score("zq", id, "blender-launcher.exe"), 0.);
         // the row shows the nickname it was found by
-        assert_eq!(b.nick_for("b3", id), Some(("B3.1".to_string(), 2))); // kept as typed
+        assert_eq!(b.nick_for("b3", id), Some(("B3.1".to_string(), vec![0..2]))); // kept as typed
         assert_eq!(b.nick_for("blender", id), None);
         let mut two = Bias::default();
         two.set_nick("b3.1", launcher.clone()).unwrap();
         two.set_nick("b3", launcher.clone()).unwrap();
-        assert_eq!(two.nick_for("b3", id), Some(("b3".to_string(), 2))); // the one it spells
+        assert_eq!(two.nick_for("b3", id), Some(("b3".to_string(), vec![0..2]))); // the one it spells
         assert_eq!(b.wanted("b3")[0].id, id);
         // one name, one item
         b.set_nick("b3.1", saved("other", "other")).unwrap();
         assert_eq!(b.nicks.len(), 1);
         assert!(b.set_nick("  ", launcher).is_err());
+    }
+
+    /// What the ranker adds for an item: the title's fuzzy score (0..100),
+    /// plus the app priority and boost an app gets at most, plus the bias.
+    fn total(b: &Bias, q: &str, id: &str, title: &str, app: bool) -> f32 {
+        let t = super::super::fuzzy::fuzzy(q, title).map_or(0., |m| m.score);
+        t + if app { 35. + 15. } else { 0. } + b.score(q, id, title)
+    }
+
+    #[test]
+    fn order_of_the_tiers() {
+        let mut b = Bias::default();
+        b.set_nick("bl", saved("exact", "Blender")).unwrap();
+        b.set_nick("blx", saved("prefix", "Zed")).unwrap(); // starts with "bl"
+        b.set_nick("my tool", saved("titled", "Blender 2.79")).unwrap();
+        b.set_nick("other", saved("titled2", "Blender Foundation")).unwrap();
+        b.toggle_pin(saved("pin", "Blender Pin"));
+        let t = |id: &str, title: &str| total(&b, "bl", id, title, false);
+        let (exact, pin, prefix) = (t("exact", "Blender"), t("pin", "Blender Pin"), t("prefix", "Zed"));
+        let (titled, titled2, plain) = (t("titled", "Blender 2.79"), t("titled2", "Blender Foundation"), total(&b, "bl", "plain", "Blender", true));
+        assert!(exact > pin && pin > prefix, "{exact} {pin} {prefix}");
+        assert!(prefix > titled && prefix > titled2);
+        // nicknamed by title beats an unnamed app that matches better
+        assert!(titled > plain && titled2 > plain, "{titled} {plain}");
+        // title match tells the nicknamed apart
+        assert!(titled.max(titled2) > titled.min(titled2));
+        // a buried item with a nickname only rises when the nickname is typed
+        b.set_nick("hidden", saved("buried", "Blender Old")).unwrap();
+        b.buried_items.push(saved("buried", "Blender Old"));
+        assert!(total(&b, "bl", "buried", "Blender Old", false) < plain);
+        assert!(total(&b, "hid", "buried", "Blender Old", false) > plain);
+        // a nickname beats a buried folder
+        b.set_nick("nm", saved(r"C:\app\node_modules\x", "x")).unwrap();
+        assert!(b.score("nm", r"C:\app\node_modules\x", "x") > NICK_EXACT - 100.);
+        // those items come up at once, too
+        let ids: Vec<_> = b.wanted("bl").into_iter().map(|s| s.id).collect();
+        assert!(ids.contains(&"titled".to_string()) && ids.contains(&"exact".to_string()) && ids.contains(&"pin".to_string()));
+        assert!(!ids.contains(&"buried".to_string()));
+    }
+
+    #[test]
+    fn nickname_found_inside() {
+        let mut b = Bias::default();
+        b.set_nick("Debug Blender", saved("d", "blender.exe")).unwrap();
+        b.set_nick("Blender 2.79", saved("o", "b279.exe")).unwrap();
+        assert_eq!(b.score("debug bl", "d", "zzz"), NICK_PREFIX);
+        assert_eq!(b.score("blender", "d", "zzz"), NICK_INSIDE);
+        assert_eq!(b.nick_for("2.79", "o"), Some(("Blender 2.79".to_string(), vec![8..12])));
+        assert_eq!(b.nick_for("debug bl", "d").unwrap().1, vec![0..8]);
+        assert_eq!(b.nick_for("dbg bl", "d").unwrap().1, vec![0..1, 2..3, 4..5, 6..8]); // fuzzy
+        assert!(NICK_INSIDE < NICK_PREFIX);
+        assert_eq!(b.wanted("2.79")[0].id, "o");
+        assert_eq!(b.nick_for("zzz", "o"), None);
+    }
+
+    #[test]
+    fn highlight_ranges_with_non_ascii() {
+        let mut b = Bias::default();
+        // "İ" lowercases to two chars and "ß" stays one: byte offsets of the typed name must hold
+        b.set_nick("İstanbul Çay", saved("a", "tea")).unwrap();
+        b.set_nick("Straße 2", saved("b", "street")).unwrap();
+        let (nick, r) = b.nick_for("ist", "a").unwrap();
+        assert_eq!(&nick[r[0].clone()], "İst");
+        let (nick, r) = b.nick_for("çay", "a").unwrap();
+        assert_eq!(&nick[r[0].clone()], "Çay");
+        let (nick, r) = b.nick_for("straß", "b").unwrap();
+        assert_eq!(&nick[r[0].clone()], "Straß");
+        let (nick, r) = b.nick_for("2", "b").unwrap();
+        assert!(r.iter().all(|r| nick.is_char_boundary(r.start) && nick.is_char_boundary(r.end)));
+        assert_eq!(&nick[r[0].clone()], "2");
+    }
+
+    #[test]
+    fn icons() {
+        let mut b = Bias::default();
+        let it = saved("x", "x");
+        b.set_nick("one", it.clone()).unwrap();
+        b.set_nick("two", it.clone()).unwrap();
+        assert_eq!(b.icon_for("tw", "x"), None);
+        b.set_nick_icon("two", Some(r"shell:AppsFolder\Star".into()));
+        b.set_nick_icon("one", Some(r"C:\pics\a b.png".into()));
+        // the matched nickname's icon, else the first with one
+        assert_eq!(b.icon_for("tw", "x"), Some(r"shell:AppsFolder\Star"));
+        assert_eq!(b.icon_for("on", "x"), Some(r"C:\pics\a b.png"));
+        assert_eq!(b.icon_for("", "x"), Some(r"C:\pics\a b.png"));
+        // re-setting a nickname keeps its icon, for the same item only
+        b.set_nick("TWO", it).unwrap();
+        assert_eq!(b.icon_for("tw", "x"), Some(r"shell:AppsFolder\Star"));
+        b.set_nick("two", saved("y", "y")).unwrap();
+        assert_eq!(b.icon_for("tw", "y"), None);
+        // the file keeps it, and reads old lines without the column
+        let mut c = Bias::default();
+        c.set_nick("one", saved("x", "x")).unwrap();
+        c.set_nick_icon("one", Some(r"shell:AppsFolder\Star".into()));
+        assert_eq!(Bias::parse(&c.to_text()), c);
+        let old = Bias::parse("nick\tone\tsrc\tx\tX\nnick\ttwo\tsrc\ty\tY\t\n");
+        assert_eq!(old.nicks.len(), 2);
+        assert!(old.nicks.iter().all(|n| n.icon.is_none()));
     }
 
     #[test]

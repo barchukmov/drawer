@@ -17,7 +17,7 @@ impl ItemView for Action {
             .min_w_0()
             .gap_3()
             .items_center()
-            .child(
+            .child(super::lead(item, px(24.), cx, || {
                 div()
                     .size(px(24.))
                     .flex_shrink_0()
@@ -26,8 +26,9 @@ impl ItemView for Action {
                     .justify_center()
                     .rounded(px(6.))
                     .bg(cx.theme().primary.opacity(0.14))
-                    .child(super::icon(a.icon).size(px(16.)).text_color(cx.theme().primary)),
-            )
+                    .child(super::icon(a.icon).size(px(16.)).text_color(cx.theme().primary))
+                    .into_any_element()
+            }))
             .child(super::two_lines(item, cx))
             .into_any_element()
     }

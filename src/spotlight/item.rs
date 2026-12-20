@@ -34,9 +34,12 @@ pub struct Item {
     /// Brought back from the bias list's cache rather than found by this
     /// search; the source's fresh copy, when it comes, replaces it.
     pub cached: bool,
-    /// The nickname the query found this item by, and how many of its bytes
-    /// the query covers. The row shows it as the title, the real name below.
-    pub alias: Option<(String, usize)>,
+    /// The nickname the query found this item by, and the byte ranges of it
+    /// the query matched. The row shows it as the title, the real name below.
+    pub alias: Option<(String, Vec<Range<usize>>)>,
+    /// The picture its nickname gives it (`Nick::icon`), shown in place of
+    /// its own icon.
+    pub nick_icon: Option<String>,
     /// The source's own data, for its view and its activation.
     pub data: Arc<dyn Any + Send + Sync>,
 }
@@ -44,7 +47,7 @@ pub struct Item {
 impl Item {
     /// An item with no highlights, boost or score yet.
     pub fn new(source: &'static str, kind: &'static str, id: String, title: String, subtitle: String, source_rank: usize, data: Arc<dyn Any + Send + Sync>) -> Item {
-        Item { source, kind, id, title, subtitle, highlights: Vec::new(), source_rank, boost: 0., score: 0., cached: false, alias: None, data }
+        Item { source, kind, id, title, subtitle, highlights: Vec::new(), source_rank, boost: 0., score: 0., cached: false, alias: None, nick_icon: None, data }
     }
 
     pub fn data<T: 'static>(&self) -> Option<&T> {

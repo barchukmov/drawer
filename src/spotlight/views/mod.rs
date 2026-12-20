@@ -23,7 +23,7 @@ pub(crate) fn two_lines(item: &crate::spotlight::item::Item, cx: &gpui_kit::App)
     use gpui_kit::*;
     let style = HighlightStyle { font_weight: Some(FontWeight::BOLD), color: Some(cx.theme().primary), ..Default::default() };
     let (title, ranges, subtitle) = match &item.alias {
-        Some((nick, n)) => (nick, vec![0..*n], &item.title),
+        Some((nick, ranges)) => (nick, ranges.clone(), &item.title),
         None => (&item.title, item.highlights.clone(), &item.subtitle),
     };
     let len = title.len();
@@ -37,4 +37,13 @@ pub(crate) fn two_lines(item: &crate::spotlight::item::Item, cx: &gpui_kit::App)
         .min_w_0()
         .child(div().text_sm().truncate().child(StyledText::new(title.clone()).with_highlights(marks)))
         .when(!subtitle.is_empty(), |d| d.child(div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(subtitle.clone())))
+}
+
+/// The row's leading icon: the item's nickname icon if it has one, else
+/// what `own` draws, in a box of `size` either way so titles stay aligned.
+pub(crate) fn lead(item: &crate::spotlight::item::Item, size: gpui_kit::Pixels, cx: &gpui_kit::App, own: impl FnOnce() -> gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+    match &item.nick_icon {
+        Some(icon) => crate::icons::nick_icon(icon, size, cx),
+        None => own(),
+    }
 }

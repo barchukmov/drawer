@@ -1,76 +1,174 @@
-//! The icons our GPUI windows can draw: the whole Lucide catalog, since a
-//! nickname may have any of them as its icon.
+//! The icons our GPUI windows can draw. gpui-kit's `Assets` embeds only the
+//! ~100 icons its own components use; any other Lucide name loads nothing
+//! and draws blank. So every icon we use outside that set is listed here.
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-/// How a nickname's icon (`bias::Nick::icon`) names a Lucide icon; anything
-/// else is an image file's path.
-pub const LUCIDE: &str = "lucide:";
+gpui_kit::assets::icon_assets!(
+    Extra,
+    [
+        // spotlight
+        AppWindow,
+        Code,
+        FolderSearch,
+        Keyboard,
+        Languages,
+        TextSearch,
+        WandSparkles,
+        FileArchive,
+        FileCode,
+        FileImage,
+        FileMusic,
+        FileSpreadsheet,
+        FileVideoCamera,
+        FolderHeart,
+        Pin,
+        RotateCcw,
+        Tag,
+        // settings
+        FolderPlus,
+        PinOff,
+        ScanText,
+        Sparkles,
+        Timer,
+        Wrench,
+        X,
+    ]
+);
 
-/// gpui-kit's own icons plus every Lucide one.
+/// gpui-kit's default icons plus [`Extra`].
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
-        gpui_kit::assets::AllAssets.load(path).or_else(|_| gpui_kit::assets::Assets.load(path))
+        if let Some(bytes) = Extra.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(gpui_kit::assets::AllAssets.list(path)?);
+        paths.extend(Extra.list(path)?);
         paths.sort();
         paths.dedup();
         Ok(paths)
     }
 }
 
-/// Every icon name, sorted, for the icon picker.
-pub fn names() -> &'static [String] {
-    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        let all = Assets.list("icons/").unwrap_or_default();
-        all.iter().filter_map(|p| p.strip_prefix("icons/")?.strip_suffix(".svg").filter(|n| !n.contains('/')).map(str::to_string)).collect()
-    });
-    &NAMES
-}
-
-/// A Lucide icon by name, e.g. "search".
+/// A Lucide icon by name, e.g. "search"; it must be in [`Assets`].
 pub fn icon(name: &str) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::default().path(format!("icons/{name}.svg"))
 }
 
-/// A nickname's icon, `box_size` square: a Lucide icon in the accent colour,
-/// or the image file it names.
+/// Icons loaded so far by shell parsing name: the Windows icon of a file,
+/// or the picture of an image. Failures are kept too, so nothing is tried
+/// twice.
+enum Slot {
+    Loading,
+    Ready(Arc<Image>),
+    Failed,
+}
+
+static LOADED: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
+
+/// Device pixels the icons are read at: enough for 24 px at 200%. Pictures
+/// are scaled down by the renderer.
+const PX: u32 = 48;
+
+/// A nickname's icon (`bias::Nick::icon`), `box_size` square: the Windows
+/// icon of the file or app that `value`, a shell parsing name (a path or
+/// `shell:AppsFolder\...`), names; an image file gives its picture. Read on
+/// a background thread, once per name; until then (and if it fails) a muted
+/// app window stands in. Windows redraw when it arrives.
 pub fn nick_icon(value: &str, box_size: Pixels, cx: &App) -> AnyElement {
-    let color = cx.theme().primary;
     let frame = div().size(box_size).flex_shrink_0().flex().items_center().justify_center();
-    match value.strip_prefix(LUCIDE) {
-        Some(name) => frame.child(icon(name).size(box_size * 0.8).text_color(color)).into_any_element(),
-        None => {
-            let path = std::path::PathBuf::from(value);
-            let there = path.is_file();
-            frame
-                .when(there, |d| d.child(img(path).size(box_size).object_fit(ObjectFit::Contain)))
-                .when(!there, |d| d.child(icon("image-off").size(box_size * 0.8).text_color(color)))
-                .into_any_element()
+    let slot = {
+        let mut g = LOADED.lock().unwrap_or_else(|p| p.into_inner());
+        match g.get_or_insert_with(HashMap::new).get(value) {
+            Some(Slot::Ready(image)) => Some(Some(image.clone())),
+            Some(_) => Some(None),
+            None => None,
         }
+    };
+    match slot {
+        Some(Some(image)) => return frame.child(img(image).size(box_size).object_fit(ObjectFit::Contain)).into_any_element(),
+        Some(None) => {}
+        None => load(value, cx),
     }
+    frame.child(icon("app-window").size(box_size * 0.75).text_color(cx.theme().muted_foreground)).into_any_element()
+}
+
+/// Starts reading `value`'s icon, unless that already happened.
+fn load(value: &str, cx: &App) {
+    {
+        let mut g = LOADED.lock().unwrap_or_else(|p| p.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        if map.contains_key(value) {
+            return;
+        }
+        map.insert(value.to_string(), Slot::Loading);
+    }
+    let name = value.to_string();
+    let read = cx.background_spawn({
+        let name = name.clone();
+        async move { read_png(&name) }
+    });
+    cx.spawn(async move |cx| {
+        let png = read.await;
+        let slot = png.map_or(Slot::Failed, |p| Slot::Ready(Arc::new(Image::from_bytes(ImageFormat::Png, p))));
+        LOADED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(name, slot);
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+/// The icon as PNG bytes, on a thread of its own COM apartment.
+fn read_png(name: &str) -> Option<Vec<u8>> {
+    let _com = crate::spotlight::sources::apps::ComApartment::enter();
+    crate::spotlight::sources::apps::icon_png(name, PX)
 }
 
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{names, Assets};
+    use super::Assets;
     use gpui_kit::AssetSource as _;
 
+    /// Every string literal in the UI sources that names a Lucide icon must
+    /// load from our assets, not just from the full catalog.
     #[test]
-    fn the_catalog_loads() {
-        assert!(names().len() > 1000);
-        for n in ["search", "keyboard", "image-off", "square-terminal"] {
-            assert!(names().iter().any(|x| x == n), "{n}");
-            assert!(matches!(Assets.load(&format!("icons/{n}.svg")), Ok(Some(_))), "{n}");
+    fn every_icon_used_is_bundled() {
+        let sources = [
+            include_str!("settings_ui.rs"),
+            include_str!("spotlight/bar.rs"),
+            include_str!("spotlight/views/mod.rs"),
+            include_str!("spotlight/views/app.rs"),
+            include_str!("spotlight/views/file.rs"),
+            include_str!("spotlight/views/plain.rs"),
+            include_str!("spotlight/views/action.rs"),
+        ];
+        // Literals that happen to be icon names but aren't used as icons.
+        let not_icons = ["cloud", "expand", "space"];
+        let mut missing = Vec::new();
+        for src in sources {
+            for lit in src.split('"').skip(1).step_by(2) {
+                if lit.is_empty() || not_icons.contains(&lit) || !lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                    continue;
+                }
+                let path = format!("icons/{lit}.svg");
+                let in_catalog = matches!(gpui_kit::assets::AllAssets.load(&path), Ok(Some(_)));
+                if in_catalog && !matches!(Assets.load(&path), Ok(Some(_))) {
+                    missing.push(lit.to_string());
+                }
+            }
         }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "icons used but not bundled: {missing:?}");
     }
 }
