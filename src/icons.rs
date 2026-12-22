@@ -6,7 +6,9 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 gpui_kit::assets::icon_assets!(
     Extra,
@@ -141,6 +143,74 @@ fn load(value: &str, cx: &App) {
 fn read_png(name: &str) -> Option<Vec<u8>> {
     let _com = crate::spotlight::sources::apps::ComApartment::enter();
     crate::spotlight::sources::apps::icon_png(name, PX)
+}
+
+/// Thumbnails of image files, by path and time, so a changed file is read
+/// again. `None`: being read, or there is none.
+type Thumbs = HashMap<(PathBuf, Option<SystemTime>), Option<Arc<RenderImage>>>;
+static THUMBS: Mutex<Option<Thumbs>> = Mutex::new(None);
+/// They're all let go at this many, about 10 MB of them.
+const MAX_THUMBS: usize = 300;
+/// Device pixels: 32 px at 200%, with some to spare for cropping.
+const THUMB_PX: u32 = 96;
+
+/// The picture in an image file, if it's read already. If not, starts that;
+/// windows redraw when it arrives.
+pub fn thumbnail(path: &Path, modified: Option<SystemTime>, cx: &App) -> Option<Arc<RenderImage>> {
+    let key = (path.to_path_buf(), modified);
+    {
+        let mut g = THUMBS.lock().unwrap_or_else(|p| p.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        if let Some(t) = map.get(&key) {
+            return t.clone();
+        }
+        map.insert(key.clone(), None);
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let _ = thumb_reader().send((key.0.clone(), tx));
+    let svg = cx.svg_renderer();
+    cx.spawn(async move |cx| {
+        let Ok(Some(png)) = rx.await else { return };
+        let Ok(image) = Image::from_bytes(ImageFormat::Png, png).to_image_data(svg) else { return };
+        cx.update(|cx| {
+            let old = {
+                let mut g = THUMBS.lock().unwrap_or_else(|p| p.into_inner());
+                let map = g.get_or_insert_with(HashMap::new);
+                let old = if map.len() >= MAX_THUMBS { std::mem::take(map) } else { HashMap::new() };
+                map.insert(key, Some(image));
+                old
+            };
+            for image in old.into_values().flatten() {
+                cx.drop_image(image, None);
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+    None
+}
+
+type ThumbJob = (PathBuf, futures::channel::oneshot::Sender<Option<Vec<u8>>>);
+
+/// A thread of its own: a slow disk, or another program's thumbnail maker,
+/// holds up nothing but thumbnails.
+fn thumb_reader() -> &'static mpsc::Sender<ThumbJob> {
+    static READER: OnceLock<mpsc::Sender<ThumbJob>> = OnceLock::new();
+    READER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ThumbJob>();
+        let run = move || {
+            let _com = crate::spotlight::sources::apps::ComApartment::enter();
+            let mut waiting = Vec::new();
+            loop {
+                // Newest first: those are the rows on screen now.
+                waiting.extend(rx.try_iter());
+                let Some((path, done)) = waiting.pop().or_else(|| rx.recv().ok()) else { return };
+                let _ = done.send(crate::spotlight::sources::apps::thumbnail_png(&path.to_string_lossy(), THUMB_PX));
+            }
+        };
+        let _ = std::thread::Builder::new().name("thumbnails".into()).spawn(run);
+        tx
+    })
 }
 
 #[cfg(test)]

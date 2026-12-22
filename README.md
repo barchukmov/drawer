@@ -51,7 +51,7 @@ Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
 
 Search, the clipboard history and the dictations are the three modes of one window. The
 clipboard and dictation ones have a preview of the selected item beside the list; search is
-just the list. Each shortcut opens its mode, switches to it if another is showing, and
+just the list, with a small thumbnail on images. Each shortcut opens its mode, switches to it if another is showing, and
 closes the window if it shows that mode already; the tabs at the top switch too (the dictations
 have no shortcut until you give *Dictation history* one). Each mode's own keys (Enter opens
 or copies, Ctrl+P pins, and so on) work only while it shows.

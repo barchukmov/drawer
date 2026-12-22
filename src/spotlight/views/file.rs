@@ -1,4 +1,4 @@
-//! Files and folders: an icon by type, name over folder, a file's size.
+//! Files and folders: an icon by type (images: the picture), name over folder, a file's size.
 
 use crate::spotlight::item::Item;
 use crate::spotlight::keys::{self, Command};
@@ -25,6 +25,23 @@ fn icon_name(hit: &FileHit) -> &'static str {
         "txt" | "md" | "pdf" | "doc" | "docx" | "rtf" | "log" | "ini" => "file-text",
         "exe" | "lnk" | "msi" | "bat" | "cmd" => "app-window",
         _ => "file",
+    }
+}
+
+/// The picture of an image file, or else the icon of its type.
+fn sign(hit: &FileHit, cx: &App) -> AnyElement {
+    let name = icon_name(hit);
+    let picture = if name == "file-image" { crate::icons::thumbnail(&hit.path, hit.modified, cx) } else { None };
+    match picture {
+        // Larger than the icon's box, evenly on all sides: titles stay in line.
+        Some(p) => div()
+            .size(px(32.))
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .bg(cx.theme().muted)
+            .child(img(p).size_full().rounded(px(5.)).object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None => super::icon(name).size(px(18.)).text_color(cx.theme().muted_foreground).into_any_element(),
     }
 }
 
@@ -72,7 +89,7 @@ impl ItemView for File {
             .min_w_0()
             .gap_3()
             .items_center()
-            .child(super::lead(item, cx, || super::icon(icon_name(hit)).size(px(18.)).text_color(cx.theme().muted_foreground).into_any_element()))
+            .child(super::lead(item, cx, || sign(hit, cx)))
             .child(super::two_lines(item, cx))
             .child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(right))
             .into_any_element()

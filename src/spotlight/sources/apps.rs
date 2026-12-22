@@ -267,6 +267,7 @@ const IID_ISHELL_ITEM2: GUID = GUID::from_u128(0x7e9fb0d3_919f_4307_ab2e_9b18603
 const IID_IENUM_SHELL_ITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db78006e6d7);
 const IID_ISHELL_ITEM_IMAGE_FACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
 const SIIGBF_ICONONLY: i32 = 0x4;
+const SIIGBF_THUMBNAILONLY: i32 = 0x8;
 
 #[repr(C)]
 struct PropKey {
@@ -449,16 +450,25 @@ fn load_icons(items: Vec<(String, Com)>) {
 /// id), or the picture itself for an image, as PNG bytes at `px` square.
 /// COM must be initialized on this thread.
 pub(crate) fn icon_png(parsing: &str, px: u32) -> Option<Vec<u8>> {
+    // Images show their picture; everything else its icon, not a thumbnail.
+    let ext = std::path::Path::new(parsing).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let flags = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "heic") { 0 } else { SIIGBF_ICONONLY };
+    image(&image_factory(parsing)?, px, flags)
+}
+
+/// A file's thumbnail, as Explorer shows it, as PNG bytes at most `px` wide
+/// and high; none if Windows can't make one. COM as for [`icon_png`].
+pub(crate) fn thumbnail_png(path: &str, px: u32) -> Option<Vec<u8>> {
+    image(&image_factory(path)?, px, SIIGBF_THUMBNAILONLY)
+}
+
+fn image_factory(parsing: &str) -> Option<Com> {
     let w = wide(parsing);
     let mut p = null_mut();
     if unsafe { windows_sys::Win32::UI::Shell::SHCreateItemFromParsingName(w.as_ptr(), null_mut(), &IID_ISHELL_ITEM_IMAGE_FACTORY, &mut p) } < 0 {
         return None;
     }
-    let factory = Com::new(p)?;
-    // Images show their picture; everything else its icon, not a thumbnail.
-    let ext = std::path::Path::new(parsing).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let flags = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "svg" | "heic") { 0 } else { SIIGBF_ICONONLY };
-    image(&factory, px, flags)
+    Com::new(p)
 }
 
 /// The icon size in device pixels for the system DPI.
@@ -560,8 +570,13 @@ mod tests {
         let file = dir.join("red.png");
         std::fs::write(&file, encode_png(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap()).unwrap();
         let png = icon_png(&file.to_string_lossy(), 48);
+        let thumb = thumbnail_png(&file.to_string_lossy(), 96);
+        let text = dir.join("not an image.png");
+        std::fs::write(&text, "text").unwrap();
+        let none = thumbnail_png(&text.to_string_lossy(), 96);
         std::fs::remove_dir_all(&dir).ok();
         assert!(is_png(png), "png");
+        assert!(is_png(thumb) && none.is_none(), "thumbnail");
         // an app by its AppsFolder id
         let (apps, _) = read_apps();
         let app = apps.first().expect("some app");
