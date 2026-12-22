@@ -266,6 +266,14 @@ pub fn run(show: Option<Mode>) {
                             }
                         });
                     }
+                    control::Request::DictationsChanged => {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if window.is_window_active() && shell.read(cx).mode == Mode::Dictation {
+                                let dictation = shell.read(cx).dictation.clone();
+                                dictation.update(cx, |d, cx| d.changed(cx));
+                            }
+                        });
+                    }
                     control::Request::Toggle(mode) => {
                         let show = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.asked(mode, window, cx).then(|| s.wanted(cx))));
                         if let Ok(Some(size)) = show {

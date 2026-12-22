@@ -327,24 +327,32 @@ fn wide(s: &str) -> Vec<u16> {
 /// message from the target app and must be answered during waits).
 pub fn pump_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + Duration::from_millis(ms);
-    loop {
+    // Quitting is for the main loop, after the job that waits here: put back
+    // at the end, or drawer would stay on without a window.
+    let mut quit = false;
+    let over = loop {
         if done() {
-            return true;
+            break true;
         }
         let now = Instant::now();
         if now >= end {
-            return false;
+            break false;
         }
         let left = (end - now).as_millis().min(10) as u32;
         unsafe {
             MsgWaitForMultipleObjects(0, std::ptr::null(), 0, left, QS_ALLINPUT);
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                quit |= msg.message == WM_QUIT;
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+    };
+    if quit {
+        unsafe { PostQuitMessage(0) };
     }
+    over
 }
 
 pub fn pump_for(ms: u64) {
@@ -464,6 +472,15 @@ fn send_paste(hwnd: HWND, target: HWND, cfg: &settings::Settings) -> Result<(), 
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn waiting_keeps_the_quit_message() {
+        unsafe { PostQuitMessage(0) };
+        assert!(!pump_until(30, || false));
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        assert!(unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0);
+        assert_eq!(msg.message, WM_QUIT);
+    }
 
     #[test]
     fn missing_target_stops_before_any_clipboard_or_keyboard_action() {
@@ -651,8 +668,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_TIMER if wp == TIMER_UPDATE => {
-            // Restarting would lose what's being said.
-            if !dictation::session::busy() {
+            // Restarting would lose what's being said, or cut off a job: this
+            // timer runs inside one while it waits (a screen capture, say).
+            if !BUSY.get() && !dictation::session::busy() {
                 update::check(hwnd);
             }
             0

@@ -145,8 +145,6 @@ fn play_now(file: Option<PathBuf>) -> Result<(), String> {
 pub(crate) struct Dictation {
     input: Entity<InputState>,
     all: Rc<Vec<Entry>>,
-    /// The list file's time when `all` was read.
-    read_at: Option<SystemTime>,
     shown: Vec<usize>,
     /// The selected entry's id.
     selected: Option<String>,
@@ -158,8 +156,8 @@ pub(crate) struct Dictation {
     playing: Option<(String, Task<()>)>,
     /// The `dictate` shortcut, for the empty list.
     dictate_keys: Option<String>,
-    /// Looks for new dictations while the window shows.
-    _watch: Option<Task<()>>,
+    /// Only the latest read counts, and only while this mode shows.
+    _read: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -174,12 +172,12 @@ impl Dictation {
                 }
             }),
         ];
-        Dictation { input, all: Rc::default(), read_at: None, shown: Vec::new(), selected: None, scroll: UniformListScrollHandle::new(), error: None, copied: None, playing: None, dictate_keys: None, _watch: None, _subs: subs }
+        Dictation { input, all: Rc::default(), shown: Vec::new(), selected: None, scroll: UniformListScrollHandle::new(), error: None, copied: None, playing: None, dictate_keys: None, _read: None, _subs: subs }
     }
 
     /// The window closed, or switched to another mode.
     pub(crate) fn closed(&mut self) {
-        self._watch = None;
+        self._read = None;
         self.stop();
     }
 
@@ -193,38 +191,31 @@ impl Dictation {
         });
         self.error = None;
         self.copied = None;
-        self.read_at = None;
         self.selected = None;
-        self.reload(cx);
-        // set_value doesn't say it changed: list everything again.
-        self.arrange(cx);
-        self._watch = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(300)).await;
-            if this.update(cx, |this, cx| this.reload(cx)).is_err() {
-                break;
-            }
+        // Here and now, so the first frame isn't an empty list.
+        self.loaded(store::read(&store::dir()), cx);
+    }
+
+    /// The tray changed the list: reads it again.
+    pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
+        self._read = Some(cx.spawn(async move |this, cx| {
+            let list = cx.background_executor().spawn(async { store::read(&store::dir()) }).await;
+            let _ = this.update(cx, |this, cx| this.loaded(list, cx));
         }));
     }
 
-    /// Reads the list again if it was written since.
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        let dir = store::dir();
-        let written = std::fs::metadata(store::list_path(&dir)).and_then(|m| m.modified()).ok();
-        if written.is_some() && written == self.read_at {
-            return;
-        }
-        match store::read(&dir) {
+    fn loaded(&mut self, list: std::io::Result<Vec<Entry>>, cx: &mut Context<Self>) {
+        match list {
             Ok(all) => {
                 // Where the selection was, before the list it's found in changes.
                 let was = self.at();
                 self.all = Rc::new(all);
-                self.read_at = written;
                 if self.playing.as_ref().is_some_and(|(id, _)| !self.all.iter().any(|e| &e.id == id)) {
                     self.stop();
                 }
                 self.place(was, cx);
             }
-            Err(e) => crate::log!("dictation window: {e}"), // the next look may do
+            Err(e) => self.fail(format!("Could not read the dictations: {e}"), cx),
         }
     }
 
@@ -316,13 +307,11 @@ impl Dictation {
         }
     }
 
-    /// Asks for a change to the list, and shows it.
+    /// Asks for a change to the list; [`changed`](Self::changed) shows it.
     fn change(&mut self, what: Do, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match ask(what, id) {
             Ok(()) => {
                 self.error = None;
-                self.read_at = None;
-                self.reload(cx);
                 self.input.update(cx, |s, cx| s.focus(window, cx));
             }
             Err(e) => self.fail(e, cx),

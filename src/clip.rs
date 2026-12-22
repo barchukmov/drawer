@@ -188,9 +188,19 @@ pub fn put(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
     replace(hwnd, formats, || true)
 }
 
-// Check the clipboard while it is open. Another application can change it
-// during the retry loop in open().
+/// The same as a copy of the user's own, which the history keeps.
+pub fn copy(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
+    give_back();
+    write(hwnd, formats, false, || true)
+}
+
 fn replace(hwnd: HWND, formats: &[(u32, Vec<u8>)], current: impl FnOnce() -> bool) -> bool {
+    write(hwnd, formats, true, current)
+}
+
+// Check the clipboard while it is open. Another application can change it
+// during the retry loop in open(). `private`: not a copy for the history.
+fn write(hwnd: HWND, formats: &[(u32, Vec<u8>)], private: bool, current: impl FnOnce() -> bool) -> bool {
     let mut ok = true;
     {
         let Some(_o) = open(hwnd) else { return false };
@@ -209,10 +219,12 @@ fn replace(hwnd: HWND, formats: &[(u32, Vec<u8>)], current: impl FnOnce() -> boo
             }
         }
         // Noted before anyone hears of the change, which is on closing.
-        RESTORED.store(seq(), Ordering::SeqCst);
+        if private {
+            RESTORED.store(seq(), Ordering::SeqCst);
+        }
     }
     // Closing counts too if a format was made from another (CF_TEXT).
-    if unsafe { GetClipboardOwner() } == hwnd {
+    if private && unsafe { GetClipboardOwner() } == hwnd {
         RESTORED.store(seq(), Ordering::SeqCst);
     }
     ok
@@ -364,10 +376,5 @@ pub fn forget() {
 /// borrows the clipboard for one paste). Visible to clipboard history.
 pub fn set_text(hwnd: HWND, text: &str) -> bool {
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect();
-    give_back();
-    let Some(_o) = open(hwnd) else { return false };
-    unsafe {
-        EmptyClipboard();
-        !SetClipboardData(CF_UNICODETEXT, global_from(&bytes)).is_null()
-    }
+    copy(hwnd, &[(CF_UNICODETEXT, bytes)])
 }

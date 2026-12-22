@@ -7,14 +7,12 @@
 use crate::actions::{Action, Ctx, How};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
-use crate::{background, cleanup, clip, log, ocr, pump_for, pump_until, tools};
+use crate::{background, cleanup, clip, log, ocr, pump_for, tools};
 use crate::{PENDING_HOTKEY, WM_LAUNCH_FAILED};
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// How long a launch's thread stays around after opening something. The shell
@@ -144,39 +142,12 @@ pub fn snip_text_clean(c: &Ctx) -> Result<(), String> {
 pub fn screenshot(c: &Ctx) -> Result<(), String> {
     let Some(shot) = snip("Drag a region, or Ctrl+click a window…")? else { return Ok(()) };
     let formats = [(clip::register("PNG"), shot.png()?), (CF_DIB, shot.dib())];
-    if !copy_formats(c.hwnd, &formats) {
+    if !clip::copy(c.hwnd, &formats) {
         return Err("Could not put the picture on the clipboard".into());
     }
     log!("captured {} × {}", shot.w, shot.h);
     ui::notify(&format!("✓ Captured {} × {}, copied", shot.w, shot.h), Kind::Info);
     Ok(())
-}
-
-/// A copy of the user's own, which the clipboard history keeps: what
-/// `clip::put` puts there, it leaves alone.
-fn copy_formats(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
-    clip::give_back();
-    // Another program may hold the clipboard for a moment.
-    if !pump_until(1000, || unsafe { OpenClipboard(hwnd) } != 0) {
-        return false;
-    }
-    unsafe {
-        EmptyClipboard();
-        let mut ok = true;
-        for (format, bytes) in formats {
-            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-            let p = if h.is_null() { std::ptr::null_mut() } else { GlobalLock(h) };
-            if p.is_null() {
-                ok = false;
-                continue;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
-            GlobalUnlock(h);
-            ok &= !SetClipboardData(*format, h).is_null();
-        }
-        CloseClipboard();
-        ok
-    }
 }
 
 pub fn terminal(c: &Ctx) -> Result<(), String> {

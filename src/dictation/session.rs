@@ -8,7 +8,7 @@
 //! keyboard, so it waits for its turn among the other jobs that do.
 
 use super::mic::{self, Mic};
-use super::store::State;
+use super::store::{State, Store};
 use super::{engine, wav, with};
 use crate::actions::{self, Ctx};
 use crate::settings::{self, Settings};
@@ -95,6 +95,10 @@ enum Event {
     Ended(u32),
     Step(&'static str),
     Finished(Result<Heard, (String, Kind)>),
+    /// For the clipboard: the window asked.
+    Copy(String),
+    /// What the window asked for failed.
+    Failed(String),
 }
 
 enum Job {
@@ -123,6 +127,21 @@ fn post(e: Event) {
     wake(TRAY.load(Ordering::Relaxed) as HWND);
 }
 
+/// The tray's window, before anything is reported to it.
+pub fn listen(tray: HWND) {
+    TRAY.store(tray as isize, Ordering::Relaxed);
+}
+
+/// From the store's thread: puts a text on the clipboard as soon as no job
+/// is using it.
+pub fn copy(text: String) {
+    post(Event::Copy(text));
+}
+
+pub fn say(error: &str) {
+    post(Event::Failed(error.into()));
+}
+
 fn wake(hwnd: HWND) {
     unsafe { PostMessageW(hwnd, WM_DICTATION, 0, 0) };
 }
@@ -133,7 +152,7 @@ pub fn busy() -> bool {
 }
 
 pub fn toggle(ctx: &Ctx) -> Result<(), String> {
-    TRAY.store(ctx.hwnd as isize, Ordering::Relaxed);
+    listen(ctx.hwnd);
     match LIVE.take() {
         Some(live) => {
             finish(ctx.hwnd, live, ctx.target);
@@ -312,6 +331,11 @@ pub fn on_events(hwnd: HWND) -> bool {
                     show_status();
                 }
             }
+            Event::Copy(text) => OUT.with_borrow_mut(|o| o.push_back(Out::Copy(text))),
+            Event::Failed(e) => {
+                ui::notify(&e, Kind::Error);
+                settle(hwnd);
+            }
             Event::Finished(r) => {
                 IN_WORK.set(IN_WORK.get().saturating_sub(1));
                 match r {
@@ -337,12 +361,6 @@ pub fn job_ended(hwnd: HWND) {
     if status().is_some() {
         settle(hwnd);
     }
-}
-
-/// Puts a text on the clipboard as soon as no job is using it.
-pub fn copy(hwnd: HWND, text: String) {
-    OUT.with_borrow_mut(|o| o.push_back(Out::Copy(text)));
-    wake(hwnd);
 }
 
 /// Pastes and copies what's ready. An exclusive job (`exclusive` in main).
@@ -414,33 +432,36 @@ fn give(job: Job) -> Result<(), String> {
     if sent { Ok(()) } else { Err("Could not start transcribing.".into()) }
 }
 
-/// Transcribes an entry's recording again, for the window: nothing is pasted.
-pub fn start_again(id: &str) -> Result<(), String> {
-    with(|s| {
-        match s.get(id) {
-            Some(e) if e.state == State::Working => return Err("it's being transcribed already".into()),
-            Some(_) => {}
-            None => return Err("no such dictation".into()),
-        }
-        s.update(id, |e| e.state = State::Working)
-    })?;
-    give(Job::Again(id.into())).inspect_err(|e| save(Some(id), |x| x.state = State::Failed(e.clone())))
+/// On the store's thread: transcribes an entry's recording again, for the
+/// window. Nothing is pasted.
+pub fn start_again(s: &mut Store, id: &str) -> Result<(), String> {
+    match s.get(id) {
+        Some(e) if e.state == State::Working => return Err("It's being transcribed already.".into()),
+        Some(_) => {}
+        None => return Err("That dictation is gone.".into()),
+    }
+    s.update(id, |e| e.state = State::Working)?;
+    give(Job::Again(id.into())).inspect_err(|e| {
+        let _ = s.update(id, |x| x.state = State::Failed(e.clone()));
+    })
 }
 
 /// Notes how an entry stands. The text matters more than the list, so a
 /// failure is only logged.
-fn save(id: Option<&str>, f: impl FnOnce(&mut super::store::Entry)) {
-    let Some(id) = id else { return };
-    if let Err(e) = with(|s| s.update(id, f)) {
+fn save(id: Option<&str>, f: impl FnOnce(&mut super::store::Entry) + Send + 'static) {
+    let Some(id) = id.map(str::to_string) else { return };
+    if let Err(e) = with(true, move |s| s.update(&id, f)) {
         log!("dictation: {e}");
     }
 }
 
 /// Writes the recording, then the list. Without them there's still the text.
 fn keep(samples: &[i16], app: String, keep: usize) -> Option<String> {
-    let kept = with(|s| Ok((s.new_id(), s.dir().to_path_buf()))).and_then(|(id, dir)| {
+    let ms = wav::ms(samples);
+    let kept = with(false, |s| Ok((s.new_id(), s.dir().to_path_buf()))).and_then(|(id, dir)| {
         wav::write(&super::store::recording(&dir, &id), samples).map_err(|e| format!("Could not save the recording: {e}"))?;
-        with(|s| s.add(id.clone(), app, wav::ms(samples), keep))?;
+        let new = id.clone();
+        with(true, move |s| s.add(new, app, ms, keep))?;
         Ok(id)
     });
     kept.inspect_err(|e| log!("dictation: {e}")).ok()
@@ -470,7 +491,8 @@ fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (String, 
     let raw = match hear(&samples, &cfg) {
         Ok(raw) => raw,
         Err(e) => {
-            save(id, |x| x.state = State::Failed(e.clone()));
+            let why = e.clone();
+            save(id, move |x| x.state = State::Failed(why));
             return Err(error(if id.is_some() { format!("{e} The recording is kept.") } else { e }));
         }
     };
@@ -495,18 +517,22 @@ fn hear(samples: &[i16], cfg: &Settings) -> Result<String, String> {
 /// text to use, and why it's the raw one if it had to be.
 fn refine(id: Option<&str>, raw: String, cfg: &Settings, step: impl Fn(&'static str)) -> (String, Option<String>) {
     if !cfg.dictation_clean {
-        save(id, |x| (x.raw, x.text, x.state) = (raw.clone(), String::new(), State::Done));
+        let heard = raw.clone();
+        save(id, move |x| (x.raw, x.text, x.state) = (heard, String::new(), State::Done));
         return (raw, None);
     }
     // Before cleaning up: if Drawer is closed meanwhile, this is there.
-    save(id, |x| (x.raw, x.text) = (raw.clone(), String::new()));
+    let heard = raw.clone();
+    save(id, move |x| (x.raw, x.text) = (heard, String::new()));
     match clean(&raw, cfg, step) {
         Ok(text) => {
-            save(id, |x| (x.text, x.state) = (text.clone(), State::Done));
+            let clean = text.clone();
+            save(id, move |x| (x.text, x.state) = (clean, State::Done));
             (text, None)
         }
         Err(e) => {
-            save(id, |x| x.state = State::Failed(format!("Not cleaned up: {e}")));
+            let why = format!("Not cleaned up: {e}");
+            save(id, move |x| x.state = State::Failed(why));
             (raw, Some(e))
         }
     }
@@ -535,13 +561,12 @@ fn clean(raw: &str, cfg: &Settings, step: impl Fn(&'static str)) -> Result<Strin
 
 fn again(id: &str) {
     let cfg = settings::get();
-    let file = with(|s| Ok(super::store::recording(s.dir(), id)));
-    match file.and_then(|f| wav::read(&f)).and_then(|s| hear(&s, &cfg)) {
+    match wav::read(&super::store::recording(&super::store::dir(), id)).and_then(|s| hear(&s, &cfg)) {
         Ok(raw) => {
             refine(Some(id), raw, &cfg, |_| {});
         }
         // What it had before stays.
-        Err(e) => save(Some(id), |x| x.state = State::Failed(e)),
+        Err(e) => save(Some(id), move |x| x.state = State::Failed(e)),
     }
 }
 

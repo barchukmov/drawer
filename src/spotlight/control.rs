@@ -42,11 +42,13 @@ pub enum Request {
     Settings,
     Toggle(Mode),
     ClipboardChanged,
+    DictationsChanged,
 }
 
 const CLASS: &str = "DrawerSpotlightControl";
 const WM_ASK: u32 = WM_APP + 1;
 const WM_CLIPBOARD_CHANGED: u32 = WM_APP + 2;
+const WM_DICTATIONS_CHANGED: u32 = WM_APP + 3;
 
 static ASKED: Mutex<Option<UnboundedSender<Request>>> = Mutex::new(None);
 
@@ -63,6 +65,10 @@ pub fn clipboard_changed() {
     ask(Request::ClipboardChanged);
 }
 
+pub fn dictations_changed() {
+    ask(Request::DictationsChanged);
+}
+
 /// Send a request to the shared GPUI process.
 pub fn ask(request: Request) -> bool {
     unsafe {
@@ -76,6 +82,7 @@ pub fn ask(request: Request) -> bool {
             Request::Settings => 2,
             Request::Toggle(Mode::Dictation) => 3,
             Request::ClipboardChanged => return PostMessageW(h, WM_CLIPBOARD_CHANGED, 0, 0) != 0,
+            Request::DictationsChanged => return PostMessageW(h, WM_DICTATIONS_CHANGED, 0, 0) != 0,
         };
         // We got the shortcut, so we may take the foreground: pass that on.
         let mut pid = 0;
@@ -113,6 +120,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             _ => return 0,
         },
         WM_CLIPBOARD_CHANGED => Request::ClipboardChanged,
+        WM_DICTATIONS_CHANGED => Request::DictationsChanged,
         _ => return unsafe { DefWindowProcW(h, msg, wp, lp) },
     };
     if let Some(tx) = ASKED.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {

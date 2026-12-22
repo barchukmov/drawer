@@ -141,28 +141,32 @@ impl Clipboard {
         self.filter = Filter::All;
         self.error = None;
         self.selected = None;
-        self.all = Rc::default();
-        self.shown.clear();
-        self.changed(cx);
+        // Here and now, so the first frame isn't an empty list.
+        self.loaded(store::read(&store::dir()), cx);
     }
 
-    /// Called once on opening, then only when the tray commits a change.
+    /// Called only when the tray commits a change.
     pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
         self._read = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async { store::read(&store::dir()) }).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(all) => {
-                    let was = this.at();
-                    this.all = Rc::new(all);
-                    if this.selected.is_none() {
-                        this.selected = this.all.first().map(|e| e.id.clone());
-                    }
-                    this.error = None;
-                    this.place(was, cx);
-                }
-                Err(e) => this.fail(format!("Could not read clipboard history: {e}"), cx),
-            });
+            let list = cx.background_executor().spawn(async { store::read(&store::dir()) }).await;
+            let _ = this.update(cx, |this, cx| this.loaded(list, cx));
         }));
+    }
+
+    fn loaded(&mut self, list: std::io::Result<Vec<Entry>>, cx: &mut Context<Self>) {
+        match list {
+            Ok(all) => {
+                let was = self.at();
+                self.all = Rc::new(all);
+                if self.selected.is_none() {
+                    // The newest, though pinned ones may be above it.
+                    self.selected = self.all.first().map(|e| e.id.clone());
+                }
+                self.error = None;
+                self.place(was, cx);
+            }
+            Err(e) => self.fail(format!("Could not read clipboard history: {e}"), cx),
+        }
     }
 
     fn arrange(&mut self, cx: &mut Context<Self>) {
