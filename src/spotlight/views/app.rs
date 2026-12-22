@@ -1,11 +1,9 @@
-//! Installed apps: the app's own icon, name over where it lives; expanded, its AUMID or path and what the keys do.
+//! Installed apps: the app's own icon, name over where it lives.
 
-use super::file::{fact, key_hint};
 use crate::spotlight::item::Item;
-use crate::spotlight::keys::Command;
 use crate::spotlight::sources::apps::AppHit;
 use crate::spotlight::view::ItemView;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, ActiveTheme as _};
 use gpui_kit::*;
 
 pub struct App;
@@ -34,34 +32,4 @@ impl ItemView for App {
             .into_any_element()
     }
 
-    fn detail(&self, item: &Item, cx: &gpui_kit::App) -> Option<AnyElement> {
-        let hit = item.data::<AppHit>()?;
-        let mut facts = v_flex().gap_1().child(fact(if hit.store { "AUMID" } else { "App ID" }, hit.parsing.clone(), cx));
-        if let Some(t) = &hit.target {
-            facts = facts.child(fact("Target", t.clone(), cx));
-        }
-        if let Some(d) = &hit.package_dir {
-            facts = facts.child(fact("Package", d.clone(), cx));
-        }
-        Some(
-            v_flex()
-                .size_full()
-                .justify_between()
-                .text_xs()
-                .child(facts)
-                .child(
-                    h_flex()
-                        .gap_4()
-                        .text_color(cx.theme().muted_foreground)
-                        .children(key_hint(Command::Open, "Open", cx))
-                        .children(key_hint(Command::Admin, "Run as admin", cx))
-                        .children(key_hint(Command::Reveal, "Show in folder", cx)),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn detail_height(&self) -> Pixels {
-        px(96.)
-    }
 }

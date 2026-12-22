@@ -1,15 +1,17 @@
-//! The clipboard history's window: what was copied, newest first under the
-//! pinned, with the selected one shown beside the list.
+//! The search window's Clipboard mode: what was copied, newest first under
+//! the pinned, with the selected one shown beside the list.
 
 use super::store::{self, Entry, Kind, Look};
-use super::{ask, Do, TITLE};
+use super::{ask, Do};
 use crate::bindings;
 use crate::icons::{icon, nick_icon};
+use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
+use crate::spotlight::control::Mode;
 use crate::spotlight::keys::{self, Command};
 use crate::spotlight::views::{ago, key_hint, size_text};
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Sizable as _, Theme,
-    input::{Input, InputEvent, InputState},
+    h_flex, v_flex, ActiveTheme as _,
+    input::{InputEvent, InputState},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,12 +20,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-const WIDTH: f32 = 760.;
-const HEIGHT: f32 = 520.;
-const LIST_W: f32 = 372.;
-const ROW_H: f32 = 48.;
-/// Rows a Page Up or Page Down moves by.
-const PAGE: usize = 7;
 /// Of a text, only so much is drawn in the preview.
 const SHOWN_CHARS: usize = 6000;
 
@@ -95,7 +91,7 @@ fn file_name(path: &str) -> &str {
     path.trim_end_matches('\\').rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or(path)
 }
 
-struct Clipboard {
+pub(crate) struct Clipboard {
     input: Entity<InputState>,
     all: Rc<Vec<Entry>>,
     /// The list file's time when `all` was read.
@@ -112,39 +108,26 @@ struct Clipboard {
 }
 
 impl Clipboard {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search the clipboard"));
-        let this = cx.weak_entity();
-        let own = window.window_handle();
         let subs = vec![
-            // Before the key bindings of gpui-kit's widgets, as in the bar,
-            // whose window is in this process too.
-            cx.intercept_keystrokes(move |ev, window, cx| {
-                if window.window_handle() == own {
-                    let _ = this.update(cx, |this, cx| this.on_key(&ev.keystroke, window, cx));
-                }
-            }),
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::Change = ev {
                     this.selected = None;
                     this.arrange(cx);
                 }
             }),
-            cx.observe_window_activation(window, |this, window, cx| {
-                crate::log!("clipboard window {}, in front: {}", if window.is_window_active() { "active" } else { "inactive" }, in_front());
-                if window.is_window_active() {
-                    this.opened(window, cx);
-                } else {
-                    this._watch = None;
-                    hide();
-                }
-            }),
         ];
         Clipboard { input, all: Rc::default(), read_at: None, shown: Vec::new(), filter: Filter::All, selected: None, scroll: UniformListScrollHandle::new(), error: None, _watch: None, _subs: subs }
     }
 
+    /// The window closed, or switched to the other mode.
+    pub(crate) fn closed(&mut self) {
+        self._watch = None;
+    }
+
     /// Starts over each time: everything, with the newest copy selected.
-    fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::spotlight::read_shortcuts();
         self.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
@@ -241,20 +224,24 @@ impl Clipboard {
             return self.set_filter(FILTERS[(at + 1) % FILTERS.len()].0, cx);
         }
         let Some(e) = self.current().cloned() else { return };
-        // The window goes first: what's next happens in the one below it.
+        // Nothing is pasted: a copy, then out of the way.
         let (what, hides) = match command {
-            Command::Paste => (Do::Paste, true),
-            Command::PastePlain => (Do::PastePlain, true),
             Command::CopyAgain => (Do::Copy, true),
+            Command::CopyPlain => (Do::CopyPlain, true),
             Command::ReadImage if e.kind == Kind::Image => (Do::ReadImage, true),
             Command::PinCopy => (Do::Pin, false),
             Command::Remove => (Do::Remove, false),
             Command::OpenCopy => {
-                match open(&e) {
-                    Some(Ok(())) => hide(),
-                    Some(Err(e)) => self.fail(e, cx),
-                    None => {}
-                }
+                // On a launch thread: the shell may pump this thread's messages.
+                let Some(open) = opener(&e) else { return };
+                let done = crate::jobs::launch_then("Open from the clipboard history".into(), open);
+                cx.spawn(async move |this, cx| match crate::jobs::launched(done.await) {
+                    Ok(()) => hide(),
+                    Err(e) => {
+                        let _ = this.update(cx, |this, cx| this.fail(e, cx));
+                    }
+                })
+                .detach();
                 return;
             }
             _ => return,
@@ -276,12 +263,16 @@ impl Clipboard {
         cx.notify();
     }
 
-    fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ks.modifiers;
         let typed = !self.input.read(cx).value().is_empty();
         // In a query, Delete alone edits it.
         let edits = typed && ks.key == "delete" && !m.modified();
         let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(keys::CLIPBOARD, h));
+        // Ctrl+C copies the entry, unless it's bound to something else or
+        // there's text selected in the query to copy.
+        let ctrl_c = ks.key == "c" && m.control && !m.alt && !m.shift && !m.platform;
+        let command = command.or_else(|| (ctrl_c && self.input.read(cx).selected_value().is_empty()).then_some(Command::CopyAgain));
         if let Some(command) = command.filter(|_| !edits) {
             self.run(command, window, cx);
             cx.stop_propagation();
@@ -307,36 +298,24 @@ impl Clipboard {
     fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = self.shown.get(ix).and_then(|&i| self.all.get(i)) else { return div().into_any_element() };
         let theme = cx.theme();
-        let (muted, sel, hover) = (theme.muted_foreground, theme.accent, theme.accent.opacity(0.5));
+        let muted = theme.muted_foreground;
         let selected = self.selected.as_ref() == Some(&e.id);
         let below = [e.app.clone(), e.when().map(ago).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        div()
+        chrome::row(selected, cx)
             .id(ix)
-            .w_full()
-            .h(px(ROW_H))
-            .px(px(6.))
+            .child(lead(e, cx))
             .child(
-                h_flex()
-                    .size_full()
-                    .px_2()
-                    .gap_3()
-                    .rounded(px(8.))
-                    .when(selected, |d| d.bg(sel))
-                    .when(!selected, |d| d.hover(move |s| s.bg(hover)))
-                    .child(lead(e, cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().truncate().child(title(e)))
-                            .child(div().text_xs().truncate().text_color(muted).child(below)),
-                    )
-                    .when(e.pinned, |d| d.child(icon("pin").size(px(14.)).text_color(muted))),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().truncate().child(title(e)))
+                    .child(div().text_xs().truncate().text_color(muted).child(below)),
             )
+            .when(e.pinned, |d| d.child(icon("pin").size(px(14.)).text_color(muted)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.select(ix, cx);
                 if ev.click_count() >= 2 {
-                    this.run(Command::Paste, window, cx);
+                    this.run(Command::CopyAgain, window, cx);
                 } else {
                     this.input.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -454,34 +433,23 @@ fn is_code(e: &Entry) -> bool {
     e.kind == Kind::Text && ["zed", "visual studio", "terminal", "powershell", "command processor", "sublime", "notepad++", "jetbrains"].iter().any(|a| app.starts_with(a) || app.contains(&format!(" {a}")))
 }
 
-/// Opens a link, or the folder the files are in. None for anything else.
-fn open(e: &Entry) -> Option<Result<(), String>> {
-    if e.look() == Look::Link {
-        return Some(crate::spotlight::sources::apps::shell_execute("open", e.text.trim(), None));
+/// What opens a link, or the folder the files are in. None for anything else.
+fn opener(e: &Entry) -> Option<impl FnOnce() -> Result<(), String> + Send + 'static> {
+    let link = (e.look() == Look::Link).then(|| e.text.trim().to_string());
+    let first = e.files.first().cloned();
+    if link.is_none() && first.is_none() {
+        return None;
     }
-    let first = e.files.first()?;
-    if !std::path::Path::new(first).exists() {
-        return Some(Err(format!("{first} is gone.")));
-    }
-    Some(crate::spotlight::sources::everything::reveal(std::path::Path::new(first)))
-}
-
-/// The window in front and its program, for the log.
-fn in_front() -> String {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
-    unsafe {
-        let h = GetForegroundWindow();
-        let mut buf = [0u16; 80];
-        let n = GetWindowTextW(h, buf.as_mut_ptr(), 80).max(0) as usize;
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, &mut pid);
-        format!("{:?} \"{}\" ({})", h, String::from_utf16_lossy(&buf[..n]), crate::process_name(pid))
-    }
+    Some(move || match (link, first) {
+        (Some(url), _) => crate::spotlight::sources::apps::shell_execute("open", &url, None),
+        (None, Some(f)) if !std::path::Path::new(&f).exists() => Err(format!("{f} is gone.")),
+        (None, Some(f)) => crate::spotlight::sources::everything::reveal(std::path::Path::new(&f)),
+        (None, None) => Ok(()),
+    })
 }
 
 fn hide() {
-    crate::log!("clipboard window hides");
-    crate::spotlight::hide_window(super::find());
+    crate::spotlight::hide();
 }
 
 impl Render for Clipboard {
@@ -516,71 +484,21 @@ impl Render for Clipboard {
                     this.input.update(cx, |s, cx| s.focus(window, cx));
                 }))
         });
-        let hints = [(Command::Paste, "Paste"), (Command::PastePlain, "Paste as plain text"), (Command::CopyAgain, "Copy"), (Command::PinCopy, "Pin"), (Command::Remove, "Remove")];
+        let hints = [(Command::CopyAgain, "Copy"), (Command::CopyPlain, "Copy as plain text"), (Command::PinCopy, "Pin"), (Command::Remove, "Remove")];
         let hints: Vec<_> = hints.into_iter().filter_map(|(c, what)| key_hint(c, what, cx)).collect();
-        let theme = cx.theme();
-        let line = || div().h(px(1.)).flex_shrink_0().bg(theme.border);
-        v_flex()
-            .size_full()
-            .bg(theme.popover)
-            .text_color(theme.popover_foreground)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(12.))
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .h(px(56.))
-                    .flex_shrink_0()
-                    .px_4()
-                    .gap_3()
-                    .child(icon("clipboard-list").size(px(20.)).text_color(theme.muted_foreground))
-                    .child(Input::new(&self.input).appearance(false).large().flex_1()),
-            )
-            .child(line())
+        let list = match empty {
+            Some(text) => chrome::message("clipboard-list", text, cx).into_any_element(),
+            None => div().size_full().py(px(LIST_PAD)).child(list).into_any_element(),
+        };
+        chrome::frame(cx)
+            .child(chrome::header("clipboard-list", &self.input, Mode::Clipboard, vec![], cx))
+            .child(chrome::line(cx))
             .child(h_flex().flex_shrink_0().gap_1().px_3().py_2().children(filters))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(div().w(px(LIST_W)).h_full().flex_shrink_0().child(match empty {
-                        Some(text) => div().px_4().py_3().text_sm().text_color(theme.muted_foreground).child(text).into_any_element(),
-                        None => list.into_any_element(),
-                    }))
-                    .child(div().w(px(1.)).h_full().flex_shrink_0().bg(theme.border))
-                    .child(div().flex_1().h_full().min_w_0().children(preview)),
-            )
-            .child(line())
-            .child(h_flex().h(px(36.)).flex_shrink_0().px_4().gap_4().text_xs().text_color(theme.muted_foreground).map(|d| match &self.error {
-                Some(e) => d.child(icon("triangle-alert").size(px(14.))).child(div().truncate().child(e.clone())),
-                None => d.children(hints),
-            }))
+            .child(chrome::line(cx))
+            .child(chrome::body(list, preview, cx))
+            .child(chrome::line(cx))
+            .child(chrome::footer(self.error.as_deref(), hints, cx))
     }
-}
-
-/// Opens the window, hidden unless `show`, in the search bar's process.
-pub fn create(show: bool, cx: &mut App) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), appears_transparent: true, traffic_light_position: None }),
-        kind: WindowKind::PopUp,
-        focus: show,
-        show,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
-    };
-    open_window(options, cx, move |window, cx| {
-        Theme::sync_system_appearance(Some(window), cx);
-        window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
-        // Opened hidden it has Windows' default size (see the bar's `run`).
-        window.resize(size(px(WIDTH), px(HEIGHT)));
-        cx.new(|cx| Clipboard::new(window, cx))
-    })
-    .detach_and_log_err(cx);
 }
 
 #[cfg(test)]
@@ -590,7 +508,10 @@ mod tests {
     use crate::clipboard::store;
 
     fn entries() -> Vec<Entry> {
-        let dir = std::env::temp_dir().join(format!("drawer-test-clip-window-{}", std::process::id()));
+        // one each time: the tests run side by side, and each removes its own
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("drawer-test-clip-window-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lines = [
             r#"{"id":"1","kind":"text","text":"\n  Hello שלום\nmore","app":"Zed"}"#,

@@ -63,10 +63,15 @@ pub fn secret_field(title: &'static str, get: fn(&Settings) -> &Secret, set: Set
 
 /// A file path with a Browse button (native open dialog).
 pub fn path_field(title: &'static str, get: Get<String>, set: Set<String>) -> SettingItem {
+    path_field_or(title, "", get, set)
+}
+
+/// The same; `empty` as in [`text_field`].
+pub fn path_field_or(title: &'static str, empty: &'static str, get: Get<String>, set: Set<String>) -> SettingItem {
     SettingItem::new(
         title,
         SettingField::render(move |_, window, cx| {
-            let input = bound_input(format!("path-{title}"), get(cfg(cx)), "", false, set, window, cx);
+            let input = bound_input(format!("path-{title}"), get(cfg(cx)), empty, false, set, window, cx);
             let target = input.clone();
             let browse = Button::new("browse").outline().label("Browse…").on_click(move |_, window, cx| {
                 let target = target.clone();

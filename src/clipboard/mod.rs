@@ -1,10 +1,9 @@
-//! Clipboard history: everything copied, to find and paste again.
+//! Clipboard history: everything copied, to find and copy again.
 //!
 //! - `capture` notices copies, on a thread of the tray's process;
 //! - `store` is the list and its files (`picture` scales the images);
-//! - `window` shows it. It lives in the search bar's process, hidden until
-//!   asked for, and asks the tray ([`ask`]) for anything that changes the
-//!   list or pastes: the tray alone writes, and knows the window in front.
+//! - `window` shows it, as the search window's Clipboard mode, and asks the tray ([`ask`]) for anything that changes the
+//!   list or the clipboard: the tray alone writes the list.
 
 pub mod capture;
 pub mod copyq;
@@ -14,23 +13,20 @@ pub mod window;
 
 use crate::actions::Ctx;
 use crate::ui::{self, Kind as Toast};
-use crate::{background, clip, keys, spotlight};
+use crate::{background, clip, spotlight};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use store::{Entry, Kind, Store};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// The window's title; the tray finds the window by it.
-pub const TITLE: &str = "Drawer Clipboard";
-/// Starts the search bar's process with this window showing.
+/// Starts the search window's process showing the clipboard history.
 pub const SHOW: &str = "--show-clipboard";
 /// WM_COPYDATA tag of a request from the window.
 pub const COPYDATA: usize = 0x4452_434C;
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
-/// Requests that paste or read, waiting for the tray's queue.
+/// Requests that copy or read, waiting for the tray's queue.
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 
 fn open_store() -> Result<(), String> {
@@ -49,9 +45,9 @@ fn with<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String>
 /// What the window can ask of the tray.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Do {
-    Paste,
-    PastePlain,
     Copy,
+    /// Text without its formatting, files as their paths, an image's text.
+    CopyPlain,
     /// The text in an image goes to the clipboard.
     ReadImage,
     Pin,
@@ -61,10 +57,9 @@ pub enum Do {
     ImportCopyq,
 }
 
-const NAMES: [(Do, &str); 8] = [
-    (Do::Paste, "paste"),
-    (Do::PastePlain, "plain"),
+const NAMES: [(Do, &str); 7] = [
     (Do::Copy, "copy"),
+    (Do::CopyPlain, "plain"),
     (Do::ReadImage, "read"),
     (Do::Pin, "pin"),
     (Do::Remove, "remove"),
@@ -76,7 +71,7 @@ const NAMES: [(Do, &str); 8] = [
 pub type Request = (Do, String);
 
 /// From the window (or Settings): asks the tray. The list has changed by the
-/// time this returns; a paste comes once the window has hidden.
+/// time this returns; what goes on the clipboard follows.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
     let name = NAMES.iter().find(|n| n.0 == what).map_or("", |n| n.1);
     if crate::actions::send_tray(COPYDATA, format!("{name}\t{id}").as_bytes())? {
@@ -100,7 +95,7 @@ pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
             Do::Remove => s.remove(id),
             Do::Clear => s.clear(),
             // These take a while: from our own queue, so the sender isn't kept waiting.
-            Do::Paste | Do::PastePlain | Do::Copy | Do::ReadImage | Do::ImportCopyq => {
+            Do::Copy | Do::CopyPlain | Do::ReadImage | Do::ImportCopyq => {
                 REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).push_back((what, id.into()));
                 unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) };
                 Ok(())
@@ -117,39 +112,28 @@ pub fn next_request() -> Option<Request> {
     REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
 }
 
-/// In the tray: pastes, copies or reads an entry. Uses the clipboard and the
-/// keyboard, so one at a time with the other jobs that do.
+/// In the tray: copies or reads an entry. Uses the clipboard, so one at a
+/// time with the other jobs that do.
 pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
     if what == Do::ImportCopyq {
         return import_copyq();
     }
     let (entry, dir) = with(|s| Ok((s.get(&id).cloned().ok_or("That copy is gone.")?, s.dir().to_path_buf())))?;
-    if what == Do::ReadImage {
+    // An image's plain text is the text in it.
+    if what == Do::ReadImage || what == Do::CopyPlain && entry.kind == Kind::Image {
         if entry.kind != Kind::Image {
             return Err("There's no image to read.".into());
         }
         let png = std::fs::read(store::file(&dir, &id, "png")).map_err(|e| format!("Could not read the image: {e}"))?;
         return crate::jobs::ocr_png(hwnd, png, false, &crate::settings::get());
     }
-    let formats = background(move || formats(&entry, &dir, what == Do::PastePlain))?;
-    let there = what != Do::Copy && spotlight::give_focus_back();
-    // The keys that chose it must be up, or they'd mix with Ctrl+V.
-    let released = !there || crate::pump_until(3000, || !keys::any_held(VK_RETURN as u32));
+    let formats = background(move || formats(&entry, &dir, what == Do::CopyPlain))?;
     if !clip::put(hwnd, &formats) {
         return Err("Could not open the clipboard".into());
     }
     if let Err(e) = with(|s| s.touch(&id)) {
         crate::log!("{e}");
     }
-    if what == Do::Copy {
-        return Ok(());
-    }
-    if !there || !released {
-        ui::notify("Copied, not pasted: the window you were in is gone", Toast::Info);
-        return Ok(());
-    }
-    crate::pump_for(30); // programs that watch the clipboard take note first
-    keys::paste();
     Ok(())
 }
 
@@ -204,12 +188,8 @@ fn formats(e: &Entry, dir: &std::path::Path, plain: bool) -> Result<Vec<(u32, Ve
     })
 }
 
-/// The window, if its process is running.
-pub fn find() -> HWND {
-    spotlight::find_titled(TITLE)
-}
-
-/// The action: shows the window, or hides it if it has the focus.
+/// The action: shows the search window in Clipboard mode, or hides it if it
+/// shows that already.
 pub fn toggle(_: &Ctx) -> Result<(), String> {
-    spotlight::toggle_window(find(), SHOW)
+    spotlight::toggle_mode(spotlight::control::Mode::Clipboard)
 }

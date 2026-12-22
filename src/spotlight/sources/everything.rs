@@ -55,7 +55,6 @@ pub struct FileHit {
     pub is_dir: bool,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
-    pub run_count: u32,
 }
 
 /// A row that isn't a file: something to do about Everything itself.
@@ -386,7 +385,7 @@ fn list_dir(dir: &Path, filter: &str, cancel: &AtomicBool) -> Result<Vec<Item>, 
         // folders first, then newest first (the ranker sees an empty title
         // score when there's no filter)
         item.boost = if is_dir { 10. } else { 0. };
-        item.data = Arc::new(FileHit { size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()), modified: meta.as_ref().and_then(|m| m.modified().ok()), is_dir, path, run_count: 0 });
+        item.data = Arc::new(FileHit { size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()), modified: meta.as_ref().and_then(|m| m.modified().ok()), is_dir, path });
         items.push(item);
     }
     items.sort_by_key(|i| std::cmp::Reverse(i.data::<FileHit>().and_then(|h| h.modified)));
@@ -547,7 +546,7 @@ fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
             }
         }
         item.boost = boost(&raw.path, raw.run_count);
-        item.data = Arc::new(FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified, run_count: raw.run_count });
+        item.data = Arc::new(FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified });
         items.push(item);
     }
     Ok((items, total))
@@ -676,7 +675,7 @@ impl Source for Everything {
         let mut item = Item::new(NAME, KIND, id.to_string(), title, subtitle, 0, Arc::new(()));
         item.boost = boost(id, 0);
         let is_dir = meta.is_dir();
-        item.data = Arc::new(FileHit { size: (!is_dir).then(|| meta.len()), modified: meta.modified().ok(), is_dir, path, run_count: 0 });
+        item.data = Arc::new(FileHit { size: (!is_dir).then(|| meta.len()), modified: meta.modified().ok(), is_dir, path });
         Some(item)
     }
 }
@@ -1077,7 +1076,7 @@ mod tests {
             println!("{q:?}: {} items in {:?}", items.len(), t.elapsed());
             for it in items.iter().take(4) {
                 let h = it.data::<FileHit>().unwrap();
-                println!("   {} | {} | dir={} size={:?} mod={:?} runs={} hl={:?}", it.title, it.subtitle, h.is_dir, h.size, h.modified.is_some(), h.run_count, it.highlights);
+                println!("   {} | {} | dir={} size={:?} mod={:?} hl={:?}", it.title, it.subtitle, h.is_dir, h.size, h.modified.is_some(), it.highlights);
             }
             assert!(!items.is_empty(), "{q}");
         }

@@ -1,0 +1,589 @@
+//! From the shortcut to the text: recording, transcribing, cleaning up and
+//! pasting.
+//!
+//! The tray's thread only starts and stops things here, and shows how it
+//! goes. The microphone has a thread of its own (`mic`), and one worker
+//! thread turns recordings into text, one after another. They report through
+//! [`EVENTS`] and WM_DICTATION. The paste uses the clipboard and the
+//! keyboard, so it waits for its turn among the other jobs that do.
+
+use super::mic::{self, Mic};
+use super::store::State;
+use super::{engine, wav, with};
+use crate::actions::{self, Ctx};
+use crate::settings::{self, Settings};
+use crate::ui::{self, Kind};
+use crate::{cleanup, clip, keys, log, WM_DICTATION};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
+use std::time::Instant;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Hotkey ids of Esc, far from the shortcuts' own. Only while recording.
+const ESC: i32 = 0xB000;
+/// Esc with the shortcut's modifiers, for while they're held.
+const ESC_HELD: i32 = 0xB001;
+/// Looks whether the shortcut's key is still held.
+pub const TIMER_HOLD: usize = 0x5560;
+/// Shows what's going on again, after another job's message.
+pub const TIMER_STATUS: usize = 0x5561;
+/// A little more than a result stays up.
+const STATUS_MS: u32 = 2500;
+/// Held longer than this, the shortcut stops the recording when let go.
+const HOLD_MS: u128 = 500;
+/// 0.3 s of the user's, plus the tail `mic` adds.
+const SHORTEST_MS: u64 = 450;
+
+// ----------------------------------------------------------- holding ----
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hold {
+    /// Down since the press, not for long yet.
+    Pressed,
+    /// Down long enough: letting go stops.
+    Talking,
+    /// Let go early (or never a key): the next press stops.
+    Tapped,
+}
+
+impl Hold {
+    /// The key is `down` now, `ms` after the press. Whether to stop.
+    fn look(&mut self, down: bool, ms: u128) -> bool {
+        match (*self, down) {
+            (Hold::Talking, false) => return true,
+            (Hold::Pressed, false) => *self = Hold::Tapped,
+            (Hold::Pressed, true) if ms >= HOLD_MS => *self = Hold::Talking,
+            _ => {}
+        }
+        false
+    }
+}
+
+// ------------------------------------------------ on the tray's thread ----
+
+struct Live {
+    /// Which recording: news of an earlier one may still come.
+    n: u32,
+    mic: Mic,
+    vk: u32,
+    since: Instant,
+    hold: Hold,
+}
+
+/// A text on its way out.
+enum Out {
+    Paste(Heard),
+    Copy(String),
+}
+
+/// What became of a recording: the text, for the window it was meant for.
+struct Heard {
+    text: String,
+    target: isize,
+    vk: u32,
+    /// Something to say with it: that it isn't cleaned up, say.
+    note: Option<String>,
+}
+
+enum Event {
+    Hearing(u32),
+    Ended(u32),
+    Step(&'static str),
+    Finished(Result<Heard, (String, Kind)>),
+}
+
+enum Job {
+    New { mic: Mic, target: isize, app: String, vk: u32 },
+    Again(String),
+}
+
+thread_local! {
+    static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
+    static COUNT: Cell<u32> = const { Cell::new(0) };
+    /// Recordings being turned into text to paste, and how far the first is.
+    static IN_WORK: Cell<u32> = const { Cell::new(0) };
+    static STEP: Cell<&'static str> = const { Cell::new("") };
+    static OUT: RefCell<VecDeque<Out>> = const { RefCell::new(VecDeque::new()) };
+}
+
+static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+/// The tray's window, for the threads.
+static TRAY: AtomicIsize = AtomicIsize::new(0);
+static JOBS: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+/// Jobs not done yet, of both kinds.
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+fn post(e: Event) {
+    EVENTS.lock().unwrap_or_else(|p| p.into_inner()).push_back(e);
+    wake(TRAY.load(Ordering::Relaxed) as HWND);
+}
+
+fn wake(hwnd: HWND) {
+    unsafe { PostMessageW(hwnd, WM_DICTATION, 0, 0) };
+}
+
+/// Recording or working, so not the moment to restart for an update.
+pub fn busy() -> bool {
+    LIVE.with_borrow(Option::is_some) || IN_WORK.get() > 0 || PENDING.load(Ordering::SeqCst) > 0 || OUT.with_borrow(|o| !o.is_empty())
+}
+
+pub fn toggle(ctx: &Ctx) -> Result<(), String> {
+    TRAY.store(ctx.hwnd as isize, Ordering::Relaxed);
+    match LIVE.take() {
+        Some(live) => {
+            finish(ctx.hwnd, live, ctx.target);
+            Ok(())
+        }
+        None => start(ctx),
+    }
+}
+
+fn start(ctx: &Ctx) -> Result<(), String> {
+    let cfg = settings::get();
+    engine::paths(&cfg)?; // before talking for nothing
+    let n = COUNT.get() + 1;
+    COUNT.set(n);
+    let since = Instant::now();
+    let mic = Mic::open(move |news| {
+        post(match news {
+            mic::News::Started => {
+                log!("dictation: listening after {} ms", since.elapsed().as_millis());
+                Event::Hearing(n)
+            }
+            mic::News::Ended => Event::Ended(n),
+        })
+    })?;
+    // Picked in the search bar, the key is Enter and long let go.
+    let hold = if ctx.vk == VK_RETURN as u32 || ctx.vk == 0 { Hold::Tapped } else { Hold::Pressed };
+    LIVE.set(Some(Live { n, mic, vk: ctx.vk, since, hold }));
+    unsafe {
+        RegisterHotKey(ctx.hwnd, ESC, MOD_NOREPEAT, VK_ESCAPE as u32);
+        if let Some(h) = shortcut().filter(|h| h.mods != 0 && hold == Hold::Pressed) {
+            RegisterHotKey(ctx.hwnd, ESC_HELD, h.mods | MOD_NOREPEAT, VK_ESCAPE as u32);
+        }
+        if hold == Hold::Pressed {
+            SetTimer(ctx.hwnd, TIMER_HOLD, 30, None);
+        }
+    }
+    // Both models load while the user talks. Failures show when they're needed.
+    std::thread::spawn(move || {
+        if let Err(e) = engine::warm(&cfg) {
+            log!("dictation: {e}");
+        }
+        if cfg.dictation_clean && !cleanup::use_cloud("", &cfg) {
+            if let Err(e) = cleanup::start_server(&cfg) {
+                log!("dictation: {}", cleanup::redact(&e, &cfg));
+            }
+        }
+    });
+    Ok(())
+}
+
+fn shortcut() -> Option<settings::Hotkey> {
+    settings::get().shortcut_of(&actions::item_id(actions::find("dictate")?))
+}
+
+/// Every way a recording ends comes through here.
+fn let_go(hwnd: HWND) {
+    unsafe {
+        KillTimer(hwnd, TIMER_HOLD);
+        UnregisterHotKey(hwnd, ESC);
+        UnregisterHotKey(hwnd, ESC_HELD);
+    }
+}
+
+/// Stops recording and hands it to the worker; the text is for `target`.
+fn finish(hwnd: HWND, live: Live, target: HWND) {
+    let_go(hwnd);
+    live.mic.stop();
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(target, &mut pid) };
+    let app = if pid == 0 { String::new() } else { crate::process_name(pid) };
+    let app = app.strip_suffix(".exe").or(app.strip_suffix(".EXE")).unwrap_or(&app).to_string();
+    log!("dictation: stopped after {} ms, for {app}", live.since.elapsed().as_millis());
+    if IN_WORK.get() == 0 {
+        STEP.set("Transcribing…");
+    }
+    IN_WORK.set(IN_WORK.get() + 1);
+    if let Err(e) = give(Job::New { mic: live.mic, target: target as isize, app, vk: live.vk }) {
+        IN_WORK.set(IN_WORK.get() - 1);
+        ui::notify(&e, Kind::Error);
+    }
+    show_status();
+    wake(hwnd); // a text that waited for the key to be let go
+}
+
+/// WM_HOTKEY of Esc. False if it's some other hotkey.
+pub fn on_escape(hwnd: HWND, id: i32) -> bool {
+    if id != ESC && id != ESC_HELD {
+        return false;
+    }
+    if crate::jobs::waiting_for_user().is_some() {
+        crate::jobs::cancel_wait(); // the snip is up, and is what it's meant for
+        return true;
+    }
+    if let Some(live) = LIVE.take() {
+        let_go(hwnd);
+        live.mic.stop(); // and nobody asks for what it heard
+        log!("dictation: cancelled");
+        ui::notify("Dictation cancelled", Kind::Info);
+        settle(hwnd);
+        wake(hwnd);
+    }
+    true
+}
+
+pub fn on_timer(hwnd: HWND, id: usize) {
+    if id == TIMER_STATUS {
+        unsafe { KillTimer(hwnd, TIMER_STATUS) };
+        if !crate::BUSY.get() {
+            show_status();
+        }
+        return;
+    }
+    let (stop, waiting) = LIVE.with_borrow_mut(|l| match l {
+        Some(l) => {
+            let down = unsafe { GetAsyncKeyState(l.vk as i32) } as u16 & 0x8000 != 0;
+            (l.hold.look(down, l.since.elapsed().as_millis()), l.hold != Hold::Tapped)
+        }
+        None => (false, false),
+    });
+    if stop {
+        if let Some(live) = LIVE.take() {
+            finish(hwnd, live, unsafe { GetForegroundWindow() });
+        }
+    } else if !waiting {
+        unsafe { KillTimer(hwnd, TIMER_HOLD) };
+        wake(hwnd);
+    }
+}
+
+/// What there is to say while recording or working.
+fn status() -> Option<String> {
+    if LIVE.with_borrow(Option::is_some) {
+        let stop = shortcut().map_or("Dictate again".into(), settings::describe);
+        return Some(format!("Listening… {stop} to stop, Esc to cancel"));
+    }
+    (IN_WORK.get() > 0).then(|| STEP.get().to_string())
+}
+
+fn show_status() {
+    if let Some(s) = status() {
+        ui::progress(&s);
+    }
+}
+
+/// After a result was shown, or another job's: the tray icon goes back to
+/// what's going on here at once, the toast when that was read.
+fn settle(hwnd: HWND) {
+    match status() {
+        Some(s) => {
+            ui::set_busy(Some(&s));
+            unsafe { SetTimer(hwnd, TIMER_STATUS, STATUS_MS, None) };
+        }
+        None if !crate::BUSY.get() => ui::set_busy(None),
+        None => {}
+    }
+}
+
+/// WM_DICTATION: news from the threads. Whether there's a text to hand out,
+/// which [`deliver`] does.
+pub fn on_events(hwnd: HWND) -> bool {
+    loop {
+        let e = EVENTS.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+        let Some(e) = e else { break };
+        let is_live = |n| LIVE.with_borrow(|l| l.as_ref().is_some_and(|l| l.n == n));
+        match e {
+            Event::Hearing(n) if is_live(n) => show_status(),
+            Event::Ended(n) if is_live(n) => {
+                if let Some(live) = LIVE.take() {
+                    finish(hwnd, live, unsafe { GetForegroundWindow() });
+                }
+            }
+            Event::Hearing(_) | Event::Ended(_) => {}
+            Event::Step(s) => {
+                STEP.set(s);
+                if !LIVE.with_borrow(Option::is_some) && !crate::BUSY.get() {
+                    show_status();
+                }
+            }
+            Event::Finished(r) => {
+                IN_WORK.set(IN_WORK.get().saturating_sub(1));
+                match r {
+                    Ok(heard) => OUT.with_borrow_mut(|o| o.push_back(Out::Paste(heard))),
+                    Err((why, kind)) => {
+                        ui::notify(&why, kind);
+                        settle(hwnd);
+                    }
+                }
+            }
+        }
+    }
+    // The held shortcut would mix with Ctrl+V: after it.
+    let held = LIVE.with_borrow(|l| l.as_ref().is_some_and(|l| l.hold != Hold::Tapped));
+    !held && OUT.with_borrow(|o| !o.is_empty())
+}
+
+/// Another job is done with the clipboard, the keyboard and the toast.
+pub fn job_ended(hwnd: HWND) {
+    if OUT.with_borrow(|o| !o.is_empty()) {
+        wake(hwnd);
+    }
+    if status().is_some() {
+        settle(hwnd);
+    }
+}
+
+/// Puts a text on the clipboard as soon as no job is using it.
+pub fn copy(hwnd: HWND, text: String) {
+    OUT.with_borrow_mut(|o| o.push_back(Out::Copy(text)));
+    wake(hwnd);
+}
+
+/// Pastes and copies what's ready. An exclusive job (`exclusive` in main).
+pub fn deliver(hwnd: HWND) {
+    while let Some(out) = OUT.with_borrow_mut(VecDeque::pop_front) {
+        let (text, kind) = match out {
+            Out::Copy(text) if clip::set_text(hwnd, &text) => continue,
+            Out::Copy(_) => ("Could not put the text on the clipboard".into(), Kind::Error),
+            Out::Paste(heard) => paste(hwnd, heard),
+        };
+        ui::notify(&text, kind);
+        if OUT.with_borrow(|o| !o.is_empty()) {
+            // The program must have read this one before the next replaces it.
+            crate::pump_for(settings::get().post_ms);
+        }
+    }
+    if status().is_none() {
+        ui::set_busy(None);
+    }
+}
+
+/// Leaves the text on the clipboard and pastes it, if the window it's for is
+/// still in front. Returns what to say.
+fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
+    let there = || h.target != 0 && unsafe { GetForegroundWindow() } as isize == h.target;
+    // What's held would mix with Ctrl+V.
+    let released = !there() || crate::pump_until(3000, || !keys::any_held(h.vk));
+    if !clip::set_text(hwnd, &h.text) {
+        return ("Could not put the text on the clipboard. It's in the dictation history.".into(), Kind::Error);
+    }
+    crate::pump_for(30); // programs that watch the clipboard take note first
+    let pasted = released && there();
+    if pasted {
+        keys::paste();
+    }
+    log!("dictation: {} characters {}", h.text.chars().count(), if pasted { "pasted" } else { "copied" });
+    let done = match (pasted, released) {
+        (true, _) => "✓ Dictated".to_string(),
+        (false, true) => "The window changed, so the text was copied instead of pasted".into(),
+        (false, false) => "A key was held down, so the text was copied instead of pasted".into(),
+    };
+    match h.note {
+        Some(note) if pasted => (note, Kind::Error),
+        Some(note) => (format!("Copied, not pasted. {note}"), Kind::Error),
+        None => (done, Kind::Info),
+    }
+}
+
+// ---------------------------------------------------------- the worker ----
+
+fn give(job: Job) -> Result<(), String> {
+    let mut jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+    if jobs.is_none() {
+        let (tx, rx) = channel::<Job>();
+        let spawned = std::thread::Builder::new().name("dictation".into()).spawn(move || {
+            for job in rx {
+                match job {
+                    Job::New { mic, target, app, vk } => post(Event::Finished(new(mic, target, app, vk))),
+                    Job::Again(id) => again(&id),
+                }
+                PENDING.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        spawned.map_err(|e| format!("Could not start transcribing: {e}"))?;
+        *jobs = Some(tx);
+    }
+    PENDING.fetch_add(1, Ordering::SeqCst);
+    let sent = jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok());
+    if sent { Ok(()) } else { Err("Could not start transcribing.".into()) }
+}
+
+/// Transcribes an entry's recording again, for the window: nothing is pasted.
+pub fn start_again(id: &str) -> Result<(), String> {
+    with(|s| {
+        match s.get(id) {
+            Some(e) if e.state == State::Working => return Err("it's being transcribed already".into()),
+            Some(_) => {}
+            None => return Err("no such dictation".into()),
+        }
+        s.update(id, |e| e.state = State::Working)
+    })?;
+    give(Job::Again(id.into())).inspect_err(|e| save(Some(id), |x| x.state = State::Failed(e.clone())))
+}
+
+/// Notes how an entry stands. The text matters more than the list, so a
+/// failure is only logged.
+fn save(id: Option<&str>, f: impl FnOnce(&mut super::store::Entry)) {
+    let Some(id) = id else { return };
+    if let Err(e) = with(|s| s.update(id, f)) {
+        log!("dictation: {e}");
+    }
+}
+
+/// Writes the recording, then the list. Without them there's still the text.
+fn keep(samples: &[i16], app: String, keep: usize) -> Option<String> {
+    let kept = with(|s| Ok((s.new_id(), s.dir().to_path_buf()))).and_then(|(id, dir)| {
+        wav::write(&super::store::recording(&dir, &id), samples).map_err(|e| format!("Could not save the recording: {e}"))?;
+        with(|s| s.add(id.clone(), app, wav::ms(samples), keep))?;
+        Ok(id)
+    });
+    kept.inspect_err(|e| log!("dictation: {e}")).ok()
+}
+
+/// Why a recording isn't worth transcribing. The engine would make words up.
+fn unheard(samples: &[i16]) -> Option<&'static str> {
+    if wav::ms(samples) < SHORTEST_MS {
+        return Some("Too short to be a dictation");
+    }
+    if samples.iter().all(|&s| s == samples[0]) {
+        return Some("The microphone gave no sound. Check that it isn't muted, and that Windows Settings → Privacy & security → Microphone lets desktop apps use it.");
+    }
+    wav::silent(samples).then_some("Nothing was heard")
+}
+
+fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (String, Kind)> {
+    let cfg = settings::get();
+    let error = |e: String| (e, Kind::Error);
+    let (samples, end) = mic.finish().map_err(error)?;
+    if let Some(why) = unheard(&samples) {
+        log!("dictation: {} ms, not used: {why}", wav::ms(&samples));
+        return Err((why.into(), Kind::Info));
+    }
+    let id = keep(&samples, app, cfg.dictation_keep as usize);
+    let id = id.as_deref();
+    let raw = match hear(&samples, &cfg) {
+        Ok(raw) => raw,
+        Err(e) => {
+            save(id, |x| x.state = State::Failed(e.clone()));
+            return Err(error(if id.is_some() { format!("{e} The recording is kept.") } else { e }));
+        }
+    };
+    let (text, failed) = refine(id, raw, &cfg, |step| post(Event::Step(step)));
+    let note = match (failed, end) {
+        (Some(e), _) => Some(format!("Not cleaned up: {e}")),
+        (None, mic::End::Gone) => Some("The microphone stopped, so this is only what it heard until then.".into()),
+        (None, mic::End::TooLong) => Some("Stopped at 10 minutes, the longest a dictation can be.".into()),
+        (None, mic::End::Stopped) => None,
+    };
+    Ok(Heard { text, target, vk, note })
+}
+
+fn hear(samples: &[i16], cfg: &Settings) -> Result<String, String> {
+    let t = Instant::now();
+    let raw = engine::transcribe(samples, cfg).inspect_err(|e| log!("dictation: {e}"))?;
+    log!("dictation: {} ms of sound -> {} characters in {} ms", wav::ms(samples), raw.chars().count(), t.elapsed().as_millis());
+    if raw.is_empty() { Err("No words were heard.".into()) } else { Ok(raw) }
+}
+
+/// Cleans the text up, if that's on, and notes both in the list. Returns the
+/// text to use, and why it's the raw one if it had to be.
+fn refine(id: Option<&str>, raw: String, cfg: &Settings, step: impl Fn(&'static str)) -> (String, Option<String>) {
+    if !cfg.dictation_clean {
+        save(id, |x| (x.raw, x.text, x.state) = (raw.clone(), String::new(), State::Done));
+        return (raw, None);
+    }
+    // Before cleaning up: if Drawer is closed meanwhile, this is there.
+    save(id, |x| (x.raw, x.text) = (raw.clone(), String::new()));
+    match clean(&raw, cfg, step) {
+        Ok(text) => {
+            save(id, |x| (x.text, x.state) = (text.clone(), State::Done));
+            (text, None)
+        }
+        Err(e) => {
+            save(id, |x| x.state = State::Failed(format!("Not cleaned up: {e}")));
+            (raw, Some(e))
+        }
+    }
+}
+
+fn clean(raw: &str, cfg: &Settings, step: impl Fn(&'static str)) -> Result<String, String> {
+    let t = Instant::now();
+    let cloud = cleanup::use_cloud(raw, cfg);
+    let r = if cloud {
+        step("Cleaning up (cloud)…");
+        cleanup::cloud(raw, cfg)
+    } else {
+        step("Cleaning up…");
+        let ready = if cleanup::healthy(cfg) { Ok(()) } else { cleanup::start_server(cfg) };
+        ready.and_then(|()| cleanup::local(raw, cfg))
+    };
+    let r = r.map(|s| s.trim().to_string()).and_then(|s| if s.is_empty() { Err("the clean-up returned nothing".into()) } else { Ok(s) });
+    let r = r.map_err(|e| cleanup::redact(&e, cfg));
+    let how = if cloud { "cloud" } else { "local" };
+    match &r {
+        Ok(s) => log!("dictation: cleanup ({how}) {} -> {} characters in {} ms", raw.chars().count(), s.chars().count(), t.elapsed().as_millis()),
+        Err(e) => log!("dictation: cleanup ({how}) failed after {} ms: {e}", t.elapsed().as_millis()),
+    }
+    r
+}
+
+fn again(id: &str) {
+    let cfg = settings::get();
+    let file = with(|s| Ok(super::store::recording(s.dir(), id)));
+    match file.and_then(|f| wav::read(&f)).and_then(|s| hear(&s, &cfg)) {
+        Ok(raw) => {
+            refine(Some(id), raw, &cfg, |_| {});
+        }
+        // What it had before stays.
+        Err(e) => save(Some(id), |x| x.state = State::Failed(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wav::tests::tone;
+    use super::*;
+
+    #[test]
+    fn a_tap_toggles_and_a_hold_talks() {
+        let run = |looks: &[(bool, u128)]| {
+            let mut h = Hold::Pressed;
+            let stopped = looks.iter().position(|&(down, ms)| h.look(down, ms));
+            (stopped, h)
+        };
+        assert_eq!(run(&[(true, 30), (false, 200), (false, 900)]), (None, Hold::Tapped));
+        // down again later isn't a hold: the shortcut itself stops it
+        assert_eq!(run(&[(false, 100), (true, 800), (false, 1500)]), (None, Hold::Tapped));
+        assert_eq!(run(&[(true, 30), (true, 499), (true, 510), (true, 4000), (false, 4030)]), (Some(4), Hold::Talking));
+        // let go early, but looked at late: a tap
+        assert_eq!(run(&[(true, 30), (false, 900)]), (None, Hold::Tapped));
+    }
+
+    #[test]
+    fn nothing_heard_is_not_transcribed() {
+        assert_eq!(unheard(&[]), Some("Too short to be a dictation"));
+        assert_eq!(unheard(&tone(400, 5000.)), Some("Too short to be a dictation"));
+        assert!(unheard(&vec![0; 32_000]).unwrap().contains("muted"));
+        assert_eq!(unheard(&tone(2000, 15.)), Some("Nothing was heard"));
+        assert_eq!(unheard(&tone(600, 500.)), None);
+    }
+
+    #[test]
+    fn without_cleanup_the_raw_text_is_used() {
+        let mut cfg = Settings::default();
+        cfg.dictation_clean = false;
+        assert_eq!(refine(None, "um hi".into(), &cfg, |_| panic!()), ("um hi".into(), None));
+        // no key for the cloud: raw, and it says why
+        cfg.dictation_clean = true;
+        cfg.engine = settings::Engine::Cloud;
+        let (text, why) = refine(None, "um hi".into(), &cfg, |_| {});
+        assert_eq!(text, "um hi");
+        assert!(why.unwrap().contains("key"));
+    }
+}

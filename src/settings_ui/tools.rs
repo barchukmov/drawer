@@ -1,6 +1,6 @@
 //! The pages of Drawer's tools, one each.
 
-use super::fields::{button_row, number_field, path_field, secret_field, text_field};
+use super::fields::{button_row, number_field, path_field, path_field_or, secret_field, text_field};
 use super::{cfg, update};
 use crate::icons::icon;
 use crate::settings::{Engine, Secret};
@@ -41,6 +41,32 @@ pub fn clipboard() -> SettingPage {
         number_field("Copies to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
         clear.keywords(["Clear history"]),
     ])])
+}
+
+pub fn dictation() -> SettingPage {
+    let clear = SettingItem::render(|_, _, _| {
+        button_row(Button::new("clear-dictations").outline().label("Clear dictations…").on_click(|_, window, cx| {
+            window.open_alert_dialog(cx, |dialog, _, _| {
+                dialog.confirm().title("Clear the dictations?").description("Their texts and recordings are deleted, and can't be brought back.").ok_text("Clear").on_ok(|_, window, cx| {
+                    if let Err(e) = crate::dictation::ask(crate::dictation::Do::Clear, "") {
+                        window.push_notification(Notification::error(e), cx);
+                    }
+                    true
+                })
+            });
+        }))
+    });
+    SettingPage::new("Dictation").icon(icon("mic")).groups([
+        SettingGroup::new().items([
+            SettingItem::new("Clean up dictated text", SettingField::switch(|cx| cfg(cx).dictation_clean, |v, cx| update(cx, |s| s.dictation_clean = v))),
+            number_field("Recordings to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32),
+            clear.keywords(["Clear dictations"]),
+        ]),
+        SettingGroup::new().title("Speech engine").items([
+            path_field_or("parakeet.dll", "Found automatically", |s| s.speech_dll.clone(), |s, v| s.speech_dll = v),
+            path_field_or("Speech model (.gguf)", "Found automatically", |s| s.speech_model.clone(), |s, v| s.speech_model = v),
+        ]),
+    ])
 }
 
 pub fn language() -> SettingPage {

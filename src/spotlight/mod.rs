@@ -7,19 +7,23 @@
 //!   order or the looks.
 //! - **sorting** (`rank`): a [`rank::Ranker`] merges what every source found
 //!   and orders it.
-//! - **visual** (`view`, `views/`): an [`view::ItemView`] draws an item's row
-//!   and, when the row is expanded, its detail component. Views are picked
-//!   by `Item::kind`.
+//! - **visual** (`view`, `views/`): an [`view::ItemView`] draws an item's
+//!   row. Views are picked by `Item::kind`.
 //!
-//! `engine` runs sourcing + sorting off the UI thread; `bar` is the window.
+//! `engine` runs sourcing + sorting off the UI thread; `bar` is the Search
+//! mode of the search window (`shell`), whose other mode is the clipboard
+//! history; `chrome` is the look they share.
 //!
-//! Like the settings window, the bar runs in its own process
+//! Like the settings window, the search window runs in its own process
 //! (`drawer.exe --spotlight`), so GPUI never shares a thread with the tray's
-//! clipboard and hotkey pumping. The tray starts it hidden at launch and
-//! shows / hides it on the shortcut; it hides itself when it loses focus.
+//! clipboard and hotkey pumping. The tray starts it hidden at launch and asks
+//! it to show a mode, or hide, on the shortcuts (`control`); it hides itself
+//! when it loses focus.
 
 mod bar;
 pub(crate) mod bias;
+pub(crate) mod chrome;
+pub(crate) mod control;
 pub(crate) mod engine;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
@@ -27,20 +31,22 @@ pub(crate) mod item;
 pub(crate) mod keys;
 pub(crate) mod rank;
 mod recent;
+pub(crate) mod shell;
 pub(crate) mod source;
 pub(crate) mod sources;
 pub(crate) mod view;
 pub(crate) mod views;
 
-pub use bar::run;
+pub use shell::run;
 
 use sources::everything;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-/// The bar's window title; the tray finds the window by it.
+/// The search window's title; the tray finds the window by it.
 pub const TITLE: &str = "Drawer Spotlight";
 
 fn wide(s: &str) -> Vec<u16> {
@@ -78,32 +84,25 @@ pub fn prewarm() {
 /// Actions picked in the bar run on it.
 static BEFORE: AtomicIsize = AtomicIsize::new(0);
 
-/// From the tray's shortcut: shows the bar, or hides it if it has focus.
+/// From the tray's shortcut: shows the search window in Search mode, or
+/// hides it if it shows that already.
 pub fn toggle() -> Result<(), String> {
-    toggle_window(find(), "--show")
+    toggle_mode(control::Mode::Search)
 }
 
-/// Shows or hides `h`, one of the bar's process's windows (the clipboard
-/// history is the other). Null if the process isn't running: then it starts
-/// with `flag`, which shows the window.
-pub fn toggle_window(h: HWND, flag: &str) -> Result<(), String> {
+/// In the tray: asks the search window to show `mode`, or to hide if it
+/// shows that already. Starts its process showing `mode` if it isn't running.
+pub fn toggle_mode(mode: control::Mode) -> Result<(), String> {
     let fg = unsafe { GetForegroundWindow() };
-    // From one of ours to the other, they're still for the window below.
-    if fg.is_null() || ![find(), crate::clipboard::find()].contains(&fg) {
+    // From one mode to the other, they're still for the window below.
+    if fg.is_null() || fg != find() {
         BEFORE.store(fg as isize, Ordering::Relaxed);
     }
-    if h.is_null() {
-        return spawn(Some(flag));
+    if find().is_null() {
+        return spawn(Some(mode.flag()));
     }
-    crate::log!("{flag}: {:?} visible {}, in front {:?}", h, unsafe { IsWindowVisible(h) } != 0, fg);
-    unsafe {
-        if IsWindowVisible(h) != 0 && fg == h {
-            ShowWindow(h, SW_HIDE);
-        } else {
-            show(h);
-        }
-    }
-    Ok(())
+    crate::log!("asking the search window for {mode:?}, in front {fg:?}");
+    if control::ask(mode) { Ok(()) } else { Err("The search window isn't answering; try again in a moment.".into()) }
 }
 
 /// In the tray: the window the bar was last opened over, if it's still there.
@@ -117,8 +116,8 @@ pub fn opened_over() -> HWND {
 /// for the bar to hide and puts the window it opened over back in front (the
 /// bar allowed us to take the foreground). Whether that window is in front now.
 pub fn give_focus_back() -> bool {
-    let ours = [find(), crate::clipboard::find()];
-    crate::pump_until(1000, || ours.iter().all(|&h| h.is_null() || unsafe { IsWindowVisible(h) } == 0));
+    let ours = find();
+    crate::pump_until(1000, || ours.is_null() || unsafe { IsWindowVisible(ours) } == 0);
     let before = opened_over();
     unsafe {
         if before.is_null() {
@@ -181,22 +180,83 @@ pub fn close() {
     }
 }
 
-/// Places the bar on the monitor under the mouse, a fifth of the way down,
-/// and brings it to the front.
-pub fn show(h: HWND) {
+/// A window of logical `size` at `dpi`, in pixels, with the frame Windows
+/// adds around it (`frame`).
+fn pixels(size: (f32, f32), dpi: u32, frame: (i32, i32)) -> (i32, i32) {
+    let px = |v: f32| (v * dpi as f32 / 96.).round() as i32;
+    (px(size.0) + frame.0, px(size.1) + frame.1)
+}
+
+/// The left edge that centres a window `width` wide in `work`.
+fn centred(work: RECT, width: i32) -> i32 {
+    work.left + (work.right - work.left - width) / 2
+}
+
+unsafe fn work_area(monitor: HMONITOR) -> RECT {
+    unsafe {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(monitor, &mut mi);
+        mi.rcWork
+    }
+}
+
+unsafe fn window_rect(h: HWND) -> RECT {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut r);
+        r
+    }
+}
+
+/// How much bigger than its content the window is.
+unsafe fn frame_of(h: HWND) -> (i32, i32) {
+    unsafe {
+        let (r, mut c): (RECT, RECT) = (window_rect(h), std::mem::zeroed());
+        GetClientRect(h, &mut c);
+        (r.right - r.left - c.right, r.bottom - r.top - c.bottom)
+    }
+}
+
+/// Gives the window a logical `size`, its top edge where it is and centred
+/// on its monitor, in one move. Sends WM_SIZE: not from inside a GPUI update.
+pub fn resize(h: HWND, size: (f32, f32)) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let (w, height) = pixels(size, GetDpiForWindow(h), frame_of(h));
+        let r = window_rect(h);
+        if (r.right - r.left, r.bottom - r.top) == (w, height) {
+            return;
+        }
+        let x = centred(work_area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)), w);
+        SetWindowPos(h, std::ptr::null_mut(), x, r.top, w, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Places the window, at the logical `size` it's about to show, on the monitor
+/// under the mouse, a fifth of the way down, and brings it to the front. Sends
+/// WM_SIZE: not from inside a GPUI update.
+pub fn show(h: HWND, size: (f32, f32)) {
+    if h.is_null() {
+        return;
+    }
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(mon, &mut mi);
-        let mut r: RECT = std::mem::zeroed();
-        GetWindowRect(h, &mut r);
-        let work = mi.rcWork;
-        let x = work.left + (work.right - work.left - (r.right - r.left)) / 2;
+        let work = work_area(mon);
         let y = work.top + (work.bottom - work.top) / 5;
-        SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+        let (mut dpi, mut dpi_y) = (96, 96);
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        // To a monitor at another scale, over there first, still hidden:
+        // Windows rescales a window as it crosses, which would undo the size.
+        if GetDpiForWindow(h) != dpi {
+            SetWindowPos(h, std::ptr::null_mut(), centred(work, window_rect(h).right - window_rect(h).left), y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let (w, height) = pixels(size, dpi, frame_of(h));
+        SetWindowPos(h, HWND_TOPMOST, centred(work, w), y, w, height, SWP_SHOWWINDOW);
         BringWindowToTop(h);
         SetForegroundWindow(h);
     }
@@ -210,5 +270,19 @@ pub fn hide() {
 pub fn hide_window(h: HWND) {
     if !h.is_null() {
         unsafe { ShowWindow(h, SW_HIDE) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_centres_by_the_monitor_s_scale() {
+        assert_eq!(pixels((680., 58.), 96, (0, 0)), (680, 58));
+        assert_eq!(pixels((780., 520.), 144, (0, 0)), (1170, 780));
+        assert_eq!(pixels((680., 58.), 120, (2, 1)), (852, 74));
+        let second = RECT { left: 1920, top: 0, right: 4480, bottom: 1400 };
+        assert_eq!((centred(second, 680), centred(second, 780)), (2860, 2810));
     }
 }

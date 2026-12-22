@@ -40,14 +40,21 @@ Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
 | `Ctrl+Alt+C` | Clean up the selected text in place (fillers, typos, punctuation) |
 | `Ctrl+Alt+O` | Snip a screen region → OCR → text on the clipboard |
 | `Ctrl+Alt+P` | Same, then clean the text up |
+| `Ctrl+Alt+S` | Capture the screen: drag a rectangle, or Ctrl+click a window → picture on the clipboard |
+| `Ctrl+Alt+D` | [Dictate](#dictation): press, talk, press again (or hold it while you talk) → text pasted and copied |
 | `Ctrl+Alt+T` | Windows Terminal in the active Explorer folder (off in After Effects, which has its own `Ctrl+Alt+T`) |
 | `Ctrl+Alt+Z` | [Zed](https://zed.dev/) with the files selected in Explorer, or its folder |
 | `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
-| `Alt+Space` | Show or hide the search bar |
-| `Ctrl+Alt+V` | Clipboard history |
+| `Alt+Space` | Search window: apps, files, folders and Drawer's actions |
+| `Ctrl+Alt+V` | Search window, on the clipboard history |
 
-The search bar's and the clipboard history's own keys (Enter opens or pastes, Ctrl+P pins, and so on) work only while that window is open.
+Search, the clipboard history and the dictations are the three modes of one window. The
+clipboard and dictation ones have a preview of the selected item beside the list; search is
+just the list. Each shortcut opens its mode, switches to it if another is showing, and
+closes the window if it shows that mode already; the tabs at the top switch too (the dictations
+have no shortcut until you give *Dictation history* one). Each mode's own keys (Enter opens
+or copies, Ctrl+P pins, and so on) work only while it shows.
 
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
 or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
@@ -110,12 +117,40 @@ never written to the log; keep the ini private.
 ## Clipboard history
 
 Drawer keeps what you copy: text (with its formatting), links, colours, files and images.
-`Ctrl+Alt+V` opens the list, newest first under the pinned; Enter pastes into the window
-you were in, Shift+Enter pastes plain text, and an image's text can be copied out with OCR.
+`Ctrl+Alt+V` opens the search window on it (or the Clipboard tab), newest first under the pinned; Enter copies,
+and Shift+Enter copies as plain text (for an image, the text in it, read with OCR). It never
+pastes: that's Ctrl+V, where you want it.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
 borrows the clipboard for. The history stays on this PC, unencrypted, in `clipboard\`
 next to `drawer.exe`; Settings → Clipboard turns it off, sets how many copies to keep
 (500 by default; images up to 1 GB in all) and clears it. Pinned copies are never dropped.
+
+## Dictation
+
+Press `Ctrl+Alt+D`, talk, and press it again; or hold it while you talk and let go. Esc
+cancels. The recording is turned into text on this PC, cleaned up like any other text
+(see *Text cleanup*), pasted into the window you're in when you stop, and left on the
+clipboard, so it's in the clipboard history too. If you've gone to another window
+by the time it's ready, it's only copied. If the clean-up fails you get the text as it was heard.
+A dictation can be up to 10 minutes long.
+
+**What it needs:** [FluidVoice](https://github.com/altic-dev/FluidVoice) installed, with its
+*fluid-speech-mini* model downloaded in it. Drawer uses FluidVoice's speech engine
+([parakeet.cpp](https://github.com/mudler/parakeet.cpp), MIT) and that model from where FluidVoice
+puts them; neither comes with Drawer. Settings → Dictation takes other paths, and a
+`parakeet\parakeet.dll` and a speech `.gguf` in `models\` next to `drawer.exe` are found too. The
+engine runs on the processor in a process of its own, loads while you talk, and is stopped
+after the same idle time as the cleanup model.
+
+**Languages:** English and other European languages. **Not Hebrew**: the model has no Hebrew letters at all,
+so Hebrew speech comes out as nothing or as nonsense in another alphabet.
+
+**The dictation history** (search for *Dictation history*, or the Dictation tab) keeps each dictation's
+raw and cleaned-up text and its recording, to copy, play or transcribe again. The recordings and texts
+stay on this PC, **unencrypted**, in `dictation\` next to `drawer.exe`. Settings → Dictation sets
+how many to keep (200) and clears them. Sound never leaves the PC; but if the cleanup engine is
+set to the cloud, the *text* is sent to Gemini or Claude like any text you clean up. Turn off *Clean up
+dictated text*, or choose *Local model only*, to keep that here too.
 
 ## Opening programs, zip and unzip
 

@@ -13,11 +13,15 @@ use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// How long a launch's thread stays around after opening something. The shell
 /// may still be talking to the program (DDE), and that needs the thread.
 const LINGER_MS: u64 = 2000;
+/// The clipboard format of a device-independent bitmap.
+const CF_DIB: u32 = 8;
 
 thread_local! {
     /// While a job waits on the user (the snip): the window it's for.
@@ -89,6 +93,31 @@ pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> Result<(), String> +
     }
 }
 
+/// [`launch`] for the windowed processes (search bar, clipboard): the result
+/// comes back through the receiver, for the window to act on. Never call the
+/// shell on a GPUI thread: starting a Store app pumps its messages, GPUI then
+/// runs a task inside the update that is waiting, and the process aborts.
+pub fn launch_then(what: String, f: impl FnOnce() -> Result<(), String> + Send + 'static) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    // If the thread can't start, `tx` is dropped and the receiver says so.
+    let _ = std::thread::Builder::new().name("launch".into()).spawn(move || {
+        let t = Instant::now();
+        let _com = crate::spotlight::sources::apps::ComApartment::enter();
+        let r = f().map_err(|e| failed(&what, t, &e));
+        let ok = r.is_ok();
+        let _ = tx.send(r);
+        if ok {
+            pump_for(LINGER_MS);
+        }
+    });
+    rx
+}
+
+/// What a [`launch_then`] receiver gave, as one result.
+pub fn launched(r: Result<Result<(), String>, futures::channel::oneshot::Canceled>) -> Result<(), String> {
+    r.unwrap_or_else(|_| Err("Could not start a thread to open it.".into()))
+}
+
 /// On WM_LAUNCH_FAILED. Leaves the tray icon alone: it may be another job's.
 pub fn show_failures() {
     let errors = std::mem::take(&mut *FAILURES.lock().unwrap_or_else(|p| p.into_inner()));
@@ -109,6 +138,45 @@ pub fn snip_text(c: &Ctx) -> Result<(), String> {
 
 pub fn snip_text_clean(c: &Ctx) -> Result<(), String> {
     snip_ocr(c.hwnd, true, &settings::get())
+}
+
+/// A rectangle or a window of the screen, as a picture on the clipboard.
+pub fn screenshot(c: &Ctx) -> Result<(), String> {
+    let Some(shot) = snip("Drag a region, or Ctrl+click a window…")? else { return Ok(()) };
+    let formats = [(clip::register("PNG"), shot.png()?), (CF_DIB, shot.dib())];
+    if !copy_formats(c.hwnd, &formats) {
+        return Err("Could not put the picture on the clipboard".into());
+    }
+    log!("captured {} × {}", shot.w, shot.h);
+    ui::notify(&format!("✓ Captured {} × {}, copied", shot.w, shot.h), Kind::Info);
+    Ok(())
+}
+
+/// A copy of the user's own, which the clipboard history keeps: what
+/// `clip::put` puts there, it leaves alone.
+fn copy_formats(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
+    clip::give_back();
+    // Another program may hold the clipboard for a moment.
+    if !pump_until(1000, || unsafe { OpenClipboard(hwnd) } != 0) {
+        return false;
+    }
+    unsafe {
+        EmptyClipboard();
+        let mut ok = true;
+        for (format, bytes) in formats {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            let p = if h.is_null() { std::ptr::null_mut() } else { GlobalLock(h) };
+            if p.is_null() {
+                ok = false;
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
+            GlobalUnlock(h);
+            ok &= !SetClipboardData(*format, h).is_null();
+        }
+        CloseClipboard();
+        ok
+    }
 }
 
 pub fn terminal(c: &Ctx) -> Result<(), String> {
@@ -206,8 +274,9 @@ fn clean_selection(hwnd: HWND, vk: u32, cfg: &Settings) -> Result<(), String> {
 }
 
 /// drawer's snip overlay. None = cancelled, or replaced by another shortcut.
-fn snip() -> Result<Option<Vec<u8>>, String> {
-    ui::set_busy(Some("Select a region…"));
+/// `busy` is what the tray icon says meanwhile.
+fn snip(busy: &str) -> Result<Option<crate::snip::Snip>, String> {
+    ui::set_busy(Some(busy));
     CANCEL_WAIT.set(false);
     WAITING.set(Some(unsafe { GetForegroundWindow() }));
     let cancelled = || CANCEL_WAIT.get() || PENDING_HOTKEY.get().0 != 0;
@@ -223,8 +292,8 @@ fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
     if !cfg.vision_key.is_set() {
         return Err("Set a Google Cloud Vision API key in Settings first".into());
     }
-    let Some(png) = snip()? else { return Ok(()) };
-    ocr_png(hwnd, png, clean, cfg)
+    let Some(shot) = snip("Select a region…")? else { return Ok(()) };
+    ocr_png(hwnd, shot.png()?, clean, cfg)
 }
 
 /// Reads the text in an image, puts it on the clipboard and says so.

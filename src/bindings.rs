@@ -159,6 +159,7 @@ pub enum Where {
     /// its box.
     Search,
     Clipboard,
+    Dictation,
 }
 
 /// GPUI's modifiers as MOD_* flags.
@@ -182,7 +183,7 @@ pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool, at: Wher
         return Recorded::Cancel;
     }
     // Delete removes a copy in the clipboard history, so there it's a key.
-    if plain && (key == "backspace" || key == "delete" && at != Where::Clipboard) {
+    if plain && (key == "backspace" || key == "delete" && !matches!(at, Where::Clipboard | Where::Dictation)) {
         return Recorded::Clear;
     }
     let Some(h) = pressed(key, ctrl, alt, shift, win) else { return Recorded::Wait };

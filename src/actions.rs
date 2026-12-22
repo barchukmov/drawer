@@ -71,7 +71,7 @@ const fn hk(mods: u32, vk: u32) -> Hotkey {
 const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
 const CTRL_SHIFT: u32 = MOD_CONTROL | MOD_SHIFT;
 
-pub static ALL: [Action; 11] = [
+pub static ALL: [Action; 14] = [
     Action {
         id: "layout-swap",
         title: "Swap keyboard language",
@@ -128,6 +128,39 @@ pub static ALL: [Action; 11] = [
         run: crate::jobs::snip_text_clean,
     },
     Action {
+        id: "screenshot",
+        title: "Capture the screen",
+        subtitle: "Drag a rectangle, or Ctrl+click a window; the picture goes to the clipboard",
+        keywords: "screenshot screen capture snip picture image window print",
+        icon: "camera",
+        how: How::Exclusive,
+        legacy: Some(("screenshot_hotkey", hk(CTRL_ALT, 'S' as u32))),
+        in_bar: true,
+        run: crate::jobs::screenshot,
+    },
+    Action {
+        id: "dictate",
+        title: "Dictate",
+        subtitle: "Start talking; again to stop, and the text is pasted and copied",
+        keywords: "dictation dictate voice speech microphone transcribe talk record",
+        icon: "mic",
+        how: How::Instant,
+        legacy: Some(("dictate_hotkey", hk(CTRL_ALT, 'D' as u32))),
+        in_bar: true,
+        run: crate::dictation::toggle,
+    },
+    Action {
+        id: "dictations",
+        title: "Dictation history",
+        subtitle: "What was dictated: copy it, or transcribe it again",
+        keywords: "dictation history voice speech recordings transcripts",
+        icon: "mic",
+        how: How::Instant,
+        legacy: None,
+        in_bar: true,
+        run: crate::dictation::toggle_window,
+    },
+    Action {
         id: "terminal",
         title: "Open Terminal here",
         subtitle: "Windows Terminal in the active Explorer folder",
@@ -174,7 +207,7 @@ pub static ALL: [Action; 11] = [
     Action {
         id: "clipboard",
         title: "Clipboard history",
-        subtitle: "Find and paste what was copied before",
+        subtitle: "Find what was copied before and copy it again",
         keywords: "clipboard history paste copied images files text",
         icon: "clipboard-list",
         how: How::Instant,

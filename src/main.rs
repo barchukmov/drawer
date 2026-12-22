@@ -6,6 +6,7 @@ mod calibrate;
 mod cleanup;
 mod clip;
 mod clipboard;
+mod dictation;
 mod elevate;
 mod http;
 mod icons;
@@ -54,6 +55,9 @@ pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
 /// From the tray itself: the clipboard window asked for something
 /// (`clipboard::next_request`).
 pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
+/// From dictation's threads, and the tray itself: news, or a text to paste
+/// (`dictation::session`).
+pub const WM_DICTATION: u32 = WM_APP + 9;
 /// WM_PAUSE_HOTKEYS wParam from the search bar: paused while it records a
 /// shortcut. Resumed when it says so, or when the bar is no longer shown.
 pub const PAUSE_FOR_BAR: usize = 2;
@@ -251,6 +255,7 @@ fn exclusive(hwnd: HWND, what: &str, job: impl FnOnce()) {
     job();
     clip::give_back();
     BUSY.set(false);
+    dictation::session::job_ended(hwnd);
     run_pending(hwnd);
 }
 
@@ -518,6 +523,7 @@ fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY if dictation::session::on_escape(hwnd, wp as i32) => 0,
         WM_HOTKEY => {
             on_hotkey(hwnd, wp as i32, lp);
             0
@@ -528,6 +534,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // The clipboard window has requests of its own.
             match actions::copydata(lp) {
                 Some((clipboard::COPYDATA, bytes)) => clipboard::asked(hwnd, bytes) as LRESULT,
+                Some((dictation::COPYDATA, bytes)) => dictation::asked(hwnd, bytes) as LRESULT,
                 Some((actions::COPYDATA_RUN, bytes)) => match actions::asked(bytes) {
                     Some(ix) => {
                         PostMessageW(hwnd, WM_RUN_ACTION, ix, 0);
@@ -559,6 +566,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     ui::notify(&e, ui::Kind::Error);
                 }
             });
+            0
+        }
+        WM_DICTATION => {
+            // A text waits while another job runs: `exclusive` asks again after it.
+            if dictation::session::on_events(hwnd) && !BUSY.get() {
+                exclusive(hwnd, "dictation", || dictation::session::deliver(hwnd));
+            }
             0
         }
         WM_LAUNCH_FAILED => {
@@ -602,12 +616,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_TIMER if wp == dictation::session::TIMER_HOLD || wp == dictation::session::TIMER_STATUS => {
+            dictation::session::on_timer(hwnd, wp);
+            0
+        }
         WM_TIMER if wp == TIMER_UPDATE => {
-            update::check(hwnd);
+            // Restarting would lose what's being said.
+            if !dictation::session::busy() {
+                update::check(hwnd);
+            }
             0
         }
         WM_TIMER if wp == TIMER_IDLE => {
-            cleanup::idle_check(&settings::get());
+            let s = settings::get();
+            cleanup::idle_check(&s);
+            dictation::engine::idle_check(&s);
             0
         }
         WM_CALIBRATE => {
@@ -615,6 +638,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 BUSY.set(true);
                 calibrate::run(hwnd, wp != 1);
                 BUSY.set(false);
+                dictation::session::job_ended(hwnd);
             }
             0
         }
@@ -638,6 +662,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ui::close_settings();
             spotlight::close();
             cleanup::stop_server();
+            dictation::engine::stop();
             ui::remove_tray(hwnd);
             PostQuitMessage(0);
             0
@@ -683,10 +708,13 @@ pub fn find_running() -> HWND {
 
 fn main() {
     log::init();
+    log::catch_panics();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // The admin-launch helper and its setup: no window, no tray, just the job.
+    // The speech engine, the admin-launch helper and its setup: no window, no
+    // tray, just the job.
     match args.first().map(String::as_str) {
+        Some(dictation::engine::FLAG) => std::process::exit(dictation::engine::child_main(&args[1..])),
         Some(elevate::LAUNCH) => std::process::exit(elevate::helper_main()),
         Some(flag @ (elevate::SETUP | elevate::REMOVE)) => {
             let r = if flag == elevate::SETUP { elevate::setup(args.get(1).map(String::as_str)) } else { elevate::remove() };
@@ -701,7 +729,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--spotlight") {
-        spotlight::run(args.iter().any(|a| a == "--show"), args.iter().any(|a| a == clipboard::SHOW));
+        spotlight::run(spotlight::control::Mode::ALL.into_iter().find(|m| args.iter().any(|a| a == m.flag())));
         return;
     }
     if args.iter().any(|a| a == "--import-copyq") {
@@ -802,6 +830,7 @@ fn main() {
         }
         spotlight::prewarm();
         clipboard::capture::start();
+        dictation::open_store();
         log!("drawer started");
         if args.iter().any(|a| a == update::AFTER_UPDATE) {
             // The old copy quit for this one; say so, or the restart is silent.

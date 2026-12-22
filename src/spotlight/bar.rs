@@ -1,8 +1,10 @@
-//! The bar's window: the query box and the result list. It only wires the
-//! layers together: `engine` (sources + ranker) finds and orders, `views`
-//! draw.
+//! The search window's Search mode: the query box and, under it, the
+//! results; the window is only as tall as they need. It only wires the layers together: `engine`
+//! (sources + ranker) finds and orders, `views` draw, `chrome` frames.
 
 use super::bias;
+use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+use super::control::Mode;
 use super::engine;
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::settings::{describe, Hotkey};
@@ -12,25 +14,33 @@ use super::rank::{Ranker, Relevance};
 use super::source::Activation;
 use super::view::Views;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Sizable as _, Theme,
-    input::{Input, InputEvent, InputState},
+    h_flex, ActiveTheme as _,
+    input::{InputEvent, InputState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
-const WIDTH: f32 = 680.;
-const BAR_H: f32 = 56.;
-const ROW_H: f32 = 48.;
+const LIMIT: usize = 50;
+pub(crate) const WIDTH: f32 = 680.;
 /// Rows shown before the list scrolls.
 const MAX_ROWS: usize = 8;
-/// Space around the list.
-const LIST_PAD: f32 = 6.;
-const LIMIT: usize = 50;
 /// Group name of a result row, so its buttons can show on hover.
 const ROW_GROUP: &str = "result-row";
+
+/// The window's height with `rows` results (or "No results") under the query
+/// box, and the bottom line if it has something to say.
+pub(crate) fn height(rows: usize, footer: bool) -> f32 {
+    let mut h = HEADER_H + 2.; // the frame's border
+    if rows > 0 {
+        h += 1. + rows.min(MAX_ROWS) as f32 * ROW_H + LIST_PAD * 2.;
+    }
+    if footer {
+        h += 1. + FOOTER_H;
+    }
+    h
+}
 
 /// The folder a result's "favorite folder" means: a folder itself, or a
 /// file's parent. None for things that aren't files.
@@ -40,7 +50,7 @@ fn folder_of(item: &Item) -> Option<String> {
     dir.map(|d| d.display().to_string())
 }
 
-struct Bar {
+pub(crate) struct Bar {
     input: Entity<InputState>,
     ranker: Arc<dyn Ranker>,
     views: Views,
@@ -51,8 +61,6 @@ struct Bar {
     /// query last changed. Until then it stays on the top result as later
     /// results merge in; after, it follows the item they picked.
     moved: bool,
-    /// The expanded item's id.
-    expanded: Option<String>,
     /// The query the shown results are for.
     shown_for: String,
     /// Some sources haven't answered yet.
@@ -63,6 +71,8 @@ struct Bar {
     enter: Option<Activation>,
     cancel: Arc<AtomicBool>,
     _search: Option<Task<()>>,
+    /// An item is being opened on a launch thread.
+    launching: bool,
     scroll: ScrollHandle,
     /// Typing a nickname for this item; the query to go back to.
     naming: Option<(Item, String)>,
@@ -94,19 +104,9 @@ struct Recall {
 }
 
 impl Bar {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps, files and folders"));
-        let bar = cx.weak_entity();
-        let own = window.window_handle();
         let subs = vec![
-            // Before the key bindings of gpui-kit's widgets, which would take
-            // some of ours (Tab moves the focus).
-            cx.intercept_keystrokes(move |ev, window, cx| {
-                // The clipboard history's window is in this process too.
-                if window.window_handle() == own {
-                    let _ = bar.update(cx, |this, cx| this.on_key(&ev.keystroke, window, cx));
-                }
-            }),
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::Change = ev {
                     if this.naming.is_some() {
@@ -121,27 +121,6 @@ impl Bar {
                     }
                 }
             }),
-            cx.observe_window_activation(window, |this, window, cx| {
-                (this.browsing, this.left) = (None, None);
-                if window.is_window_active() {
-                    this.read_shortcuts();
-                    this.input.update(cx, |s, cx| {
-                        s.focus(window, cx);
-                        s.select_all(window, cx);
-                    });
-                } else {
-                    // Clicked away or opened something: get out of the way.
-                    this.expanded = None;
-                    this.notice = None;
-                    this.enter = None;
-                    this.finish_recording(None, false, window, cx);
-                    if let Some((_, query)) = this.naming.take() {
-                        this.input.update(cx, |s, cx| s.set_value(query, window, cx));
-                    }
-                    super::hide();
-                    this.fit(window);
-                }
-            }),
         ];
         input.update(cx, |s, cx| s.focus(window, cx));
         let mut bar = Bar {
@@ -152,13 +131,13 @@ impl Bar {
             errors: Vec::new(),
             selected: 0,
             moved: false,
-            expanded: None,
             shown_for: String::new(),
             pending: false,
             held: None,
             enter: None,
             cancel: Arc::new(AtomicBool::new(false)),
             _search: None,
+            launching: false,
             scroll: ScrollHandle::new(),
             naming: None,
             recording: None,
@@ -172,6 +151,28 @@ impl Bar {
         };
         bar.read_shortcuts();
         bar
+    }
+
+    /// The window opened in this mode, or switched to it.
+    pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.browsing, self.left) = (None, None);
+        self.read_shortcuts();
+        self.input.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The window closed, or switched to the other mode.
+    pub(crate) fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.browsing, self.left) = (None, None);
+        self.notice = None;
+        self.enter = None;
+        self.finish_recording(None, false, window, cx);
+        if let Some((_, query)) = self.naming.take() {
+            self.input.update(cx, |s, cx| s.set_value(query, window, cx));
+        }
     }
 
     fn read_shortcuts(&mut self) {
@@ -259,7 +260,7 @@ impl Bar {
         }
         if text.trim().is_empty() {
             self._search = None;
-            self.show(text, engine::Outcome { items: Vec::new(), errors: Vec::new() }, false, window, cx);
+            self.show(text, engine::Outcome { items: Vec::new(), errors: Vec::new() }, false, cx);
             return;
         }
         let ranker = self.ranker.clone();
@@ -285,7 +286,7 @@ impl Bar {
         }
         if p.replaces(&outcome) {
             self.held = None;
-            self.show(query, outcome, !p.done, window, cx);
+            self.show(query, outcome, !p.done, cx);
             if p.done || engine::sure(&self.shown_for, &self.items) {
                 if let Some(how) = self.enter.take() {
                     self.activate(how, window, cx);
@@ -306,7 +307,7 @@ impl Bar {
         }
         let Some(how) = self.enter.take() else { return };
         if let Some(outcome) = self.held.take() {
-            self.show(query, outcome, true, window, cx);
+            self.show(query, outcome, true, cx);
             self.activate(how, window, cx);
         }
     }
@@ -322,7 +323,7 @@ impl Bar {
         }
     }
 
-    fn show(&mut self, query: String, outcome: engine::Outcome, pending: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(&mut self, query: String, outcome: engine::Outcome, pending: bool, cx: &mut Context<Self>) {
         // A newer query may have finished first.
         if query != self.query(cx) {
             return;
@@ -341,43 +342,12 @@ impl Bar {
         self.shown_for = query;
         self.pending = pending;
         self.selected = keep.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
-        if let Some(id) = &self.expanded {
-            if !self.items.iter().any(|i| &i.id == id) {
-                self.expanded = None;
-            }
-        }
         self.scroll.scroll_to_item(self.selected);
-        self.fit(window);
         cx.notify();
-    }
-
-    /// The list's height: rows (up to MAX_ROWS), plus an open detail.
-    fn list_height(&self) -> f32 {
-        let rows = self.items.len() + self.errors.len() + self.notice.is_some() as usize + self.no_results() as usize;
-        if rows == 0 {
-            return 0.;
-        }
-        let detail = self.expanded_item().map_or(0., |it| f32::from(self.views.get(it.kind).detail_height()));
-        rows.min(MAX_ROWS) as f32 * ROW_H + detail + LIST_PAD * 2.
     }
 
     fn no_results(&self) -> bool {
         self.items.is_empty() && self.errors.is_empty() && self.notice.is_none() && !self.pending && !self.shown_for.trim().is_empty()
-    }
-
-    fn expanded_item(&self) -> Option<&Item> {
-        let id = self.expanded.as_ref()?;
-        self.items.iter().find(|i| &i.id == id)
-    }
-
-    /// Sizes the window to the content; the top edge stays put.
-    fn fit(&self, window: &mut Window) {
-        let list = self.list_height();
-        let h = BAR_H + if list > 0. { 1. + list } else { 0. };
-        let want = size(px(WIDTH), px(h));
-        if window.bounds().size != want {
-            window.resize(want);
-        }
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -391,33 +361,47 @@ impl Bar {
         cx.notify();
     }
 
-    fn toggle_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.items.get(self.selected) else { return };
-        if self.views.get(item.kind).detail_height() == px(0.) {
-            return;
+    /// Opens the selected item on a launch thread (see `jobs::launch_then`),
+    /// then hides the bar, or shows why it didn't open.
+    fn activate(&mut self, how: Activation, window: &mut Window, cx: &mut Context<Self>) {
+        if self.launching {
+            return; // Enter again while the first is still opening
         }
-        self.expanded = if self.expanded.as_deref() == Some(&item.id) { None } else { Some(item.id.clone()) };
-        self.fit(window);
-        cx.notify();
+        let Some(item) = self.items.get(self.selected).cloned() else { return };
+        // The histories are this window's other modes: no need to ask the tray.
+        let mode = crate::actions::by_item_id(&item.id).filter(|_| item.source == crate::actions::SOURCE).and_then(|a| match a.id {
+            "clipboard" => Some(Mode::Clipboard),
+            "dictations" => Some(Mode::Dictation),
+            _ => None,
+        });
+        if let Some(mode) = mode {
+            super::history::record(&self.shown_for, &item.id);
+            return super::shell::switch_to(mode, window, cx);
+        }
+        let sources = super::sources::all(&crate::settings::load());
+        let Some(src) = sources.iter().find(|s| s.name() == item.source).cloned() else { return };
+        self.launching = true;
+        let (query, id) = (self.shown_for.clone(), item.id.clone());
+        let done = crate::jobs::launch_then(item.title.clone(), move || src.activate(&item, how));
+        cx.spawn_in(window, async move |this, cx| {
+            let r = crate::jobs::launched(done.await);
+            let _ = this.update(cx, |this, cx| this.launched(&query, &id, r, cx));
+        })
+        .detach();
     }
 
-    fn activate(&mut self, how: Activation, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.items.get(self.selected).cloned() else { return };
-        let sources = super::sources::all(&crate::settings::load());
-        let Some(src) = sources.iter().find(|s| s.name() == item.source) else { return };
-        match src.activate(&item, how) {
+    fn launched(&mut self, query: &str, id: &str, r: Result<(), String>, cx: &mut Context<Self>) {
+        self.launching = false;
+        match r {
             Ok(()) => {
-                super::history::record(&self.shown_for, &item.id);
-                super::recent::remember(&self.shown_for);
+                super::history::record(query, id);
+                super::recent::remember(query);
                 (self.browsing, self.left) = (None, None);
-                self.expanded = None;
-                self.fit(window);
                 super::hide();
             }
             Err(e) => {
                 crate::log!("spotlight: {e}");
                 self.errors = vec![e];
-                self.fit(window);
                 cx.notify();
             }
         }
@@ -472,10 +456,9 @@ impl Bar {
         match done {
             Ok(()) => {
                 self.errors.clear();
-                self.fit(window);
                 self.rerank(cx);
             }
-            Err(e) => self.show_error(e, window, cx),
+            Err(e) => self.show_error(e, cx),
         }
     }
 
@@ -485,14 +468,13 @@ impl Bar {
         // Only items the tray can find again by id can be opened by a shortcut.
         let sources = super::sources::all(&crate::settings::load());
         if !sources.iter().find(|s| s.name() == item.source).is_some_and(|s| s.resolve(&item.id).is_some()) {
-            return self.show_error(format!("{} can't have a shortcut.", item.title), window, cx);
+            return self.show_error(format!("{} can't have a shortcut.", item.title), cx);
         }
         self.recording = Some(item);
         self.errors.clear();
         self.notice = None;
         window.focus(&self.focus, cx);
         crate::tell_tray(crate::WM_PAUSE_HOTKEYS, crate::PAUSE_FOR_BAR);
-        self.fit(window);
         cx.notify();
     }
 
@@ -504,7 +486,7 @@ impl Bar {
             if let Some(h) = hotkey {
                 if let Err(e) = bindings::check_free(h) {
                     self.recording = Some(item); // try another combination
-                    return self.show_error(e, window, cx);
+                    return self.show_error(e, cx);
                 }
             }
             let mut s = crate::settings::load();
@@ -533,14 +515,12 @@ impl Bar {
         // After the reload, so the tray registers the new set.
         crate::tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
         self.input.update(cx, |s, cx| s.focus(window, cx));
-        self.fit(window);
         cx.notify();
     }
 
-    fn show_error(&mut self, e: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_error(&mut self, e: String, cx: &mut Context<Self>) {
         crate::log!("spotlight: {e}");
         self.errors = vec![e];
-        self.fit(window);
         cx.notify();
     }
 
@@ -565,7 +545,7 @@ impl Bar {
         self.input.update(cx, |s, cx| s.set_value(query, window, cx));
         match result {
             Ok(()) => self.rerank(cx),
-            Err(e) => self.show_error(e, window, cx),
+            Err(e) => self.show_error(e, cx),
         }
     }
 
@@ -575,13 +555,12 @@ impl Bar {
             Command::Open => self.enter(Activation::Open, window, cx),
             Command::Reveal => self.enter(Activation::Reveal, window, cx),
             Command::Admin => self.enter(Activation::Admin, window, cx),
-            Command::Details => self.toggle_expanded(window, cx),
             _ if self.items.is_empty() => {}
             _ => self.bias_action(self.selected, command, window, cx),
         }
     }
 
-    fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ks.modifiers;
         if self.recording.is_some() {
             cx.stop_propagation();
@@ -590,7 +569,7 @@ impl Bar {
                 Recorded::Cancel => self.finish_recording(None, false, window, cx),
                 Recorded::Clear => self.finish_recording(None, true, window, cx),
                 Recorded::Set(h) => self.finish_recording(Some(h), true, window, cx),
-                Recorded::Refused(why) => self.show_error(why.into(), window, cx),
+                Recorded::Refused(why) => self.show_error(why.into(), cx),
             }
             return;
         }
@@ -623,13 +602,15 @@ impl Bar {
                 true
             }
             "pagedown" => {
-                self.select(self.selected + MAX_ROWS, cx);
+                self.select(self.selected + chrome::PAGE, cx);
                 true
             }
             "pageup" => {
-                self.select(self.selected.saturating_sub(MAX_ROWS), cx);
+                self.select(self.selected.saturating_sub(chrome::PAGE), cx);
                 true
             }
+            // Tab would take the focus out of the query box.
+            "tab" => true,
             "escape" => {
                 (self.browsing, self.left) = (None, None);
                 // Like Spotlight: the first Esc clears, the next one closes.
@@ -712,23 +693,14 @@ impl Bar {
     }
 
     fn render_row(&self, ix: usize, item: &Item, b: &bias::Bias, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let controls = self.bias_controls(ix, item, b, ix == self.selected, cx);
-        let theme = cx.theme();
-        let view = self.views.get(item.kind);
         let selected = ix == self.selected;
-        let expandable = view.detail_height() > px(0.);
-        let expanded = self.expanded.as_deref() == Some(&item.id);
-        let detail = if expanded { view.detail(item, cx) } else { None };
-        let (sel_bg, hover_bg, muted) = (theme.accent, theme.accent.opacity(0.5), theme.muted_foreground);
-        v_flex()
+        let controls = self.bias_controls(ix, item, b, selected, cx);
+        let content = self.views.get(item.kind).row(item, cx);
+        chrome::row(selected, cx)
             .id(ix)
             .group(ROW_GROUP)
-            .mx(px(LIST_PAD))
-            .rounded(px(8.))
-            .when(selected, |d| d.bg(sel_bg))
-            .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
-                // Only if it moved: Windows says so, too, when the bar resizes under it.
+                // Only if it moved: Windows says so, too, when the window changes under it.
                 if this.pointer.replace(ev.position).is_some_and(|p| p != ev.position) {
                     this.stop_browsing();
                 }
@@ -743,167 +715,81 @@ impl Bar {
                     this.activate(Activation::Open, window, cx);
                 }
             }))
-            .child(
-                h_flex()
-                    .h(px(ROW_H))
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .child(view.row(item, cx))
-                    .child(controls)
-                    .when(expandable, |d| {
-                        d.child(
-                            div()
-                                .id(("expand", ix))
-                                .p_1()
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(gpui_kit::black().opacity(0.08)))
-                                .child(super::views::icon(if expanded { "chevron-down" } else { "chevron-right" }).size(px(14.)).text_color(muted))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.select(ix, cx);
-                                    this.toggle_expanded(window, cx);
-                                    cx.stop_propagation();
-                                })),
-                        )
-                    }),
-            )
-            .when_some(detail, |d, detail| d.child(div().h(view.detail_height()).px(px(42.)).pb_3().child(detail)))
+            .child(content)
+            .child(controls)
     }
 
-    fn message_row(&self, icon: &'static str, text: String, cx: &App) -> impl IntoElement {
-        h_flex()
-            .h(px(ROW_H))
-            .mx(px(LIST_PAD))
-            .px_3()
-            .gap_3()
-            .items_center()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(super::views::icon(icon).size(px(18.)))
-            .child(div().flex_1().min_w_0().line_clamp(2).child(text))
+    /// Rows under the query box: the results, else "No results", else none.
+    fn rows(&self) -> usize {
+        if self.no_results() { 1 } else { self.items.len() }
+    }
+
+    /// Whether the bottom line shows: under results for their keys, or when
+    /// there's something to say or a name or shortcut being given.
+    fn has_footer(&self) -> bool {
+        !self.items.is_empty() || !self.errors.is_empty() || self.notice.is_some() || self.naming.is_some() || self.recording.is_some()
+    }
+
+    /// The window's height for what's shown.
+    pub(crate) fn height(&self) -> f32 {
+        height(self.rows(), self.has_footer())
+    }
+
+    /// The footer: what went wrong or happened, else what the keys do.
+    fn footer(&self, cx: &App) -> Div {
+        use super::views::key_hint;
+        let say = |text: &'static str| h_flex().child(text);
+        let hints: Vec<Div> = if self.naming.is_some() {
+            vec![say("Enter saves · Esc cancels")]
+        } else if self.recording.is_some() {
+            vec![say("Press the keys · Backspace removes · Esc cancels")]
+        } else if self.items.is_empty() {
+            vec![]
+        } else {
+            [(Command::Open, "Open"), (Command::Reveal, "Show in folder"), (Command::Admin, "As admin"), (Command::Pin, "Pin"), (Command::Nickname, "Nickname")]
+                .into_iter()
+                .filter_map(|(c, what)| key_hint(c, what, cx))
+                .collect()
+        };
+        let said = if self.errors.is_empty() { self.notice.clone() } else { Some(self.errors.join(" · ")) };
+        chrome::footer(said.as_deref(), hints, cx)
     }
 }
 
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let list_h = self.list_height();
         let b = bias::current();
         let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, &b, cx).into_any_element()).collect();
-        let naming = self.naming.as_ref().map(|(item, _)| item.title.clone());
-        let recording = self.recording.as_ref().map(|item| item.title.clone());
-        let messages: Vec<_> = self
-            .errors
-            .iter()
-            .map(|e| self.message_row("triangle-alert", e.clone(), cx).into_any_element())
-            .chain(self.notice.iter().map(|n| self.message_row("keyboard", n.clone(), cx).into_any_element()))
-            .chain(self.no_results().then(|| self.message_row("search", "No results".into(), cx).into_any_element()))
-            .collect();
+        let empty = self.no_results().then(|| chrome::message("search", "No results", cx));
+        let list = (self.rows() > 0).then(|| div().id("results").size_full().py(px(LIST_PAD)).overflow_y_scroll().track_scroll(&self.scroll).children(empty).children(rows));
+        let footer = self.has_footer().then(|| self.footer(cx));
         let theme = cx.theme();
-        v_flex()
-            .size_full()
-            .bg(theme.popover)
-            .text_color(theme.popover_foreground)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(12.))
-            .overflow_hidden()
+        let chip = |text: String, bg: Hsla| div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(bg).text_sm().child(text).into_any_element();
+        let (icon, extras) = match (&self.recording, &self.naming) {
+            (Some(item), _) => ("keyboard", vec![chip(format!("Shortcut for {}", item.title), theme.primary.opacity(0.18))]),
+            (None, Some((item, _))) => ("tag", vec![chip(format!("Nickname for {}", item.title), theme.secondary)]),
+            _ => ("search", vec![]),
+        };
+        chrome::frame(cx)
             .track_focus(&self.focus)
-            .child(
-                h_flex()
-                    .h(px(BAR_H))
-                    .flex_shrink_0()
-                    .px_4()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        super::views::icon(if recording.is_some() {
-                            "keyboard"
-                        } else if naming.is_some() {
-                            "tag"
-                        } else {
-                            "search"
-                        })
-                        .size(px(20.))
-                        .text_color(theme.muted_foreground),
-                    )
-                    .when_some(recording.clone(), |d, title| {
-                        d.child(div().flex_shrink_0().max_w(px(260.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.primary.opacity(0.18)).text_sm().child(format!("Shortcut for {title}")))
-                    })
-                    .when_some(naming.clone(), |d, title| {
-                        d.child(div().flex_shrink_0().max_w(px(260.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.secondary).text_sm().child(format!("Nickname for {title}")))
-                    })
-                    .child(Input::new(&self.input).appearance(false).large().flex_1())
-                    .when(naming.is_some(), |d| d.child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child("Enter saves · Esc cancels")))
-                    .when(recording.is_some(), |d| {
-                        d.child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child("Press the keys · Backspace removes · Esc cancels"))
-                    }),
-            )
-            .when(list_h > 0., |d| {
-                d.child(div().h(px(1.)).flex_shrink_0().bg(theme.border)).child(
-                    div()
-                        .id("results")
-                        .h(px(list_h))
-                        .py(px(LIST_PAD))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .children(messages)
-                        .children(rows),
-                )
-            })
+            .child(chrome::header(icon, &self.input, Mode::Search, extras, cx))
+            .when_some(list, |d, list| d.child(chrome::line(cx)).child(div().flex_1().min_h_0().child(list)))
+            .when_some(footer, |d, footer| d.child(chrome::line(cx)).child(footer))
     }
 }
 
-/// `drawer.exe --spotlight [--show | --show-clipboard]`: runs the bar, and
-/// the clipboard history's window, until the tray closes it.
-pub fn run(show: bool, show_clipboard: bool) {
-    if !super::find().is_null() {
-        return; // already running
+#[cfg(test)]
+mod tests {
+    // not `*`: gpui-kit has a `test` macro of its own
+    use super::{height, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+
+    #[test]
+    fn the_window_is_as_tall_as_what_it_shows() {
+        let bare = HEADER_H + 2.;
+        assert_eq!(height(0, false), bare);
+        assert_eq!(height(0, true), bare + 1. + FOOTER_H); // only an error
+        assert_eq!(height(1, false), bare + 1. + ROW_H + LIST_PAD * 2.); // "No results"
+        assert_eq!(height(3, true), bare + 2. + 3. * ROW_H + LIST_PAD * 2. + FOOTER_H);
+        assert_eq!(height(50, true), height(8, true)); // then it scrolls
     }
-    // Read the installed apps now, so they're ready by the first search.
-    super::sources::apps::prewarm();
-    application().with_assets(crate::icons::Assets).run(move |cx| {
-        init(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(WIDTH), px(BAR_H)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some(super::TITLE.into()), appears_transparent: true, traffic_light_position: None }),
-            kind: WindowKind::PopUp,
-            focus: show,
-            show,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
-        open_window(options, cx, move |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
-            window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
-            let bar = cx.new(|cx| Bar::new(window, cx));
-            // A window opened hidden is created at Windows' default size
-            // (CW_USEDEFAULT, most of the screen wide); GPUI only applies the
-            // bounds asked for above when it activates the window itself. We
-            // show it with our own SetWindowPos (`super::show`), which keeps
-            // the size, so size it now or the first show comes up wide.
-            bar.read(cx).fit(window);
-            bar
-        })
-        .detach_and_log_err(cx);
-        crate::clipboard::window::create(show_clipboard, cx);
-        if show || show_clipboard {
-            // Place it once the window exists.
-            // Waiting without blocking: the windows are made on this thread.
-            cx.spawn(async move |cx| {
-                for _ in 0..300 {
-                    let h = if show { super::find() } else { crate::clipboard::find() };
-                    if !h.is_null() {
-                        super::show(h);
-                        break;
-                    }
-                    cx.background_executor().timer(Duration::from_millis(10)).await;
-                }
-            })
-            .detach();
-        }
-    });
 }

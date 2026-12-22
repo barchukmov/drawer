@@ -256,6 +256,7 @@ fn place_name(place: Where) -> &'static str {
         Where::Anywhere => "Anywhere",
         Where::Search => "In search",
         Where::Clipboard => "In clipboard history",
+        Where::Dictation => "In dictations",
     }
 }
 
@@ -293,7 +294,7 @@ fn window_group(source: &'static str) -> SettingGroup {
 }
 
 pub fn page(cx: &App) -> SettingPage {
-    SettingPage::new("Shortcuts").icon(icon("keyboard")).groups([anywhere_group(cx), window_group(keys::SEARCH), window_group(keys::CLIPBOARD)])
+    SettingPage::new("Shortcuts").icon(icon("keyboard")).groups([anywhere_group(cx), window_group(keys::SEARCH), window_group(keys::CLIPBOARD), window_group(keys::DICTATION)])
 }
 
 #[cfg(test)]

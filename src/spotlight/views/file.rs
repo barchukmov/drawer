@@ -1,11 +1,10 @@
-//! Files and folders: an icon by type, name over folder; expanded, the
-//! full path, size, age and what the keys do.
+//! Files and folders: an icon by type, name over folder, a file's size.
 
 use crate::spotlight::item::Item;
 use crate::spotlight::keys::{self, Command};
 use crate::spotlight::sources::everything::FileHit;
 use crate::spotlight::view::ItemView;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, ActiveTheme as _};
 use gpui_kit::*;
 use std::time::SystemTime;
 
@@ -53,14 +52,6 @@ pub fn ago(t: SystemTime) -> String {
     }
 }
 
-pub(super) fn fact(label: &'static str, value: String, cx: &App) -> impl IntoElement {
-    h_flex()
-        .gap_3()
-        .min_w_0()
-        .child(div().w(px(72.)).flex_shrink_0().text_color(cx.theme().muted_foreground).child(label))
-        .child(div().min_w_0().truncate().child(value))
-}
-
 /// The keys for a command, if it has any.
 pub(crate) fn key_hint(command: Command, what: &'static str, cx: &App) -> Option<Div> {
     let keys = keys::hint(command)?;
@@ -87,38 +78,4 @@ impl ItemView for File {
             .into_any_element()
     }
 
-    fn detail(&self, item: &Item, cx: &App) -> Option<AnyElement> {
-        let hit = item.data::<FileHit>()?;
-        let mut facts = v_flex().gap_1().child(fact("Path", hit.path.display().to_string(), cx));
-        if let Some(n) = hit.size {
-            facts = facts.child(fact("Size", format!("{} ({n} bytes)", size_text(n)), cx));
-        }
-        if let Some(t) = hit.modified {
-            facts = facts.child(fact("Modified", ago(t), cx));
-        }
-        if hit.run_count > 0 {
-            facts = facts.child(fact("Opened", format!("{} time{} from search", hit.run_count, if hit.run_count == 1 { "" } else { "s" }), cx));
-        }
-        Some(
-            v_flex()
-                .size_full()
-                .justify_between()
-                .text_xs()
-                .child(facts)
-                .child(
-                    h_flex()
-                        .gap_4()
-                        .text_color(cx.theme().muted_foreground)
-                        .children(key_hint(Command::Open, "Open", cx))
-                        .children(key_hint(Command::Reveal, "Show in folder", cx))
-                        .children(key_hint(Command::Admin, "As admin", cx))
-                        .children(key_hint(Command::Details, "Collapse", cx)),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn detail_height(&self) -> Pixels {
-        px(112.)
-    }
 }

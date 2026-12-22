@@ -98,6 +98,8 @@ struct Server {
 
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
+/// One start at a time: a second would take the first for a stuck one.
+static STARTING: Mutex<()> = Mutex::new(());
 /// Job object that kills llama-server if drawer dies without cleaning up.
 static JOB: Mutex<isize> = Mutex::new(0);
 
@@ -141,13 +143,14 @@ pub fn model_path(cfg: &Settings) -> String {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && !crate::dictation::engine::is_speech_model(p))
         .collect();
     found.sort();
     found.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or(configured)
 }
 
-fn job() -> HANDLE {
+/// Processes in it end with drawer, however that ends.
+pub fn job() -> HANDLE {
     let mut j = JOB.lock().unwrap();
     if *j == 0 {
         unsafe {
@@ -170,6 +173,7 @@ fn alive(process: isize) -> bool {
 /// Starts llama-server unless something already answers on the port, and
 /// waits up to 60 s for the model to load.
 pub fn start_server(cfg: &Settings) -> Result<(), String> {
+    let _one = STARTING.lock().unwrap_or_else(|p| p.into_inner());
     touch();
     if healthy(cfg) {
         return Ok(());
@@ -225,6 +229,9 @@ pub fn local(text: &str, cfg: &Settings) -> Result<String, String> {
     let body = json!({"prompt": prompt, "n_predict": 2048, "temperature": 0, "stop": ["<|im_end|>"], "cache_prompt": true});
     let j = http::post_json(&format!("{}/completion", base_url(cfg)), &[], &body, 120_000).map_err(|e| format!("Local model: {e}"))?;
     touch();
+    if j["stop_type"] == "limit" || j["stopped_limit"] == true || j["truncated"] == true {
+        return Err("The text is too long for the local cleanup model".into());
+    }
     j["content"].as_str().map(|s| s.trim().to_string()).ok_or_else(|| "Local model returned no text".into())
 }
 
