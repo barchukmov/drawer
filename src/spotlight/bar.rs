@@ -167,6 +167,7 @@ impl Bar {
     /// The window closed, or switched to the other mode.
     pub(crate) fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.browsing, self.left) = (None, None);
+        self.launching = false;
         self.notice = None;
         self.enter = None;
         self.finish_recording(None, false, window, cx);
@@ -375,27 +376,39 @@ impl Bar {
             _ => None,
         });
         if let Some(mode) = mode {
-            super::history::record(&self.shown_for, &item.id);
+            Self::record_pick(&self.shown_for, &item.id);
             return super::shell::switch_to(mode, window, cx);
         }
         let sources = super::sources::all(&crate::settings::load());
         let Some(src) = sources.iter().find(|s| s.name() == item.source).cloned() else { return };
         self.launching = true;
+        let session = super::session();
         let (query, id) = (self.shown_for.clone(), item.id.clone());
         let done = crate::jobs::launch_then(item.title.clone(), move || src.activate(&item, how));
         cx.spawn_in(window, async move |this, cx| {
             let r = crate::jobs::launched(done.await);
-            let _ = this.update(cx, |this, cx| this.launched(&query, &id, r, cx));
+            if r.is_ok() {
+                Self::record_pick(&query, &id);
+            }
+            if session.is_current() {
+                let _ = this.update(cx, |this, cx| this.launched(&query, r, cx));
+            }
         })
         .detach();
     }
 
-    fn launched(&mut self, query: &str, id: &str, r: Result<(), String>, cx: &mut Context<Self>) {
+    fn record_pick(query: &str, id: &str) {
+        super::history::record(query, id);
+        super::recent::remember(query);
+    }
+
+    fn launched(&mut self, query: &str, r: Result<(), String>, cx: &mut Context<Self>) {
         self.launching = false;
+        if self.query(cx) != query {
+            return; // The user is already typing another search.
+        }
         match r {
             Ok(()) => {
-                super::history::record(query, id);
-                super::recent::remember(query);
                 (self.browsing, self.left) = (None, None);
                 super::hide();
             }
@@ -429,10 +442,7 @@ impl Bar {
                 Some(f) => bias::update(|b| b.toggle_favorite_folder(&f)),
                 None => Err(format!("{} isn't in a folder.", item.title)),
             },
-            Command::ResetRank => {
-                super::history::reset(&item.id);
-                Ok(())
-            }
+            Command::ResetRank => super::history::reset(&item.id),
             Command::Shortcut => {
                 self.start_recording(item, window, cx);
                 return;
@@ -489,17 +499,15 @@ impl Bar {
                     return self.show_error(e, cx);
                 }
             }
-            let mut s = crate::settings::load();
             let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
-            let bound = match hotkey {
+            match crate::settings::edit(|s| match hotkey {
                 Some(h) => s.bind(h, saved),
                 None => {
                     s.unbind(&saved);
                     Ok(None)
                 }
-            };
-            match bound.and_then(|taken| crate::settings::save(&s).map(|()| taken).map_err(|e| format!("Saving the shortcut failed: {e}"))) {
-                Ok(taken) => {
+            }) {
+                Ok((_, taken)) => {
                     self.errors.clear();
                     self.notice = Some(match (hotkey, taken) {
                         (Some(h), Some(old)) => format!("{} now opens {} (it was {}'s).", describe(h), item.title, old.title),

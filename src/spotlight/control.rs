@@ -37,35 +37,57 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Request {
+    Settings,
+    Toggle(Mode),
+    ClipboardChanged,
+}
+
 const CLASS: &str = "DrawerSpotlightControl";
 const WM_ASK: u32 = WM_APP + 1;
+const WM_CLIPBOARD_CHANGED: u32 = WM_APP + 2;
 
-static ASKED: Mutex<Option<UnboundedSender<Mode>>> = Mutex::new(None);
+static ASKED: Mutex<Option<UnboundedSender<Request>>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// In the tray: asks the search process to open `mode`, or to hide if it
-/// shows that already. False if it has no control window (yet).
-pub fn ask(mode: Mode) -> bool {
+fn find() -> HWND {
     let class = wide(CLASS);
+    unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null()) }
+}
+
+pub fn clipboard_changed() {
+    ask(Request::ClipboardChanged);
+}
+
+/// Send a request to the shared GPUI process.
+pub fn ask(request: Request) -> bool {
     unsafe {
-        let h = FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null());
+        let h = find();
         if h.is_null() {
             return false;
         }
+        let code = match request {
+            Request::Toggle(Mode::Search) => 0,
+            Request::Toggle(Mode::Clipboard) => 1,
+            Request::Settings => 2,
+            Request::Toggle(Mode::Dictation) => 3,
+            Request::ClipboardChanged => return PostMessageW(h, WM_CLIPBOARD_CHANGED, 0, 0) != 0,
+        };
         // We got the shortcut, so we may take the foreground: pass that on.
         let mut pid = 0;
         GetWindowThreadProcessId(h, &mut pid);
-        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
-        PostMessageW(h, WM_ASK, mode as usize, 0) != 0
+        AllowSetForegroundWindow(pid);
+        PostMessageW(h, WM_ASK, code, 0) != 0
     }
 }
 
 /// In the search process, on the GPUI thread: makes the control window.
 /// The tray's requests come out of the receiver.
-pub fn listen() -> UnboundedReceiver<Mode> {
+pub fn listen() -> UnboundedReceiver<Request> {
     let (tx, rx) = unbounded();
     *ASKED.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     let class = wide(CLASS);
@@ -82,12 +104,19 @@ pub fn listen() -> UnboundedReceiver<Mode> {
 }
 
 unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_ASK {
-        let mode = Mode::ALL.get(wp).copied().unwrap_or(Mode::Search);
-        if let Some(tx) = ASKED.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-            let _ = tx.unbounded_send(mode);
-        }
-        return 0;
+    let request = match msg {
+        WM_ASK => match wp {
+            0 => Request::Toggle(Mode::Search),
+            1 => Request::Toggle(Mode::Clipboard),
+            2 => Request::Settings,
+            3 => Request::Toggle(Mode::Dictation),
+            _ => return 0,
+        },
+        WM_CLIPBOARD_CHANGED => Request::ClipboardChanged,
+        _ => return unsafe { DefWindowProcW(h, msg, wp, lp) },
+    };
+    if let Some(tx) = ASKED.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        let _ = tx.unbounded_send(request);
     }
-    unsafe { DefWindowProcW(h, msg, wp, lp) }
+    0
 }

@@ -5,6 +5,9 @@ use crate::spotlight::bias::Saved;
 use crate::spotlight::keys;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::path::Path;
+use std::fs;
+use std::io::{ErrorKind, Write};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// A global shortcut: RegisterHotKey MOD_* flags + virtual key. vk 0 = off.
@@ -116,8 +119,6 @@ pub struct Settings {
     /// Wait after Ctrl+V before the user's clipboard is restored, for apps
     /// that fetched our text before the paste. Other apps signal their read.
     pub post_ms: u64,
-    /// Re-check right before Ctrl+V that our text is still on the clipboard.
-    pub clipboard_check: bool,
 
     pub vision_key: Secret,
     /// Comma-separated Vision language hints, e.g. "en,iw". Empty = auto-detect.
@@ -208,7 +209,6 @@ impl Default for Settings {
             copy_ms: 400,
             ready_ms: 400,
             post_ms: 300,
-            clipboard_check: true,
             vision_key: Secret::default(),
             vision_langs: "en,iw".into(),
             vision_limit: 1000,
@@ -239,12 +239,6 @@ pub fn set(s: Settings) {
     *CURRENT.lock().unwrap() = Some(s);
 }
 
-fn path() -> std::path::PathBuf {
-    std::env::current_exe()
-        .map(|p| p.with_file_name("drawer.ini"))
-        .unwrap_or_else(|_| "drawer.ini".into())
-}
-
 /// Reads `name` next to the exe, falling back to the file langswap (drawer's
 /// old name) used, so settings and counters survive the rename.
 pub fn read_with_legacy(name: &str, legacy: &str) -> Option<String> {
@@ -252,8 +246,60 @@ pub fn read_with_legacy(name: &str, legacy: &str) -> Option<String> {
     std::fs::read_to_string(exe.with_file_name(name)).or_else(|_| std::fs::read_to_string(exe.with_file_name(legacy))).ok()
 }
 
+fn read_at(path: &Path) -> Result<Settings, String> {
+    for file in [path.to_owned(), path.with_file_name("langswap.ini")] {
+        match fs::read_to_string(&file) {
+            Ok(text) if text.lines().any(|line| !line.trim_start().starts_with(';') && line.contains('=')) => return Ok(parse(&text)),
+            Ok(_) => return Err(format!("No settings could be read from {}.", file.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Could not read {}: {e}", file.display())),
+        }
+    }
+    Ok(Settings::default())
+}
+
+fn path() -> Result<std::path::PathBuf, String> {
+    std::env::current_exe().map(|p| p.with_file_name("drawer.ini")).map_err(|e| e.to_string())
+}
+
+pub fn try_load() -> Result<Settings, String> {
+    read_at(&path()?)
+}
+
+/// Startup and read-only lookups. Reload uses try_load to keep the last good snapshot.
 pub fn load() -> Settings {
-    parse(read_with_legacy("drawer.ini", "langswap.ini").as_deref().unwrap_or(""))
+    try_load().unwrap_or_else(|e| {
+        crate::log!("{e}");
+        Settings { clip_history: false, ..Settings::default() }
+    })
+}
+
+/// All processes serialize the entire read/edit/replace sequence. Lock a
+/// stable sibling because replacing drawer.ini changes its file identity.
+pub fn edit<T>(change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
+    edit_at(&path()?, change)
+}
+
+fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
+    let failed = |e: std::io::Error| format!("Could not save {}: {e}", path.display());
+    let lock = fs::File::options().create(true).truncate(false).read(true).write(true).open(path.with_extension("ini.lock")).map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    let mut s = read_at(path)?;
+    let result = change(&mut s)?;
+    let tmp = path.with_extension("ini.tmp");
+    // A leftover from an interrupted save is never published.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(&tmp).map_err(failed)?;
+    let written = file.write_all(to_text(&s).as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(failed(e));
+    }
+    Ok((s, result))
 }
 
 /// Settings from drawer.ini's text; defaults for what it doesn't say.
@@ -297,7 +343,6 @@ fn parse(text: &str) -> Settings {
             "copy_ms" => s.copy_ms = v.parse().unwrap_or(s.copy_ms),
             "ready_ms" => s.ready_ms = v.parse().unwrap_or(s.ready_ms),
             "post_ms" => s.post_ms = v.parse().unwrap_or(s.post_ms),
-            "clipboard_check" => s.clipboard_check = v == "1" || v.eq_ignore_ascii_case("true"),
             "vision_key" => s.vision_key = Secret(v.into()),
             "vision_langs" => s.vision_langs = v.into(),
             "vision_limit" => s.vision_limit = v.parse().unwrap_or(s.vision_limit),
@@ -357,18 +402,13 @@ fn parse(text: &str) -> Settings {
     s
 }
 
-pub fn save(s: &Settings) -> std::io::Result<()> {
-    std::fs::write(path(), to_text(s))
-}
-
 fn to_text(s: &Settings) -> String {
     let text = format!(
         "; drawer settings\n\
          copy_ms={}\n\
          ready_ms={}\n\
-         post_ms={}\n\
-         clipboard_check={}\n",
-        s.copy_ms, s.ready_ms, s.post_ms, s.clipboard_check as u8
+         post_ms={}\n",
+        s.copy_ms, s.ready_ms, s.post_ms
     );
     let mut shortcuts = String::from(
         "\n; Shortcuts, one per line: shortcut=<modifiers>,<virtual key><TAB><source><TAB><item id><TAB><title>\n\
@@ -455,6 +495,45 @@ pub fn describe(h: Hotkey) -> String {
 mod tests {
     use super::*;
     use crate::actions;
+
+    #[test]
+    fn settings_transactions_preserve_other_edits_and_reject_unreadable_files() {
+        let dir = std::env::temp_dir().join(format!("drawer-settings-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawer.ini");
+        assert!(read_at(&path).unwrap().clip_history);
+        fs::write(dir.join("langswap.ini"), "clipboard_history=0").unwrap();
+        assert!(!read_at(&path).unwrap().clip_history);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    edit_at(&path, |s| {
+                        s.clip_keep += 1;
+                        Ok(())
+                    }).unwrap();
+                });
+            }
+        });
+        let saved = read_at(&path).unwrap();
+        assert_eq!(saved.clip_keep, 504);
+        assert!(!saved.clip_history);
+        let before = fs::read(&path).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let hold = fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        let denied = edit_at(&path, |s| {
+            s.clip_history = true;
+            Ok(())
+        });
+        assert!(denied.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(hold);
+        fs::write(&path, "truncated").unwrap();
+        assert!(read_at(&path).is_err());
+        fs::write(&path, [0xff]).unwrap();
+        assert!(edit_at(&path, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn hotkey_of(s: &Settings, action: &str) -> Option<Hotkey> {
         bindings::of(&s.bindings, &actions::item_id(actions::find(action).unwrap())).map(|b| b.hotkey)

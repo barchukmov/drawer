@@ -17,6 +17,40 @@ use gpui_kit::component::Theme;
 use gpui_kit::*;
 use std::time::Duration;
 
+// Launch completions run on this UI thread but may outlive their pane.
+thread_local! {
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub struct Session(u64);
+
+pub fn session() -> Session {
+    Session(GENERATION.get())
+}
+
+impl Session {
+    pub fn is_current(&self) -> bool {
+        GENERATION.get() == self.0
+    }
+}
+
+fn next_session() {
+    GENERATION.set(GENERATION.get().wrapping_add(1));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn launch_only_controls_its_own_opening() {
+    let first = session();
+    assert!(first.is_current());
+    next_session();
+    let second = session();
+    assert!(!first.is_current());
+    assert!(second.is_current());
+    next_session();
+    assert!(!second.is_current());
+}
+
 pub struct Shell {
     mode: Mode,
     search: Entity<Bar>,
@@ -42,6 +76,7 @@ impl Shell {
         let search = cx.new(|cx| Bar::new(window, cx));
         let clip = cx.new(|cx| Clipboard::new(window, cx));
         let dictation = cx.new(|cx| Dictation::new(window, cx));
+        let id = window.window_handle().window_id();
         let shell = cx.weak_entity();
         let subs = vec![
             // Results came or went: the window's height follows.
@@ -50,6 +85,9 @@ impl Shell {
             // some of ours (Tab moves the focus). Not in an update of the
             // shell: a pane may switch the mode.
             cx.intercept_keystrokes(move |ev, window, cx| {
+                if window.window_handle().window_id() != id {
+                    return;
+                }
                 let Some(shell) = shell.upgrade() else { return };
                 let s = shell.read(cx);
                 let (mode, search, clip, dictation) = (s.mode, s.search.clone(), s.clip.clone(), s.dictation.clone());
@@ -63,6 +101,7 @@ impl Shell {
                 if window.is_window_active() {
                     this.opened(window, cx);
                 } else {
+                    next_session();
                     // Clicked away or opened something: get out of the way.
                     this.search.update(cx, |b, cx| b.closed(window, cx));
                     this.clip.update(cx, |c, _| c.closed());
@@ -71,10 +110,15 @@ impl Shell {
                 }
             }),
         ];
+        // Apply a launcher's initial hidden state to the popup now, before
+        // Windows can apply it to the first Settings window instead.
+        super::hide();
+        crate::tell_tray(crate::WM_SPOTLIGHT_READY, 0);
         Shell { mode, search, clip, dictation, _subs: subs }
     }
 
     fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        next_session();
         match self.mode {
             Mode::Search => self.search.update(cx, |b, cx| b.opened(window, cx)),
             Mode::Clipboard => self.clip.update(cx, |c, cx| c.opened(window, cx)),
@@ -156,7 +200,13 @@ pub fn run(show: Option<Mode>) {
     let mode = show.unwrap_or(Mode::Search);
     application().with_assets(crate::icons::Assets).run(move |cx| {
         init(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.on_window_closed(|cx, id| {
+            if cx.try_global::<Current>().is_some_and(|shell| shell.1.window_id() == id) {
+                cx.quit();
+            } else {
+                crate::settings_ui::closed(id, cx);
+            }
+        }).detach();
         let mut asked = control::listen();
         let (w, h) = match mode {
             Mode::Search => (bar::WIDTH, bar::height(0, false)),
@@ -204,12 +254,24 @@ pub fn run(show: Option<Mode>) {
             }
             // The tray's shortcuts. The window shows after the mode switched,
             // outside the update: GPUI draws it as it shows.
-            while let Some(mode) = asked.next().await {
+            while let Some(request) = asked.next().await {
                 let Some((shell, handle)) = cx.update(|cx| cx.try_global::<Current>().and_then(|c| Some((c.0.upgrade()?, c.1)))) else { continue };
-                // Its size too, of what it's about to show.
-                let show = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.asked(mode, window, cx).then(|| s.wanted(cx))));
-                if let Ok(Some(size)) = show {
-                    super::show(super::find(), size);
+                match request {
+                    control::Request::Settings => cx.update(crate::settings_ui::open).await,
+                    control::Request::ClipboardChanged => {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if window.is_window_active() && shell.read(cx).mode == Mode::Clipboard {
+                                let clip = shell.read(cx).clip.clone();
+                                clip.update(cx, |c, cx| c.changed(cx));
+                            }
+                        });
+                    }
+                    control::Request::Toggle(mode) => {
+                        let show = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.asked(mode, window, cx).then(|| s.wanted(cx))));
+                        if let Ok(Some(size)) = show {
+                            super::show(super::find(), size);
+                        }
+                    }
                 }
             }
         })

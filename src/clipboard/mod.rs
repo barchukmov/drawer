@@ -15,7 +15,7 @@ use crate::actions::Ctx;
 use crate::ui::{self, Kind as Toast};
 use crate::{background, clip, spotlight};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 use store::{Entry, Kind, Store};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -25,21 +25,47 @@ pub const SHOW: &str = "--show-clipboard";
 /// WM_COPYDATA tag of a request from the window.
 pub const COPYDATA: usize = 0x4452_434C;
 
-static STORE: Mutex<Option<Store>> = Mutex::new(None);
-/// Requests that copy or read, waiting for the tray's queue.
+// One owner serializes capture and user edits; the tray never holds a store
+// lock or does disk work inside a synchronous window message.
+type Work = Box<dyn FnOnce(&mut Store) + Send>;
+static WORKER: OnceLock<mpsc::Sender<Work>> = OnceLock::new();
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 
 fn open_store() -> Result<(), String> {
-    let s = Store::open(store::dir())?;
-    *STORE.lock().unwrap_or_else(|p| p.into_inner()) = Some(s);
-    Ok(())
+    let mut store = Store::open(store::dir())?;
+    let (tx, rx) = mpsc::channel::<Work>();
+    std::thread::Builder::new()
+        .name("clipboard-store".into())
+        .spawn(move || {
+            for job in rx {
+                job(&mut store);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    WORKER.set(tx).map_err(|_| "Clipboard history already started.".to_owned())
 }
 
-fn with<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-    match STORE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-        Some(s) => f(s),
-        None => Err("The clipboard history isn't available.".into()),
-    }
+fn submit<T: Send + 'static>(
+    change: bool,
+    f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
+) -> Result<mpsc::Receiver<Result<T, String>>, String> {
+    let (tx, rx) = mpsc::channel();
+    let worker = WORKER.get().ok_or("Clipboard history isn't available.")?;
+    worker
+        .send(Box::new(move |s| {
+            let result = f(s);
+            if change && result.is_ok() {
+                spotlight::control::clipboard_changed();
+            }
+            let _ = tx.send(result);
+        }))
+        .map_err(|_| "Clipboard history stopped.")?;
+    Ok(rx)
+}
+
+/// The tray can keep servicing messages while the store commits.
+fn with<T: Send + 'static>(change: bool, f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    crate::receive(submit(change, f)?).ok_or("Clipboard history stopped.")?
 }
 
 /// What the window can ask of the tray.
@@ -70,8 +96,7 @@ const NAMES: [(Do, &str); 7] = [
 /// Something to do with an entry, by id.
 pub type Request = (Do, String);
 
-/// From the window (or Settings): asks the tray. The list has changed by the
-/// time this returns; what goes on the clipboard follows.
+/// Acceptance only. A committed edit triggers a refresh; errors are shown by the tray.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
     let name = NAMES.iter().find(|n| n.0 == what).map_or("", |n| n.1);
     if crate::actions::send_tray(COPYDATA, format!("{name}\t{id}").as_bytes())? {
@@ -81,31 +106,30 @@ pub fn ask(what: Do, id: &str) -> Result<(), String> {
     }
 }
 
-/// In the tray, on WM_COPYDATA: does what `bytes` asks for, or queues it.
-/// Any process can send one, so the entry must be in the list.
+/// The synchronous message only queues a request. The worker looks up each
+/// entry in the committed list before reading files or changing anything.
 pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
     let Some((name, id)) = std::str::from_utf8(bytes).ok().and_then(|s| s.split_once('\t')) else { return false };
     let Some(&(what, _)) = NAMES.iter().find(|n| n.1 == name) else { return false };
-    let result = with(|s| {
-        if ![Do::Clear, Do::ImportCopyq].contains(&what) && s.get(id).is_none() {
-            return Err("no such entry".into());
-        }
-        match what {
-            Do::Pin => s.toggle_pin(id),
-            Do::Remove => s.remove(id),
-            Do::Clear => s.clear(),
-            // These take a while: from our own queue, so the sender isn't kept waiting.
-            Do::Copy | Do::CopyPlain | Do::ReadImage | Do::ImportCopyq => {
-                REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).push_back((what, id.into()));
-                unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) };
-                Ok(())
-            }
-        }
-    });
-    if let Err(e) = &result {
-        crate::log!("clipboard {name}: {e}");
+    let valid = match what {
+        Do::Clear | Do::ImportCopyq => id.is_empty(),
+        _ => store::is_id(id),
+    };
+    if WORKER.get().is_none() || !valid {
+        return false;
     }
-    result.is_ok()
+    let mut queue = REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
+    if queue.len() >= 64 || unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) } == 0 {
+        return false;
+    }
+    queue.push_back((what, id.into()));
+    true
+}
+
+pub fn resume(hwnd: HWND) {
+    if !REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+        unsafe { PostMessageW(hwnd, crate::WM_CLIPBOARD_ASKED, 0, 0) };
+    }
 }
 
 pub fn next_request() -> Option<Request> {
@@ -115,39 +139,49 @@ pub fn next_request() -> Option<Request> {
 /// In the tray: copies or reads an entry. Uses the clipboard, so one at a
 /// time with the other jobs that do.
 pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
-    if what == Do::ImportCopyq {
-        return import_copyq();
+    match what {
+        Do::ImportCopyq => return import_copyq(),
+        Do::Clear => return with(true, |s| s.clear()),
+        Do::Pin => return with(true, move |s| s.toggle_pin(&id)),
+        Do::Remove => return with(true, move |s| s.remove(&id)),
+        _ => {}
     }
-    let (entry, dir) = with(|s| Ok((s.get(&id).cloned().ok_or("That copy is gone.")?, s.dir().to_path_buf())))?;
-    // An image's plain text is the text in it.
-    if what == Do::ReadImage || what == Do::CopyPlain && entry.kind == Kind::Image {
-        if entry.kind != Kind::Image {
-            return Err("There's no image to read.".into());
+    enum Output { Formats(Vec<(u32, Vec<u8>)>), Ocr(Vec<u8>) }
+    let (formats, id) = with(false, move |s| {
+        let entry = s.get(&id).ok_or("That copy is gone.")?;
+        // Plain text for images is OCR. Read the file on the store worker,
+        // then release the worker before waiting for the network.
+        if what == Do::ReadImage || what == Do::CopyPlain && entry.kind == Kind::Image {
+            if entry.kind != Kind::Image {
+                return Err("There's no image to read.".into());
+            }
+            let png = std::fs::read(store::file(s.dir(), &id, "png")).map_err(|e| format!("Could not read the image: {e}"))?;
+            return Ok((Output::Ocr(png), id));
         }
-        let png = std::fs::read(store::file(&dir, &id, "png")).map_err(|e| format!("Could not read the image: {e}"))?;
-        return crate::jobs::ocr_png(hwnd, png, false, &crate::settings::get());
-    }
-    let formats = background(move || formats(&entry, &dir, what == Do::CopyPlain))?;
+        Ok((Output::Formats(formats(entry, s.dir(), what == Do::CopyPlain)?), id))
+    })?;
+    let formats = match formats {
+        Output::Formats(formats) => formats,
+        Output::Ocr(png) => return crate::jobs::ocr_png(hwnd, png, false, &crate::settings::get()),
+    };
     if !clip::put(hwnd, &formats) {
-        return Err("Could not open the clipboard".into());
+        return Err("Could not write the clipboard".into());
     }
-    if let Err(e) = with(|s| s.touch(&id)) {
-        crate::log!("{e}");
-    }
-    Ok(())
+    with(true, move |s| s.touch(&id))
 }
 
 /// CopyQ's history, after ours. Keeps enough copies for all of it.
 fn import_copyq() -> Result<(), String> {
     let exe = copyq::exe().ok_or("CopyQ isn't installed where Drawer looks for it.")?;
-    let dir = with(|s| Ok(s.dir().join("copyq")))?;
+    let dir = store::dir().join("copyq");
     let items = background(move || copyq::items(&exe, &dir))?;
     let found = items.len();
-    let (n, kept) = with(|s| Ok((s.import(items, "CopyQ")?, s.unpinned())))?;
-    let mut cfg = crate::settings::get();
-    if kept > cfg.clip_keep as usize {
-        cfg.clip_keep = kept.div_ceil(100) as u32 * 100;
-        crate::settings::save(&cfg).map_err(|e| format!("Could not save the settings: {e}"))?;
+    let (n, kept) = with(true, move |s| Ok((s.import(items, "CopyQ")?, s.unpinned())))?;
+    if kept > crate::settings::get().clip_keep as usize {
+        let (cfg, ()) = crate::settings::edit(|cfg| {
+            cfg.clip_keep = cfg.clip_keep.max(kept.div_ceil(100) as u32 * 100);
+            Ok(())
+        })?;
         crate::settings::set(cfg);
     }
     crate::log!("clipboard: {n} of CopyQ's {found} copies brought over");

@@ -14,7 +14,7 @@
 //! mode of the search window (`shell`), whose other mode is the clipboard
 //! history; `chrome` is the look they share.
 //!
-//! Like the settings window, the search window runs in its own process
+//! Search and Settings share one GPUI process
 //! (`drawer.exe --spotlight`), so GPUI never shares a thread with the tray's
 //! clipboard and hotkey pumping. The tray starts it hidden at launch and asks
 //! it to show a mode, or hide, on the shortcuts (`control`); it hides itself
@@ -30,14 +30,14 @@ pub(crate) mod history;
 pub(crate) mod item;
 pub(crate) mod keys;
 pub(crate) mod rank;
-mod recent;
+pub(crate) mod recent;
 pub(crate) mod shell;
 pub(crate) mod source;
 pub(crate) mod sources;
 pub(crate) mod view;
 pub(crate) mod views;
 
-pub use shell::run;
+pub use shell::{run, session};
 
 use sources::everything;
 use windows_sys::Win32::Foundation::*;
@@ -63,20 +63,48 @@ pub fn find_titled(title: &str) -> HWND {
     unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
 }
 
-/// `show`: the flag that shows one of the process's windows once it's up.
-fn spawn(show: Option<&str>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--spotlight").args(show);
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not start the search bar: {e}"))
+// Only the tray thread starts a shell. Hold on to the child until it
+// announces readiness so quick shortcuts during prewarm cannot spawn peers.
+thread_local! {
+    static STARTING: std::cell::RefCell<Option<(std::process::Child, Option<control::Request>)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Starts the bar's process hidden, so the first shortcut press is instant.
-pub fn prewarm() {
-    if find().is_null() {
-        if let Err(e) = spawn(None) {
-            crate::log!("{e}");
+fn request(mode: Option<control::Request>) -> Result<(), String> {
+    STARTING.with_borrow_mut(|starting| {
+        if let Some((child, wanted)) = starting {
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                if mode.is_some() {
+                    *wanted = mode;
+                }
+                return Ok(());
+            }
+            *starting = None;
         }
+        if !find().is_null() {
+            return match mode {
+                Some(mode) if !control::ask(mode) => Err("Drawer's windows aren't responding.".into()),
+                _ => Ok(()),
+            };
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let child = std::process::Command::new(exe).arg("--spotlight").spawn()
+            .map_err(|e| format!("Could not start the interface: {e}"))?;
+        *starting = Some((child, mode));
+        Ok(())
+    })
+}
+
+pub fn ready() {
+    if let Some((_, Some(mode))) = STARTING.take() {
+        if !control::ask(mode) {
+            crate::ui::notify("Could not show the requested window.", crate::ui::Kind::Error);
+        }
+    }
+}
+
+pub fn prewarm() {
+    if let Err(e) = request(None) {
+        crate::log!("{e}");
     }
 }
 
@@ -98,11 +126,11 @@ pub fn toggle_mode(mode: control::Mode) -> Result<(), String> {
     if fg.is_null() || fg != find() {
         BEFORE.store(fg as isize, Ordering::Relaxed);
     }
-    if find().is_null() {
-        return spawn(Some(mode.flag()));
-    }
-    crate::log!("asking the search window for {mode:?}, in front {fg:?}");
-    if control::ask(mode) { Ok(()) } else { Err("The search window isn't answering; try again in a moment.".into()) }
+    request(Some(control::Request::Toggle(mode)))
+}
+
+pub fn settings() -> Result<(), String> {
+    request(Some(control::Request::Settings))
 }
 
 /// In the tray: the window the bar was last opened over, if it's still there.
@@ -115,25 +143,27 @@ pub fn opened_over() -> HWND {
 /// window in front (a launch takes `opened_over` and doesn't wait): waits
 /// for the bar to hide and puts the window it opened over back in front (the
 /// bar allowed us to take the foreground). Whether that window is in front now.
-pub fn give_focus_back() -> bool {
+pub fn give_focus_back(before: HWND) -> bool {
+    if before.is_null() || unsafe { IsWindow(before) } == 0 {
+        return false;
+    }
     let ours = find();
-    crate::pump_until(1000, || ours.is_null() || unsafe { IsWindowVisible(ours) } == 0);
-    let before = opened_over();
-    unsafe {
-        if before.is_null() {
+    if !crate::pump_until(1000, || ours.is_null() || unsafe { IsWindowVisible(ours) } == 0) {
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg != before {
+        // Never steal focus back from a different app the user switched to.
+        if !fg.is_null() && fg != ours {
             return false;
         }
-        if GetForegroundWindow() == before {
-            return true;
+        unsafe { SetForegroundWindow(before) };
+        if !crate::pump_until(500, || unsafe { GetForegroundWindow() } == before) {
+            return false;
         }
-        SetForegroundWindow(before);
     }
-    let there = crate::pump_until(500, || unsafe { GetForegroundWindow() } == before);
-    if !there {
-        crate::log!("could not give the focus back to the window under the search bar");
-    }
-    crate::pump_for(30); // let it settle its own focus (the edit box) too
-    there
+    crate::pump_for(30);
+    (unsafe { GetForegroundWindow() }) == before
 }
 
 /// Opens an item a shortcut is bound to, through the source that found it,
@@ -175,6 +205,13 @@ pub fn read_shortcuts() -> Vec<crate::bindings::Binding> {
 /// Closes the bar's process (the tray is exiting).
 pub fn close() {
     let h = find();
+    if let Some((mut child, _)) = STARTING.take() {
+        if h.is_null() {
+            // A hidden, still-starting child has no window to close yet.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
     if !h.is_null() {
         unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
     }

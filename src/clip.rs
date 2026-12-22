@@ -26,7 +26,7 @@ pub static TARGET_READ: AtomicBool = AtomicBool::new(false);
 /// Set once anyone has fetched our text. After that it sits on the clipboard
 /// as plain data and further reads go unnoticed.
 pub static RENDERED: AtomicBool = AtomicBool::new(false);
-/// From `save` until the clipboard is given back: what's on it meanwhile is
+/// From `snapshot` until the clipboard is given back: what's on it meanwhile is
 /// nobody's copy, and the history leaves it alone.
 static BORROWED: AtomicBool = AtomicBool::new(false);
 /// The sequence number after we last put something back.
@@ -140,13 +140,16 @@ unsafe fn global_from(bytes: &[u8]) -> HANDLE {
         return h;
     }
     let p = GlobalLock(h) as *mut u8;
+    if p.is_null() {
+        GlobalFree(h);
+        return std::ptr::null_mut();
+    }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
     GlobalUnlock(h);
     h
 }
 
-pub fn save(hwnd: HWND) -> Option<Saved> {
-    let _o = open(hwnd)?;
+fn snapshot() -> Option<Saved> {
     BORROWED.store(true, Ordering::SeqCst);
     let mut v = Vec::new();
     let mut fmt = 0;
@@ -163,22 +166,46 @@ pub fn save(hwnd: HWND) -> Option<Saved> {
             v.push((fmt, b));
         }
     }
+    if v.is_empty() && unsafe { CountClipboardFormats() } > 0 {
+        give_back();
+        return None;
+    }
     Some(Saved(v))
 }
 
-pub fn restore(hwnd: HWND, s: &Saved) {
-    put(hwnd, &s.0);
-    give_back();
+pub fn begin_calibration(hwnd: HWND, target: HWND, sentinel: &str) -> Result<Saved, String> {
+    let (saved, before) = begin_copy(hwnd, target)?;
+    finish(hwnd, Saved::text(sentinel), Some(before))?;
+    Ok(saved)
+}
+
+pub fn finish_calibration(hwnd: HWND, saved: Saved, sentinel: &str) -> bool {
+    replace(hwnd, &saved.0, || still_ours(hwnd) && data(CF_UNICODETEXT).is_some_and(|b| text_of(&b) == sentinel))
 }
 
 /// Puts these formats on the clipboard, not as a new copy for the history.
 pub fn put(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
+    replace(hwnd, formats, || true)
+}
+
+// Check the clipboard while it is open. Another application can change it
+// during the retry loop in open().
+fn replace(hwnd: HWND, formats: &[(u32, Vec<u8>)], current: impl FnOnce() -> bool) -> bool {
+    let mut ok = true;
     {
         let Some(_o) = open(hwnd) else { return false };
-        unsafe {
-            EmptyClipboard();
-            for (fmt, b) in formats {
-                SetClipboardData(*fmt, global_from(b));
+        if !current() || unsafe { EmptyClipboard() } == 0 {
+            return false;
+        }
+        for (fmt, b) in formats {
+            unsafe {
+                let data = global_from(b);
+                if data.is_null() {
+                    ok = false;
+                } else if SetClipboardData(*fmt, data).is_null() {
+                    GlobalFree(data);
+                    ok = false;
+                }
             }
         }
         // Noted before anyone hears of the change, which is on closing.
@@ -188,14 +215,38 @@ pub fn put(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
     if unsafe { GetClipboardOwner() } == hwnd {
         RESTORED.store(seq(), Ordering::SeqCst);
     }
-    true
+    ok
 }
 
-pub fn clear(hwnd: HWND) -> u32 {
-    if let Some(_o) = open(hwnd) {
-        unsafe { EmptyClipboard() };
+// Caller holds the clipboard lock. Reading delayed data may change focus.
+fn borrow_open(target: HWND) -> Result<Saved, String> {
+    let saved = snapshot().ok_or("Could not save the clipboard")?;
+    if !crate::in_front(target) || unsafe { EmptyClipboard() } == 0 {
+        give_back();
+        return Err("The target or clipboard is unavailable".into());
     }
-    unsafe { GetClipboardSequenceNumber() }
+    Ok(saved)
+}
+
+/// Save and clear under a single clipboard lock for one Ctrl+C.
+pub fn begin_copy(hwnd: HWND, target: HWND) -> Result<(Saved, u32), String> {
+    let _o = open(hwnd).ok_or("Could not open the clipboard")?;
+    let saved = borrow_open(target)?;
+    Ok((saved, seq()))
+}
+
+/// Accept delayed rendering of our own paste, but never restore over a new owner.
+pub fn finish(hwnd: HWND, saved: Saved, copied: Option<u32>) -> Result<(), String> {
+    let ok = replace(hwnd, &saved.0, || copied.map_or_else(|| still_ours(hwnd), |expected| seq() == expected));
+    give_back();
+    forget();
+    if ok { Ok(()) } else { Err("Clipboard changed or could not be restored".into()) }
+}
+
+fn owner_pid() -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetClipboardOwner(), &mut pid) };
+    pid
 }
 
 pub fn seq() -> u32 {
@@ -206,23 +257,31 @@ pub fn has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
 }
 
-/// Reads text plus the names of all formats present (for app-specific hints).
-pub fn read(hwnd: HWND) -> Option<(String, Vec<(String, Vec<u8>)>)> {
-    let _o = open(hwnd)?;
-    let mut others = Vec::new();
+/// Read only the text and the editor metadata that distinguishes a whole-line copy.
+pub fn selection(hwnd: HWND, pid: u32, expected: u32) -> Result<(String, bool, u32), String> {
+    let _o = open(hwnd).ok_or("Could not read the clipboard")?;
+    let owner = owner_pid();
+    if seq() != expected || (owner != 0 && owner != pid) {
+        return Err("Clipboard changed while copying the selection".into());
+    }
+    let bytes = data(CF_UNICODETEXT).ok_or("Could not read the selected text")?;
+    let mut whole_line = false;
     let mut fmt = 0;
     loop {
         fmt = unsafe { EnumClipboardFormats(fmt) };
         if fmt == 0 {
             break;
         }
-        if fmt >= 0xC000 {
-            let data = unsafe { global_bytes(GetClipboardData(fmt)) }.unwrap_or_default();
-            others.push((format_name(fmt), data));
+        if fmt >= 0xC000 && format_name(fmt).to_ascii_lowercase().contains("metadata") {
+            if let Some(bytes) = data(fmt) {
+                whole_line = String::from_utf8_lossy(&bytes).replace(' ', "").contains("\"is_entire_line\":true");
+                if whole_line {
+                    break;
+                }
+            }
         }
     }
-    let b = unsafe { global_bytes(GetClipboardData(CF_UNICODETEXT)) }?;
-    Some((text_of(&b), others))
+    Ok((text_of(&bytes), whole_line, seq()))
 }
 
 pub fn register(name: &str) -> u32 {
@@ -243,18 +302,18 @@ unsafe fn mark_private() {
 
 /// `lcid` goes into CF_LOCALE so apps that ask for ANSI CF_TEXT get it
 /// converted with the right code page (otherwise Hebrew becomes "????").
-pub fn offer_text(hwnd: HWND, text: &str, lcid: u32) -> bool {
+pub fn offer_text(hwnd: HWND, target: HWND, text: &str, lcid: u32) -> Result<Saved, String> {
+    let _o = open(hwnd).ok_or("Could not open the clipboard")?;
+    let saved = borrow_open(target)?;
     *PENDING.lock().unwrap() = Some(text.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect());
     TARGET_READ.store(false, Ordering::SeqCst);
     RENDERED.store(false, Ordering::SeqCst);
-    let Some(_o) = open(hwnd) else { return false };
     unsafe {
-        EmptyClipboard();
         mark_private();
         SetClipboardData(CF_LOCALE, global_from(&lcid.to_le_bytes()));
         SetClipboardData(CF_UNICODETEXT, std::ptr::null_mut()); // delayed rendering
     }
-    true
+    Ok(saved)
 }
 
 /// WM_RENDERFORMAT: the clipboard is already open by the requester.
@@ -263,7 +322,16 @@ pub fn render(fmt: u32) {
         return;
     }
     let Some(bytes) = PENDING.lock().unwrap().clone() else { return };
-    unsafe { SetClipboardData(CF_UNICODETEXT, global_from(&bytes)) };
+    unsafe {
+        let handle = global_from(&bytes);
+        if handle.is_null() {
+            return;
+        }
+        if SetClipboardData(CF_UNICODETEXT, handle).is_null() {
+            GlobalFree(handle);
+            return;
+        }
+    }
     RENDERED.store(true, Ordering::SeqCst);
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetOpenClipboardWindow(), &mut pid) };

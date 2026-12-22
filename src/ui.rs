@@ -1,18 +1,14 @@
-//! Tray icon, notifications, and starting the settings window (a separate
-//! GPUI process, see `settings_ui`).
+//! Tray icon and notifications.
 
 use crate::settings;
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 const TRAY_ID: u32 = 1;
-/// Polls whether the settings process has exited.
-pub const TIMER_SETTINGS: usize = 2;
 pub const BLUE: (u32, u32, u32) = (0x25, 0x63, 0xEB);
 const ORANGE: (u32, u32, u32) = (0xEA, 0x58, 0x0C);
 
@@ -21,12 +17,6 @@ thread_local! {
     static ICON: Cell<HICON> = const { Cell::new(std::ptr::null_mut()) };
     static BUSY_ICON: Cell<HICON> = const { Cell::new(std::ptr::null_mut()) };
     static BUSY_TEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    /// The running settings process, if any.
-    static SETTINGS_PROC: Cell<HANDLE> = const { Cell::new(std::ptr::null_mut()) };
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 // ---------------------------------------------------------------- icon ----
@@ -287,80 +277,8 @@ pub fn on_tray(_hwnd: HWND, lp: LPARAM) {
     }
 }
 
-// ------------------------------------------------------------ settings ----
-
-fn focus_settings_window() {
-    let title = wide(crate::SETTINGS_TITLE);
-    let h = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    if !h.is_null() {
-        unsafe {
-            if IsIconic(h) != 0 {
-                ShowWindow(h, SW_RESTORE);
-            }
-            SetForegroundWindow(h);
-        }
-    }
-}
-
-/// Opens the settings window (`drawer.exe --settings-ui`). It pauses our
-/// shortcuts while it records one and asks us to reload after each change.
 pub fn open_settings() {
-    if !SETTINGS_PROC.get().is_null() {
-        focus_settings_window();
-        return;
+    if let Err(e) = crate::spotlight::settings() {
+        notify(&e, Kind::Error);
     }
-    let Ok(exe) = std::env::current_exe() else { return };
-    let mut cmd: Vec<u16> = format!("\"{}\" --settings-ui", exe.display()).encode_utf16().chain([0]).collect();
-    unsafe {
-        let mut si: STARTUPINFOW = std::mem::zeroed();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-        if CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), std::ptr::null(), &si, &mut pi) == 0 {
-            crate::log!("starting the settings window failed ({})", GetLastError());
-            notify("Could not open the settings window", Kind::Error);
-            return;
-        }
-        CloseHandle(pi.hThread);
-        // Let the new process take the foreground.
-        AllowSetForegroundWindow(pi.dwProcessId);
-        SETTINGS_PROC.set(pi.hProcess);
-        SetTimer(MAIN_WND.get(), TIMER_SETTINGS, 300, None);
-    }
-}
-
-/// Closes the settings window when drawer quits: asks it to close (every
-/// change is already saved), and ends it if it hasn't within a second and a half.
-pub fn close_settings() {
-    let title = wide(crate::SETTINGS_TITLE);
-    let h = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-    if !h.is_null() {
-        unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
-    }
-    let p = SETTINGS_PROC.get();
-    if p.is_null() {
-        return;
-    }
-    unsafe {
-        if WaitForSingleObject(p, 1500) != WAIT_OBJECT_0 {
-            TerminateProcess(p, 0);
-        }
-        CloseHandle(p);
-    }
-    SETTINGS_PROC.set(std::ptr::null_mut());
-}
-
-/// WM_TIMER: once the settings window has closed, make sure shortcuts are on
-/// (it may have closed mid-recording) and load what it saved.
-pub fn check_settings_closed() {
-    let p = SETTINGS_PROC.get();
-    if p.is_null() || unsafe { WaitForSingleObject(p, 0) } != WAIT_OBJECT_0 {
-        return;
-    }
-    unsafe {
-        CloseHandle(p);
-        KillTimer(MAIN_WND.get(), TIMER_SETTINGS);
-    }
-    SETTINGS_PROC.set(std::ptr::null_mut());
-    crate::resume_hotkeys();
-    crate::reload_settings(MAIN_WND.get());
 }

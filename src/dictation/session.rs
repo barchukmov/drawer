@@ -374,13 +374,13 @@ fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
         return ("Could not put the text on the clipboard. It's in the dictation history.".into(), Kind::Error);
     }
     crate::pump_for(30); // programs that watch the clipboard take note first
-    let pasted = released && there();
-    if pasted {
-        keys::paste();
-    }
+    let in_time = released && there();
+    // Windows can refuse the keys, for a program run as administrator say.
+    let pasted = in_time && crate::paste_to(h.target as HWND).inspect_err(|e| log!("dictation: {e}")).is_ok();
     log!("dictation: {} characters {}", h.text.chars().count(), if pasted { "pasted" } else { "copied" });
     let done = match (pasted, released) {
         (true, _) => "✓ Dictated".to_string(),
+        (false, true) if in_time => "Could not paste there, so the text was copied instead".into(),
         (false, true) => "The window changed, so the text was copied instead of pasted".into(),
         (false, false) => "A key was held down, so the text was copied instead of pasted".into(),
     };

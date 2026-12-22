@@ -68,6 +68,11 @@ long to appear doesn't take the focus from a window you've gone to meanwhile.
 Any shortcut that works anywhere can be off while a given program is focused. Drawer lets go
 of the keys there, so the program gets them itself.
 
+**Settings → Search** has separate controls for search history. **Clear recent searches**
+erases Up-arrow recall from `drawer-searches.txt`. **Reset all ranks** erases learned
+query and item counts from `drawer-history.tsv`. Both files live beside the executable.
+Use both controls to clear both records.
+
 ## OCR (Google Cloud Vision)
 
 OCR uses Google Cloud Vision's `DOCUMENT_TEXT_DETECTION`, which reads typed and
@@ -163,10 +168,20 @@ install themselves and can be changed in Settings.
 Drawer copies the selection, maps each character through the keyboard layouts,
 pastes the result, and then restores your clipboard. Some apps are slow to copy or
 paste; the timings in Settings control how long Drawer waits. **Calibrate timings…**
-in the tray menu measures them for the app you're using.
+in Settings measures them for the app you're using.
 
 Settings are saved to `drawer.ini` next to the exe (an existing `langswap.ini` is read
-the first time); a log goes to `drawer.log`.
+the first time). Drawer writes diagnostics to `drawer.log`. Older versions logged
+selected text during layout and Caps Lock conversions. Quit Drawer and delete the old
+`drawer.log` beside the executable to remove those records.
+
+Drawer releases the clipboard while cleanup runs. If the original window loses focus
+before replacement, Drawer cancels the paste. A newer copy takes priority over restoring
+an earlier clipboard snapshot. Clipboard checks are always on.
+
+If history cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
+Back up the folder before repairing a damaged `history.jsonl`. Unreferenced attachments
+can remain after an interrupted write.
 
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
 Esc, a right click, or pressing another Drawer shortcut cancels (and runs that one). Drawer reads the
@@ -181,14 +196,18 @@ Rust 1.100 or newer; `rust-toolchain.toml` pins it, so rustup fetches it on firs
 cargo build --release
 ```
 
-Tests: `cargo test`. Live tests (real llama-server, real Vision API with a dummy key):
+Run `cargo test` for the ordinary suite. The four storage and rank regression tests
+use disposable files and can be run separately with
+`cargo test --test audit -- --ignored`.
+
+The live tests use a real llama-server and the Vision API with a dummy key.
 
 ```powershell
 $env:LANGSWAP_LLAMA_SERVER = 'C:\path\to\llama-server.exe'; cargo test -- --ignored --nocapture --test-threads 1
 ```
 
-The exe is at `target\release\drawer.exe` (the settings window is the same exe run
-with `--settings-ui`). To build the installer and portable zip (needs
+The exe is at `target\release\drawer.exe`. Settings shares the Search process and opens
+on demand with `--settings`. Closing it releases the window and keeps Search ready. To build the installer and portable zip (needs
 [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell

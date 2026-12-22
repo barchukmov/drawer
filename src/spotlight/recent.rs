@@ -8,7 +8,15 @@ fn file() -> std::path::PathBuf {
 }
 
 pub fn list() -> Vec<String> {
-    std::fs::read_to_string(file()).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
+    parse(&std::fs::read_to_string(file()).unwrap_or_default())
+}
+
+fn parse(text: &str) -> Vec<String> {
+    text.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
+}
+
+pub fn clear() -> Result<(), String> {
+    super::history::edit_file(&file(), |_| String::new()).map_err(|e| format!("Could not clear recent searches: {e}"))
 }
 
 /// To the front, once.
@@ -17,8 +25,7 @@ pub fn remember(query: &str) {
     if query.is_empty() || query.contains(['\n', '\r']) {
         return;
     }
-    let text = added(list(), query).join("\n") + "\n";
-    if let Err(e) = std::fs::write(file(), text) {
+    if let Err(e) = super::history::edit_file(&file(), |text| added(parse(text), query).join("\n") + "\n") {
         crate::log!("could not save the recent searches: {e}");
     }
 }

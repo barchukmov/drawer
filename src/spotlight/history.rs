@@ -30,9 +30,9 @@ fn modified() -> Option<SystemTime> {
     std::fs::metadata(file()).and_then(|m| m.modified()).ok()
 }
 
-fn read() -> Counts {
+fn parse(text: &str) -> Counts {
     let mut c = Counts::default();
-    for line in std::fs::read_to_string(file()).unwrap_or_default().lines() {
+    for line in text.lines() {
         // n \t query (may be empty) \t id
         let mut parts = line.splitn(3, '\t');
         let (Some(n), Some(q), Some(id)) = (parts.next(), parts.next(), parts.next()) else { continue };
@@ -46,11 +46,11 @@ fn read() -> Counts {
     c
 }
 
-/// Runs `f` on the counts, read again first if the file changed. `write`:
-/// `f` saves them.
-fn with<R>(write: bool, f: impl FnOnce(&mut Counts) -> R) -> R {
-    static S: Mutex<Option<State>> = Mutex::new(None);
-    let mut g = S.lock().unwrap_or_else(|p| p.into_inner());
+static CACHE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Only reads use the short-lived cache.
+fn with<R>(f: impl FnOnce(&Counts) -> R) -> R {
+    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let stale = match g.as_mut() {
         None => true,
         Some(s) if s.checked.elapsed() >= RECHECK => {
@@ -60,14 +60,39 @@ fn with<R>(write: bool, f: impl FnOnce(&mut Counts) -> R) -> R {
         Some(_) => false,
     };
     if stale {
-        *g = Some(State { stamp: modified(), c: read(), checked: Instant::now() });
+        let stamp = modified();
+        let c = parse(&std::fs::read_to_string(file()).unwrap_or_default());
+        *g = Some(State { stamp, c, checked: Instant::now() });
     }
-    let s = g.as_mut().unwrap();
-    let r = f(&mut s.c);
-    if write {
-        s.stamp = modified(); // our own save isn't a change to read back
+    f(&g.as_ref().unwrap().c)
+}
+
+/// Settings and the shell share one exclusive writer at a time. Lock a
+/// stable neighbor because the history file itself is replaced on commit.
+pub(super) fn edit_file(path: &std::path::Path, edit: impl FnOnce(&str) -> String) -> std::io::Result<()> {
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let tmp = path.with_extension("tmp");
+    let result = std::fs::write(&tmp, edit(&old)).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    r
+    result
+}
+
+fn update(edit: impl FnOnce(&mut Counts)) -> Result<(), String> {
+    edit_file(&file(), |text| {
+        let mut c = parse(text);
+        edit(&mut c);
+        serialize(&mut c)
+    }).map_err(|e| format!("Could not save search ranks: {e}"))?;
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    Ok(())
 }
 
 fn key(query: &str) -> String {
@@ -77,7 +102,7 @@ fn key(query: &str) -> String {
 /// (times picked for this query, times picked at all).
 pub fn picks(query: &str, id: &str) -> (u32, u32) {
     let q = format!("{}\t{id}", key(query));
-    with(false, |c| (*c.by_query.get(&q).unwrap_or(&0), *c.by_item.get(id).unwrap_or(&0)))
+    with(|c| (*c.by_query.get(&q).unwrap_or(&0), *c.by_item.get(id).unwrap_or(&0)))
 }
 
 /// Records a pick and saves.
@@ -85,41 +110,38 @@ pub fn record(query: &str, id: &str) {
     if id.contains(['\t', '\n']) {
         return;
     }
-    with(true, |c| {
-        *c.by_item.entry(id.to_string()).or_default() += 1;
+    if let Err(e) = update(|c| {
+        let n = c.by_item.entry(id.to_string()).or_default();
+        *n = n.saturating_add(1);
         let q = key(query);
-        if !q.is_empty() && !q.contains('\t') {
-            *c.by_query.entry(format!("{q}\t{id}")).or_default() += 1;
+        if !q.is_empty() {
+            let n = c.by_query.entry(format!("{q}\t{id}")).or_default();
+            *n = n.saturating_add(1);
         }
-        save(c);
-    })
+    }) {
+        crate::log!("{e}");
+    }
 }
 
 /// Forgets every pick of one item, so it ranks as if never picked.
-pub fn reset(id: &str) {
+pub fn reset(id: &str) -> Result<(), String> {
     let tail = format!("\t{id}");
-    with(true, |c| {
+    update(|c| {
         c.by_item.remove(id);
         c.by_query.retain(|k, _| !k.ends_with(&tail));
-        save(c);
     })
 }
 
-/// Forgets every pick.
-pub fn reset_all() {
-    with(true, |c| {
-        c.by_item.clear();
-        c.by_query.clear();
-        save(c);
-    })
+pub fn reset_all() -> Result<(), String> {
+    update(|c| *c = Counts::default())
 }
 
 /// Times this item was picked at all.
 pub fn total(id: &str) -> u32 {
-    with(false, |c| *c.by_item.get(id).unwrap_or(&0))
+    with(|c| *c.by_item.get(id).unwrap_or(&0))
 }
 
-fn save(c: &mut Counts) {
+fn serialize(c: &mut Counts) -> String {
     // Keep the file small: drop the least picked once it grows.
     for map in [&mut c.by_item, &mut c.by_query] {
         if map.len() > MAX_ENTRIES {
@@ -136,7 +158,5 @@ fn save(c: &mut Counts) {
     for (qid, n) in &c.by_query {
         out += &format!("{n}\t{qid}\n");
     }
-    if let Err(e) = std::fs::write(file(), out) {
-        crate::log!("spotlight: saving history failed: {e}");
-    }
+    out
 }

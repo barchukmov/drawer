@@ -18,7 +18,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
 
 /// Of a text, only so much is drawn in the preview.
 const SHOWN_CHARS: usize = 6000;
@@ -94,36 +93,42 @@ fn file_name(path: &str) -> &str {
 pub(crate) struct Clipboard {
     input: Entity<InputState>,
     all: Rc<Vec<Entry>>,
-    /// The list file's time when `all` was read.
-    read_at: Option<SystemTime>,
     shown: Vec<usize>,
     filter: Filter,
     /// The selected entry's id.
     selected: Option<String>,
     scroll: UniformListScrollHandle,
     error: Option<String>,
-    /// Looks for new copies while the window shows.
-    _watch: Option<Task<()>>,
+    /// Only the latest read may publish, and only while this pane is visible.
+    _read: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl Clipboard {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search the clipboard"));
-        let subs = vec![
-            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
-                if let InputEvent::Change = ev {
-                    this.selected = None;
-                    this.arrange(cx);
-                }
-            }),
-        ];
-        Clipboard { input, all: Rc::default(), read_at: None, shown: Vec::new(), filter: Filter::All, selected: None, scroll: UniformListScrollHandle::new(), error: None, _watch: None, _subs: subs }
+        let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::Change = ev {
+                this.selected = None;
+                this.arrange(cx);
+            }
+        })];
+        Clipboard {
+            input,
+            all: Rc::default(),
+            shown: Vec::new(),
+            filter: Filter::All,
+            selected: None,
+            scroll: UniformListScrollHandle::new(),
+            error: None,
+            _read: None,
+            _subs: subs,
+        }
     }
 
     /// The window closed, or switched to the other mode.
     pub(crate) fn closed(&mut self) {
-        self._watch = None;
+        self._read = None;
     }
 
     /// Starts over each time: everything, with the newest copy selected.
@@ -135,37 +140,29 @@ impl Clipboard {
         });
         self.filter = Filter::All;
         self.error = None;
-        self.read_at = None;
         self.selected = None;
-        self.reload(cx);
-        // The newest, though pinned ones may be above it.
-        self.selected = self.all.first().map(|e| e.id.clone());
-        self.arrange(cx);
-        self._watch = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(300)).await;
-            if this.update(cx, |this, cx| this.reload(cx)).is_err() {
-                break;
-            }
-        }));
+        self.all = Rc::default();
+        self.shown.clear();
+        self.changed(cx);
     }
 
-    /// Reads the list again if it was written since.
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        let dir = store::dir();
-        let written = std::fs::metadata(store::list_path(&dir)).and_then(|m| m.modified()).ok();
-        if written.is_some() && written == self.read_at {
-            return;
-        }
-        match store::read(&dir) {
-            Ok(all) => {
-                // Where the selection was, before the list it's found in changes.
-                let was = self.at();
-                self.all = Rc::new(all);
-                self.read_at = written;
-                self.place(was, cx);
-            }
-            Err(e) => crate::log!("clipboard window: {e}"), // the next look may do
-        }
+    /// Called once on opening, then only when the tray commits a change.
+    pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
+        self._read = Some(cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { store::read(&store::dir()) }).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(all) => {
+                    let was = this.at();
+                    this.all = Rc::new(all);
+                    if this.selected.is_none() {
+                        this.selected = this.all.first().map(|e| e.id.clone());
+                    }
+                    this.error = None;
+                    this.place(was, cx);
+                }
+                Err(e) => this.fail(format!("Could not read clipboard history: {e}"), cx),
+            });
+        }));
     }
 
     fn arrange(&mut self, cx: &mut Context<Self>) {
@@ -234,11 +231,18 @@ impl Clipboard {
             Command::OpenCopy => {
                 // On a launch thread: the shell may pump this thread's messages.
                 let Some(open) = opener(&e) else { return };
+                let session = crate::spotlight::session();
                 let done = crate::jobs::launch_then("Open from the clipboard history".into(), open);
-                cx.spawn(async move |this, cx| match crate::jobs::launched(done.await) {
-                    Ok(()) => hide(),
-                    Err(e) => {
-                        let _ = this.update(cx, |this, cx| this.fail(e, cx));
+                cx.spawn(async move |this, cx| {
+                    let result = crate::jobs::launched(done.await);
+                    if !session.is_current() {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => hide(),
+                        Err(e) => {
+                            let _ = this.update(cx, |this, cx| this.fail(e, cx));
+                        }
                     }
                 })
                 .detach();
@@ -249,8 +253,6 @@ impl Clipboard {
         match ask(what, &e.id) {
             Ok(()) if hides => hide(),
             Ok(()) => {
-                self.read_at = None;
-                self.reload(cx);
                 self.input.update(cx, |s, cx| s.focus(window, cx));
             }
             Err(e) => self.fail(e, cx),
@@ -508,21 +510,13 @@ mod tests {
     use crate::clipboard::store;
 
     fn entries() -> Vec<Entry> {
-        // one each time: the tests run side by side, and each removes its own
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("drawer-test-clip-window-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let lines = [
             r#"{"id":"1","kind":"text","text":"\n  Hello שלום\nmore","app":"Zed"}"#,
             r#"{"id":"2","kind":"image","w":1920,"h":1080,"app":"Blender"}"#,
             r#"{"id":"3","kind":"files","files":["D:\\Renders\\a.mov","D:\\Renders\\b.mov"],"app":"Explorer"}"#,
             r#"{"id":"4","kind":"text","text":"https://example.com","app":"Google Chrome","pinned":true}"#,
         ];
-        std::fs::write(store::list_path(&dir), lines.join("\n")).unwrap();
-        let all = store::read(&dir).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        all
+        store::parse(&lines.join("\n")).unwrap()
     }
 
     #[test]

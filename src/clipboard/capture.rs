@@ -81,7 +81,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let s = crate::settings::get();
             if s.clip_history {
                 if let Some(copied) = read(hwnd) {
-                    if let Err(e) = super::with(|st| st.add(copied, app_name(&from), s.clip_keep.max(1) as usize)) {
+                    if let Err(e) = super::submit(true, move |st| st.add(copied, app_name(&from), s.clip_keep.max(1) as usize))
+                        .and_then(|rx| rx.recv().map_err(|_| "Clipboard history stopped.".to_owned())?)
+                    {
                         crate::log!("{e}");
                     }
                 }
@@ -112,7 +114,11 @@ fn source_exe() -> String {
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len);
         CloseHandle(p);
-        if ok == 0 { String::new() } else { String::from_utf16_lossy(&buf[..len as usize]) }
+        if ok == 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..len as usize])
+        }
     }
 }
 

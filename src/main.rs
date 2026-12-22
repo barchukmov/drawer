@@ -58,11 +58,12 @@ pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
 /// From dictation's threads, and the tray itself: news, or a text to paste
 /// (`dictation::session`).
 pub const WM_DICTATION: u32 = WM_APP + 9;
+pub const WM_SPOTLIGHT_READY: u32 = WM_APP + 10;
 /// WM_PAUSE_HOTKEYS wParam from the search bar: paused while it records a
 /// shortcut. Resumed when it says so, or when the bar is no longer shown.
 pub const PAUSE_FOR_BAR: usize = 2;
-/// While the bar has the shortcuts paused: is it still showing?
-const TIMER_BAR_PAUSE: usize = 0x5551;
+/// Recover global shortcuts if the recording window disappears.
+const TIMER_RECORDING: usize = 0x5551;
 /// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
 const PASTE_TIMEOUT_MS: u64 = 1000;
 
@@ -80,7 +81,7 @@ thread_local! {
     static LAST_EN: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Shortcuts are off while the settings window records one.
-    static PAUSED: Cell<bool> = const { Cell::new(false) };
+    static PAUSED: Cell<usize> = const { Cell::new(0) };
     /// A hotkey pressed while a job was waiting for the user (the snip);
     /// it cancels the wait and runs once the job has finished.
     pub static PENDING_HOTKEY: Cell<(i32, isize)> = const { Cell::new((0, 0)) };
@@ -112,7 +113,7 @@ fn program_of(h: HWND) -> String {
 /// until the focus leaves it (`follow_focus`).
 pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     unregister_hotkeys(hwnd);
-    if PAUSED.get() {
+    if PAUSED.get() != 0 {
         return Ok(());
     }
     let s = settings::get();
@@ -148,7 +149,7 @@ pub fn unregister_hotkeys(hwnd: HWND) {
 fn follow_focus(hwnd: HWND) {
     let fg = unsafe { GetForegroundWindow() };
     let s = settings::get();
-    if PAUSED.get() || fg.is_null() || s.shortcuts_off.is_empty() {
+    if PAUSED.get() != 0 || fg.is_null() || s.shortcuts_off.is_empty() {
         return; // null is in between two windows: the next one comes soon
     }
     let exe = program_of(fg);
@@ -221,7 +222,7 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
         target = before;
     }
     match action {
-        Some(a) => run_action(a, &actions::Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, || {}),
+        Some(a) => run_action(a, &actions::Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, false),
         None => {
             let item = b.item.clone();
             jobs::launch(hwnd, format!("shortcut {}", settings::describe(b.hotkey)), move || spotlight::open(&item));
@@ -229,17 +230,35 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
     }
 }
 
-/// Runs an action now, unless it needs the clipboard, keyboard or screen and
-/// another job is using them. `prepare` runs first, for such an action only.
-fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, prepare: impl FnOnce()) {
-    if a.how != How::Exclusive {
+fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, from_search: bool) {
+    if !matches!(a.how, How::Exclusive | How::Selection) {
         jobs::run(a, ctx);
         return;
     }
     exclusive(ctx.hwnd, a.id, || {
-        prepare();
+        if from_search && !restore_target(ctx.target) && a.how == How::Selection {
+            ui::notify("Could not return to the original window. Selection left unchanged.", ui::Kind::Error);
+            return;
+        }
         jobs::run(a, ctx);
     });
+}
+
+pub fn restore_target(target: HWND) -> bool {
+    spotlight::give_focus_back(target) && in_front(target)
+}
+
+pub fn in_front(target: HWND) -> bool {
+    !target.is_null() && unsafe { GetForegroundWindow() == target }
+}
+
+fn require_target(target: HWND) -> Result<(), String> {
+    if in_front(target) { Ok(()) } else { Err("The target window lost focus".into()) }
+}
+
+pub fn paste_to(target: HWND) -> Result<(), String> {
+    require_target(target)?;
+    if keys::paste() { Ok(()) } else { Err("Windows could not send the paste shortcut".into()) }
 }
 
 /// Runs a job that uses the clipboard, keyboard or screen, unless another
@@ -260,17 +279,16 @@ fn exclusive(hwnd: HWND, what: &str, job: impl FnOnce()) {
 }
 
 pub fn lang_swap(c: &actions::Ctx) -> Result<(), String> {
-    run(c.hwnd, Mode::Lang, c.vk);
-    Ok(())
+    run(c, Mode::Lang)
 }
 
 pub fn caps_swap(c: &actions::Ctx) -> Result<(), String> {
-    run(c.hwnd, Mode::Caps, c.vk);
-    Ok(())
+    run(c, Mode::Caps)
 }
 
 /// After a job: runs the shortcut pressed while it waited for the user.
 fn run_pending(hwnd: HWND) {
+    clipboard::resume(hwnd);
     let (next, next_lp) = PENDING_HOTKEY.replace((0, 0));
     if next != 0 {
         unsafe { PostMessageW(hwnd, WM_HOTKEY, next as usize, next_lp) };
@@ -284,6 +302,11 @@ pub fn background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
+    receive(rx).expect("worker thread died")
+}
+
+/// Wait for either a one-off job or a reply from the store while servicing the tray.
+fn receive<T>(rx: std::sync::mpsc::Receiver<T>) -> Option<T> {
     let mut out = None;
     pump_until(u64::MAX / 4, || match rx.try_recv() {
         Ok(v) => {
@@ -291,9 +314,9 @@ pub fn background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
             true
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => false,
-        Err(_) => panic!("worker thread died"),
+        Err(_) => true,
     });
-    out.unwrap()
+    out
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -367,46 +390,62 @@ fn pick_layout(lang: u16) -> Option<layout::Hkl> {
         .or_else(|| all.iter().copied().find(|&h| layout::lang(h) == lang))
 }
 
-/// Zed copies the whole line when nothing is selected and tags it in its
-/// clipboard metadata. Treat that as "no selection".
-fn is_whole_line_copy(formats: &[(String, Vec<u8>)]) -> bool {
-    formats.iter().any(|(name, data)| {
-        let s = String::from_utf8_lossy(data).replace(' ', "");
-        name.to_ascii_lowercase().contains("metadata") && s.contains("\"is_entire_line\":true")
-    })
-}
-
-pub fn copy_selection(hwnd: HWND) -> Option<(String, Vec<(String, Vec<u8>)>)> {
-    let before = clip::clear(hwnd);
-    keys::copy();
-    if !pump_until(settings::get().copy_ms, || clip::seq() != before && clip::has_text()) {
-        return None;
+fn wait_for_target(c: &actions::Ctx) -> Result<(), String> {
+    if !pump_until(3000, || !keys::any_held(c.vk)) {
+        return Err("Release the shortcut keys and try again".into());
     }
-    pump_for(20); // let the app finish writing all its formats
-    clip::read(hwnd)
+    require_target(c.target)
 }
 
-/// Offers `out` on the clipboard, presses Ctrl+V in the target and waits
-/// for the paste to read it. Returns whether the target read our text before
-/// Ctrl+V, or None if the clipboard could not be opened. The caller restores
-/// the user's clipboard afterwards.
-pub fn paste_text(hwnd: HWND, out: &str, lcid: u32, pid: u32, cfg: &settings::Settings) -> Option<bool> {
+// Each transfer restores the clipboard before leaving this function. In
+// particular, the model can run for minutes without holding a snapshot.
+fn copy_selection(c: &actions::Ctx) -> Result<Option<(String, bool)>, String> {
+    copy_selection_timed(c, settings::get().copy_ms)
+}
+
+fn copy_selection_timed(c: &actions::Ctx, timeout_ms: u64) -> Result<Option<(String, bool)>, String> {
+    require_target(c.target)?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(c.target, &mut pid) };
+    let (saved, before) = clip::begin_copy(c.hwnd, c.target)?;
+    let mut expected = before;
+    let result = (|| {
+        require_target(c.target)?;
+        if !keys::copy() {
+            return Err("Windows could not send the copy shortcut".to_string());
+        }
+        if !pump_until(timeout_ms, || clip::seq() != before && clip::has_text()) {
+            return Ok(None);
+        }
+        let copied = clip::seq();
+        pump_for(20);
+        let (text, line, after) = clip::selection(c.hwnd, pid, copied)?;
+        expected = after;
+        require_target(c.target)?;
+        Ok(Some((text, line)))
+    })();
+    clip::finish(c.hwnd, saved, Some(expected))?;
+    result
+}
+
+pub fn paste_text(hwnd: HWND, target: HWND, out: &str, lcid: u32, cfg: &settings::Settings) -> Result<(), String> {
+    require_target(target)?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(target, &mut pid) };
     clip::TARGET_PID.store(pid, Ordering::SeqCst);
-    if !clip::offer_text(hwnd, out, lcid) {
-        return None;
+    let saved = clip::offer_text(hwnd, target, out, lcid)?;
+    let result = send_paste(hwnd, target, cfg);
+    clip::finish(hwnd, saved, None)?;
+    result
+}
+
+fn send_paste(hwnd: HWND, target: HWND, cfg: &settings::Settings) -> Result<(), String> {
+    // Clipboard listeners may cache text before Ctrl+V.
+    pump_until(cfg.ready_ms, || clip::TARGET_READ.load(Ordering::SeqCst));
+    if !clip::still_ours(hwnd) {
+        return Err("Clipboard changed before paste".into());
     }
-    // Apps with a clipboard listener (WinUI Notepad) cache the clipboard
-    // and refresh it when it changes; pasting before that pastes stale
-    // data. Their read of our text is the "ready" signal.
-    let ready = pump_until(cfg.ready_ms, || clip::TARGET_READ.load(Ordering::SeqCst));
-    // Last check before pasting: if something replaced our text meanwhile,
-    // offer it again rather than pasting someone else's clipboard.
-    if cfg.clipboard_check && !clip::still_ours(hwnd) {
-        log!("clipboard changed before paste, re-offering");
-        clip::offer_text(hwnd, out, lcid);
-        pump_for(100);
-    }
-    keys::paste();
+    paste_to(target)?;
     // The paste reads the clipboard asynchronously. While our text is still
     // unrendered, that read is the signal that it's done. If someone already
     // fetched it (a clipboard listener caching it ahead of time), the paste
@@ -417,18 +456,31 @@ pub fn paste_text(hwnd: HWND, out: &str, lcid: u32, pid: u32, cfg: &settings::Se
     } else if pump_until(PASTE_TIMEOUT_MS, || clip::RENDERED.load(Ordering::SeqCst)) {
         log!("paste read the clipboard after {} ms", t.elapsed().as_millis());
     } else {
-        log!("paste didn't read the clipboard within {PASTE_TIMEOUT_MS} ms");
+        return Err("The application did not read the pasted text in time".into());
     }
-    Some(ready)
+    Ok(())
 }
 
-fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn missing_target_stops_before_any_clipboard_or_keyboard_action() {
+        let none = std::ptr::null_mut();
+        let c = actions::Ctx { hwnd: none, target: none, vk: 0 };
+        assert!(!restore_target(none));
+        assert!(copy_selection_timed(&c, 0).is_err());
+        assert!(paste_to(none).is_err());
+        assert!(paste_text(none, none, "marker", 0, &settings::Settings::default()).is_err());
+    }
+}
+
+fn run(c: &actions::Ctx, mode: Mode) -> Result<(), String> {
+    wait_for_target(c)?;
     let t0 = Instant::now();
     let cfg = settings::get();
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_null() {
-        return;
-    }
+    let fg = c.target;
     let mut pid = 0;
     let tid = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
     let mut gti: GUITHREADINFO = unsafe { std::mem::zeroed() };
@@ -439,11 +491,6 @@ fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
         fg
     };
     let app = process_name(pid);
-
-    if !pump_until(3000, || !keys::any_held(hotkey_vk)) {
-        log!("{app}: modifiers still held after 3s, aborting");
-        return;
-    }
 
     let src_hkl = unsafe { GetKeyboardLayout(tid) };
     let caps = caps_on(tid);
@@ -464,54 +511,38 @@ fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
                 layout::LANG_ENGLISH
             } else {
                 log!("{app}: layout {:08X} is neither English nor Hebrew", src_hkl as usize);
-                return;
+                return Ok(());
             };
             let Some(dst_hkl) = pick_layout(dst_lang) else {
                 log!("{app}: no installed layout for language {dst_lang:#x}");
-                return;
+                return Ok(());
             };
             (dst_hkl, false)
         }
     };
     log!("{app}: {mode:?} src {:08X} caps={caps} -> dst {:08X} caps={dst_caps}", src_hkl as usize, dst_hkl as usize);
 
-    let Some(saved) = clip::save(hwnd) else { return };
-
-    let mut got = copy_selection(hwnd);
-    let whole_line = got.as_ref().is_some_and(|(_, f)| is_whole_line_copy(f));
-    if got.as_ref().is_none_or(|(t, _)| t.is_empty()) || whole_line {
-        log!("{app}: no selection (whole_line_copy={whole_line}), selecting line");
-        keys::select_line();
+    let mut got = copy_selection(c)?;
+    if got.as_ref().is_none_or(|(text, line)| text.is_empty() || *line) {
+        if !keys::select_line(fg) {
+            return Err("Could not select the line in the original window".into());
+        }
         pump_for(30);
-        got = copy_selection(hwnd);
+        got = copy_selection(c)?;
     }
-    let Some((text, formats)) = got.filter(|(t, _)| !t.is_empty()) else {
-        log!("{app}: nothing to convert");
-        clip::restore(hwnd, &saved);
-        return;
+    let Some((text, _)) = got.filter(|(t, _)| !t.is_empty()) else {
+        return Ok(());
     };
-    log!("{app}: formats {:?}", formats.iter().map(|f| &f.0).collect::<Vec<_>>());
 
     let src = layout::Layout::load(src_hkl);
     let dst = layout::Layout::load(dst_hkl);
     let out = layout::convert(&text, &src, caps, &dst, dst_caps);
-    log!("{app}: {text:?} -> {out:?}");
-
-    if unsafe { GetForegroundWindow() } != fg {
-        // A program opened meanwhile, say; don't paste into that.
-        log!("{app}: the window changed, not pasting");
-        clip::restore(hwnd, &saved);
-        return;
-    }
-    let lcid = dst_hkl as usize as u32 & 0xFFFF;
+    log!("{app}: converted {} characters", text.chars().count());
     if out != text {
-        if let Some(ready) = paste_text(hwnd, &out, lcid, pid, &cfg) {
-            log!("{app}: pasted (target read before paste: {ready})");
-        }
+        let lcid = dst_hkl as usize as u32 & 0xFFFF;
+        paste_text(c.hwnd, fg, &out, lcid, &cfg)?;
     }
-    clip::restore(hwnd, &saved);
-    clip::forget();
-
+    require_target(fg)?;
     if caps != dst_caps {
         keys::toggle_caps();
     }
@@ -519,6 +550,7 @@ fn run(hwnd: HWND, mode: Mode, hotkey_vk: u32) {
         unsafe { PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, dst_hkl as isize) };
     }
     log!("{app}: done in {} ms", t0.elapsed().as_millis());
+    Ok(())
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -537,8 +569,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some((dictation::COPYDATA, bytes)) => dictation::asked(hwnd, bytes) as LRESULT,
                 Some((actions::COPYDATA_RUN, bytes)) => match actions::asked(bytes) {
                     Some(ix) => {
-                        PostMessageW(hwnd, WM_RUN_ACTION, ix, 0);
-                        1
+                        PostMessageW(hwnd, WM_RUN_ACTION, ix, spotlight::opened_over() as isize) as LRESULT
                     }
                     None => 0,
                 },
@@ -549,13 +580,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let Some(action) = actions::ALL.get(wp) else { return 0 };
             // It's for the window the bar was over. A launch is told which;
             // a job acts on the one in front, so that one goes there first.
-            let ctx = actions::Ctx { hwnd, target: spotlight::opened_over(), vk: VK_RETURN as u32 };
-            run_action(action, &ctx, || {
-                spotlight::give_focus_back();
-            });
+            let ctx = actions::Ctx { hwnd, target: lp as HWND, vk: VK_RETURN as u32 };
+            run_action(action, &ctx, true);
+            0
+        }
+        WM_SPOTLIGHT_READY => {
+            spotlight::ready();
             0
         }
         WM_CLIPBOARD_ASKED => {
+            if BUSY.get() {
+                return 0;
+            }
             let Some(request) = clipboard::next_request() else { return 0 };
             exclusive(hwnd, "clipboard", || {
                 let result = clipboard::run(hwnd, request);
@@ -580,12 +616,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_PAUSE_HOTKEYS => {
-            PAUSED.set(wp != 0);
+            PAUSED.set(wp);
             log!("shortcuts {}", if wp != 0 { "paused for recording" } else { "resumed" });
-            if wp == PAUSE_FOR_BAR {
-                SetTimer(hwnd, TIMER_BAR_PAUSE, 500, None);
+            if wp != 0 {
+                SetTimer(hwnd, TIMER_RECORDING, 500, None);
             } else {
-                KillTimer(hwnd, TIMER_BAR_PAUSE);
+                KillTimer(hwnd, TIMER_RECORDING);
             }
             if let Err(e) = register_hotkeys(hwnd) {
                 log!("{e}");
@@ -594,21 +630,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_RELOAD_SETTINGS => {
-            reload_settings(hwnd);
-            0
+            if reload_settings(hwnd) { 1 + settings::get().clip_history as isize } else { 0 }
         }
-        WM_TIMER if wp == ui::TIMER_SETTINGS => {
-            ui::check_settings_closed();
-            0
-        }
-        WM_TIMER if wp == TIMER_BAR_PAUSE => {
-            // The bar hides when it stops recording for any reason; if it
-            // died or hid without saying so, don't stay paused.
-            let bar = spotlight::find();
-            if bar.is_null() || IsWindowVisible(bar) == 0 {
-                KillTimer(hwnd, TIMER_BAR_PAUSE);
-                if PAUSED.replace(false) {
-                    log!("shortcuts resumed (search bar closed)");
+        WM_TIMER if wp == TIMER_RECORDING => {
+            let title = if PAUSED.get() == PAUSE_FOR_BAR { spotlight::TITLE } else { SETTINGS_TITLE };
+            let recording = spotlight::find_titled(title);
+            if recording.is_null() || IsWindowVisible(recording) == 0 {
+                KillTimer(hwnd, TIMER_RECORDING);
+                if PAUSED.replace(0) != 0 {
+                    log!("shortcuts resumed (recording window closed)");
                     if let Err(e) = register_hotkeys(hwnd) {
                         log!("{e}");
                     }
@@ -639,6 +669,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 calibrate::run(hwnd, wp != 1);
                 BUSY.set(false);
                 dictation::session::job_ended(hwnd);
+                run_pending(hwnd);
             }
             0
         }
@@ -659,7 +690,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
-            ui::close_settings();
             spotlight::close();
             cleanup::stop_server();
             dictation::engine::stop();
@@ -676,8 +706,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Loads drawer.ini again and applies it (shortcuts, tray tooltip).
-pub fn reload_settings(hwnd: HWND) {
-    let s = settings::load();
+pub fn reload_settings(hwnd: HWND) -> bool {
+    let s = match settings::try_load() {
+        Ok(s) => s,
+        Err(e) => {
+            log!("settings reload failed: {e}");
+            ui::notify(&e, ui::Kind::Error);
+            return false;
+        }
+    };
     log!("settings reloaded: {s:?}");
     spotlight::prepare_shortcuts(&s.bindings);
     settings::set(s);
@@ -686,11 +723,7 @@ pub fn reload_settings(hwnd: HWND) {
         ui::notify(&e, ui::Kind::Error);
     }
     ui::add_tray(hwnd);
-}
-
-/// Lets the settings window turn shortcuts back on if it dies mid-recording.
-pub fn resume_hotkeys() {
-    PAUSED.set(false);
+    true
 }
 
 /// From the settings window or the search bar: posts a message to the tray.
@@ -724,10 +757,6 @@ fn main() {
         _ => {}
     }
 
-    if args.iter().any(|a| a == "--settings-ui") {
-        settings_ui::run();
-        return;
-    }
     if args.iter().any(|a| a == "--spotlight") {
         spotlight::run(spotlight::control::Mode::ALL.into_iter().find(|m| args.iter().any(|a| a == m.flag())));
         return;
@@ -746,7 +775,7 @@ fn main() {
         }
         return;
     }
-    if args.iter().any(|a| a == "--settings") {
+    if args.iter().any(|a| a == "--settings" || a == "--settings-ui") {
         // open the running instance's settings window, or start and open it
         let h = find_running();
         if !h.is_null() {
@@ -775,7 +804,7 @@ fn main() {
     // Started by hand (Start menu, double-click), Drawer opens Settings; the
     // sign-in Run entry passes --background so it starts quietly in the tray.
     let background = args.iter().any(|a| a == "--background");
-    let open_settings = args.iter().any(|a| a == "--settings") || (!background && !calibrate);
+    let open_settings = args.iter().any(|a| a == "--settings" || a == "--settings-ui") || (!background && !calibrate);
     if args.iter().any(|a| a == update::AFTER_UPDATE) {
         update::wait_for_old(|| !find_running().is_null());
     }

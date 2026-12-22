@@ -1,6 +1,15 @@
 /target/
 **/target/
 drawer.ini
+drawer.ini.lock
+drawer.ini.tmp
+drawer-history.tsv
+drawer-history.tmp
+drawer-history.lock
+drawer-searches.txt
+drawer-searches.tmp
+drawer-searches.lock
+/clipboard/
 langswap.ini
 drawer.log
 langswap.log
