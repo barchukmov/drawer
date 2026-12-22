@@ -1,6 +1,6 @@
-//! Visual: how an item looks. The bar draws the row frame (selection,
-//! hover, the expand chevron); a view fills in the row and, optionally, the
-//! component shown when the row is expanded.
+//! Visual: how an item looks. The window draws the row frame (selection,
+//! hover) and the preview pane; a view fills in the row and, optionally,
+//! what the preview pane shows for the selected item.
 
 use super::item::Item;
 use gpui_kit::*;
@@ -9,13 +9,11 @@ use std::collections::HashMap;
 pub trait ItemView {
     /// The row's content.
     fn row(&self, item: &Item, cx: &App) -> AnyElement;
-    /// The component under an expanded row; None if the row can't expand.
-    fn detail(&self, _item: &Item, _cx: &App) -> Option<AnyElement> {
+    /// The pane beside the list, for the selected item. It fills the pane
+    /// (about 400 × 400 px) and scrolls itself if it needs to. None: the
+    /// window shows the item's title and subtitle there.
+    fn preview(&self, _item: &Item, _cx: &App) -> Option<AnyElement> {
         None
-    }
-    /// The detail's fixed height, so the bar can size its window to fit.
-    fn detail_height(&self) -> Pixels {
-        px(0.)
     }
 }
 

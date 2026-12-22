@@ -7,7 +7,7 @@
 use crate::actions::{Action, Ctx, How};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
-use crate::{background, cleanup, clip, keys, log, ocr, process_name, pump_for, pump_until, tools};
+use crate::{background, cleanup, clip, log, ocr, pump_for, tools};
 use crate::{PENDING_HOTKEY, WM_LAUNCH_FAILED};
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -51,7 +51,7 @@ pub fn run(action: &'static Action, ctx: &Ctx) {
     }
     let t = Instant::now();
     let result = (action.run)(ctx);
-    if action.how == How::Exclusive {
+    if matches!(action.how, How::Exclusive | How::Selection) {
         ui::set_busy(None); // else the busy icon is another job's
     }
     if let Err(e) = result {
@@ -89,6 +89,31 @@ pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> Result<(), String> +
     }
 }
 
+/// [`launch`] for the windowed processes (search bar, clipboard): the result
+/// comes back through the receiver, for the window to act on. Never call the
+/// shell on a GPUI thread: starting a Store app pumps its messages, GPUI then
+/// runs a task inside the update that is waiting, and the process aborts.
+pub fn launch_then(what: String, f: impl FnOnce() -> Result<(), String> + Send + 'static) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    // If the thread can't start, `tx` is dropped and the receiver says so.
+    let _ = std::thread::Builder::new().name("launch".into()).spawn(move || {
+        let t = Instant::now();
+        let _com = crate::spotlight::sources::apps::ComApartment::enter();
+        let r = f().map_err(|e| failed(&what, t, &e));
+        let ok = r.is_ok();
+        let _ = tx.send(r);
+        if ok {
+            pump_for(LINGER_MS);
+        }
+    });
+    rx
+}
+
+/// What a [`launch_then`] receiver gave, as one result.
+pub fn launched(r: Result<Result<(), String>, futures::channel::oneshot::Canceled>) -> Result<(), String> {
+    r.unwrap_or_else(|_| Err("Could not start a thread to open it.".into()))
+}
+
 /// On WM_LAUNCH_FAILED. Leaves the tray icon alone: it may be another job's.
 pub fn show_failures() {
     let errors = std::mem::take(&mut *FAILURES.lock().unwrap_or_else(|p| p.into_inner()));
@@ -100,7 +125,7 @@ pub fn show_failures() {
 // The actions' entry points (see `actions::ALL`).
 
 pub fn clean(c: &Ctx) -> Result<(), String> {
-    clean_selection(c.hwnd, c.vk, &settings::get())
+    clean_selection(c, &settings::get())
 }
 
 pub fn snip_text(c: &Ctx) -> Result<(), String> {
@@ -128,8 +153,7 @@ pub fn search_bar(_: &Ctx) -> Result<(), String> {
 }
 
 pub fn open_settings(_: &Ctx) -> Result<(), String> {
-    ui::open_settings();
-    Ok(())
+    crate::spotlight::settings()
 }
 
 /// Cleans `text` with the configured engine, loading the local model first if needed.
@@ -158,54 +182,24 @@ fn clean_text(text: &str, cfg: &Settings) -> Result<String, String> {
 }
 
 /// Copies the selection, cleans it and pastes it back over the selection.
-fn clean_selection(hwnd: HWND, vk: u32, cfg: &Settings) -> Result<(), String> {
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_null() {
-        return Ok(());
-    }
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-    let app = process_name(pid);
-    if !pump_until(3000, || !keys::any_held(vk)) {
-        log!("{app}: modifiers still held after 3s, aborting");
-        return Ok(());
-    }
-    let saved = clip::save(hwnd).ok_or("Could not open the clipboard")?;
-    let Some((text, _)) = crate::copy_selection(hwnd).filter(|(t, _)| !t.trim().is_empty()) else {
-        clip::restore(hwnd, &saved);
+fn clean_selection(c: &Ctx, cfg: &Settings) -> Result<(), String> {
+    crate::wait_for_target(c)?;
+    let Some((text, _)) = crate::copy_selection(c)?.filter(|(t, line)| !line && !t.trim().is_empty()) else {
         ui::notify("Select some text to clean up first", Kind::Info);
         return Ok(());
     };
-    log!("{app}: cleaning {} chars", text.chars().count());
-    let cleaned = match clean_text(&text, cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            clip::restore(hwnd, &saved);
-            return Err(e);
-        }
-    };
+    crate::require_target(c.target)?;
+    let cleaned = clean_text(&text, cfg)?;
     if cleaned == text {
-        clip::restore(hwnd, &saved);
         ui::notify("✓ Already clean, nothing changed", Kind::Info);
         return Ok(());
     }
-    if unsafe { GetForegroundWindow() } != fg {
-        // The user moved on while we worked; don't paste into the wrong window.
-        clip::set_text(hwnd, &cleaned);
-        ui::notify("The window changed, so the cleaned text was copied instead of pasted", Kind::Info);
-        return Ok(());
-    }
     let lcid = if cleanup::has_hebrew(&cleaned) { 0x040D } else { 0x0409 };
-    if let Some(ready) = crate::paste_text(hwnd, &cleaned, lcid, pid, cfg) {
-        log!("{app}: pasted cleaned text (target read before paste: {ready})");
-    }
-    clip::restore(hwnd, &saved);
-    clip::forget();
-    ui::notify("✓ Cleaned up", Kind::Info);
+    crate::paste_text(c.hwnd, c.target, &cleaned, lcid, cfg)?;
+    ui::notify("Cleaned text sent for pasting", Kind::Info);
     Ok(())
 }
 
-/// drawer's snip overlay. None = cancelled, or replaced by another shortcut.
 fn snip() -> Result<Option<Vec<u8>>, String> {
     ui::set_busy(Some("Select a region…"));
     CANCEL_WAIT.set(false);
@@ -241,8 +235,11 @@ pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<
         match clean_text(&text, cfg) {
             Ok(t) => t,
             Err(e) => {
-                clip::set_text(hwnd, &text);
-                return Err(format!("{e}. The raw OCR text was copied."));
+                return if clip::set_text(hwnd, &text) {
+                    Err(format!("{e}. The raw OCR text was copied."))
+                } else {
+                    Err(format!("{e}. Could not copy the raw OCR text."))
+                };
             }
         }
     } else {

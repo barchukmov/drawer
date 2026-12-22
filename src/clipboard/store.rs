@@ -5,6 +5,7 @@
 
 use super::picture::Picture;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -56,13 +57,13 @@ fn now() -> Duration {
 }
 
 /// Only what `new_id` makes, as ids name files.
-fn is_id(id: &str) -> bool {
+pub(super) fn is_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
 impl Entry {
     pub fn when(&self) -> Option<SystemTime> {
-        (self.time > 0).then(|| UNIX_EPOCH + Duration::from_secs(self.time))
+        if self.time == 0 { None } else { UNIX_EPOCH.checked_add(Duration::from_secs(self.time)) }
     }
 
     pub fn look(&self) -> Look {
@@ -170,10 +171,25 @@ pub fn list_path(dir: &Path) -> PathBuf {
 /// The list as saved; empty if there's none yet.
 pub fn read(dir: &Path) -> std::io::Result<Vec<Entry>> {
     match std::fs::read_to_string(list_path(dir)) {
-        Ok(t) => Ok(t.lines().filter_map(Entry::from_line).collect()),
+        Ok(t) => parse(&t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
+}
+
+pub(super) fn parse(text: &str) -> std::io::Result<Vec<Entry>> {
+    let mut ids = HashSet::new();
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            Entry::from_line(line).filter(|e| ids.insert(e.id.clone())).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Invalid clipboard history at line {}. The original files were left intact.", i + 1),
+                )
+            })
+        })
+        .collect()
 }
 
 pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {
@@ -186,21 +202,9 @@ impl Store {
     pub fn open(dir: PathBuf) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         let entries = read(&dir).map_err(|e| format!("Could not read the clipboard history: {e}"))?;
-        let s = Store { dir, entries, ids: 0 };
-        s.sweep();
-        Ok(s)
-    }
-
-    /// Deletes files no entry has: Drawer was stopped between writing them
-    /// and the list. Only names we make.
-    fn sweep(&self) {
-        for f in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let name = f.file_name().to_string_lossy().into_owned();
-            let Some((id, what)) = name.split_once('.') else { continue };
-            if FILES.contains(&what) && is_id(id) && self.get(id).is_none() {
-                let _ = std::fs::remove_file(f.path());
-            }
-        }
+        // A missing or truncated index cannot prove that a payload is abandoned.
+        // Only reclaim files explicitly retired by a committed change.
+        Ok(Store { dir, entries, ids: 0 })
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
@@ -211,27 +215,52 @@ impl Store {
         &self.dir
     }
 
-    fn save(&self) -> Result<(), String> {
-        let text: String = self.entries.iter().map(|e| e.to_line() + "\n").collect();
-        // Renamed into place, so the window never reads half a list.
+    /// Only an entirely written index may enter the rename retry loop.
+    fn save(&self) -> std::io::Result<()> {
+        use std::io::Write;
         let tmp = self.dir.join("history.tmp");
-        let mut saved = std::fs::write(&tmp, text);
-        for _ in 0..10 {
-            saved = saved.and_then(|()| std::fs::rename(&tmp, list_path(&self.dir)));
-            if saved.is_ok() || !tmp.exists() {
-                break;
-            }
-            // The window may be reading it just now.
-            std::thread::sleep(Duration::from_millis(10));
-            saved = Ok(());
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        for e in &self.entries {
+            writeln!(out, "{}", e.to_line())?;
         }
-        saved.map_err(|e| format!("Could not save the clipboard history: {e}"))?;
-        if tmp.exists() { Err("Could not save the clipboard history.".into()) } else { Ok(()) }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+        let index = list_path(&self.dir);
+        for _ in 0..9 {
+            match std::fs::rename(&tmp, &index) {
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(10)),
+                result => return result,
+            }
+        }
+        std::fs::rename(tmp, index)
+    }
+
+    /// The store has a single owner. No reader sees an edit before the index commits.
+    fn edit<T>(&mut self, change: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+        let before = self.entries.clone();
+        let result = change(self).and_then(|value| {
+            self.save().map_err(|e| format!("Could not save the clipboard history: {e}"))?;
+            Ok(value)
+        });
+        let discard = if result.is_ok() { before } else { std::mem::replace(&mut self.entries, before) };
+        let live: HashSet<_> = self.entries.iter().map(|e| e.id.as_str()).collect();
+        for e in discard {
+            if !live.contains(e.id.as_str()) {
+                self.delete_files(&e);
+            }
+        }
+        result
     }
 
     fn new_id(&mut self) -> String {
-        self.ids += 1;
-        format!("{}-{}", now().as_millis(), self.ids)
+        loop {
+            self.ids += 1;
+            let id = format!("{}-{}", now().as_millis(), self.ids);
+            if self.get(&id).is_none() && FILES.iter().all(|what| !file(&self.dir, &id, what).exists()) {
+                return id;
+            }
+        }
     }
 
     fn delete_files(&self, e: &Entry) {
@@ -243,44 +272,48 @@ impl Store {
     /// Puts what was copied first. Copied before: the same entry moves up,
     /// still pinned if it was. Then drops the oldest past `keep`.
     pub fn add(&mut self, new: Copied, app: String, keep: usize) -> Result<(), String> {
-        let hash = new.hash();
-        let time = now().as_secs();
-        let old = self.entries.iter().position(|e| e.hash == hash).map(|i| self.entries.remove(i));
-        let entry = match old {
-            Some(mut e) => {
-                e.time = time;
-                e.app = app;
-                // Formatted this time: keep the newer formatting.
-                if let Copied::Text { html, rtf, .. } = &new {
-                    self.write_formats(&e.id, html, rtf);
+        self.edit(move |s| {
+            let hash = new.hash();
+            let time = now().as_secs();
+            let old = s.entries.iter().position(|e| e.hash == hash).map(|i| s.entries.remove(i));
+            let entry = match (old, new) {
+                (Some(e), Copied::Text { text, html, rtf }) if html.is_some() || rtf.is_some() => {
+                    // Keep the committed files intact until their replacement is durable.
+                    let html = html.or_else(|| std::fs::read(file(&s.dir, &e.id, "html")).ok());
+                    let rtf = rtf.or_else(|| std::fs::read(file(&s.dir, &e.id, "rtf")).ok());
+                    let mut newer = s.make(Copied::Text { text, html, rtf }, app, time, hash)?;
+                    newer.pinned = e.pinned;
+                    newer
                 }
-                e
-            }
-            None => self.make(new, app, time, hash)?,
-        };
-        self.entries.insert(0, entry);
-        for gone in self.trim(keep) {
-            self.delete_files(&gone);
-        }
-        self.save()
+                (Some(mut e), _) => {
+                    e.time = time;
+                    e.app = app;
+                    e
+                }
+                (None, new) => s.make(new, app, time, hash)?,
+            };
+            s.entries.insert(0, entry);
+            s.trim(keep);
+            Ok(())
+        })
     }
 
     /// Copies from elsewhere, newest first, after ours as older ones; what
     /// we have already is left out. When they were copied isn't known.
     /// Returns how many came in.
     pub fn import(&mut self, items: Vec<Copied>, app: &str) -> Result<usize, String> {
-        let mut n = 0;
-        for new in items {
-            let hash = new.hash();
-            if self.entries.iter().any(|e| e.hash == hash) {
-                continue;
+        self.edit(move |s| {
+            let before = s.entries.len();
+            let mut hashes: HashSet<_> = s.entries.iter().map(|e| e.hash).collect();
+            for new in items {
+                let hash = new.hash();
+                if hashes.insert(hash) {
+                    let e = s.make(new, app.into(), 0, hash)?;
+                    s.entries.push(e);
+                }
             }
-            let e = self.make(new, app.into(), 0, hash)?;
-            self.entries.push(e);
-            n += 1;
-        }
-        self.save()?;
-        Ok(n)
+            Ok(s.entries.len() - before)
+        })
     }
 
     /// Copies that `keep` counts.
@@ -290,39 +323,63 @@ impl Store {
 
     /// A new entry, with its files written.
     fn make(&mut self, new: Copied, app: String, time: u64, hash: u64) -> Result<Entry, String> {
-        let mut e =
-            Entry { id: self.new_id(), kind: Kind::Text, time, app, pinned: false, text: String::new(), long: false, chars: 0, files: Vec::new(), size: (0, 0), bytes: 0, hash };
-        match new {
-            Copied::Text { text, html, rtf } => {
-                e.chars = text.chars().count();
-                e.bytes = text.len() as u64;
-                if text.len() > INLINE {
-                    self.write(&e.id, "txt", text.as_bytes())?;
-                    e.long = true;
-                    let mut end = INLINE;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
+        let mut e = Entry {
+            id: self.new_id(),
+            kind: Kind::Text,
+            time,
+            app,
+            pinned: false,
+            text: String::new(),
+            long: false,
+            chars: 0,
+            files: Vec::new(),
+            size: (0, 0),
+            bytes: 0,
+            hash,
+        };
+        let written = (|| -> Result<(), String> {
+            match new {
+                Copied::Text { text, html, rtf } => {
+                    e.chars = text.chars().count();
+                    e.bytes = text.len() as u64;
+                    if text.len() > INLINE {
+                        self.write(&e.id, "txt", text.as_bytes())?;
+                        e.long = true;
+                        let mut end = INLINE;
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        e.text = text[..end].into();
+                    } else {
+                        e.text = text;
                     }
-                    e.text = text[..end].into();
-                } else {
-                    e.text = text;
+                    if let Some(bytes) = html {
+                        self.write(&e.id, "html", &bytes)?;
+                    }
+                    if let Some(bytes) = rtf {
+                        self.write(&e.id, "rtf", &bytes)?;
+                    }
                 }
-                self.write_formats(&e.id, &html, &rtf);
+                Copied::Files(files) => {
+                    e.kind = Kind::Files;
+                    e.files = files;
+                }
+                Copied::Image { png, picture } => {
+                    e.kind = Kind::Image;
+                    e.size = (picture.w, picture.h);
+                    e.bytes = png.len() as u64;
+                    // Sharp at 200% in the window's preview and rows.
+                    let small = |p: Picture| p.to_png().ok_or("Could not scale the copied image");
+                    self.write(&e.id, "png", &png)?;
+                    self.write(&e.id, "view.png", &small(picture.fit(760, 720))?)?;
+                    self.write(&e.id, "icon.png", &small(picture.square(64))?)?;
+                }
             }
-            Copied::Files(files) => {
-                e.kind = Kind::Files;
-                e.files = files;
-            }
-            Copied::Image { png, picture } => {
-                e.kind = Kind::Image;
-                e.size = (picture.w, picture.h);
-                e.bytes = png.len() as u64;
-                // Sharp at 200% in the window's preview and rows.
-                let small = |p: Picture| p.to_png().ok_or("Could not scale the copied image");
-                self.write(&e.id, "png", &png)?;
-                self.write(&e.id, "view.png", &small(picture.fit(760, 720))?)?;
-                self.write(&e.id, "icon.png", &small(picture.square(64))?)?;
-            }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            self.delete_files(&e);
+            return Err(error);
         }
         Ok(e)
     }
@@ -331,20 +388,11 @@ impl Store {
         std::fs::write(file(&self.dir, id, what), bytes).map_err(|e| format!("Could not save what was copied: {e}"))
     }
 
-    /// Without them the text is still there, so a failure isn't one.
-    fn write_formats(&self, id: &str, html: &Option<Vec<u8>>, rtf: &Option<Vec<u8>>) {
-        for (what, bytes) in [("html", html), ("rtf", rtf)] {
-            if let Some(Err(e)) = bytes.as_ref().map(|b| self.write(id, what, b)) {
-                crate::log!("{e}");
-            }
-        }
-    }
-
     /// Takes out the oldest past `keep` entries or the images' share of the
     /// disk. Pinned ones stay and don't count.
-    fn trim(&mut self, keep: usize) -> Vec<Entry> {
+    fn trim(&mut self, keep: usize) {
         let (mut n, mut images) = (0, 0);
-        let (stay, go) = std::mem::take(&mut self.entries).into_iter().partition(|e| {
+        self.entries.retain(|e| {
             if e.pinned {
                 return true;
             }
@@ -355,27 +403,31 @@ impl Store {
             // The one just copied stays, however big.
             n == 1 || (n <= keep && (e.kind != Kind::Image || images <= MAX_IMAGE_BYTES))
         });
-        self.entries = stay;
-        go
     }
 
     /// Used again: to the front.
     pub fn touch(&mut self, id: &str) -> Result<(), String> {
         let Some(i) = self.entries.iter().position(|e| e.id == id) else { return Ok(()) };
-        let mut e = self.entries.remove(i);
-        e.time = now().as_secs();
-        self.entries.insert(0, e);
-        self.save()
+        self.edit(|s| {
+            let mut e = s.entries.remove(i);
+            e.time = now().as_secs();
+            s.entries.insert(0, e);
+            Ok(())
+        })
     }
 
     pub fn toggle_pin(&mut self, id: &str) -> Result<(), String> {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+        self.edit(|s| {
+            let e = s.entries.iter_mut().find(|e| e.id == id).ok_or("That copy is gone.")?;
             e.pinned = !e.pinned;
-        }
-        self.save()
+            Ok(())
+        })
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        if self.get(id).is_none() {
+            return Err("That copy is gone.".into());
+        }
         self.drop_where(|e| e.id == id)
     }
 
@@ -385,12 +437,10 @@ impl Store {
     }
 
     fn drop_where(&mut self, gone: impl Fn(&Entry) -> bool) -> Result<(), String> {
-        let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(gone);
-        self.entries = stay;
-        for e in &go {
-            self.delete_files(e);
-        }
-        self.save()
+        self.edit(|s| {
+            s.entries.retain(|e| !gone(e));
+            Ok(())
+        })
     }
 }
 
@@ -425,6 +475,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_edits_leave_memory_index_and_payloads_in_sync() {
+        let (_t, mut s) = temp("rollback");
+        s.add(text(&"a".repeat(INLINE + 1)), "X".into(), 1).unwrap();
+        let original = s.entries.clone();
+        let id = &original[0].id;
+        let payload = file(s.dir(), id, "txt");
+        std::fs::create_dir(s.dir().join("history.tmp")).unwrap();
+        assert!(s.toggle_pin(id).is_err());
+        assert_eq!(s.entries, original);
+        assert!(s.import(vec![image(2)], "CopyQ").is_err());
+        assert_eq!(s.entries, original);
+        assert!(s.add(text("replacing"), "X".into(), 1).is_err());
+        assert_eq!(s.entries, original);
+        assert_eq!(read(s.dir()).unwrap(), original);
+        assert!(payload.exists());
+        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn lost_index_does_not_destroy_recoverable_files() {
+        let (_t, mut s) = temp("missing-index");
+        s.add(text(&"a".repeat(INLINE + 1)), "X".into(), 1).unwrap();
+        let payload = file(s.dir(), &s.entries[0].id, "txt");
+        std::fs::remove_file(list_path(s.dir())).unwrap();
+        let mut reopened = Store::open(s.dir().into()).unwrap();
+        reopened.add(text("fresh"), "X".into(), 1).unwrap();
+        assert!(payload.exists());
+    }
+
+    #[test]
     fn saved_and_read_back() {
         let (_t, mut s) = temp("saved");
         s.add(text("one\nשתיים\t\"3\""), "Zed".into(), 10).unwrap();
@@ -433,7 +513,7 @@ mod tests {
         let back = Store::open(s.dir().into()).unwrap();
         assert_eq!(back.entries, s.entries);
         assert_eq!(back.entries[0].size, (40, 30));
-        assert!(file(s.dir(), &back.entries[0].id, "icon.png").exists()); // the sweep left it
+        assert!(file(s.dir(), &back.entries[0].id, "icon.png").exists());
     }
 
     #[test]

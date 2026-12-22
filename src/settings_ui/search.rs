@@ -25,6 +25,10 @@ use gpui_kit::*;
 struct NewNick(Option<Saved>);
 impl Global for NewNick {}
 
+pub fn closed(cx: &mut App) {
+    cx.remove_global::<NewNick>();
+}
+
 pub fn init(cx: &mut App) {
     cx.set_global(NewNick(None));
 }
@@ -373,9 +377,16 @@ fn buried_folders_group(b: &Bias) -> SettingGroup {
 
 pub fn page(cx: &App) -> SettingPage {
     let b = bias::current();
-    let reset = add_row("Ranking", "Reset all ranks", "rotate-ccw", |window, _| {
-        history::reset_all();
+    let reset = add_row("Ranking", "Reset all ranks", "rotate-ccw", |window, cx| {
+        if let Err(e) = history::reset_all() {
+            window.push_notification(Notification::error(e), cx);
+        }
         window.refresh();
+    });
+    let clear = add_row("Recent searches", "Clear recent searches", "rotate-ccw", |window, cx| {
+        if let Err(e) = crate::spotlight::recent::clear() {
+            window.push_notification(Notification::error(e), cx);
+        }
     });
     SettingPage::new("Search").icon(icon("search")).groups([
         pinned_group(&b),
@@ -384,6 +395,7 @@ pub fn page(cx: &App) -> SettingPage {
         buried_folders_group(&b),
         buried_items_group(&b),
         SettingGroup::new().title("Ranking").item(reset),
+        SettingGroup::new().title("Recent searches").item(clear),
         SettingGroup::new().title("Everything").item(path_field("Everything.exe", |s| s.everything_exe.clone(), |s, v| s.everything_exe = v)),
     ])
 }

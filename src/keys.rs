@@ -41,7 +41,7 @@ fn ev(k: Key, up: bool) -> INPUT {
     }
 }
 
-fn chord(mods: &[Key], key: Key) {
+fn chord(mods: &[Key], key: Key) -> bool {
     let mut v = Vec::new();
     for &m in mods {
         v.push(ev(m, false));
@@ -54,19 +54,23 @@ fn chord(mods: &[Key], key: Key) {
     let sent = unsafe { SendInput(v.len() as u32, v.as_ptr(), size_of::<INPUT>() as i32) };
     if sent as usize != v.len() {
         crate::log!("SendInput sent {sent}/{} (blocked by UIPI? target elevated?)", v.len());
+        return false;
     }
+    true
 }
 
-pub fn copy() {
-    chord(&[CTRL], KEY_C);
+pub fn copy() -> bool {
+    chord(&[CTRL], KEY_C)
 }
-pub fn paste() {
-    chord(&[CTRL], KEY_V);
+pub fn paste() -> bool {
+    chord(&[CTRL], KEY_V)
 }
-pub fn select_line() {
-    chord(&[], HOME);
+pub fn select_line(target: windows_sys::Win32::Foundation::HWND) -> bool {
+    if !crate::in_front(target) || !chord(&[], HOME) {
+        return false;
+    }
     crate::pump_for(30);
-    chord(&[SHIFT], END);
+    crate::in_front(target) && chord(&[SHIFT], END)
 }
 pub fn end() {
     chord(&[], END);

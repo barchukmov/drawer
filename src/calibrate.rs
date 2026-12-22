@@ -13,7 +13,7 @@
 //! margin) must survive a longer confirmation run, growing until it does.
 
 use crate::settings::{self, Settings};
-use crate::{clip, keys, log, process_name, pump_for, pump_until};
+use crate::{clip, keys, log, process_name, pump_for};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -31,7 +31,6 @@ const MAX_MS: u64 = 4000;
 struct Ctx {
     hwnd: HWND,
     fg: HWND,
-    pid: u32,
     lcid: u32,
     base: Settings,
     tokens: u32,
@@ -49,29 +48,26 @@ fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags | MB_SETFOREGROUND | MB_TOPMOST) }
 }
 
-/// Ctrl+C with a timeout; the copied text and how long the app took.
-fn copy_timed(cx: &mut Ctx, timeout_ms: u64) -> Option<String> {
-    let before = clip::clear(cx.hwnd);
-    let t = Instant::now();
-    keys::copy();
-    if !pump_until(timeout_ms, || clip::seq() != before && clip::has_text()) {
-        return None;
-    }
-    cx.copy_max_ms = cx.copy_max_ms.max(t.elapsed().as_millis() as u64);
-    pump_for(20); // same settle time as the real copy
-    clip::read(cx.hwnd).map(|(t, _)| t)
-}
-
 /// Selects the caret's line and copies it. None = nothing was selected.
-fn read_line(cx: &mut Ctx) -> Option<String> {
-    keys::select_line();
+fn read_line(cx: &mut Ctx) -> Result<Option<String>, String> {
+    check_still_here(cx)?;
+    if !keys::select_line(cx.fg) {
+        return Err("could not select the line".into());
+    }
     pump_for(30);
-    copy_timed(cx, 1000).filter(|t| !t.is_empty())
+    let c = crate::actions::Ctx { hwnd: cx.hwnd, target: cx.fg, vk: 0 };
+    let t = Instant::now();
+    let Some((text, _)) = crate::copy_selection_timed(&c, 1000)? else { return Ok(None) };
+    cx.copy_max_ms = cx.copy_max_ms.max(t.elapsed().as_millis() as u64);
+    Ok((!text.is_empty()).then_some(text))
 }
 
 fn check_still_here(cx: &Ctx) -> Result<(), String> {
     if unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } as u16 & 0x8000 != 0 {
         return Err("stopped with Esc".into());
+    }
+    if !clip::still_ours(cx.hwnd) {
+        return Err("the clipboard changed".into());
     }
     if unsafe { GetForegroundWindow() } != cx.fg {
         return Err("the target window lost focus".into());
@@ -85,29 +81,24 @@ fn trial(cx: &mut Ctx, ready_ms: u64, post_ms: u64) -> Result<bool, String> {
     cx.tokens += 1;
     cx.trials += 1;
     let token = format!("lsw{}cal", cx.tokens);
-    let sentinel = clip::Saved::text(SENTINEL);
-    clip::restore(cx.hwnd, &sentinel);
     let cfg = Settings { ready_ms, post_ms, ..cx.base.clone() };
-    let pasted = crate::paste_text(cx.hwnd, &token, cx.lcid, cx.pid, &cfg);
-    clip::restore(cx.hwnd, &sentinel);
-    clip::forget();
-    if pasted.is_none() {
-        return Err("could not open the clipboard".into());
-    }
-    let got = read_line(cx);
+    crate::paste_text(cx.hwnd, cx.fg, &token, cx.lcid, &cfg)?;
+    let got = read_line(cx)?;
+    check_still_here(cx)?;
     if let Some(line) = &got {
         // Only ever delete a line holding exactly something we put there.
         let ours = line == SENTINEL || line.strip_prefix("lsw").and_then(|r| r.strip_suffix("cal")).and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n <= cx.tokens);
         if !ours {
             keys::end(); // drop the selection, keep the text
-            return Err(format!("the line holds other text ({line:?}); left it untouched"));
+            return Err("the line holds other text, left it untouched".into());
         }
+        check_still_here(cx)?;
         keys::delete();
         pump_for(30);
     }
     let ok = got.as_deref() == Some(token.as_str());
     if !ok {
-        log!("calibrate: ready={ready_ms} post={post_ms}: expected {token:?}, got {got:?}");
+        log!("calibrate: ready={ready_ms} post={post_ms}: test paste mismatch");
     }
     Ok(ok)
 }
@@ -152,10 +143,9 @@ fn margin(ms: u64) -> u64 {
 }
 
 fn calibrate(cx: &mut Ctx) -> Result<Settings, String> {
-    let line = read_line(cx);
-    if let Some(t) = line {
+    if read_line(cx)?.is_some() {
         // Never delete the user's text.
-        return Err(format!("the caret's line isn't empty ({t:?}). Put the caret on an empty line and try again."));
+        return Err("Put the caret on an empty line and try again.".into());
     }
     if !passes(cx, cx.base.ready_ms.max(400), cx.base.post_ms.max(300), 1)? {
         return Err("a test paste didn't show up. Use an editable text field where Ctrl+C / Ctrl+V and Home / Shift+End work.".into());
@@ -214,12 +204,15 @@ pub fn run(hwnd: HWND, interactive: bool) {
     let lcid = unsafe { GetKeyboardLayout(tid) } as usize as u32 & 0xFFFF;
     unsafe { GetAsyncKeyState(VK_ESCAPE as i32) }; // reset the "pressed since" state
 
-    let Some(saved) = clip::save(hwnd) else { return };
     let t0 = Instant::now();
-    let mut cx = Ctx { hwnd, fg, pid, lcid, base: base.clone(), tokens: 0, trials: 0, copy_max_ms: 0 };
-    let result = calibrate(&mut cx);
-    clip::restore(hwnd, &saved);
-    clip::forget();
+    let mut cx = Ctx { hwnd, fg, lcid, base: base.clone(), tokens: 0, trials: 0, copy_max_ms: 0 };
+    let result = clip::begin_calibration(hwnd, fg, SENTINEL).and_then(|saved| {
+        let result = calibrate(&mut cx);
+        if !clip::finish_calibration(hwnd, saved, SENTINEL) {
+            return Err("clipboard changed or could not be restored".into());
+        }
+        result
+    });
     let secs = t0.elapsed().as_secs();
 
     let new = match result {
@@ -243,8 +236,16 @@ pub fn run(hwnd: HWND, interactive: bool) {
             return;
         }
     }
-    settings::set(new.clone());
-    if let Err(e) = settings::save(&new) {
-        log!("saving settings failed: {e}");
+    match settings::edit(|s| {
+        (s.copy_ms, s.ready_ms, s.post_ms) = (new.copy_ms, new.ready_ms, new.post_ms);
+        Ok(())
+    }) {
+        Ok((saved, ())) => settings::set(saved),
+        Err(e) => {
+            log!("saving settings failed: {e}");
+            if interactive {
+                message(&e, MB_OK | MB_ICONWARNING);
+            }
+        }
     }
 }

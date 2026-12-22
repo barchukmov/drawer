@@ -158,6 +158,7 @@ mod tests {
             include_str!("settings_ui/title_bar.rs"),
             include_str!("settings_ui/tools.rs"),
             include_str!("spotlight/bar.rs"),
+            include_str!("spotlight/chrome.rs"),
             include_str!("spotlight/views/mod.rs"),
             include_str!("spotlight/views/app.rs"),
             include_str!("spotlight/views/file.rs"),
@@ -165,7 +166,7 @@ mod tests {
             include_str!("spotlight/views/action.rs"),
         ];
         // Literals that happen to be icon names but aren't used as icons.
-        let not_icons = ["cloud", "expand", "grip", "image", "space", "terminal"];
+        let not_icons = ["clipboard", "cloud", "expand", "grip", "image", "space", "terminal"];
         let mut missing = Vec::new();
         for src in sources {
             for lit in src.split('"').skip(1).step_by(2) {

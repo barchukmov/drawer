@@ -2,8 +2,7 @@
 //!
 //! - `capture` notices copies, on a thread of the tray's process;
 //! - `store` is the list and its files (`picture` scales the images);
-//! - `window` shows it. It lives in the search bar's process, hidden until
-//!   asked for, and asks the tray ([`ask`]) for anything that changes the
+//! - `window` shows it, as the search window's Clipboard mode, and asks the tray ([`ask`]) for anything that changes the
 //!   list or pastes: the tray alone writes, and knows the window in front.
 
 pub mod capture;
@@ -16,34 +15,58 @@ use crate::actions::Ctx;
 use crate::ui::{self, Kind as Toast};
 use crate::{background, clip, keys, spotlight};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 use store::{Entry, Kind, Store};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// The window's title; the tray finds the window by it.
-pub const TITLE: &str = "Drawer Clipboard";
-/// Starts the search bar's process with this window showing.
+/// Starts the search window's process showing the clipboard history.
 pub const SHOW: &str = "--show-clipboard";
 /// WM_COPYDATA tag of a request from the window.
 pub const COPYDATA: usize = 0x4452_434C;
 
-static STORE: Mutex<Option<Store>> = Mutex::new(None);
-/// Requests that paste or read, waiting for the tray's queue.
+// One owner serializes capture and user edits; the tray never holds a store
+// lock or does disk work inside a synchronous window message.
+type Work = Box<dyn FnOnce(&mut Store) + Send>;
+static WORKER: OnceLock<mpsc::Sender<Work>> = OnceLock::new();
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 
 fn open_store() -> Result<(), String> {
-    let s = Store::open(store::dir())?;
-    *STORE.lock().unwrap_or_else(|p| p.into_inner()) = Some(s);
-    Ok(())
+    let mut store = Store::open(store::dir())?;
+    let (tx, rx) = mpsc::channel::<Work>();
+    std::thread::Builder::new()
+        .name("clipboard-store".into())
+        .spawn(move || {
+            for job in rx {
+                job(&mut store);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    WORKER.set(tx).map_err(|_| "Clipboard history already started.".to_owned())
 }
 
-fn with<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-    match STORE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-        Some(s) => f(s),
-        None => Err("The clipboard history isn't available.".into()),
-    }
+fn submit<T: Send + 'static>(
+    change: bool,
+    f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
+) -> Result<mpsc::Receiver<Result<T, String>>, String> {
+    let (tx, rx) = mpsc::channel();
+    let worker = WORKER.get().ok_or("Clipboard history isn't available.")?;
+    worker
+        .send(Box::new(move |s| {
+            let result = f(s);
+            if change && result.is_ok() {
+                spotlight::control::clipboard_changed();
+            }
+            let _ = tx.send(result);
+        }))
+        .map_err(|_| "Clipboard history stopped.")?;
+    Ok(rx)
+}
+
+/// The tray can keep servicing messages while the store commits.
+fn with<T: Send + 'static>(change: bool, f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    crate::receive(submit(change, f)?).ok_or("Clipboard history stopped.")?
 }
 
 /// What the window can ask of the tray.
@@ -73,10 +96,9 @@ const NAMES: [(Do, &str); 8] = [
 ];
 
 /// Something to do with an entry, by id.
-pub type Request = (Do, String);
+pub type Request = (Do, String, isize);
 
-/// From the window (or Settings): asks the tray. The list has changed by the
-/// time this returns; a paste comes once the window has hidden.
+/// Acceptance only. A committed edit triggers a refresh; errors are shown by the tray.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
     let name = NAMES.iter().find(|n| n.0 == what).map_or("", |n| n.1);
     if crate::actions::send_tray(COPYDATA, format!("{name}\t{id}").as_bytes())? {
@@ -86,31 +108,30 @@ pub fn ask(what: Do, id: &str) -> Result<(), String> {
     }
 }
 
-/// In the tray, on WM_COPYDATA: does what `bytes` asks for, or queues it.
-/// Any process can send one, so the entry must be in the list.
+/// The synchronous message only queues a request. The worker looks up each
+/// entry in the committed list before reading files or changing anything.
 pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
     let Some((name, id)) = std::str::from_utf8(bytes).ok().and_then(|s| s.split_once('\t')) else { return false };
     let Some(&(what, _)) = NAMES.iter().find(|n| n.1 == name) else { return false };
-    let result = with(|s| {
-        if ![Do::Clear, Do::ImportCopyq].contains(&what) && s.get(id).is_none() {
-            return Err("no such entry".into());
-        }
-        match what {
-            Do::Pin => s.toggle_pin(id),
-            Do::Remove => s.remove(id),
-            Do::Clear => s.clear(),
-            // These take a while: from our own queue, so the sender isn't kept waiting.
-            Do::Paste | Do::PastePlain | Do::Copy | Do::ReadImage | Do::ImportCopyq => {
-                REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).push_back((what, id.into()));
-                unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) };
-                Ok(())
-            }
-        }
-    });
-    if let Err(e) = &result {
-        crate::log!("clipboard {name}: {e}");
+    let valid = match what {
+        Do::Clear | Do::ImportCopyq => id.is_empty(),
+        _ => store::is_id(id),
+    };
+    if WORKER.get().is_none() || !valid {
+        return false;
     }
-    result.is_ok()
+    let mut queue = REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
+    if queue.len() >= 64 || unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) } == 0 {
+        return false;
+    }
+    queue.push_back((what, id.into(), spotlight::opened_over() as isize));
+    true
+}
+
+pub fn resume(hwnd: HWND) {
+    if !REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+        unsafe { PostMessageW(hwnd, crate::WM_CLIPBOARD_ASKED, 0, 0) };
+    }
 }
 
 pub fn next_request() -> Option<Request> {
@@ -119,51 +140,60 @@ pub fn next_request() -> Option<Request> {
 
 /// In the tray: pastes, copies or reads an entry. Uses the clipboard and the
 /// keyboard, so one at a time with the other jobs that do.
-pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
-    if what == Do::ImportCopyq {
-        return import_copyq();
-    }
-    let (entry, dir) = with(|s| Ok((s.get(&id).cloned().ok_or("That copy is gone.")?, s.dir().to_path_buf())))?;
-    if what == Do::ReadImage {
-        if entry.kind != Kind::Image {
-            return Err("There's no image to read.".into());
+pub fn run(hwnd: HWND, (what, id, target): Request) -> Result<(), String> {
+    let target = target as HWND;
+    match what {
+        Do::ImportCopyq => return import_copyq(),
+        Do::Clear => return with(true, |s| s.clear()),
+        Do::Pin => return with(true, move |s| s.toggle_pin(&id)),
+        Do::Remove => return with(true, move |s| s.remove(&id)),
+        Do::ReadImage => {
+            let png = with(false, move |s| {
+                let entry = s.get(&id).ok_or("That copy is gone.")?;
+                if entry.kind != Kind::Image {
+                    return Err("There's no image to read.".into());
+                }
+                std::fs::read(store::file(s.dir(), &id, "png")).map_err(|e| format!("Could not read the image: {e}"))
+            })?;
+            return crate::jobs::ocr_png(hwnd, png, false, &crate::settings::get());
         }
-        let png = std::fs::read(store::file(&dir, &id, "png")).map_err(|e| format!("Could not read the image: {e}"))?;
-        return crate::jobs::ocr_png(hwnd, png, false, &crate::settings::get());
+        _ => {}
     }
-    let formats = background(move || formats(&entry, &dir, what == Do::PastePlain))?;
-    let there = what != Do::Copy && spotlight::give_focus_back();
-    // The keys that chose it must be up, or they'd mix with Ctrl+V.
-    let released = !there || crate::pump_until(3000, || !keys::any_held(VK_RETURN as u32));
+    let (formats, id) = with(false, move |s| {
+        let entry = s.get(&id).ok_or("That copy is gone.")?;
+        Ok((formats(entry, s.dir(), what == Do::PastePlain)?, id))
+    })?;
+    let there = what != Do::Copy && crate::restore_target(target);
+    let released = there && crate::pump_until(3000, || !keys::any_held(VK_RETURN as u32));
     if !clip::put(hwnd, &formats) {
-        return Err("Could not open the clipboard".into());
+        return Err("Could not write the clipboard".into());
     }
-    if let Err(e) = with(|s| s.touch(&id)) {
-        crate::log!("{e}");
+    if what != Do::Copy {
+        if !released {
+            ui::notify("Copied only. The original window or keyboard wasn't ready.", Toast::Info);
+        } else {
+            crate::pump_for(30);
+            if clip::restored() != clip::seq() {
+                return Err("Clipboard changed. Paste cancelled.".into());
+            }
+            crate::paste_to(target)?;
+        }
     }
-    if what == Do::Copy {
-        return Ok(());
-    }
-    if !there || !released {
-        ui::notify("Copied, not pasted: the window you were in is gone", Toast::Info);
-        return Ok(());
-    }
-    crate::pump_for(30); // programs that watch the clipboard take note first
-    keys::paste();
-    Ok(())
+    with(true, move |s| s.touch(&id))
 }
 
 /// CopyQ's history, after ours. Keeps enough copies for all of it.
 fn import_copyq() -> Result<(), String> {
     let exe = copyq::exe().ok_or("CopyQ isn't installed where Drawer looks for it.")?;
-    let dir = with(|s| Ok(s.dir().join("copyq")))?;
+    let dir = store::dir().join("copyq");
     let items = background(move || copyq::items(&exe, &dir))?;
     let found = items.len();
-    let (n, kept) = with(|s| Ok((s.import(items, "CopyQ")?, s.unpinned())))?;
-    let mut cfg = crate::settings::get();
-    if kept > cfg.clip_keep as usize {
-        cfg.clip_keep = kept.div_ceil(100) as u32 * 100;
-        crate::settings::save(&cfg).map_err(|e| format!("Could not save the settings: {e}"))?;
+    let (n, kept) = with(true, move |s| Ok((s.import(items, "CopyQ")?, s.unpinned())))?;
+    if kept > crate::settings::get().clip_keep as usize {
+        let (cfg, ()) = crate::settings::edit(|cfg| {
+            cfg.clip_keep = cfg.clip_keep.max(kept.div_ceil(100) as u32 * 100);
+            Ok(())
+        })?;
         crate::settings::set(cfg);
     }
     crate::log!("clipboard: {n} of CopyQ's {found} copies brought over");
@@ -204,12 +234,8 @@ fn formats(e: &Entry, dir: &std::path::Path, plain: bool) -> Result<Vec<(u32, Ve
     })
 }
 
-/// The window, if its process is running.
-pub fn find() -> HWND {
-    spotlight::find_titled(TITLE)
-}
-
-/// The action: shows the window, or hides it if it has the focus.
+/// The action: shows the search window in Clipboard mode, or hides it if it
+/// shows that already.
 pub fn toggle(_: &Ctx) -> Result<(), String> {
-    spotlight::toggle_window(find(), SHOW)
+    spotlight::toggle_mode(spotlight::control::Mode::Clipboard)
 }

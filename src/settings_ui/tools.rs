@@ -48,7 +48,6 @@ pub fn language() -> SettingPage {
         number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),
         number_field("Wait for app before paste, max (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
         number_field("Wait after paste if read early (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
-        SettingItem::new("Check the clipboard right before pasting", SettingField::switch(|cx| cfg(cx).clipboard_check, |v, cx| update(cx, |s| s.clipboard_check = v))),
         // The tray runs it against the app that gets focus next.
         SettingItem::render(|_, _, _| {
             button_row(Button::new("calibrate").outline().label("Calibrate timings…").on_click(|_, window, _| post_and_close(crate::WM_CALIBRATE, window)))

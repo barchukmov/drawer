@@ -38,17 +38,19 @@ struct Recorder {
 
 impl Global for Recorder {}
 
-pub fn init(cx: &mut App) {
+pub fn init(id: WindowId, cx: &mut App) -> Subscription {
     let focus = cx.focus_handle();
     cx.set_global(Recorder { item: None, focus, drawn: Rc::default() });
     // Before the key bindings of gpui-kit's widgets, which would take Tab.
-    cx.intercept_keystrokes(|ev, window, cx| {
+    cx.intercept_keystrokes(move |ev, window, cx| {
+        if window.window_handle().window_id() != id {
+            return;
+        }
         let r = cx.global::<Recorder>();
         if let Some(item) = r.item.clone().filter(|_| r.focus.is_focused(window)) {
             on_record_key(&item, &ev.keystroke, window, cx);
         }
     })
-    .detach();
 }
 
 /// Records a shortcut for `item`. The tray's shortcuts pause meanwhile, so
@@ -78,7 +80,7 @@ pub fn stop(window: &mut Window, cx: &mut App) {
 
 /// The window is gone, maybe mid-recording.
 pub fn window_closed(cx: &mut App) {
-    if cx.global_mut::<Recorder>().item.take().is_some() {
+    if cx.remove_global::<Recorder>().item.is_some() {
         tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
     }
 }
@@ -111,15 +113,7 @@ fn set_shortcut(item: &Saved, h: Hotkey, window: &mut Window, cx: &mut App) -> b
         window.push_notification(Notification::error(e), cx);
         return false;
     }
-    let mut bound = Ok(None);
-    update(cx, |s| bound = s.bind(h, item.clone()));
-    let taken = match bound {
-        Ok(taken) => taken,
-        Err(e) => {
-            window.push_notification(Notification::error(e), cx);
-            return false;
-        }
-    };
+    let Some(taken) = super::commit(cx, |s| s.bind(h, item.clone())) else { return false };
     if let Some(old) = taken {
         let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), old.title, item.title);
         window.push_notification(Notification::warning(msg), cx);

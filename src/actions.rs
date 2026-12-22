@@ -39,6 +39,8 @@ pub enum How {
     /// Uses the clipboard, the keyboard or the screen, on the UI thread: one
     /// at a time, and refused while another runs.
     Exclusive,
+    /// Exclusive, and acts on the selection in a specific window.
+    Selection,
     /// Opens a program on its own thread (`jobs::launch`): never refused,
     /// and never in the way of anything else. Must not touch `ui`.
     Launch,
@@ -78,7 +80,7 @@ pub static ALL: [Action; 11] = [
         subtitle: "Retype the selection on the other layout (Hebrew \u{21c4} English)",
         keywords: "hebrew english layout retype language",
         icon: "languages",
-        how: How::Exclusive,
+        how: How::Selection,
         legacy: Some(("lang_hotkey", hk(CTRL_SHIFT, VK_F10 as u32))),
         in_bar: true,
         run: crate::lang_swap,
@@ -89,7 +91,7 @@ pub static ALL: [Action; 11] = [
         subtitle: "Retype the selection with Caps Lock flipped",
         keywords: "caps lock case upper lower retype",
         icon: "case-sensitive",
-        how: How::Exclusive,
+        how: How::Selection,
         legacy: Some(("caps_hotkey", hk(CTRL_SHIFT, VK_F11 as u32))),
         in_bar: true,
         run: crate::caps_swap,
@@ -100,7 +102,7 @@ pub static ALL: [Action; 11] = [
         subtitle: "Fix typos, punctuation and filler words in place",
         keywords: "cleanup clean fix typos grammar",
         icon: "sparkles",
-        how: How::Exclusive,
+        how: How::Selection,
         legacy: Some(("clean_hotkey", hk(CTRL_ALT, 'C' as u32))),
         in_bar: true,
         run: crate::jobs::clean,

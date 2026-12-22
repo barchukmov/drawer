@@ -44,10 +44,13 @@ Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
 | `Ctrl+Alt+Z` | [Zed](https://zed.dev/) with the files selected in Explorer, or its folder |
 | `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
-| `Alt+Space` | Show or hide the search bar |
-| `Ctrl+Alt+V` | Clipboard history |
+| `Alt+Space` | Search window: apps, files, folders and Drawer's actions |
+| `Ctrl+Alt+V` | Search window, on the clipboard history |
 
-The search bar's and the clipboard history's own keys (Enter opens or pastes, Ctrl+P pins, and so on) work only while that window is open.
+Search and the clipboard history are the two modes of one window: a list beside a preview
+of the selected item. Each shortcut opens its mode, switches to it if the other is showing,
+and closes the window if it shows that mode already; the tabs at the top switch too.
+Each mode's own keys (Enter opens or pastes, Ctrl+P pins, and so on) work only while it shows.
 
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
 or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
@@ -60,6 +63,11 @@ long to appear doesn't take the focus from a window you've gone to meanwhile.
 
 Any shortcut that works anywhere can be off while a given program is focused. Drawer lets go
 of the keys there, so the program gets them itself.
+
+**Settings → Search** has separate controls for search history. **Clear recent searches**
+erases Up-arrow recall from `drawer-searches.txt`. **Reset all ranks** erases learned
+query and item counts from `drawer-history.tsv`. Both files live beside the executable.
+Use both controls to clear both records.
 
 ## OCR (Google Cloud Vision)
 
@@ -110,7 +118,7 @@ never written to the log; keep the ini private.
 ## Clipboard history
 
 Drawer keeps what you copy: text (with its formatting), links, colours, files and images.
-`Ctrl+Alt+V` opens the list, newest first under the pinned; Enter pastes into the window
+`Ctrl+Alt+V` opens the search window on it (or the Clipboard tab), newest first under the pinned; Enter pastes into the window
 you were in, Shift+Enter pastes plain text, and an image's text can be copied out with OCR.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
 borrows the clipboard for. The history stays on this PC, unencrypted, in `clipboard\`
@@ -128,10 +136,20 @@ install themselves and can be changed in Settings.
 Drawer copies the selection, maps each character through the keyboard layouts,
 pastes the result, and then restores your clipboard. Some apps are slow to copy or
 paste; the timings in Settings control how long Drawer waits. **Calibrate timings…**
-in the tray menu measures them for the app you're using.
+in Settings measures them for the app you're using.
 
 Settings are saved to `drawer.ini` next to the exe (an existing `langswap.ini` is read
-the first time); a log goes to `drawer.log`.
+the first time). Drawer writes diagnostics to `drawer.log`. Older versions logged
+selected text during layout and Caps Lock conversions. Quit Drawer and delete the old
+`drawer.log` beside the executable to remove those records.
+
+Drawer releases the clipboard while cleanup runs. If the original window loses focus
+before replacement, Drawer cancels the paste. A newer copy takes priority over restoring
+an earlier clipboard snapshot. Clipboard checks are always on.
+
+If history cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
+Back up the folder before repairing a damaged `history.jsonl`. Unreferenced attachments
+can remain after an interrupted write.
 
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
 Esc, a right click, or pressing another Drawer shortcut cancels (and runs that one). Drawer reads the
@@ -146,14 +164,18 @@ Rust 1.100 or newer; `rust-toolchain.toml` pins it, so rustup fetches it on firs
 cargo build --release
 ```
 
-Tests: `cargo test`. Live tests (real llama-server, real Vision API with a dummy key):
+Run `cargo test` for the ordinary suite. The four storage and rank regression tests
+use disposable files and can be run separately with
+`cargo test --test audit -- --ignored`.
+
+The live tests use a real llama-server and the Vision API with a dummy key.
 
 ```powershell
 $env:LANGSWAP_LLAMA_SERVER = 'C:\path\to\llama-server.exe'; cargo test -- --ignored --nocapture --test-threads 1
 ```
 
-The exe is at `target\release\drawer.exe` (the settings window is the same exe run
-with `--settings-ui`). To build the installer and portable zip (needs
+The exe is at `target\release\drawer.exe`. Settings shares the Search process and opens
+on demand with `--settings`. Closing it releases the window and keeps Search ready. To build the installer and portable zip (needs
 [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell

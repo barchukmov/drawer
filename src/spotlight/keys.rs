@@ -28,8 +28,6 @@ pub enum Command {
     Open,
     Reveal,
     Admin,
-    /// Expands the row.
-    Details,
     /// A hard favorite, first while the query matches it.
     Pin,
     /// A short name that brings it up.
@@ -75,11 +73,10 @@ const fn clip(command: Command, id: &'static str, title: &'static str, mods: u32
     Key { command, source: CLIPBOARD, id, title, default: Hotkey { mods, vk: vk as u32 } }
 }
 
-pub static ALL: [Key; 18] = [
+pub static ALL: [Key; 17] = [
     key(Command::Open, "search:open", "Open", 0, VK_RETURN),
     key(Command::Reveal, "search:reveal", "Show in folder", MOD_CONTROL, VK_RETURN),
     key(Command::Admin, "search:admin", "Open as administrator", MOD_CONTROL | MOD_SHIFT, VK_RETURN),
-    key(Command::Details, "search:details", "Show details", 0, VK_TAB),
     key(Command::Pin, "search:pin", "Pin", MOD_CONTROL, VK_P),
     key(Command::Nickname, "search:nickname", "Nickname", MOD_CONTROL, VK_N),
     key(Command::Shortcut, "search:shortcut", "Shortcut", MOD_CONTROL, VK_K),
@@ -150,9 +147,9 @@ mod tests {
         assert_eq!(command(&list, Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_RETURN as u32 }), Some(Command::Admin));
         assert_eq!(command(&list, Hotkey { mods: MOD_SHIFT, vk: VK_RETURN as u32 }), None);
         let f7 = Hotkey { mods: 0, vk: VK_F7 as u32 };
-        bindings::assign(&mut list, f7, ALL[4].saved());
+        bindings::assign(&mut list, f7, ALL[3].saved());
         assert_eq!(command(&list, f7), Some(Command::Pin));
-        assert_eq!(command(&list, ALL[4].default), None);
+        assert_eq!(command(&list, ALL[3].default), None);
         // the other window has its own for the same keys
         list.extend(defaults(CLIPBOARD));
         let enter = Hotkey { mods: 0, vk: VK_RETURN as u32 };
