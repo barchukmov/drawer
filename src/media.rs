@@ -296,8 +296,14 @@ mod tests {
             self.0.as_raw_handle() as _
         }
 
+        /// For a moment after it was terminated, a job may still refuse.
         fn take(&self, child: &Child) {
-            assert_ne!(unsafe { AssignProcessToJobObject(self.job(), child.as_raw_handle() as _) }, 0, "{}", std::io::Error::last_os_error());
+            let until = Instant::now() + Duration::from_secs(5);
+            while unsafe { AssignProcessToJobObject(self.job(), child.as_raw_handle() as _) } == 0 {
+                let e = std::io::Error::last_os_error();
+                assert!(e.kind() == std::io::ErrorKind::PermissionDenied && Instant::now() < until, "{e}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         /// How many programs it has had, and how many run.
@@ -356,10 +362,12 @@ mod tests {
     #[test]
     fn another_owner_can_end_it_and_take_what_comes_next() {
         let owner = Owner::new();
+        // Held until it's taken: over already, no job would have it.
         let next = || {
-            let mut c = cmd(&["exit"]).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+            let mut c = cmd(&["exit"]).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn().unwrap();
             owner.take(&c);
-            c.wait().unwrap();
+            assert!(unsafe { NtResumeProcess(c.as_raw_handle() as HANDLE) } >= 0);
+            assert!(c.wait().unwrap().success());
         };
         next();
         let job = owner.job() as isize;

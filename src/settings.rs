@@ -446,10 +446,10 @@ pub fn edit<T>(change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Resul
     edit_confirmed(|_| false, change).map(|(s, result, _)| (s, result))
 }
 
-/// As `edit`. If `confirm` says so of the saved settings, the tray is also
-/// asked whether it now records copies, or not, as they say, and its answer is
-/// the last of what's returned. They're saved whatever it is.
-pub fn edit_confirmed<T>(confirm: impl FnOnce(&Settings) -> bool, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T, Option<SendResult>), String> {
+/// As `edit`, with the tray's answer last. If `confirm` says so of the saved
+/// settings, it's whether the tray now records copies, or not, as they say.
+/// They're saved whatever it is.
+pub fn edit_confirmed<T>(confirm: impl FnOnce(&Settings) -> bool, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T, SendResult), String> {
     edit_and_tell(&path()?, confirm, change, |s, message| {
         // In this process at once, even if the tray can't read them just now.
         set(s.clone());
@@ -462,11 +462,11 @@ fn edit_and_tell<T>(
     confirm: impl FnOnce(&Settings) -> bool,
     change: impl FnOnce(&mut Settings) -> Result<T, String>,
     tell: impl FnOnce(&Settings, &ToTray) -> SendResult,
-) -> Result<(Settings, T, Option<SendResult>), String> {
+) -> Result<(Settings, T, SendResult), String> {
     let (s, result) = edit_at(path, change, programs::find_everything)?;
     let expect_capture = confirm(&s).then_some(s.clip_history);
     let answer = tell(&s, &ToTray::SettingsChanged { expect_capture });
-    Ok((s, result, expect_capture.map(|_| answer)))
+    Ok((s, result, answer))
 }
 
 /// `look` finds Everything, for a file from when opening it was an action.
@@ -797,12 +797,11 @@ mod tests {
             .map(|(s, (), answer)| (s.clip_history, answer))
         };
         let changed = |expect_capture| ToTray::SettingsChanged { expect_capture };
-        // Without an answer to wait for, there's none to report.
-        assert_eq!(edit(false, SendResult::NotRunning, |s| Ok(s.clip_keep = 9)), Ok((true, None)));
+        assert_eq!(edit(false, SendResult::NotRunning, |s| Ok(s.clip_keep = 9)), Ok((true, SendResult::NotRunning)));
         assert_eq!(told.take(), [changed(None)]);
         // Saved, whether or not the tray went along.
         for (answer, on) in [(SendResult::Accepted, false), (SendResult::Refused, true), (SendResult::NotRunning, false)] {
-            assert_eq!(edit(true, answer, |s| Ok(s.clip_history = !s.clip_history)), Ok((on, Some(answer))));
+            assert_eq!(edit(true, answer, |s| Ok(s.clip_history = !s.clip_history)), Ok((on, answer)));
             assert_eq!(read_at(&path).unwrap().clip_history, on);
             assert_eq!(told.take(), [changed(Some(on))]);
         }

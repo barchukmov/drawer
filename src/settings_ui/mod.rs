@@ -18,7 +18,7 @@ mod texts;
 mod title_bar;
 mod tools;
 
-use crate::base::messages::{SendResult, ToTray};
+use crate::base::messages::{find_tray, to_tray, SendResult, ToTray, NOT_APPLIED};
 use crate::settings::{self, Settings};
 use crate::spotlight::control::Page;
 use gpui_kit::component::{
@@ -35,37 +35,34 @@ fn cfg(cx: &App) -> &Settings {
 }
 
 /// How a saved change of the settings reaches the tray, in every process
-/// (`settings::tell_with`). A privacy switch needs acknowledgment from the
-/// capturing process: it's accepted if copies are recorded as expected. Other
-/// changes (including every keystroke in a text field) reload asynchronously.
-/// The tray's own changes don't go through a message: it would be to itself.
+/// (`settings::tell_with`). The tray's own changes don't go through a message:
+/// it would be to itself.
 pub fn tell(message: &ToTray) -> SendResult {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let &ToTray::SettingsChanged { expect_capture } = message else { return SendResult::Refused };
-    let tray = crate::find_running();
-    if tray.is_null() {
-        return SendResult::NotRunning;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let tray = find_tray();
+    if tray.is_null() || unsafe { GetWindowThreadProcessId(tray, std::ptr::null_mut()) } != unsafe { GetCurrentThreadId() } {
+        return to_tray(message);
     }
-    let accepted = unsafe {
-        if GetWindowThreadProcessId(tray, std::ptr::null_mut()) == GetCurrentThreadId() {
-            crate::reload_settings(tray) && expect_capture.is_none_or(|on| settings::get().clip_history == on)
-        } else if let Some(on) = expect_capture {
-            let mut reply = 0;
-            SendMessageTimeoutW(tray, crate::WM_RELOAD_SETTINGS, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut reply) != 0 && reply == 1 + on as usize
-        } else {
-            PostMessageW(tray, crate::WM_RELOAD_SETTINGS, 0, 0) != 0
-        }
-    };
-    if accepted { SendResult::Accepted } else { SendResult::Refused }
+    if crate::reload_settings(tray) { SendResult::Accepted } else { SendResult::Refused }
+}
+
+/// A privacy switch needs the capturing process to say that it follows it: the
+/// tray accepts this only once what it loaded says the same. Other changes
+/// (including every keystroke in a text field) can reload asynchronously.
+fn unconfirmed(answer: SendResult) -> Option<String> {
+    match answer {
+        SendResult::Accepted => None,
+        SendResult::Refused | SendResult::NotRunning => Some("Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into()),
+    }
 }
 
 fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Option<T> {
     let (recorded, warned) = (cfg(cx).clip_history, cx.global::<Current>().1.is_some());
-    let result = match settings::edit_confirmed(|s| warned || s.clip_history != recorded, change) {
-        Ok((settings, value, capture)) => {
-            let unconfirmed = capture.is_some_and(|answer| answer != SendResult::Accepted);
-            let warning = unconfirmed.then(|| "Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into());
+    let confirm = |s: &Settings| warned || s.clip_history != recorded;
+    let result = match settings::edit_confirmed(confirm, change) {
+        Ok((settings, value, told)) => {
+            let warning = if confirm(&settings) { unconfirmed(told) } else { told.or_warn(NOT_APPLIED) };
             cx.set_global(Current(settings, warning));
             Some(value)
         }
@@ -197,6 +194,17 @@ mod tests {
     /// ranking. What that saves is next to the test's exe, and removed again.
     /// SHOTS is where to.
     /// Run: cargo test draws_programs -- --ignored
+    /// The tray refuses if what it loaded says otherwise or couldn't be read,
+    /// and a wait that runs out is a refusal too.
+    #[test]
+    fn only_the_trays_word_confirms_the_capture_switch() {
+        use crate::base::messages::SendResult;
+        assert_eq!(super::unconfirmed(SendResult::Accepted), None);
+        for answer in [SendResult::Refused, SendResult::NotRunning] {
+            assert!(super::unconfirmed(answer).is_some_and(|w| w.contains("could not be confirmed")), "{answer:?}");
+        }
+    }
+
     #[test]
     #[ignore = "opens a window"]
     fn draws_programs() {

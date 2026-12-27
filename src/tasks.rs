@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
+use windows_sys::Win32::System::Threading::TerminateProcess;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// What a task ends with: a message, and where its button leads.
@@ -83,6 +84,8 @@ impl Task {
             AssignProcessToJobObject(self.stop.job as _, child.as_raw_handle() as _);
             if self.canceled() {
                 TerminateJobObject(self.stop.job as _, 1); // asked just before
+                // Just terminated, the job may have refused it.
+                TerminateProcess(child.as_raw_handle() as _, 1);
             }
         }
     }

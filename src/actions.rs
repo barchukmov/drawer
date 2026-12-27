@@ -6,6 +6,7 @@
 //! search bar is another process, so it hands the tray the action's id
 //! ([`ask_tray`]); the tray checks the id against this list before running.
 
+use crate::base::messages::{to_tray, Mode, ToTray};
 use crate::platform::shell::LaunchOutcome;
 use crate::settings::Hotkey;
 use windows_sys::Win32::Foundation::HWND;
@@ -15,8 +16,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 pub const SOURCE: &str = "actions";
 /// Item ids are `action:<id>`, so they never collide with paths or apps.
 const PREFIX: &str = "action:";
-/// WM_COPYDATA tag of "run this action" from the search bar.
-pub const COPYDATA_RUN: usize = 0x4452_4143;
 /// The longest search the tray counts a pick for, in bytes.
 const MAX_QUERY: usize = 1000;
 
@@ -227,7 +226,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: None,
         in_bar: true,
-        run: Run::Job(|_| crate::spotlight::toggle_mode(crate::spotlight::control::Mode::Convert)),
+        run: Run::Job(|_| crate::spotlight::toggle_mode(Mode::Convert)),
     },
     Action {
         id: "search-bar",
@@ -291,45 +290,7 @@ pub fn saved(a: &Action) -> crate::spotlight::bias::Saved {
 /// launch ends, so it counts the pick, once something opened: `picked` is the
 /// search the action was found with.
 pub fn ask_tray(a: &Action, picked: Option<&str>) -> Result<(), String> {
-    if send_tray(COPYDATA_RUN, message(a, picked).as_bytes())? { Ok(()) } else { Err(format!("Drawer didn't take \"{}\".", a.title)) }
-}
-
-/// The action's id and, on a second line, the search.
-fn message(a: &Action, picked: Option<&str>) -> String {
-    picked.map_or(a.id.into(), |query| format!("{}\n{query}", a.id))
-}
-
-/// Sends the tray a tagged message, and lets it choose the window in front
-/// next. Returns whether the tray took it.
-pub fn send_tray(tag: usize, bytes: &[u8]) -> Result<bool, String> {
-    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let tray = crate::find_running();
-    if tray.is_null() {
-        return Err("Drawer isn't running, so it can't do that.".into());
-    }
-    unsafe {
-        // We're in front now; let the tray hand the focus back.
-        let mut pid = 0;
-        GetWindowThreadProcessId(tray, &mut pid);
-        AllowSetForegroundWindow(pid);
-        let cds = COPYDATASTRUCT { dwData: tag, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut _ };
-        let mut r = 0usize;
-        let sent = SendMessageTimeoutW(tray, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r);
-        Ok(sent != 0 && r != 0)
-    }
-}
-
-/// In the tray: a WM_COPYDATA's tag and content. The longest are lists of files.
-///
-/// # Safety
-/// `lp` must be the LPARAM of a WM_COPYDATA message being handled.
-pub unsafe fn copydata<'a>(lp: isize) -> Option<(usize, &'a [u8])> {
-    let cds = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
-    if cds.lpData.is_null() || cds.cbData > 1 << 20 {
-        return None;
-    }
-    Some((cds.dwData, std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)))
+    to_tray(&ToTray::Run { command: a.id.into(), picked: picked.map(String::from) }).or_refused(format!("Drawer didn't take \"{}\".", a.title))
 }
 
 /// An action the bar asks the tray for.
@@ -341,12 +302,10 @@ pub struct Asked {
 
 /// In the tray: what the bar asks for, checked against the list (any process
 /// can send one). A search that isn't one line of text isn't counted.
-pub fn asked(bytes: &[u8]) -> Option<Asked> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let (id, query) = text.split_once('\n').map_or((text, None), |(id, q)| (id, Some(q)));
-    let action = find(id)?;
-    let picked = query.filter(|q| action.how == How::Launch && q.len() <= MAX_QUERY && !q.contains(char::is_control));
-    Some(Asked { action, picked: picked.map(String::from) })
+pub fn asked(command: &str, picked: Option<String>) -> Option<Asked> {
+    let action = find(command)?;
+    let picked = picked.filter(|q| action.how == How::Launch && q.len() <= MAX_QUERY && !q.contains(char::is_control));
+    Some(Asked { action, picked })
 }
 
 #[cfg(test)]
@@ -391,20 +350,19 @@ mod tests {
 
     #[test]
     fn the_tray_checks_what_it_is_asked() {
-        let zed = find("zed").unwrap();
-        fn ask(a: &Action, picked: Option<&str>) -> Option<(&'static str, Option<String>)> {
-            asked(message(a, picked).as_bytes()).map(|x| (x.action.id, x.picked))
+        fn ask(command: &str, picked: Option<&str>) -> Option<(&'static str, Option<String>)> {
+            asked(command, picked.map(String::from)).map(|x| (x.action.id, x.picked))
         }
-        assert_eq!(ask(zed, None), Some(("zed", None)));
-        assert_eq!(ask(zed, Some("open שלום")), Some(("zed", Some("open שלום".into()))));
+        assert_eq!(ask("zed", None), Some(("zed", None)));
+        assert_eq!(ask("zed", Some("open שלום")), Some(("zed", Some("open שלום".into()))));
         // The bar counts the others itself.
-        assert_eq!(ask(find("ocr").unwrap(), Some("ocr")), Some(("ocr", None)));
+        assert_eq!(ask("ocr", Some("ocr")), Some(("ocr", None)));
         // These run, but aren't counted.
         for bad in ["a\nb".to_string(), "a\0".into(), "x".repeat(MAX_QUERY + 1)] {
-            assert_eq!(ask(zed, Some(&bad)), Some(("zed", None)));
+            assert_eq!(ask("zed", Some(&bad)), Some(("zed", None)));
         }
-        for bad in [&b""[..], b"nope", b"nope\nzed", b"zed ", b"\xff"] {
-            assert!(asked(bad).is_none());
+        for bad in ["", "nope", "zed\nx", "zed ", "action:zed"] {
+            assert_eq!(ask(bad, Some("zed")), None);
         }
     }
 

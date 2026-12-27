@@ -12,6 +12,9 @@ pub mod store;
 pub mod window;
 
 use crate::actions::Ctx;
+pub use crate::base::messages::ClipboardVerb as Do;
+use crate::base::messages::{to_tray, to_window, Mode, ToTray, ToWindow};
+use crate::saved_texts::SavedText;
 use crate::ui::{self, Kind as Toast};
 use crate::{background, clip, spotlight};
 use std::collections::VecDeque;
@@ -22,8 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Starts the search window's process showing the clipboard history.
 pub const SHOW: &str = "--show-clipboard";
-/// WM_COPYDATA tag of a request from the window.
-pub const COPYDATA: usize = 0x4452_434C;
+/// How many requests may wait for their turn.
+const MAX_WAITING: usize = 64;
 
 // One owner serializes capture and user edits; the tray never holds a store
 // lock or does disk work inside a synchronous window message.
@@ -54,10 +57,11 @@ fn submit<T: Send + 'static>(
     worker
         .send(Box::new(move |s| {
             let result = f(s);
-            if change && result.is_ok() {
-                spotlight::control::clipboard_changed();
-            }
+            let changed = change && result.is_ok();
             let _ = tx.send(result);
+            if changed {
+                to_window(&ToWindow::ClipboardChanged); // it may not be running
+            }
         }))
         .map_err(|_| "Clipboard history stopped.")?;
     Ok(rx)
@@ -68,66 +72,35 @@ fn with<T: Send + 'static>(change: bool, f: impl FnOnce(&mut Store) -> Result<T,
     crate::receive(submit(change, f)?).ok_or("Clipboard history stopped.")?
 }
 
-/// What the window can ask of the tray.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Do {
-    Copy,
-    /// Text without its formatting, files as their paths, an image's text.
-    CopyPlain,
-    /// The text in an image goes to the clipboard.
-    ReadImage,
-    Pin,
-    Remove,
-    Clear,
-    /// CopyQ's history comes in.
-    ImportCopyq,
-    /// One of the user's saved items (`crate::saved_texts`), by name.
-    CopySaved,
-}
-
-const NAMES: [(Do, &str); 8] = [
-    (Do::Copy, "copy"),
-    (Do::CopyPlain, "plain"),
-    (Do::ReadImage, "read"),
-    (Do::Pin, "pin"),
-    (Do::Remove, "remove"),
-    (Do::Clear, "clear"),
-    (Do::ImportCopyq, "import-copyq"),
-    (Do::CopySaved, "saved"),
-];
-
 /// Something to do with an entry, by id.
 pub type Request = (Do, String);
 
 /// Acceptance only. A committed edit triggers a refresh; errors are shown by the tray.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    let name = NAMES.iter().find(|n| n.0 == what).map_or("", |n| n.1);
-    if crate::actions::send_tray(COPYDATA, format!("{name}\t{id}").as_bytes())? {
-        Ok(())
-    } else {
-        Err("That didn't work; the copy may be gone already.".into())
-    }
+    to_tray(&ToTray::Clipboard { what, id: id.into() }).or_refused("That didn't work; the copy may be gone already.")
 }
 
 /// The synchronous message only queues a request. The worker looks up each
 /// entry in the committed list before reading files or changing anything.
-pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
-    let Some((name, id)) = std::str::from_utf8(bytes).ok().and_then(|s| s.split_once('\t')) else { return false };
-    let Some(&(what, _)) = NAMES.iter().find(|n| n.1 == name) else { return false };
-    let valid = match what {
-        Do::Clear | Do::ImportCopyq => id.is_empty(),
-        Do::CopySaved => crate::saved_texts::find(&crate::settings::get().saved_texts, id).is_some(),
-        _ => store::is_id(id),
-    };
+pub fn asked(tray: HWND, what: Do, id: String) -> bool {
     // Saved items are in the settings, not in the history.
-    if !valid || WORKER.get().is_none() && what != Do::CopySaved {
-        return false;
+    valid(what, &id, &crate::settings::get().saved_texts) && (WORKER.get().is_some() || what == Do::CopySaved) && queue(tray, (what, id))
+}
+
+fn valid(what: Do, id: &str, saved: &[SavedText]) -> bool {
+    match what {
+        Do::Clear | Do::ImportCopyq => id.is_empty(),
+        Do::CopySaved => crate::saved_texts::find(saved, id).is_some(),
+        Do::Copy | Do::CopyPlain | Do::ReadImage | Do::Pin | Do::Remove => store::is_id(id),
     }
+}
+
+fn queue(tray: HWND, request: Request) -> bool {
     let mut queue = REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
-    if queue.len() >= 64 || unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) } == 0 {
+    if queue.len() >= MAX_WAITING || unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) } == 0 {
         return false;
     }
-    queue.push_back((what, id.into()));
+    queue.push_back(request);
     true
 }
 
@@ -248,5 +221,41 @@ fn formats(e: &Entry, dir: &std::path::Path, plain: bool) -> Result<Vec<(u32, Ve
 /// The action: shows the search window in Clipboard mode, or hides it if it
 /// shows that already.
 pub fn toggle(_: &Ctx) -> Result<(), String> {
-    spotlight::toggle_mode(spotlight::control::Mode::Clipboard)
+    spotlight::toggle_mode(Mode::Clipboard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_requests_about_our_ids() {
+        let saved = [SavedText::plain("Address", "x")];
+        for what in [Do::Copy, Do::CopyPlain, Do::ReadImage, Do::Pin, Do::Remove] {
+            assert!(valid(what, "1766400000000-3", &saved));
+            for bad in ["", "Address", r"..\..\x", "1 1"] {
+                assert!(!valid(what, bad, &saved), "{what:?} {bad}");
+            }
+        }
+        for what in [Do::Clear, Do::ImportCopyq] {
+            assert!(valid(what, "", &saved) && !valid(what, "1-1", &saved));
+        }
+        assert!(valid(Do::CopySaved, "Address", &saved));
+        assert!(!valid(Do::CopySaved, "Gone", &saved) && !valid(Do::CopySaved, "", &saved));
+        // No history is open here: all of these need it.
+        assert!(!asked(std::ptr::null_mut(), Do::Clear, String::new()));
+    }
+
+    #[test]
+    fn only_so_many_wait() {
+        // Without a window, the messages go to this thread, which ends.
+        let here = std::ptr::null_mut();
+        for i in 0..MAX_WAITING {
+            assert!(queue(here, (Do::Pin, i.to_string())));
+        }
+        assert!(!queue(here, (Do::Pin, "more".into())));
+        assert_eq!(next_request(), Some((Do::Pin, "0".into())));
+        assert!(queue(here, (Do::Pin, "more".into())));
+        REQUESTS.lock().unwrap().clear();
+    }
 }

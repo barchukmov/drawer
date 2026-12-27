@@ -2,20 +2,18 @@
 //! the tray, as one task for all of them: it goes on when the window closes,
 //! and its toast can cancel it.
 
+use crate::base::messages::{to_tray, Conversion, ToTray};
 use crate::convert::{self, Job};
 use crate::pdf::{self, Split};
 use crate::spotlight::views::size_text;
 use crate::tasks::{self, Finished, Task};
 use crate::ui::Place;
 use crate::{media, programs};
-use serde_json::{json, Value};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::HWND;
 
-/// WM_COPYDATA tag of a request, as JSON.
-pub const COPYDATA: usize = 0x4452_4356;
-
+/// A [`Conversion`] that was checked.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Files(Vec<Job>),
@@ -26,39 +24,43 @@ pub enum Request {
 }
 
 impl Request {
-    fn to_json(&self) -> Value {
+    fn to_message(&self) -> Conversion {
         match self {
-            Request::Files(jobs) => json!({ "jobs": jobs.iter().map(Job::to_json).collect::<Vec<_>>() }),
-            Request::Combine(files) => json!({ "combine": files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>() }),
-            Request::Separate(file, pages) => json!({ "separate": file.to_string_lossy(), "pages": pages }),
+            Request::Files(jobs) => Conversion::Files(jobs.iter().map(Job::to_json).collect()),
+            Request::Combine(files) => Conversion::Combine(files.clone()),
+            Request::Separate(file, pages) => Conversion::Separate(file.clone(), pages.clone()),
         }
     }
 
-    fn from_json(j: &Value) -> Option<Request> {
-        if let Some(jobs) = j["jobs"].as_array() {
-            return jobs.iter().map(Job::from_json).collect::<Option<Vec<_>>>().filter(|j| !j.is_empty()).map(Request::Files);
+    /// None if there's nothing to do, or a job isn't one the converter takes.
+    fn checked(asked: Conversion) -> Option<Request> {
+        match asked {
+            Conversion::Files(jobs) => jobs.iter().map(Job::from_json).collect::<Option<Vec<_>>>().filter(|j| !j.is_empty()).map(Request::Files),
+            Conversion::Combine(files) => (files.len() > 1).then_some(Request::Combine(files)),
+            Conversion::Separate(file, pages) => (!file.as_os_str().is_empty()).then_some(Request::Separate(file, pages)),
         }
-        if let Some(files) = j["combine"].as_array() {
-            return files.iter().map(|f| f.as_str().map(PathBuf::from)).collect::<Option<Vec<_>>>().filter(|f| f.len() > 1).map(Request::Combine);
-        }
-        Some(Request::Separate(j["separate"].as_str()?.into(), j["pages"].as_str().map(String::from)))
+    }
+
+    /// The same for the same work, so that isn't started twice.
+    fn key(&self) -> String {
+        format!("convert:{self:?}")
     }
 }
 
 /// From the search window's process.
 pub fn ask_tray(r: &Request) -> Result<(), String> {
-    if crate::actions::send_tray(COPYDATA, r.to_json().to_string().as_bytes())? { Ok(()) } else { Err("Drawer didn't take the files".into()) }
+    to_tray(&ToTray::Convert(r.to_message())).or_refused("Drawer didn't take the files")
 }
 
-/// In the tray, on WM_COPYDATA: starts what `bytes` asks for.
-pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
-    let Some(r) = serde_json::from_slice(bytes).ok().and_then(|j| Request::from_json(&j)) else { return false };
+/// In the tray: starts what's asked for.
+pub fn asked(tray: HWND, asked: Conversion) -> bool {
+    let Some(r) = Request::checked(asked) else { return false };
     let title = match r {
         Request::Files(_) => "Converting",
         Request::Combine(_) => "Combining",
         Request::Separate(..) => "Separating",
     };
-    tasks::start(tray, String::from_utf8_lossy(bytes).into_owned(), title, move |task| run(&r, task));
+    tasks::start(tray, r.key(), title, move |task| run(&r, task));
     true
 }
 
@@ -143,6 +145,14 @@ fn files(jobs: &[Job], task: &Task) -> Result<Finished, String> {
 mod tests {
     use super::*;
     use crate::convert::{Format, Goal, Size};
+    use serde_json::json;
+
+    /// What the tray makes of it.
+    fn crossed(r: &Request) -> Option<Request> {
+        let sent = serde_json::to_string(&ToTray::Convert(r.to_message())).unwrap();
+        let ToTray::Convert(c) = serde_json::from_str(&sent).unwrap() else { panic!() };
+        Request::checked(c)
+    }
 
     /// As the window asks for it, all the way to files on the disk.
     /// Run: cargo test converts_for_real -- --ignored --nocapture
@@ -167,8 +177,7 @@ mod tests {
             job(&photo, Format::WebP, Goal::Medium, Size::Same, Some([0., 0.125, 1., 0.75]), None),
             job(&dir.join("gone.mp4"), Format::Mp3, Goal::High, Size::Same, None, None),
         ];
-        let sent = Request::Files(jobs).to_json().to_string();
-        let end = run(&Request::from_json(&serde_json::from_str(&sent).unwrap()).unwrap(), &Task::alone()).unwrap();
+        let end = run(&crossed(&Request::Files(jobs)).unwrap(), &Task::alone()).unwrap();
         println!("{}", end.text);
         assert!(end.text.starts_with("4 converted, 1 not\ngone.mp4: "), "{}", end.text);
         let is = |name: &str| media::probe(&dir.join(name), &|| false, &|_| {}).unwrap();
@@ -188,7 +197,7 @@ mod tests {
             std::fs::write(dir.join(name), s + "trailer<</Root 1 0 R>>\n%%EOF").unwrap();
             dir.join(name)
         };
-        let ask = |r: Request| run(&Request::from_json(&r.to_json()).unwrap(), &Task::alone());
+        let ask = |r: Request| run(&crossed(&r).unwrap(), &Task::alone());
         let end = ask(Request::Combine(vec![pdf("b.pdf", 2), pdf("a.pdf", 1)])).unwrap();
         assert_eq!(end.text, "2 PDFs combined\nb combined.pdf");
         let whole = dir.join("b combined.pdf");
@@ -223,13 +232,35 @@ mod tests {
     fn requests_cross_to_the_tray() {
         let job = Job { file: r"C:\שלום\a 'b' [1].mov".into(), format: Format::WebM, goal: Goal::Bytes(10_000_000), size: Size::Exact(1280, 720), crop: Some([0.25, 0., 0.5, 1.]), trim: Some((1.5, 9.25)) };
         let plain = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None };
-        for r in [Request::Files(vec![job, plain]), Request::Combine(vec!["a.pdf".into(), "b.pdf".into()]), Request::Separate("a.pdf".into(), Some("1-3, 5".into())), Request::Separate("a.pdf".into(), None)] {
-            let j: Value = serde_json::from_str(&r.to_json().to_string()).unwrap();
-            assert_eq!(Request::from_json(&j), Some(r));
+        for r in [Request::Files(vec![job.clone(), plain.clone()]), Request::Combine(vec!["a.pdf".into(), "b.pdf".into()]), Request::Separate("a.pdf".into(), Some("1-3, 5".into())), Request::Separate("a.pdf".into(), None)] {
+            assert_eq!(crossed(&r), Some(r));
         }
-        for bad in [r#"{"jobs":[]}"#, r#"{"jobs":[{"file":"a"}]}"#, r#"{"combine":["a.pdf"]}"#, "{}", "3"] {
-            assert_eq!(Request::from_json(&serde_json::from_str(bad).unwrap()), None, "{bad}");
+        // One bad job refuses them all; `convert` tests what makes a job bad.
+        let (good, mut relative) = (plain.to_json(), plain.to_json());
+        relative["file"] = json!("b.png");
+        for bad in [Conversion::Files(vec![]), Conversion::Files(vec![json!({ "file": "a" })]), Conversion::Files(vec![good, relative]), Conversion::Combine(vec!["a.pdf".into()]), Conversion::Separate("".into(), None)] {
+            assert!(!asked(std::ptr::null_mut(), bad.clone()), "{bad:?}");
         }
-        assert!(!asked(std::ptr::null_mut(), b"not json"));
+    }
+
+    #[test]
+    fn only_the_same_work_has_the_same_key() {
+        let job = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None };
+        let other = Job { goal: Goal::Small, ..job.clone() };
+        let all = [
+            Request::Files(vec![job.clone()]),
+            Request::Files(vec![other.clone()]),
+            Request::Files(vec![job.clone(), other.clone()]),
+            Request::Files(vec![other, job]),
+            Request::Combine(vec!["a.pdf".into(), "b.pdf".into()]),
+            Request::Combine(vec!["b.pdf".into(), "a.pdf".into()]),
+            Request::Separate("a.pdf".into(), None),
+            Request::Separate("a.pdf".into(), Some("1-3".into())),
+            Request::Separate("a.pdf".into(), Some("1-2".into())),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(crossed(a).unwrap().key(), a.key());
+            assert!(all[..i].iter().all(|b| b.key() != a.key()), "{a:?}");
+        }
     }
 }

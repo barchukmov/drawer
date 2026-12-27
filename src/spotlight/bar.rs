@@ -12,6 +12,7 @@ use super::preview::{self, Content, Preview};
 use super::watch::Watch;
 use super::sources::everything::FileHit;
 use crate::actions::{Action, How};
+use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, NOT_APPLIED, STILL_PAUSED};
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::jobs::{record_open, record_pick};
 use crate::settings::{describe, Hotkey};
@@ -275,6 +276,7 @@ impl Bar {
         self.notice = None;
         self.enter = None;
         self.finish_recording(None, false, window, cx);
+        self.errors.retain(|e| e != STILL_PAUSED); // not by the next time it opens
         if let Some(Naming { query, .. }) = self.naming.take() {
             self.input.update(cx, |s, cx| s.set_value(query, window, cx));
         }
@@ -724,7 +726,8 @@ impl Bar {
         self.errors.clear();
         self.notice = None;
         window.focus(&self.focus, cx);
-        crate::tell_tray(crate::WM_PAUSE_HOTKEYS, crate::PAUSE_FOR_BAR);
+        mark_recording(super::find(), true);
+        to_tray(&ToTray::PauseHotkeys(Some(Recorder::Search)));
         cx.notify();
     }
 
@@ -741,14 +744,14 @@ impl Bar {
                 }
             }
             let saved = saved(&item);
-            match crate::settings::edit(|s| match hotkey {
+            match crate::settings::edit_confirmed(|_| false, |s| match hotkey {
                 Some(h) => s.bind(h, saved),
                 None => {
                     s.unbind(&saved);
                     Ok(None)
                 }
             }) {
-                Ok((_, taken)) => {
+                Ok((_, taken, told)) => {
                     self.errors.clear();
                     self.notice = Some(match (hotkey, taken) {
                         (Some(h), Some(old)) => format!("{} now opens {} (it was {}'s).", describe(h), item.title, old.title),
@@ -756,12 +759,14 @@ impl Bar {
                         (None, _) => format!("{} has no shortcut now.", item.title),
                     });
                     self.read_shortcuts();
+                    self.errors.extend(told.or_warn(NOT_APPLIED));
                 }
                 Err(e) => self.errors = vec![e],
             }
         }
         // After the reload, so the tray registers the new set.
-        crate::tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
+        mark_recording(super::find(), false);
+        self.errors.extend(to_tray(&ToTray::PauseHotkeys(None)).or_warn(STILL_PAUSED));
         self.input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }

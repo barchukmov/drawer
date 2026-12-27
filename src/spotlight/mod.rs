@@ -44,6 +44,7 @@ pub(crate) mod views;
 
 pub use shell::{run, session};
 
+use crate::base::messages::{to_window, SendResult, ToWindow};
 use crate::platform::shell::LaunchOutcome;
 use crate::platform::wide;
 use sources::everything;
@@ -66,40 +67,61 @@ pub fn find_titled(title: &str) -> HWND {
     unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
 }
 
+/// The process being started, until it says that it takes requests, and the
+/// last thing asked for meanwhile.
+type Starting<C> = Option<(C, Option<ToWindow>)>;
+
 // Only the tray thread starts a shell. Hold on to the child until it
 // announces readiness so quick shortcuts during prewarm cannot spawn peers.
 thread_local! {
-    static STARTING: std::cell::RefCell<Option<(std::process::Child, Option<control::Request>)>> = const { std::cell::RefCell::new(None) };
+    static STARTING: std::cell::RefCell<Starting<std::process::Child>> = const { std::cell::RefCell::new(None) };
 }
 
-fn request(mode: Option<control::Request>) -> Result<(), String> {
-    STARTING.with_borrow_mut(|starting| {
-        if let Some((child, wanted)) = starting {
-            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-                if mode.is_some() {
-                    *wanted = mode;
-                }
-                return Ok(());
+/// Whether the process can be asked for `mode` now. If it's still starting,
+/// even with its window up, `mode` is kept until it's ready; if it isn't
+/// `there` at all, it's started.
+fn now_or_when_ready<C>(
+    starting: &mut Starting<C>,
+    mode: Option<ToWindow>,
+    runs: impl FnOnce(&mut C) -> Result<bool, String>,
+    there: impl FnOnce() -> bool,
+    start: impl FnOnce() -> Result<C, String>,
+) -> Result<bool, String> {
+    if let Some((child, wanted)) = starting {
+        if runs(child)? {
+            if mode.is_some() {
+                *wanted = mode;
             }
-            *starting = None;
+            return Ok(false);
         }
-        if !find().is_null() {
-            return match mode {
-                Some(mode) if !control::ask(mode) => Err("Drawer's windows aren't responding.".into()),
-                _ => Ok(()),
-            };
-        }
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let child = std::process::Command::new(exe).arg("--spotlight").spawn()
-            .map_err(|e| format!("Could not start the interface: {e}"))?;
-        *starting = Some((child, mode));
-        Ok(())
-    })
+        *starting = None;
+    }
+    if there() {
+        return Ok(true);
+    }
+    *starting = Some((start()?, mode));
+    Ok(false)
 }
 
+fn request(mode: Option<ToWindow>) -> Result<(), String> {
+    let there = STARTING.with_borrow_mut(|starting| {
+        let runs = |child: &mut std::process::Child| child.try_wait().map(|ended| ended.is_none()).map_err(|e| e.to_string());
+        now_or_when_ready(starting, mode, runs, || !find().is_null(), || {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            std::process::Command::new(exe).arg("--spotlight").spawn().map_err(|e| format!("Could not start the interface: {e}"))
+        })
+    })?;
+    // Not in the borrow above: other processes' messages come in meanwhile.
+    match mode {
+        Some(mode) if there && to_window(&mode) != SendResult::Accepted => Err("Drawer's windows aren't responding.".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The process takes requests from now on: it gets the one that waited.
 pub fn ready() {
     if let Some((_, Some(mode))) = STARTING.take() {
-        if !control::ask(mode) {
+        if to_window(&mode) != SendResult::Accepted {
             crate::ui::notify("Could not show the requested window.", crate::ui::Kind::Error);
         }
     }
@@ -129,7 +151,7 @@ pub fn toggle_mode(mode: control::Mode) -> Result<(), String> {
     if fg.is_null() || fg != find() {
         BEFORE.store(fg as isize, Ordering::Relaxed);
     }
-    request(Some(control::Request::Toggle(mode)))
+    request(Some(ToWindow::Toggle(mode)))
 }
 
 /// The Start menu, or the search it turns into, covers every other window,
@@ -176,7 +198,7 @@ unsafe fn top_window() -> HWND {
 }
 
 pub fn settings(page: Option<control::Page>) -> Result<(), String> {
-    request(Some(control::Request::Settings(page)))
+    request(Some(ToWindow::Settings(page)))
 }
 
 /// In the tray: the window the bar was last opened over, if it's still there.
@@ -447,6 +469,28 @@ pub fn hide_window(h: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_asked_before_it_is_ready_waits_for_that() {
+        let (search, settings) = (ToWindow::Toggle(control::Mode::Search), ToWindow::Settings(None));
+        let ask = |starting: &mut Starting<u32>, mode, runs, there| now_or_when_ready(starting, mode, |_| Ok(runs), || there, || Ok(7));
+        let mut starting = None;
+        // Started ahead, with nothing to show.
+        assert_eq!(ask(&mut starting, None, true, false), Ok(false));
+        assert_eq!(starting, Some((7, None)));
+        // The window being up doesn't make it ready. The latest counts.
+        assert_eq!(ask(&mut starting, Some(search), true, false), Ok(false));
+        assert_eq!(ask(&mut starting, Some(settings), true, true), Ok(false));
+        assert_eq!(ask(&mut starting, None, true, true), Ok(false));
+        // `ready` takes it, and from then on it's asked directly.
+        assert_eq!(starting.take(), Some((7, Some(settings))));
+        assert_eq!(ask(&mut starting, Some(search), true, true), Ok(true));
+        assert_eq!(starting, None);
+        // One that ended before it was ready is started again.
+        let mut starting = Some((3, None));
+        assert_eq!(ask(&mut starting, Some(search), false, false), Ok(false));
+        assert_eq!(starting, Some((7, Some(search))));
+    }
 
     #[test]
     fn glides_from_one_size_to_the_other() {
