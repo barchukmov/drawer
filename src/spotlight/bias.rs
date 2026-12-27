@@ -17,8 +17,9 @@
 //! buried by default. A file that can't be read, or is damaged, is not that:
 //! it is never written over.
 
+use crate::base::storage::{self, StorageError};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -479,17 +480,18 @@ fn file() -> PathBuf {
     std::env::current_exe().map(|p| p.with_file_name("drawer-bias.tsv")).unwrap_or_else(|_| "drawer-bias.tsv".into())
 }
 
-/// The file's text; None if there is no file. Anything else is an error, so
-/// that it's never taken for an empty list.
-fn read_at(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        // Even an empty list has its heading, so this was cut short.
-        Ok(text) if text.trim().is_empty() => Err(damaged("drawer-bias.tsv next to drawer.exe is empty")),
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) if e.kind() == ErrorKind::InvalidData => Err(damaged("drawer-bias.tsv next to drawer.exe is damaged")),
-        Err(e) => Err(format!("Could not read the pins in drawer-bias.tsv next to drawer.exe: {e}")),
+/// A storage failure, for the user. A file that isn't text is as damaged as
+/// one with a bad line.
+fn failed(e: StorageError) -> String {
+    match &e {
+        StorageError::Read { error, .. } if error.kind() == ErrorKind::InvalidData => damaged("drawer-bias.tsv next to drawer.exe is damaged"),
+        _ => e.about("the pins and nicknames"),
     }
+}
+
+/// Even an empty list has its heading, so an empty file was cut short.
+fn emptied() -> String {
+    damaged("drawer-bias.tsv next to drawer.exe is empty")
 }
 
 /// Short enough for the bar's bottom line.
@@ -501,25 +503,35 @@ fn damaged_line(line: usize) -> String {
     damaged(&format!("In drawer-bias.tsv next to drawer.exe, line {line} is damaged"))
 }
 
-/// The whole list, or an error.
-fn load_at(path: &Path) -> Result<Bias, String> {
-    let Some(text) = read_at(path)? else { return Ok(Bias::defaults()) };
-    match Bias::parse_lines(&text) {
+/// The whole list in the file's text (None if there's no file), or an error.
+fn whole(text: Option<&str>) -> Result<Bias, String> {
+    let Some(text) = text else { return Ok(Bias::defaults()) };
+    if text.trim().is_empty() {
+        return Err(emptied());
+    }
+    match Bias::parse_lines(text) {
         (b, None) => Ok(b),
         (_, Some(line)) => Err(damaged_line(line)),
     }
 }
 
+/// The whole list, or an error.
+fn load_at(path: &Path) -> Result<Bias, String> {
+    whole(storage::read(path).map_err(failed)?.as_deref())
+}
+
 /// The list as it can be shown, and whether that's all of it. Of a damaged
 /// file it's what can be read; if it can't be read, the last one stays.
 fn show_at(path: &Path, last: Option<Arc<Bias>>) -> (Arc<Bias>, Result<(), String>) {
-    match read_at(path) {
+    let kept = |e| (last.unwrap_or_else(|| Arc::new(Bias::defaults())), Err(e));
+    match storage::read(path).map_err(failed) {
         Ok(None) => (Arc::new(Bias::defaults()), Ok(())),
+        Ok(Some(text)) if text.trim().is_empty() => kept(emptied()),
         Ok(Some(text)) => {
             let (b, bad) = Bias::parse_lines(&text);
             (Arc::new(b), bad.map_or(Ok(()), |line| Err(damaged_line(line))))
         }
-        Err(e) => (last.unwrap_or_else(|| Arc::new(Bias::defaults())), Err(e)),
+        Err(e) => kept(e),
     }
 }
 
@@ -581,51 +593,26 @@ pub fn load() -> Result<Bias, String> {
 /// fails, the file stays as it is.
 pub fn update(f: impl FnOnce(&mut Bias)) -> Result<(), String> {
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    let (b, stamp) = edit_at(&file(), f)?;
-    *g = Some(Cache { bias: Arc::new(b), stamp, checked: Instant::now(), problem: None });
+    let b = edit_at(&file(), f)?;
+    // No time: the file is no longer locked, so its time may already be that
+    // of another process's edit. The next look reads it again.
+    *g = Some(Cache { bias: Arc::new(b), stamp: None, checked: Instant::now(), problem: None });
     Ok(())
 }
 
-/// The bar and settings take turns for the whole read, edit and replace. The
-/// lock is on a stable neighbor, as the file itself is replaced.
-fn edit_at(path: &Path, f: impl FnOnce(&mut Bias)) -> Result<(Bias, Option<SystemTime>), String> {
-    let failed = |e: std::io::Error| format!("Could not save the pins and nicknames: {e}");
-    let lock = fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("lock")).map_err(failed)?;
-    lock.lock().map_err(failed)?;
-    let mut b = load_at(path)?;
-    f(&mut b);
-    replace(path, &b.to_text()).map_err(failed)?;
-    Ok((b, modified(path)))
-}
-
-/// Only an entirely written file takes the old one's place.
-fn replace(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    // A leftover from an interrupted save is never published.
-    match fs::remove_file(&tmp) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut file = fs::File::create_new(&tmp)?;
-    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
-    drop(file);
-    let done = written.and_then(|()| retry(|| fs::rename(&tmp, path)));
-    if done.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    done
-}
-
-/// Windows refuses a rename while another process has the file open, which
-/// may only take a moment.
-fn retry(mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
-    for _ in 0..9 {
-        match rename() {
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(10)),
-            result => return result,
-        }
-    }
-    rename()
+/// The bar and settings take turns for the whole read, edit and replace (see
+/// [`storage::edit`]).
+fn edit_at(path: &Path, f: impl FnOnce(&mut Bias)) -> Result<Bias, String> {
+    let mut done = None;
+    storage::edit(path, |old| {
+        let mut b = whole(old)?;
+        f(&mut b);
+        let text = b.to_text();
+        done = Some(b);
+        Ok(text)
+    })
+    .map_err(failed)?;
+    Ok(done.expect("a saved edit made the list"))
 }
 
 #[cfg(test)]
@@ -933,7 +920,7 @@ mod tests {
         drop(held);
         dir.assert_kept(&before);
         // it works again once it can be read
-        let (b, _) = edit_at(&dir.path(), |b| b.set_pinned(saved("x", "X"), true)).unwrap();
+        let b = edit_at(&dir.path(), |b| b.set_pinned(saved("x", "X"), true)).unwrap();
         assert_eq!((b.pinned.len(), b.nicks.len(), b.buried_items.len()), (2, 1, 1));
 
         let other = Fixture::new("directory");
@@ -1003,37 +990,9 @@ mod tests {
         fs::remove_dir(&tmp).unwrap();
         // A leftover isn't in the way, and isn't published.
         fs::write(&tmp, "cut sho").unwrap();
-        let (b, _) = edit_at(&dir.path(), |b| b.pinned.clear()).unwrap();
+        let b = edit_at(&dir.path(), |b| b.pinned.clear()).unwrap();
         assert_eq!(load_at(&dir.path()), Ok(b));
         assert!(!tmp.exists());
-    }
-
-    #[test]
-    fn a_refused_rename_is_tried_again() {
-        let dir = Fixture::new("retry");
-        let before = dir.filled();
-        let new = dir.0.join("new");
-        fs::write(&new, "new").unwrap();
-        // Refused by a reader of the file, who is done by the third time.
-        let (mut held, mut tries) = (Some(hold(&dir.path(), 1)), 0);
-        retry(|| {
-            tries += 1;
-            if tries == 3 {
-                dir.assert_kept(&before);
-                held = None;
-            }
-            fs::rename(&new, dir.path())
-        })
-        .unwrap();
-        assert!(tries >= 3);
-        assert_eq!(fs::read(dir.path()).unwrap(), b"new");
-        // What waiting can't help isn't tried again.
-        let mut tries = 0;
-        let e = retry(|| {
-            tries += 1;
-            fs::rename(&new, dir.path())
-        });
-        assert_eq!((e.unwrap_err().kind(), tries), (ErrorKind::NotFound, 1));
     }
 
     /// Threads here, and processes running only this test, which edit the
