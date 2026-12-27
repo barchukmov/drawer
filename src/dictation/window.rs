@@ -184,7 +184,7 @@ impl Dictation {
     /// Starts over each time: everything, with the newest selected.
     pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shortcuts = crate::spotlight::read_shortcuts();
-        self.dictate_keys = actions::find("dictate").and_then(|a| bindings::of(&shortcuts, &actions::item_id(a))).map(|b| crate::settings::describe(b.hotkey));
+        self.dictate_keys = bindings::of(&shortcuts, actions::DICTATE).map(|b| crate::settings::describe(b.hotkey));
         self.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);

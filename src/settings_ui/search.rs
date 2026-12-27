@@ -4,7 +4,6 @@
 use super::fields::{button_row, pick_path, program_field};
 use super::rows::{row, titled, tool};
 use super::{picker, reveal};
-use crate::actions;
 use crate::bindings::move_to;
 use crate::icons::{icon, nick_icon};
 use crate::spotlight::bias::{self, Bias, Nick, Saved};
@@ -201,8 +200,8 @@ pub(super) fn name_input(
 /// A nickname's picture: the one set, else its item's own.
 fn picture(item: &Saved, set: Option<&str>, cx: &App) -> AnyElement {
     let size = px(20.);
-    match (set, actions::by_item_id(&item.id)) {
-        (None, Some(a)) => icon(a.icon).size(size).text_color(cx.theme().primary).into_any_element(),
+    match (set, crate::core::registry::shared().find(&item.id)) {
+        (None, Some(a)) => icon(crate::icons::bundled(&a.meta.icon)).size(size).text_color(cx.theme().primary).into_any_element(),
         _ => nick_icon(set.unwrap_or(&item.id), size, cx),
     }
 }

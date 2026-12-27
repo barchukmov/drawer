@@ -2,7 +2,7 @@
 //! has the tray copy it.
 
 use crate::platform::shell::LaunchOutcome;
-use super::actions::{ActionHit, KIND};
+use super::actions::{only_opens, ActionHit, KIND};
 use crate::core::content::{Body, Icon};
 use crate::saved_texts::{self as texts, SavedText};
 use crate::spotlight::fuzzy::fuzzy;
@@ -29,7 +29,7 @@ fn item(t: &SavedText) -> Item {
             Body::Text(_) => "file-text",
         }),
     };
-    let mut it = Item::new(texts::SOURCE, KIND, texts::item_id(&t.name), t.name.clone(), format!("Copy {what}"), 0, Arc::new(ActionHit(icon)));
+    let mut it = Item::new(texts::SOURCE, KIND, texts::item_id(&t.name), t.name.clone(), format!("Copy {what}"), 0, Arc::new(ActionHit { icon: icon.into(), text: None }));
     it.boost = BOOST;
     // What it looks like, until a nickname says otherwise.
     it.nick_icon = t.whole().and_then(|e| match e.content.icon() {
@@ -73,7 +73,10 @@ impl Source for Texts {
         Some(self.find(&query.text))
     }
 
-    fn activate(&self, item: &Item, _how: Activation) -> LaunchOutcome {
+    fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
+        if let Err(e) = only_opens(how) {
+            return LaunchOutcome::Failed(e);
+        }
         let Some(name) = texts::name_of(&item.id) else { return LaunchOutcome::Failed("not a saved item".into()) };
         crate::clipboard::ask(crate::clipboard::Do::CopySaved, name).into()
     }

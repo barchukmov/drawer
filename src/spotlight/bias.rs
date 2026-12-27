@@ -302,6 +302,12 @@ impl Bias {
         Bias::parse_lines(text).0
     }
 
+    /// Saved and read again.
+    #[cfg(test)]
+    pub fn again(&self) -> Bias {
+        Bias::parse(&self.to_text())
+    }
+
     /// What can be read of the list, and the number of the first line that
     /// isn't one of ours: it is damaged, and wouldn't survive a save.
     ///

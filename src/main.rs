@@ -8,6 +8,8 @@ mod cleanup;
 mod clip;
 mod clipboard;
 mod collections;
+#[cfg(test)]
+mod command_tests;
 mod convert;
 mod converting;
 mod core;
@@ -42,11 +44,12 @@ mod youtube;
 mod zoom;
 
 use crate::platform::wide;
-use actions::How;
 use base::messages::{self, to_tray, Recorder, SendResult, ToTray};
 use base::notices::HeldId;
 use bindings::Reg;
+use core::commands::{Ctx, Global, How};
 use core::held;
+use core::registry::{self, Registry};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use windows_sys::Win32::Foundation::*;
@@ -108,13 +111,13 @@ thread_local! {
     static HELD_ASKED: RefCell<VecDeque<(HeldId, clip::Baseline)>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// How many actions may wait for their turn.
+/// How many commands may wait for their turn.
 const MAX_WAITING: usize = 64;
 
 /// Something another process asked for (`ToTray`), checked. The clipboard,
 /// dictation and tasks have queues of their own.
 enum Asked {
-    /// An action, for the window the search bar was over when it was picked.
+    /// A global command, for the window the search bar was over when it was picked.
     Run(actions::Asked, HWND),
     Calibrate { interactive: bool },
     PauseHotkeys(Option<Recorder>),
@@ -138,7 +141,8 @@ fn program_of(h: HWND) -> String {
 
 /// (Re)registers every binding; a binding's hotkey id is its place in
 /// `Settings::bindings` plus one. Those off for the focused program wait
-/// until the focus leaves it (`follow_focus`).
+/// until the focus leaves it (`follow_focus`). A missing command's is left to
+/// other programs.
 ///
 /// The error is for the user only: it names shortcuts, and the log must not.
 pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
@@ -148,7 +152,7 @@ pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     }
     let s = settings::get();
     let exe = program_of(unsafe { GetForegroundWindow() });
-    let (state, taken) = register_all(&s, &exe, |i, h| register(hwnd, i, h));
+    let (state, taken) = register_all(&s, registry::shared(), &exe, |i, h| register(hwnd, i, h));
     log!("{}", standing(&state));
     REGISTERED.set(state);
     if taken.is_empty() { Ok(()) } else { Err(taken) }
@@ -156,10 +160,12 @@ pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
 
 /// How each binding stands after `register`, with `exe` focused, and what to
 /// tell the user about those that another app holds.
-fn register_all(s: &settings::Settings, exe: &str, register: impl Fn(usize, settings::Hotkey) -> bool) -> (Vec<Reg>, String) {
+fn register_all(s: &settings::Settings, commands: &Registry, exe: &str, register: impl Fn(usize, settings::Hotkey) -> bool) -> (Vec<Reg>, String) {
     let mut taken = Vec::new();
     let state = s.bindings.iter().enumerate().map(|(i, b)| {
-        if settings::is_off(&s.shortcuts_off, exe, &b.item.id) {
+        if commands.is_missing(&b.item) {
+            Reg::Missing
+        } else if settings::is_off(&s.shortcuts_off, exe, &b.item.id) {
             Reg::Off
         } else if register(i, b.hotkey) {
             Reg::On
@@ -174,7 +180,7 @@ fn register_all(s: &settings::Settings, exe: &str, register: impl Fn(usize, sett
 /// The same for the log: only how many.
 fn standing(state: &[Reg]) -> String {
     let n = |r: Reg| state.iter().filter(|s| **s == r).count();
-    format!("shortcuts: {} registered, {} off in this program, {} used by another app", n(Reg::On), n(Reg::Off), n(Reg::Refused))
+    format!("shortcuts: {} registered, {} off in this program, {} used by another app, {} for something missing", n(Reg::On), n(Reg::Off), n(Reg::Refused), n(Reg::Missing))
 }
 
 pub fn unregister_hotkeys(hwnd: HWND) {
@@ -243,13 +249,16 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
         }
         return;
     }
-    let action = (b.item.source == actions::SOURCE).then(|| actions::by_item_id(&b.item.id));
-    if let Some(None) = action {
-        log!("shortcut {id}: there's no such action");
-        return;
-    }
-    let action = action.flatten();
-    let how = action.map_or(How::Launch, |a| a.how); // any other item is opened
+    let command = match registry::shared().bound(&b.item) {
+        Ok(command) => command,
+        Err(missing) => {
+            // Pressed just before its keys were let go.
+            log!("shortcut {id}: its command is missing");
+            ui::notify(missing, ui::Kind::Error);
+            return;
+        }
+    };
+    let how = command.as_ref().map_or(How::Launch, |c| c.how); // anything else is opened
     let mut target = fg;
     if let Some(before) = jobs::waiting_for_user() {
         // The snip is up: any shortcut cancels it. A launch needn't wait for
@@ -261,8 +270,8 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
         jobs::cancel_wait();
         target = before;
     }
-    match action {
-        Some(a) => run_action(a, &actions::Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, false, None),
+    match command {
+        Some(c) => run_command(c, &Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, false, None),
         None => {
             let item = b.item.clone();
             jobs::launch(hwnd, format!("shortcut {id}"), move || spotlight::open(&item));
@@ -271,17 +280,17 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
 }
 
 /// `picked`: see `actions::Asked`.
-fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, from_search: bool, picked: Option<String>) {
-    if !matches!(a.how, How::Exclusive | How::Selection) {
-        jobs::run(a, ctx, picked);
+fn run_command(c: Global, ctx: &Ctx, from_search: bool, picked: Option<String>) {
+    if !matches!(c.how, How::Exclusive | How::Selection) {
+        jobs::run(c, ctx, picked);
         return;
     }
-    exclusive(ctx.hwnd, a.id, || {
-        if from_search && !restore_target(ctx.target) && a.how == How::Selection {
+    exclusive(ctx.hwnd, &c.meta.id.clone(), || {
+        if from_search && !restore_target(ctx.target) && c.how == How::Selection {
             ui::notify("Could not return to the original window. Selection left unchanged.", ui::Kind::Error);
             return;
         }
-        jobs::run(a, ctx, picked);
+        jobs::run(c, ctx, picked);
     });
 }
 
@@ -347,34 +356,38 @@ fn run_pending(hwnd: HWND) {
 mod input_tests {
     use super::*;
 
-    /// The registry against the lists it's filled from, which it's to replace.
     #[test]
-    fn the_registry_has_every_command() {
-        use crate::base::refs::Place;
-        use crate::core::registry::{known_as, Registry};
-        use spotlight::keys as window_keys;
+    fn a_shortcut_to_a_missing_command_leaves_its_keys_to_others() {
         let r = Registry::default();
         register_commands(&r);
-        assert_eq!(r.all().len(), actions::ALL.len() + patterns::ALL.len() + window_keys::ALL.len());
-        for source in [window_keys::SEARCH, window_keys::CLIPBOARD, window_keys::DICTATION] {
-            assert_eq!(r.defaults(Place::of(source)), window_keys::defaults(source));
-        }
-        let first: Vec<_> = settings::Settings::default().bindings.into_iter().filter(|b| b.item.source == actions::SOURCE).collect();
-        assert_eq!(r.defaults(Place::Anywhere), first);
-        for a in &actions::ALL {
-            assert_eq!(r.find(&actions::item_id(a)).unwrap().item(), actions::saved(a));
-        }
-        let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
-        let late: Vec<&str> = late.iter().map(|b| known_as(&b.item.id)).collect();
-        assert_eq!(late.len(), settings::NEW_ACTIONS.len() + settings::NEW_KEYS.len());
-        assert!(settings::NEW_ACTIONS.iter().chain(&settings::NEW_KEYS).all(|id| late.contains(id)), "{late:?}");
+        let key = |vk: u8, source: &str, id: &str| bindings::Binding { hotkey: settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: vk.into() }, item: core::refs::ItemRef { source: source.into(), id: id.into(), title: "Secret one".into() } };
+        let gone = key(b'G', "actions", "action:gone");
+        let bindings = vec![key(b'Z', "actions", "action:zed"), gone.clone(), key(b'Y', "everything", r"C:\gone.txt")];
+        let mut s = settings::Settings { bindings, ..settings::Settings::default() };
+        s.shortcuts_off = vec![settings::OffRule { exe: "game.exe".into(), item: "action:gone".into() }];
+        let asked = RefCell::new(Vec::new());
+        let register = |i: usize, _| {
+            asked.borrow_mut().push(i);
+            true
+        };
+        let (state, taken) = register_all(&s, &r, "game.exe", register);
+        assert_eq!((&state[..], taken.as_str(), asked.take()), (&[Reg::On, Reg::Missing, Reg::On][..], "", vec![0, 2]));
+        assert!(bindings::focus_changes(&s.bindings, &state, &s.shortcuts_off, "notepad.exe").is_empty());
+        assert!(standing(&state).ends_with("1 for something missing"));
+
+        // Once it's there, it's on as any other.
+        let mut command = r.find("action:zed").unwrap();
+        command.meta = std::sync::Arc::new(core::commands::Meta { id: "action:gone".into(), ..(*command.meta).clone() });
+        r.register(command).unwrap();
+        assert_eq!(register_all(&s, &r, "notepad.exe", register).0, [Reg::On; 3]);
+        assert_eq!(asked.take(), [0, 1, 2]);
     }
 
     #[test]
     fn logged_settings_name_nothing() {
         let mut s = settings::Settings::default();
         s.saved_texts.push(saved_texts::SavedText::plain("Secret plans", "hush"));
-        let item = spotlight::bias::Saved { source: saved_texts::SOURCE.into(), id: saved_texts::item_id("Secret plans"), title: "Secret plans".into() };
+        let item = core::refs::ItemRef { source: saved_texts::SOURCE.into(), id: saved_texts::item_id("Secret plans"), title: "Secret plans".into() };
         s.bind(settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: VK_F9 as u32 }, item).unwrap();
         assert!(format!("{s:?}").contains("Secret plans")); // so never logged as it is
         let logged = counts(&s);
@@ -386,14 +399,14 @@ mod input_tests {
         let mut s = settings::Settings::default();
         s.bindings.clear();
         for (i, name) in ["Secret one", "Secret two", "Secret three"].into_iter().enumerate() {
-            let item = spotlight::bias::Saved { source: saved_texts::SOURCE.into(), id: saved_texts::item_id(name), title: name.into() };
+            let item = core::refs::ItemRef { source: saved_texts::SOURCE.into(), id: saved_texts::item_id(name), title: name.into() };
             s.bind(settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: VK_F9 as u32 + i as u32 }, item).unwrap();
         }
         s.shortcuts_off.push(settings::OffRule { exe: "game.exe".into(), item: saved_texts::item_id("Secret two") });
-        let (state, taken) = register_all(&s, "game.exe", |i, _| i != 2);
+        let (state, taken) = register_all(&s, &Registry::default(), "game.exe", |i, _| i != 2);
         assert_eq!(state, [Reg::On, Reg::Off, Reg::Refused]);
         assert!(taken.contains("(Secret three) is already used") && !taken.contains("Secret one"), "{taken}"); // for the user
-        assert_eq!(standing(&state), "shortcuts: 1 registered, 1 off in this program, 1 used by another app");
+        assert_eq!(standing(&state), "shortcuts: 1 registered, 1 off in this program, 1 used by another app, 0 for something missing");
     }
 
     /// Reads the code: no line logged here is given what holds a name, a path,
@@ -430,11 +443,16 @@ mod input_tests {
     #[test]
     fn requests_are_checked_then_queued_in_order() {
         let here = std::ptr::null_mut();
+        let commands = Registry::default();
+        register_commands(&commands);
+        let accept = |hwnd, message| accept(hwnd, &commands, message);
         let run = |command: &str, picked: Option<&str>| ToTray::Run { command: command.into(), picked: picked.map(String::from) };
         use messages::{ClipboardVerb, Conversion, DictationVerb};
         for refused in [
             run("nope", None),
             run("", Some("zed")),
+            run("clipboard:copy", None), // a window's
+            run("pattern:youtube-video", None), // and one that needs a text
             ToTray::Clipboard { what: ClipboardVerb::Copy, id: "../x".into() },
             ToTray::Clipboard { what: ClipboardVerb::Clear, id: "1-1".into() },
             ToTray::Clipboard { what: ClipboardVerb::CopySaved, id: "No such item".into() },
@@ -442,7 +460,7 @@ mod input_tests {
             ToTray::Dictation { what: DictationVerb::Clear, id: "1-1".into() },
             ToTray::Convert(Conversion::Files(vec![])),
             ToTray::Convert(Conversion::Combine(vec!["a.pdf".into()])),
-            ToTray::Pattern { id: "youtube-video".into(), text: "calc.exe".into() },
+            ToTray::Pattern { id: "pattern:youtube-video".into(), text: "calc.exe".into() },
         ] {
             assert!(!accept(here, refused.clone()), "{refused:?}");
         }
@@ -469,18 +487,18 @@ mod input_tests {
         ));
 
         // With the search it was found with, or without.
-        assert!(accept(here, run("zed", Some("ed"))) && accept(here, run("zed", None)));
+        assert!(accept(here, run("action:zed", Some("ed"))) && accept(here, run("action:zed", None)));
         let picked = |a: &Asked| match a {
-            Asked::Run(a, _) => (a.action.id, a.picked.clone()),
+            Asked::Run(a, _) => (a.command.meta.id.clone(), a.picked.clone()),
             _ => panic!(),
         };
-        assert_eq!(ASKED.with_borrow(|q| q.iter().map(picked).collect::<Vec<_>>()), [("zed", Some("ed".into())), ("zed", None)]);
+        assert_eq!(ASKED.with_borrow(|q| q.iter().map(picked).collect::<Vec<_>>()), [("action:zed".into(), Some("ed".into())), ("action:zed".to_string(), None)]);
 
         // Only so many actions wait, but the shortcuts still come back.
         while ASKED.with_borrow(|q| q.len()) < MAX_WAITING {
-            assert!(accept(here, run("ocr", None)));
+            assert!(accept(here, run("action:ocr", None)));
         }
-        assert!(!accept(here, run("ocr", None)));
+        assert!(!accept(here, run("action:ocr", None)));
         assert!(accept(here, ToTray::PauseHotkeys(None)));
     }
 
@@ -534,7 +552,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COPYDATA => {
-            messages::received(lp).is_some_and(|m| accept(hwnd, m)) as LRESULT
+            messages::received(lp).is_some_and(|m| accept(hwnd, registry::shared(), m)) as LRESULT
         }
         WM_ASKED => {
             if let Some(asked) = ASKED.with_borrow_mut(|q| q.pop_front()) {
@@ -646,19 +664,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Another process asks for something: checks it, and does it from our own
 /// queue so the sender isn't kept waiting. Whether it will be done.
-fn accept(hwnd: HWND, message: ToTray) -> bool {
+fn accept(hwnd: HWND, commands: &Registry, message: ToTray) -> bool {
     ask_self(hwnd, match message {
         ToTray::Clipboard { what, id } => return clipboard::asked(hwnd, what, id),
         ToTray::Dictation { what, id } => return dictation::asked(hwnd, what, id),
         ToTray::Convert(what) => return converting::asked(hwnd, what),
-        ToTray::Pattern { id, text } => return patterns::asked(hwnd, &id, &text),
+        ToTray::Pattern { id, text } => return patterns::asked(commands, hwnd, &id, &text),
         // Settings waits to hear that this process, which records the copies,
         // follows the switch: so not from the queue.
         ToTray::SettingsChanged { expect_capture: Some(expected) } => {
             return confirms(reload_settings(hwnd).then(|| settings::get().clip_history), expected);
         }
         ToTray::Quit => return unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0,
-        ToTray::Run { command, picked } => match actions::asked(&command, picked) {
+        ToTray::Run { command, picked } => match actions::asked(commands, &command, picked) {
             Some(asked) => Asked::Run(asked, spotlight::opened_over()),
             None => return false,
         },
@@ -676,7 +694,7 @@ fn confirms(loaded: Option<bool>, expected: bool) -> bool {
     loaded == Some(expected)
 }
 
-/// Queues it. False if too many actions wait already: the others are quick,
+/// Queues it. False if too many commands wait already: the others are quick,
 /// and one of them may be what turns the shortcuts on again.
 fn ask_self(hwnd: HWND, asked: Asked) -> bool {
     let is_run = |a: &Asked| matches!(a, Asked::Run(..));
@@ -695,8 +713,8 @@ fn do_asked(hwnd: HWND, asked: Asked) {
         Asked::Run(asked, target) => {
             // It's for the window the bar was over. A launch is told which;
             // a job acts on the one in front, so that one goes there first.
-            let ctx = actions::Ctx { hwnd, target, vk: VK_RETURN as u32 };
-            run_action(asked.action, &ctx, true, asked.picked);
+            let ctx = Ctx { hwnd, target, vk: VK_RETURN as u32 };
+            run_command(asked.command, &ctx, true, asked.picked);
         }
         Asked::Calibrate { interactive } => {
             if !BUSY.get() {
@@ -747,7 +765,8 @@ fn counts(s: &settings::Settings) -> String {
     format!("{} shortcuts, {} off in some programs, {} saved items", s.bindings.len(), s.shortcuts_off.len(), s.saved_texts.len())
 }
 
-/// Loads drawer.ini again and applies it (shortcuts, tray tooltip).
+/// Loads drawer.ini again and applies it (shortcuts, tray tooltip). Also what
+/// gives a command registered since then its shortcut.
 pub fn reload_settings(hwnd: HWND) -> bool {
     let s = match settings::try_load() {
         Ok(s) => s,
@@ -779,7 +798,7 @@ fn ask_running(message: ToTray) -> bool {
 
 /// Every command there is; each owner registers its own. Tests fill a list of
 /// their own with this.
-pub(crate) fn register_commands(to: &core::registry::Registry) {
+pub(crate) fn register_commands(to: &Registry) {
     actions::register(to);
     patterns::register(to);
     spotlight::keys::register(to);
@@ -789,6 +808,10 @@ fn main() {
     log::init();
     log::catch_panics();
     settings::tell_with(settings_ui::tell);
+    // In every process, before any reads the settings: they hold the shortcuts,
+    // and go by the commands there are.
+    register_commands(registry::shared());
+    settings::commands_from(registry::shared());
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // The speech engine, the admin-launch helper and its setup: no window, no
@@ -803,9 +826,6 @@ fn main() {
         }
         _ => {}
     }
-
-    // The tray and the windows' process alike.
-    register_commands(core::registry::shared());
 
     if args.iter().any(|a| a == "--spotlight") {
         spotlight::run(spotlight::control::Mode::ALL.into_iter().find(|m| args.iter().any(|a| a == m.flag())));

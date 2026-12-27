@@ -141,7 +141,8 @@ fn enter(key: String, text: &str) -> Result<(u64, Arc<Stop>), (u64, String)> {
 
 /// Runs `f`, unless a task with the same `key` runs already: then its toast
 /// comes back, with its Cancel. On the UI thread.
-pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static) {
+pub fn start(tray: HWND, key: String, title: impl Into<String>, f: impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static) {
+    let title = title.into();
     let text = format!("{title}\nStarting");
     let (id, text, stop) = match enter(key, &text) {
         Ok((id, stop)) => (id, text, Some(stop)),
@@ -153,7 +154,7 @@ pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task)
     let spawned = std::thread::Builder::new().name("task".into()).spawn(move || {
         let t = Instant::now();
         let end = f(&task);
-        log!("{}", logged(title, &end, t.elapsed().as_secs()));
+        log!("{}", logged(&title, &end, t.elapsed().as_secs()));
         task.post(News::End(end));
     });
     if let Err(e) = spawned {

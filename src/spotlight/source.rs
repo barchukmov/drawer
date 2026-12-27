@@ -2,6 +2,7 @@
 
 use crate::platform::shell::LaunchOutcome;
 use super::item::{Item, Query};
+use crate::core::commands::Offer;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,6 +39,15 @@ pub trait Source: Send + Sync {
     }
     /// Opens one of this source's items.
     fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome;
+    /// What can be done with one of this source's items, for a menu and a key
+    /// alike: only what makes sense for it, and it's instant, never reading the
+    /// disk (`core::commands`). `query`: the search it was found with, for the
+    /// tray to count what it launches by. None by default: until a source says,
+    /// `activate` is all there is.
+    #[allow(dead_code)] // until the bar's menu and keys go by them
+    fn offers(&self, _item: &Item, _query: &str) -> Vec<Offer> {
+        Vec::new()
+    }
     /// One of this source's items again, by its id, without a search: for
     /// pinned and nicknamed items, shown the moment the query matches them.
     /// Must be quick. None if it's gone.

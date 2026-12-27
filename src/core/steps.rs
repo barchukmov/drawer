@@ -77,8 +77,7 @@ pub fn on_worker<T: Send + 'static>(say: &dyn Fn(Stage), f: impl FnOnce(&StepCon
 
 /// A step that has an action of its own, which describes it.
 fn step(action: &str, words: Words, run: impl Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync + 'static) -> TextStep {
-    let a = actions::by_item_id(action).expect("a text step's action");
-    TextStep { meta: Arc::new(actions::meta(a)), words, needs_keyboard: false, run: Arc::new(run) }
+    TextStep { meta: actions::meta(action).expect("a text step's action"), words, needs_keyboard: false, run: Arc::new(run) }
 }
 
 fn keyboard_step(action: &str, run: fn(&str, &Keyboard) -> Change) -> TextStep {
@@ -228,8 +227,7 @@ pub mod tests {
         let ids: Vec<_> = all().iter().map(|s| (s.meta.id.as_str(), s.needs_keyboard)).collect();
         assert_eq!(ids, [(CLEAN, false), ("action:layout-swap", true), ("action:caps-swap", true), ("test-shout", false)]);
         assert_eq!(for_kept().map(|s| s.meta.id.as_str()).collect::<Vec<_>>(), [CLEAN, "test-shout"]);
-        let (clean, action) = (&find("action:clean-selection").unwrap().meta, actions::find("clean-selection").unwrap());
-        assert_eq!((clean.title.as_str(), clean.default_key), (action.title, action.legacy.map(|l| l.1)));
+        assert_eq!(Some(&find("action:clean-selection").unwrap().meta), actions::meta("action:clean-selection").as_ref());
         assert!(find("nope").is_none());
     }
 

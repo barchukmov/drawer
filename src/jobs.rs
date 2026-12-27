@@ -6,7 +6,7 @@
 
 use crate::base::notices::{Button, Problem};
 use crate::platform::shell::LaunchOutcome;
-use crate::actions::{self, Action, Ctx, How, Run};
+use crate::core::commands::{Ctx, Global, How, Run};
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, deliver, Baseline, Outcome, Record, Request, To, Why};
 use crate::core::text::{Change, Stage, TextStep};
@@ -49,18 +49,19 @@ pub fn cancel_wait() {
     CANCEL_WAIT.set(true);
 }
 
-/// Runs an action; a failure becomes a toast. `picked`: the search a launch
-/// was picked from in the bar, counted once it has opened.
-pub fn run(action: &'static Action, ctx: &Ctx, picked: Option<String>) {
-    let job = match action.run {
+/// Runs a global command; a failure becomes a toast. `picked`: the search a
+/// launch was picked from in the bar, counted once it has opened.
+pub fn run(command: Global, ctx: &Ctx, picked: Option<String>) {
+    let Global { meta, how, run } = command;
+    let job = match run {
         Run::Job(job) => job,
         Run::Launch(open) => {
             let c = *ctx;
-            return launch(c.hwnd, action.id.into(), move || {
+            return launch(c.hwnd, meta.id.clone(), move || {
                 let c = c; // all of it, so its Send counts
                 let outcome = open(&c)?;
                 if let Some(query) = picked {
-                    record_open(&outcome, || record_pick(&query, &actions::item_id(action)));
+                    record_open(&outcome, || record_pick(&query, &meta.id));
                 }
                 Ok(outcome)
             });
@@ -68,11 +69,11 @@ pub fn run(action: &'static Action, ctx: &Ctx, picked: Option<String>) {
     };
     let t = Instant::now();
     let result = job(ctx);
-    if matches!(action.how, How::Exclusive | How::Selection) {
+    if matches!(how, How::Exclusive | How::Selection) {
         ui::set_busy(None); // else the busy icon is another job's
     }
     if let Err(e) = result {
-        ui::notify(failed(action.id, t, e), Kind::Error);
+        ui::notify(failed(&meta.id, t, e), Kind::Error);
     }
 }
 
@@ -162,7 +163,7 @@ pub fn show_failures() {
     }
 }
 
-// The actions' entry points (see `actions::ALL`).
+// The actions' entry points (see `actions`).
 
 pub fn clean(c: &Ctx) -> Result<(), Problem> {
     let (notice, kind) = on_selection(c, steps::clean_up(), &show)?;

@@ -80,11 +80,11 @@ const LAYERS: &[(&str, Layer)] = &[
 
     ("log", Base),
     ("settings", Base),
+    ("bindings", Base),
     ("tasks", Base),
     ("programs", Base),
 
     ("actions", Core),
-    ("bindings", Core),
 
     ("spotlight::bias", Search),
     ("spotlight::documents", Search),
@@ -133,6 +133,8 @@ const LAYERS: &[(&str, Layer)] = &[
 
     ("main", Tray),
     ("jobs", Tray),
+    // Tests of the commands with the files that name them.
+    ("command_tests", Tray),
 
     ("drag", Ui),
     ("icons", Ui),
@@ -172,9 +174,6 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("actions", "jobs", 10),
     ("actions", "main", 2),
     ("actions", "spotlight", 1),
-    ("actions", "spotlight::bias", 2),
-    ("bindings", "spotlight::bias", 1),
-    ("bindings", "spotlight::sources::everything", 1),
     ("clip", "log", 3),
     ("clipboard", "jobs", 1),
     ("clipboard", "main", 1),
@@ -200,14 +199,9 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("programs", "dictation::engine", 2),
     ("programs", "tools", 1),
     ("saved_texts", "spotlight::bias", 2),
-    ("settings", "actions", 11),
-    ("settings", "bindings", 33),
     ("settings", "saved_texts", 7),
-    ("settings", "spotlight::bias", 3),
-    ("settings", "spotlight::keys", 29),
     ("snip", "main", 3),
     ("snip", "toast", 1),
-    ("spotlight::engine", "patterns", 1),
     ("spotlight::engine", "saved_texts", 1),
     ("spotlight::rank", "saved_texts", 2),
     ("spotlight::sources", "spotlight::sources::patterns", 1),

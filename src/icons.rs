@@ -79,6 +79,15 @@ impl AssetSource for Assets {
     }
 }
 
+/// `name`, or one that stands in if it isn't in [`Assets`]: whoever registers a
+/// command may name any.
+pub fn bundled(name: &str) -> &str {
+    match Assets.load(&format!("icons/{name}.svg")) {
+        Ok(Some(_)) => name,
+        _ => "app-window",
+    }
+}
+
 /// A Lucide icon by name, e.g. "search"; it must be in [`Assets`].
 pub fn icon(name: &str) -> gpui_kit::component::Icon {
     gpui_kit::component::Icon::default().path(format!("icons/{name}.svg"))
@@ -223,8 +232,14 @@ fn thumb_reader() -> &'static mpsc::Sender<ThumbJob> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::Assets;
+    use super::{bundled, Assets};
     use gpui_kit::AssetSource as _;
+
+    #[test]
+    fn an_unknown_icon_has_a_stand_in() {
+        assert_eq!((bundled("code"), bundled("no-such-icon"), bundled("")), ("code", "app-window", "app-window"));
+        assert!(matches!(Assets.load("icons/app-window.svg"), Ok(Some(_))));
+    }
 
     /// Every string literal in the UI sources that names a Lucide icon must
     /// load from our assets, not just from the full catalog.

@@ -1,10 +1,11 @@
 //! The web address of a result, if it has one, for "Copy URL".
 
 use super::item::Item;
+use super::sources::actions::ActionHit;
 use super::sources::apps::AppHit;
 use super::sources::everything::FileHit;
 use crate::core::content::web_address;
-use crate::{patterns, saved_texts};
+use crate::saved_texts;
 use std::io::Read as _;
 use std::path::Path;
 
@@ -16,8 +17,8 @@ pub fn url_of(item: &Item) -> Option<String> {
     if item.source == saved_texts::SOURCE {
         return web(&saved_texts::link(&item.id)?);
     }
-    if item.source == patterns::SOURCE {
-        return web(&patterns::by_item_id(&item.id)?.1);
+    if let Some(hit) = item.data::<ActionHit>() {
+        return web(hit.text.as_deref()?);
     }
     if let Some(hit) = item.data::<FileHit>() {
         return if hit.is_dir { None } else { of_file(&hit.path) };
@@ -86,9 +87,11 @@ mod tests {
         assert_eq!(app(Some("https://example.com/")), Some("https://example.com/".into()));
         assert_eq!((app(Some("steam://rungameid/1")), app(Some(r"C:\x.exe")), app(None)), (None, None, None));
 
-        let (p, text) = patterns::matching("youtu.be/jNQXAC9IVRw").next().unwrap();
-        let video = Item::new(patterns::SOURCE, "action", patterns::item_id(p, &text), p.title.into(), String::new(), 0, Arc::new(()));
-        assert_eq!(url_of(&video), Some("https://www.youtube.com/watch?v=jNQXAC9IVRw".into()));
+        let action = |text: Option<&str>| {
+            let hit = ActionHit { icon: "x".into(), text: text.map(Into::into) };
+            url_of(&Item::new("patterns", "action", "pattern:x:y".into(), "X".into(), String::new(), 0, Arc::new(hit)))
+        };
+        assert_eq!((action(Some("https://example.com/")), action(Some("me@example.com")), action(None)), (Some("https://example.com/".into()), None, None));
 
         let dir = std::env::temp_dir().join(format!("drawer-links-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

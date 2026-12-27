@@ -3,10 +3,11 @@
 //! it. They are bindings like the ones that work anywhere (recorded, saved
 //! and removed the same way), but only their window listens to them.
 
-use super::bias::Saved;
 use crate::bindings::{self, Binding, Where};
 use crate::core::commands::{self, Does, Meta};
 use crate::core::registry::Registry;
+#[cfg(test)]
+use crate::core::refs::ItemRef;
 use crate::settings::{describe, Hotkey};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -117,11 +118,15 @@ pub static ALL: [Key; 24] = [
     dict(Command::RemoveDictation, "dictation:remove", "Remove", 0, VK_DELETE),
 ];
 
+#[cfg(test)]
 impl Key {
-    pub fn saved(&self) -> Saved {
-        Saved { source: self.source.into(), id: self.id.into(), title: self.title.into() }
+    fn saved(&self) -> ItemRef {
+        ItemRef { source: self.source.into(), id: self.id.into(), title: self.title.into() }
     }
 }
+
+/// Those that came after a window's keys were first saved. New ones do too.
+const LATE: [&str; 3] = ["search:copy-url", "clipboard:save", "clipboard:copy-cleaned"];
 
 /// As each process starts.
 pub fn register(to: &Registry) {
@@ -135,44 +140,14 @@ pub fn register(to: &Registry) {
             default_key: Some(k.default),
             place: place(k.source),
         };
-        let command = commands::Command { meta: Arc::new(meta), late: crate::settings::NEW_KEYS.contains(&k.id), does: Does::Offered };
+        let command = commands::Command { meta: Arc::new(meta), late: LATE.contains(&k.id), does: Does::Offered };
         to.register(command).unwrap_or_else(|e| crate::log!("{e}"));
     }
 }
 
-/// A window's, in the order Settings lists them.
-pub fn of(source: &str) -> impl Iterator<Item = &'static Key> + use<'_> {
-    ALL.iter().filter(move |k| k.source == source)
-}
-
+#[cfg(test)]
 pub fn defaults(source: &str) -> Vec<Binding> {
-    of(source).map(|k| Binding { hotkey: k.default, item: k.saved() }).collect()
-}
-
-pub fn exists(item: &Saved) -> bool {
-    of(&item.source).any(|k| k.id == item.id)
-}
-
-/// The clipboard history's saved keys from when it could paste: what Enter
-/// and Shift+Enter pasted they now copy, so those keys stay with the user's.
-pub fn upgrade(list: Vec<Binding>) -> Vec<Binding> {
-    let renamed = |id: &str| match id {
-        "clipboard:paste" => Some("clipboard:copy"),
-        "clipboard:paste-plain" => Some("clipboard:copy-plain"),
-        _ => None,
-    };
-    if !list.iter().any(|b| renamed(&b.item.id).is_some()) {
-        return list;
-    }
-    list.into_iter()
-        // the old Copy, which Enter's takes over
-        .filter(|b| b.item.id != "clipboard:copy")
-        .filter_map(|b| {
-            let id = renamed(&b.item.id).unwrap_or(&b.item.id);
-            let key = ALL.iter().find(|k| k.source == b.item.source && k.id == id)?;
-            Some(Binding { hotkey: b.hotkey, item: key.saved() })
-        })
-        .collect()
+    ALL.iter().filter(|k| k.source == source).map(|k| Binding { hotkey: k.default, item: k.saved() }).collect()
 }
 
 /// The command `hotkey` is for in the window of `source`.
@@ -218,32 +193,5 @@ mod tests {
         list.extend(defaults(CLIPBOARD));
         let enter = Hotkey { mods: 0, vk: VK_RETURN as u32 };
         assert_eq!((command(&list, enter), super::command(&list, CLIPBOARD, enter)), (Some(Command::Open), Some(Command::CopyAgain)));
-    }
-
-    #[test]
-    fn paste_keys_become_copy_keys() {
-        let saved = |id: &str, mods, vk: u16| Binding {
-            hotkey: Hotkey { mods, vk: vk as u32 },
-            item: Saved { source: CLIPBOARD.into(), id: id.into(), title: "old".into() },
-        };
-        let old = vec![
-            saved("clipboard:paste", 0, VK_F7),
-            saved("clipboard:paste-plain", MOD_SHIFT, VK_RETURN),
-            saved("clipboard:copy", MOD_CONTROL, VK_C),
-            saved("clipboard:gone", 0, VK_F8),
-            saved("clipboard:pin", MOD_CONTROL, VK_P),
-        ];
-        let new = upgrade(old);
-        let got: Vec<_> = new.iter().map(|b| (b.item.id.as_str(), b.item.title.as_str(), b.hotkey.mods, b.hotkey.vk)).collect();
-        let want = [
-            ("clipboard:copy", "Copy", 0, VK_F7 as u32),
-            ("clipboard:copy-plain", "Copy as plain text", MOD_SHIFT, VK_RETURN as u32),
-            ("clipboard:pin", "Pin", MOD_CONTROL, VK_P as u32),
-        ];
-        assert_eq!(got, want);
-        // nothing old: left as it is, even a Copy on Ctrl+C
-        let kept = vec![saved("clipboard:copy", MOD_CONTROL, VK_C), saved("clipboard:gone", 0, VK_F8)];
-        assert_eq!(upgrade(kept.clone()), kept);
-        assert_eq!(upgrade(defaults(CLIPBOARD)), defaults(CLIPBOARD));
     }
 }

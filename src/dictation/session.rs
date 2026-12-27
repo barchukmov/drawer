@@ -215,7 +215,7 @@ fn start(ctx: &Ctx) -> Result<(), Problem> {
 }
 
 fn shortcut() -> Option<settings::Hotkey> {
-    settings::get().shortcut_of(&actions::item_id(actions::find("dictate")?))
+    settings::get().shortcut_of(actions::DICTATE)
 }
 
 /// Every way a recording ends comes through here.

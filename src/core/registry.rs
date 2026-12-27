@@ -14,16 +14,21 @@
 //!   [`RENAMED`], and what pointed at it follows ([`Registry::upgrade`]).
 //!
 //! **Default keys.** Settings are read below this layer, so they are handed the
-//! default keys by a hook, as with `settings::tell_with`. A file from before a
+//! default keys by a hook (`settings::commands_from`). A file from before a
 //! [late](Command::late) command gets its key once: `shortcuts_known` lists those
-//! that had their turn, by [`known_as`]. On saving, that's the ids the file had
+//! that had their turn, by `bindings::known_as`. On saving, that's the ids the file had
 //! there and those of [`Registry::late`], so one that's missing now doesn't get
 //! back a key the user removed.
+//!
+//! **Later ones.** One registered while Drawer runs is in Settings and the
+//! search bar the next time they draw. Its shortcut, and its default key, come
+//! when the tray loads the settings again (`reload_settings`).
 
 use crate::base::notices::Problem;
 use crate::bindings::Binding;
-use crate::core::commands::{Command, Does};
+use crate::core::commands::{Command, Does, Global};
 use crate::core::refs::{ItemRef, Place};
+use crate::settings::Hotkey;
 use std::sync::RwLock;
 
 /// Ids that start so are for plugins, whenever there are any.
@@ -55,7 +60,8 @@ impl Registry {
         if meta.id.starts_with(RESERVED) {
             return refuse("the id is reserved for plugins");
         }
-        if meta.id.is_empty() || meta.id.trim() != meta.id || meta.id.contains(char::is_control) {
+        // `shortcuts_known` has commas between the ids.
+        if meta.id.is_empty() || meta.id.trim() != meta.id || meta.id.contains(|c: char| c == ',' || c.is_control()) {
             return refuse("not an id");
         }
         let fits = match command.does {
@@ -102,6 +108,19 @@ impl Registry {
         command && self.find(&item.id).is_none()
     }
 
+    /// What a shortcut that works anywhere runs. None if it opens its item
+    /// instead: an app, a file, or what a text is for.
+    pub fn bound(&self, item: &ItemRef) -> Result<Option<Global>, Problem> {
+        if self.is_missing(item) { Err(missing(item)) } else { Ok(self.find(&item.id).and_then(|c| c.global())) }
+    }
+
+    /// What `hotkey` is for in the window of `place`, going by its `keys`. None:
+    /// nothing. An error, to show, if that command is missing.
+    pub fn pressed(&self, keys: &[Binding], place: Place, hotkey: Hotkey) -> Option<Result<Command, Problem>> {
+        let item = &keys.iter().find(|b| Place::of(&b.item.source) == place && b.hotkey == hotkey)?.item;
+        Some(self.find(&item.id).ok_or_else(|| missing(item)))
+    }
+
     /// The keys a place has until the user changes them.
     pub fn defaults(&self, place: Place) -> Vec<Binding> {
         bindings(self.of(place))
@@ -116,7 +135,6 @@ impl Registry {
     /// Saved keys, with those of commands that were [renamed](RENAMED) now for
     /// the new ones. What isn't known stays as it is.
     pub fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
-        let renamed = |id: &str| RENAMED.iter().find(|(old, _)| *old == id).map(|(_, new)| *new);
         if !list.iter().any(|b| renamed(&b.item.id).is_some()) {
             return list;
         }
@@ -134,13 +152,32 @@ impl Registry {
     }
 }
 
-fn bindings(commands: Vec<Command>) -> Vec<Binding> {
-    commands.iter().filter_map(|c| Some(Binding { hotkey: c.meta.default_key?, item: c.item() })).collect()
+/// An id's new one, if it's one of [`RENAMED`].
+fn renamed(id: &str) -> Option<&'static str> {
+    RENAMED.iter().find(|(old, _)| *old == id).map(|(_, new)| *new)
 }
 
-/// A command's id in `shortcuts_known`, which has actions without their prefix.
-pub fn known_as(id: &str) -> &str {
-    id.strip_prefix("action:").unwrap_or(id)
+/// What the settings file is read by.
+impl crate::settings::Commands for Registry {
+    fn defaults(&self, place: Place) -> Vec<Binding> {
+        Registry::defaults(self, place)
+    }
+
+    fn late(&self, place: Place) -> Vec<Binding> {
+        Registry::late(self, place)
+    }
+
+    fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
+        Registry::upgrade(self, list)
+    }
+
+    fn renamed(&self, id: &str) -> Option<&'static str> {
+        renamed(id)
+    }
+}
+
+fn bindings(commands: Vec<Command>) -> Vec<Binding> {
+    commands.iter().filter_map(|c| Some(Binding { hotkey: c.meta.default_key?, item: c.item() })).collect()
 }
 
 /// What to say when something that points at a missing command is used.
@@ -180,7 +217,7 @@ mod tests {
         assert!(!r.is_missing(&late.item()));
         assert_eq!(r.defaults(Place::Anywhere).last().unwrap().item, late.item());
         assert_eq!((r.late(Place::Anywhere).len(), r.late(Place::Clipboard).len(), r.defaults(Place::Clipboard).len()), (2, 0, 1));
-        for bad in [global("action:late"), global("plugin:x"), global(""), global(" a"), global("a\tb"), Command { does: Does::Offered, ..global("x") }] {
+        for bad in [global("action:late"), global("plugin:x"), global(""), global(" a"), global("a\tb"), global("a,b"), Command { does: Does::Offered, ..global("x") }] {
             assert!(r.register(bad).is_err());
         }
     }
@@ -201,6 +238,27 @@ mod tests {
         ] {
             assert_eq!(r.is_missing(&item(source, id)), gone, "{id}");
         }
+    }
+
+    #[test]
+    fn a_key_runs_its_command_or_says_it_is_missing() {
+        let r = some();
+        let zed = r.find("action:zed").unwrap().item();
+        assert_eq!(r.bound(&zed).ok().flatten().unwrap().meta.id, "action:zed");
+        let item = |source: &str, id: &str| ItemRef { source: source.into(), id: id.into(), title: "Gone one".into() };
+        for opened in [item("everything", r"C:\a.txt"), item("patterns", "pattern:video:x")] {
+            assert!(r.bound(&opened).ok().unwrap().is_none(), "{opened:?}");
+        }
+        let said = missing(&item("", ""));
+        assert!(said.text.contains("Gone one"));
+        assert_eq!(r.bound(&item("actions", "action:gone")).err(), Some(said.clone()));
+
+        let key = |id: &str, vk| Binding { hotkey: Hotkey { mods: 2, vk }, item: item("clipboard", id) };
+        let keys = [key("clipboard:copy", 1), key("clipboard:gone", 2)];
+        let pressed = |place, vk| r.pressed(&keys, place, Hotkey { mods: 2, vk }).map(|c| c.map(|c| c.meta.id.clone()));
+        assert_eq!(pressed(Place::Clipboard, 1), Some(Ok("clipboard:copy".into())));
+        assert_eq!(pressed(Place::Clipboard, 2), Some(Err(said)));
+        assert_eq!((pressed(Place::Clipboard, 3), pressed(Place::Search, 1)), (None, None));
     }
 
     #[test]

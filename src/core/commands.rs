@@ -76,7 +76,23 @@ pub enum Does {
     Offered,
 }
 
+/// A command of [`Does::Global`], to run.
+#[derive(Clone)]
+pub struct Global {
+    pub meta: Arc<Meta>,
+    pub how: How,
+    pub run: Run,
+}
+
 impl Command {
+    /// None if it isn't one that works on the window in front.
+    pub fn global(&self) -> Option<Global> {
+        match &self.does {
+            Does::Global { how, run, .. } => Some(Global { meta: self.meta.clone(), how: *how, run: run.clone() }),
+            _ => None,
+        }
+    }
+
     /// What a shortcut to it points at. (For [`Does::Text`] the id lacks the
     /// text.)
     pub fn item(&self) -> ItemRef {

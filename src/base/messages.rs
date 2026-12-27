@@ -28,9 +28,9 @@ pub const WINDOW_CLASS: PCWSTR = w!("DrawerSpotlightControl");
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ToTray {
-    /// Run an action, on the window the search bar was opened over.
+    /// Run a global command, on the window the search bar was opened over.
     Run {
-        /// Its id in `actions::ALL`.
+        /// Its whole id, as in the registry: `action:zed`.
         command: String,
         /// Of a launch: the search it was found with, to count once it opened.
         picked: Option<String>,
@@ -38,7 +38,7 @@ pub enum ToTray {
     Clipboard { what: ClipboardVerb, id: String },
     Dictation { what: DictationVerb, id: String },
     Convert(Conversion),
-    /// Do a pattern's thing (`patterns::ALL`) with a text of its form.
+    /// Run a command for texts (`patterns`) on a text of its form.
     Pattern { id: String, text: String },
     /// `interactive`: explains and asks first. Otherwise it saves the result.
     Calibrate { interactive: bool },
@@ -301,13 +301,13 @@ mod tests {
 
     fn every_to_tray() -> Vec<ToTray> {
         let mut all = vec![
-            ToTray::Run { command: "zed".into(), picked: None },
-            ToTray::Run { command: "zed".into(), picked: Some("open שלום\t\"x\"".into()) },
+            ToTray::Run { command: "action:zed".into(), picked: None },
+            ToTray::Run { command: "action:zed".into(), picked: Some("open שלום\t\"x\"".into()) },
             ToTray::Convert(Conversion::Files(vec![serde_json::json!({ "file": r"C:\שלום\a 'b'.mov", "crop": [0.25, 0.0, 0.5, 1.0], "trim": null })])),
             ToTray::Convert(Conversion::Combine(vec![r"C:\b.pdf".into(), r"C:\a.pdf".into()])),
             ToTray::Convert(Conversion::Separate("a.pdf".into(), Some("1-3, 5".into()))),
             ToTray::Convert(Conversion::Separate("a.pdf".into(), None)),
-            ToTray::Pattern { id: "youtube-video".into(), text: "https://youtu.be/x\ty\nz".into() },
+            ToTray::Pattern { id: "pattern:youtube-video".into(), text: "https://youtu.be/x\ty\nz".into() },
             ToTray::Quit,
             ToTray::WindowReady,
             ToTray::OpenSettings,

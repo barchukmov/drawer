@@ -1,12 +1,11 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
 use crate::base::messages::{SendResult, ToTray};
+use crate::base::refs::{ItemRef, Place};
 use crate::base::storage;
-use crate::bindings::{self, Binding, Where, OLD_EVERYTHING};
+use crate::bindings::{self, Binding, OLD_EVERYTHING};
 use crate::programs;
 use crate::saved_texts::{self, SavedText};
-use crate::spotlight::bias::Saved;
-use crate::spotlight::keys;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -89,10 +88,57 @@ pub fn is_off(rules: &[OffRule], exe: &str, item: &str) -> bool {
     rules.iter().any(|r| r.exe.eq_ignore_ascii_case(exe) && r.item == item)
 }
 
-/// Actions added after shortcuts were first saved.
-pub const NEW_ACTIONS: [&str; 3] = ["clipboard", "screenshot", "dictate"];
-/// The same for the windows' own keys (`spotlight::keys`).
-pub const NEW_KEYS: [&str; 3] = ["search:copy-url", "clipboard:save", "clipboard:copy-cleaned"];
+/// What reading the shortcuts takes to know of the commands, which stand above
+/// the settings: `core::registry` is one. What's not among them is kept as it is.
+pub trait Commands: Sync {
+    /// The keys a place has until the user changes them.
+    fn defaults(&self, place: Place) -> Vec<Binding>;
+    /// Of those, the ones an older file gets, once (`Settings::shortcuts_known`).
+    fn late(&self, place: Place) -> Vec<Binding>;
+    /// Saved keys, with those of renamed commands now for the new ones.
+    fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding>;
+    /// The new id of a command that was renamed.
+    fn renamed(&self, id: &str) -> Option<&'static str>;
+}
+
+/// Until there are any, and in tests.
+struct NoCommands;
+
+impl Commands for NoCommands {
+    fn defaults(&self, _: Place) -> Vec<Binding> {
+        Vec::new()
+    }
+
+    fn late(&self, _: Place) -> Vec<Binding> {
+        Vec::new()
+    }
+
+    fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
+        list
+    }
+
+    fn renamed(&self, _: &str) -> Option<&'static str> {
+        None
+    }
+}
+
+/// The commands, given once as each process starts, before it reads settings.
+static COMMANDS: OnceLock<&'static dyn Commands> = OnceLock::new();
+
+pub fn commands_from(list: &'static dyn Commands) {
+    let _ = COMMANDS.set(list);
+}
+
+fn commands() -> &'static dyn Commands {
+    COMMANDS.get().copied().unwrap_or(&NoCommands)
+}
+
+const PLACES: [Place; 4] = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation];
+
+/// The commands that have had their default key now, as `shortcuts_known` has them.
+fn late_ids(commands: &dyn Commands) -> impl Iterator<Item = String> + use<'_> {
+    PLACES.into_iter().flat_map(|p| commands.late(p)).map(|b| bindings::known_as(&b.item.id).to_string())
+}
 
 /// How a setting's value is read from the file, and written to it.
 struct Codec<T> {
@@ -197,13 +243,16 @@ settings! {
         /// deleted because of them.
         loaded_ok: bool = false;
         /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
-        bindings: Vec<Binding> = bindings::migrate(&HashMap::new(), &programs::default_everything().to_string_lossy());
-        /// The search bar's own (`spotlight::keys`), only while it's open.
-        search_bindings: Vec<Binding> = keys::defaults(keys::SEARCH);
+        bindings: Vec<Binding> = bindings::migrate(&HashMap::new(), commands().defaults(Place::Anywhere), &programs::default_everything().to_string_lossy());
+        /// The search bar's own, only while it's open.
+        search_bindings: Vec<Binding> = commands().defaults(Place::Search);
         /// The clipboard history's own, only in its window.
-        clip_bindings: Vec<Binding> = keys::defaults(keys::CLIPBOARD);
+        clip_bindings: Vec<Binding> = commands().defaults(Place::Clipboard);
         /// The dictations' own.
-        dictation_bindings: Vec<Binding> = keys::defaults(keys::DICTATION);
+        dictation_bindings: Vec<Binding> = commands().defaults(Place::Dictation);
+        /// The commands (by `bindings::known_as`) whose default key the user got
+        /// already, and may have removed. Also of commands that aren't here now.
+        shortcuts_known: Vec<String> = late_ids(commands()).collect();
         /// Texts to copy by name, in the user's order.
         saved_texts: Vec<SavedText> = Vec::new();
         /// Shortcuts that are off while a program is focused.
@@ -309,12 +358,12 @@ impl Settings {
         self.loaded_ok && !Settings::VALUES.iter().any(|v| v.key == key && self.unread_lines(v).is_some())
     }
 
-    fn list_of(&mut self, item: &Saved) -> &mut Vec<Binding> {
-        match keys::place(&item.source) {
-            Where::Anywhere => &mut self.bindings,
-            Where::Search => &mut self.search_bindings,
-            Where::Clipboard => &mut self.clip_bindings,
-            Where::Dictation => &mut self.dictation_bindings,
+    fn list_of(&mut self, item: &ItemRef) -> &mut Vec<Binding> {
+        match Place::of(&item.source) {
+            Place::Anywhere => &mut self.bindings,
+            Place::Search => &mut self.search_bindings,
+            Place::Clipboard => &mut self.clip_bindings,
+            Place::Dictation => &mut self.dictation_bindings,
         }
     }
 
@@ -342,8 +391,8 @@ impl Settings {
     /// Gives `item` a shortcut. Returns the item that had it and lost it. A
     /// key of one of our windows can't take one that works anywhere: that
     /// one would go off in the window too.
-    pub fn bind(&mut self, hotkey: Hotkey, item: Saved) -> Result<Option<Saved>, String> {
-        if keys::place(&item.source) != Where::Anywhere {
+    pub fn bind(&mut self, hotkey: Hotkey, item: ItemRef) -> Result<Option<ItemRef>, String> {
+        if Place::of(&item.source) != Place::Anywhere {
             if let Some(b) = self.bindings.iter().find(|b| b.hotkey == hotkey) {
                 return Err(format!("{} is the shortcut for {} everywhere.", describe(hotkey), b.item.title));
             }
@@ -356,7 +405,7 @@ impl Settings {
         Ok(bindings::assign(&mut self.bindings, hotkey, item).or(lost))
     }
 
-    pub fn unbind(&mut self, item: &Saved) {
+    pub fn unbind(&mut self, item: &ItemRef) {
         bindings::remove(self.list_of(item), &item.id);
     }
 }
@@ -416,7 +465,7 @@ fn from_file(text: Option<&str>, path: &Path) -> Result<Settings, String> {
         (None, None) => return Ok(Settings { loaded_ok: true, ..Settings::default() }),
     };
     if text.lines().any(|line| !line.trim_start().starts_with(';') && line.contains('=')) {
-        Ok(parse(text))
+        Ok(parse(text, commands()))
     } else {
         Err(format!("No settings could be read from {}.", path.display()))
     }
@@ -438,6 +487,16 @@ pub fn load() -> Settings {
 #[cfg(test)]
 pub fn load_at(path: &Path) -> Settings {
     or_defaults(read_at(path))
+}
+
+/// As settings are read from a file, with these commands.
+#[cfg(test)]
+pub fn read_with(text: &str, commands: &dyn Commands) -> Settings {
+    let mut s = parse(text, commands);
+    if !place_everything(&mut s, None) {
+        place_everything(&mut s, Some(&programs::find_everything()));
+    }
+    s
 }
 
 fn or_defaults(read: Result<Settings, String>) -> Settings {
@@ -518,8 +577,8 @@ fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, Strin
 
 /// Settings from drawer.ini's text; defaults for what it doesn't say. Looks at
 /// nothing but the text, so opening Everything may still be an action in them
-/// (`place_everything`).
-fn parse(text: &str) -> Settings {
+/// (`place_everything`). A shortcut to a command that isn't there is kept.
+fn parse(text: &str, commands: &dyn Commands) -> Settings {
     let mut s = Settings { loaded_ok: true, ..Settings::default() };
     let mut found = Vec::new();
     // Old per-job `*_hotkey` keys, for `bindings::migrate`.
@@ -545,12 +604,11 @@ fn parse(text: &str) -> Settings {
         match k.trim() {
             bindings::KEY => found.extend(bindings::parse(v)),
             bindings::SAVED_KEY => migrated = true,
-            "search_shortcut" => search.extend(bindings::parse(v).filter(|b| keys::exists(&b.item))),
+            "search_shortcut" => search.extend(bindings::parse(v)),
             "search_shortcuts_saved" => search_saved = true,
-            "dictation_shortcut" => dictation.extend(bindings::parse(v).filter(|b| keys::exists(&b.item))),
+            "dictation_shortcut" => dictation.extend(bindings::parse(v)),
             "dictation_shortcuts_saved" => dictation_saved = true,
-            "shortcuts_known" => known = v.split(',').map(|a| a.trim().to_string()).collect(),
-            // Not checked yet: `upgrade` knows the ones from before.
+            "shortcuts_known" => known.extend(v.split(',').map(str::trim).filter(|id| !id.is_empty()).map(String::from)),
             "clipboard_shortcut" => clip.extend(bindings::parse(v)),
             "clipboard_shortcuts_saved" => clip_saved = true,
             saved_texts::KEY => s.saved_texts.extend(saved_texts::parse(v)),
@@ -581,31 +639,37 @@ fn parse(text: &str) -> Settings {
     if off_saved || !off.is_empty() {
         s.shortcuts_off = off;
     }
-    if search_saved {
-        s.search_bindings = search;
+    for r in &mut s.shortcuts_off {
+        if let Some(new) = commands.renamed(&r.item) {
+            r.item = new.into();
+        }
     }
-    s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, OLD_EVERYTHING) };
+    s.bindings = if migrated || !found.is_empty() { commands.upgrade(found) } else { bindings::migrate(&legacy, commands.defaults(Place::Anywhere), OLD_EVERYTHING) };
     if clip_saved {
-        s.clip_bindings = keys::upgrade(clip).into_iter().filter(|b| keys::exists(&b.item)).collect();
-        // The first of the new ones, from before they were noted.
+        // The first of the late ones, from before they were noted.
         known.push("clipboard".into());
     }
-    if dictation_saved {
-        s.dictation_bindings = dictation;
-    }
-    // Keys newer than the file too, as for the actions below.
-    for (source, list, saved) in [(keys::SEARCH, &mut s.search_bindings, search_saved), (keys::CLIPBOARD, &mut s.clip_bindings, clip_saved)] {
-        for b in keys::defaults(source) {
-            let new = saved && NEW_KEYS.contains(&b.item.id.as_str()) && !known.contains(&b.item.id);
-            if new && !s.bindings.iter().chain(list.iter()).any(|x| x.hotkey == b.hotkey || x.item.id == b.item.id) {
+    let is_new = |b: &Binding| !known.iter().any(|k| k == bindings::known_as(&b.item.id));
+    for (place, list, saved, read) in [
+        (Place::Search, &mut s.search_bindings, search_saved, search),
+        (Place::Clipboard, &mut s.clip_bindings, clip_saved, clip),
+        (Place::Dictation, &mut s.dictation_bindings, dictation_saved, dictation),
+    ] {
+        if !saved {
+            *list = commands.defaults(place);
+            continue;
+        }
+        *list = commands.upgrade(read);
+        // Keys newer than the file too, as for the ones below.
+        for b in commands.late(place).into_iter().filter(is_new) {
+            if !s.bindings.iter().chain(list.iter()).any(|x| x.hotkey == b.hotkey || x.item.id == b.item.id) {
                 list.push(b);
             }
         }
     }
-    // Actions newer than the file get their shortcut, unless the keys are
+    // Commands newer than the file get their shortcut, unless the keys are
     // taken or it was removed since.
-    for a in NEW_ACTIONS.iter().filter(|id| !known.iter().any(|k| k == *id)).filter_map(|id| crate::actions::find(id)) {
-        let (Some((_, h)), item) = (a.legacy, crate::actions::saved(a)) else { continue };
+    for Binding { hotkey: h, item } in commands.late(Place::Anywhere).into_iter().filter(is_new) {
         let used = s.bindings.iter().chain(&s.window_bindings()).any(|b| b.hotkey == h && b.item.id != item.id);
         match s.shortcut_of(&item.id) {
             None if !used => s.bindings.push(Binding { hotkey: h, item }),
@@ -614,10 +678,21 @@ fn parse(text: &str) -> Settings {
             _ => {}
         }
     }
+    // Those have had their turn now. The file's own stay, also of commands
+    // that aren't here: what the user removed isn't to come back with them.
+    known.extend(late_ids(commands));
+    s.shortcuts_known.clear();
+    for id in known {
+        if !s.shortcuts_known.contains(&id) {
+            s.shortcuts_known.push(id);
+        }
+    }
     s
 }
 
-fn to_text(s: &Settings) -> String {
+/// What `parse` reads. It takes no commands: what's in `s` is saved, whether
+/// or not they're there.
+pub(crate) fn to_text(s: &Settings) -> String {
     let mut text = String::from("; drawer settings\n");
     for value in Settings::VALUES {
         text += value.above;
@@ -650,7 +725,7 @@ fn to_text(s: &Settings) -> String {
     for b in &s.dictation_bindings {
         shortcuts += &format!("; {}\ndictation_shortcut={}\n", describe(b.hotkey), bindings::format(b));
     }
-    shortcuts += &format!("\n; Actions that got their first shortcut already\nshortcuts_known={}\n", [&NEW_ACTIONS[..], &NEW_KEYS].concat().join(","));
+    shortcuts += &format!("\n; Actions that got their first shortcut already\nshortcuts_known={}\n", s.shortcuts_known.join(","));
     shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id>\nshortcuts_off_saved=1\n";
     // A removed shortcut takes its programs with it, wherever it was removed.
     for r in s.shortcuts_off.iter().filter(|r| bindings::of(&s.bindings, &r.item).is_some()) {
@@ -694,17 +769,13 @@ pub fn describe(h: Hotkey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actions;
     use std::cell::{Cell, RefCell};
     use std::fs;
 
-    /// As settings are read from a file: whole, with Everything's place.
+    /// As settings are read from a file, with no commands: what they add to
+    /// it is in `command_tests`.
     fn parse(text: &str) -> Settings {
-        let mut s = super::parse(text);
-        if !place_everything(&mut s, None) {
-            place_everything(&mut s, Some(&programs::find_everything()));
-        }
-        s
+        read_with(text, &NoCommands)
     }
 
     fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
@@ -748,12 +819,12 @@ mod tests {
         assert_eq!(keys.len(), 27);
         // A number that isn't one leaves the last good one; only "1" is on; a
         // model is never nothing; an engine's name is in any case.
-        let s = super::parse("copy_ms=500\ncopy_ms=soon\n vision_limit = 7 \nfluid_port=70000\nclipboard_history=true\ndictation_cleanup=1\ngemini_model=\nanthropic_model=m\ncleanup_engine=CLOUD\ncleanup_engine=x\nvision_key=a=b\nvision_langs=\n");
+        let s = super::parse("copy_ms=500\ncopy_ms=soon\n vision_limit = 7 \nfluid_port=70000\nclipboard_history=true\ndictation_cleanup=1\ngemini_model=\nanthropic_model=m\ncleanup_engine=CLOUD\ncleanup_engine=x\nvision_key=a=b\nvision_langs=\n", &NoCommands);
         assert_eq!((s.copy_ms, s.vision_limit, s.fluid_port, s.clip_history, s.dictation_clean), (500, 7, 47611, false, true));
         assert_eq!((s.gemini_model.as_str(), s.anthropic_model.as_str(), s.engine), ("gemini-2.5-flash", "m", Engine::Cloud));
         assert_eq!((s.vision_key.0.as_str(), s.vision_langs.as_str()), ("a=b", ""));
         assert!(s.loaded_ok && s.unknown.0.is_empty());
-        let again = super::parse(&to_text(&s));
+        let again = super::parse(&to_text(&s), &NoCommands);
         for v in Settings::VALUES {
             assert_eq!((v.print)(&again), (v.print)(&s), "{}", v.key);
         }
@@ -772,7 +843,7 @@ mod tests {
             // Each once, and in order; what was known isn't there again.
             assert!(text.ends_with(&format!("\n{}\n", lines.join("\n"))), "{text}");
             assert!(!text.contains("clean_hotkey") && text.matches("gemini_model=").count() == 1 && !text.contains("junk"));
-            assert_eq!(hotkey_of(&s, "clean-selection"), Some(Hotkey { mods: CTRL_ALT, vk: 'Q' as u32 }));
+            assert_eq!(s.shortcut_of("action:clean-selection"), Some(Hotkey { mods: CTRL_ALT, vk: 'Q' as u32 }));
         }
         assert_eq!(read_at(&path).unwrap().clip_keep, 502);
         // In no log, whatever it is.
@@ -785,11 +856,11 @@ mod tests {
     fn reading_the_text_looks_for_no_program() {
         // Found or not, the text alone says the same.
         for text in ["", "everything_hotkey=3,71\n", "shortcut=3,71\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\n", "everything_hotkey=3,71\neverything_exe=D:\\e.exe\n"] {
-            let s = super::parse(text);
+            let s = super::parse(text, &NoCommands);
             assert!(s.shortcut_of(OLD_EVERYTHING).is_some(), "{text}");
         }
         // With a path set, there's nothing to look for.
-        let mut s = super::parse("everything_hotkey=3,71\neverything_exe=D:\\e.exe\n");
+        let mut s = super::parse("everything_hotkey=3,71\neverything_exe=D:\\e.exe\n", &NoCommands);
         assert!(place_everything(&mut s, None) && s.shortcut_of(r"D:\e.exe").is_some());
 
         // In an edit, it's looked for once, while others may have the file.
@@ -944,30 +1015,7 @@ mod tests {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    fn hotkey_of(s: &Settings, action: &str) -> Option<Hotkey> {
-        bindings::of(&s.bindings, &actions::item_id(actions::find(action).unwrap())).map(|b| b.hotkey)
-    }
-
     const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
-
-    #[test]
-    fn new_install_gets_the_default_shortcuts() {
-        let s = parse("");
-        assert_eq!(hotkey_of(&s, "layout-swap"), Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F10 as u32 }));
-        assert_eq!(hotkey_of(&s, "caps-swap"), Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F11 as u32 }));
-        for (id, key) in [("clean-selection", 'C'), ("ocr", 'O'), ("ocr-clean", 'P'), ("terminal", 'T'), ("7zip", 'X'), ("zed", 'Z')] {
-            assert_eq!(hotkey_of(&s, id), Some(Hotkey { mods: CTRL_ALT, vk: key as u32 }), "{id}");
-        }
-        assert_eq!(hotkey_of(&s, "search-bar"), Some(Hotkey { mods: MOD_ALT, vk: VK_SPACE as u32 }));
-        assert_eq!(hotkey_of(&s, "settings"), None);
-        let everything = bindings::everything(&programs::everything_path(&s).to_string_lossy());
-        assert_eq!(s.bindings.iter().find(|b| b.item == everything).map(|b| b.hotkey), Some(Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }));
-        assert_eq!(hotkey_of(&s, "clipboard"), Some(Hotkey { mods: CTRL_ALT, vk: 'V' as u32 }));
-        assert_eq!(hotkey_of(&s, "screenshot"), Some(Hotkey { mods: CTRL_ALT, vk: 'S' as u32 }));
-        assert_eq!(hotkey_of(&s, "dictate"), Some(Hotkey { mods: CTRL_ALT, vk: 'D' as u32 }));
-        assert_eq!(s.dictation_bindings, keys::defaults(keys::DICTATION));
-        assert_eq!(s.bindings.len(), 13);
-    }
 
     #[test]
     fn default_paths_were_never_chosen() {
@@ -979,27 +1027,9 @@ mod tests {
     }
 
     #[test]
-    fn old_ini_migrates() {
-        // An ini from before bindings: a changed shortcut, a turned-off one,
-        // and the rest missing (so their defaults).
-        let old = "; drawer settings\nlang_hotkey=6,121\ncaps_hotkey=6,0\ncopy_ms=500\nterminal_hotkey=3,89\nterminal_skip=AfterFX.exe\n";
-        let s = parse(old);
-        assert_eq!(s.copy_ms, 500);
-        assert_eq!(hotkey_of(&s, "layout-swap"), Some(Hotkey { mods: 6, vk: 121 }));
-        assert_eq!(hotkey_of(&s, "caps-swap"), None); // was off, stays off
-        assert_eq!(hotkey_of(&s, "terminal"), Some(Hotkey { mods: 3, vk: 'Y' as u32 }));
-        assert_eq!(hotkey_of(&s, "zed"), Some(Hotkey { mods: CTRL_ALT, vk: 'Z' as u32 }));
-        // saved in the new format, it reads back the same, and stays off
-        let again = parse(&to_text(&s));
-        assert_eq!(again.bindings, s.bindings);
-        assert_eq!(hotkey_of(&again, "caps-swap"), None);
-        assert!(!to_text(&s).contains("_hotkey="));
-    }
-
-    #[test]
     fn the_everything_action_becomes_the_program() {
         let exe = r"D:\Apps\Everything\Everything.exe";
-        let program = bias_item("everything", exe, "Everything");
+        let program = ItemRef { source: "everything".into(), id: exe.into(), title: "Everything".into() };
         // From a saved binding, wherever its path is in the file...
         let s = parse(&format!("shortcuts_saved=1\nshortcuts_known=clipboard,screenshot,dictate\nshortcut=3,70\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\neverything_exe={exe}\n"));
         assert_eq!(s.bindings, vec![Binding { hotkey: Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }, item: program.clone() }]);
@@ -1012,113 +1042,6 @@ mod tests {
     }
 
     #[test]
-    fn bindings_round_trip() {
-        let mut s = parse("");
-        let app = bias_item("apps", r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calculator");
-        let file = bias_item("everything", r"C:\Users\me\Documents\Q3 = report.xlsx", "Q3 = report.xlsx");
-        bindings::assign(&mut s.bindings, Hotkey { mods: CTRL_ALT, vk: 'K' as u32 }, app);
-        bindings::assign(&mut s.bindings, Hotkey { mods: MOD_WIN | MOD_SHIFT, vk: VK_F5 as u32 }, file);
-        bindings::remove(&mut s.bindings, &actions::item_id(actions::find("7zip").unwrap()));
-        let again = parse(&to_text(&s));
-        assert_eq!(again.bindings, s.bindings);
-        // all removed stays removed (no defaults coming back)
-        s.bindings.clear();
-        assert!(parse(&to_text(&s)).bindings.is_empty());
-    }
-
-    #[test]
-    fn search_keys_are_shortcuts_too() {
-        let key = |i: usize| keys::ALL[i].saved();
-        let ctrl = |c: char| Hotkey { mods: MOD_CONTROL, vk: c as u32 };
-        let mut s = parse("shortcuts_saved=1\nshortcuts_known=clipboard,screenshot,dictate\n"); // from before they could change
-        assert_eq!(s.search_bindings, keys::defaults(keys::SEARCH));
-        assert_eq!(s.shortcut_of(&key(3).id), Some(ctrl('P')));
-        // one key takes another's, as anywhere
-        assert_eq!(s.bind(ctrl('N'), key(3)), Ok(Some(key(4))));
-        s.unbind(&key(8));
-        let again = parse(&to_text(&s));
-        assert_eq!(again.search_bindings, s.search_bindings);
-        assert_eq!((again.shortcut_of(&key(3).id), again.shortcut_of(&key(4).id), again.shortcut_of(&key(8).id)), (Some(ctrl('N')), None, None));
-        assert!(again.bindings.is_empty()); // the tray doesn't get them
-        // one that works anywhere takes a search key's, but not the reverse
-        let app = bias_item("apps", "x", "X");
-        assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(Some(key(7))));
-        assert!(s.bind(ctrl('F'), key(7)).is_err());
-        assert_eq!(s.shortcut_of("x"), Some(ctrl('F')));
-    }
-
-    #[test]
-    fn the_clipboard_history_gets_its_shortcut_once() {
-        let h = Hotkey { mods: CTRL_ALT, vk: 'V' as u32 };
-        // saved before there was one
-        let mut s = parse("shortcuts_saved=1\n");
-        assert_eq!(hotkey_of(&s, "clipboard"), Some(h));
-        assert_eq!(s.clip_bindings, keys::defaults(keys::CLIPBOARD));
-        s.unbind(&actions::saved(actions::find("clipboard").unwrap()));
-        s.unbind(&keys::of(keys::CLIPBOARD).next().unwrap().saved());
-        (s.clip_history, s.clip_keep) = (false, 20);
-        let s = parse(&to_text(&s));
-        assert_eq!((hotkey_of(&s, "clipboard"), s.clip_bindings.len(), s.clip_history, s.clip_keep), (None, keys::defaults(keys::CLIPBOARD).len() - 1, false, 20));
-        // not from something the user gave these keys
-        let s = parse(&format!("shortcut={},{}\tapps\tx\tX\n", h.mods, h.vk));
-        assert_eq!((hotkey_of(&s, "clipboard"), s.shortcut_of("x")), (None, Some(h)));
-    }
-
-    #[test]
-    fn new_keys_of_a_window_come_once() {
-        let save = Hotkey { mods: MOD_CONTROL, vk: 'S' as u32 };
-        let old = "shortcuts_saved=1\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,80\tclipboard\tclipboard:pin\tPin\n";
-        let mut s = parse(old);
-        let clean = Hotkey { mods: MOD_CONTROL, vk: 'E' as u32 };
-        assert_eq!((s.clip_bindings.len(), s.shortcut_of("clipboard:save"), s.shortcut_of("clipboard:copy-cleaned")), (3, Some(save), Some(clean)));
-        for new in s.clip_bindings[1..].to_vec() {
-            s.unbind(&new.item);
-        }
-        assert_eq!(s.clip_bindings.len(), 1);
-        assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings); // removed for good
-        // not from something else the user gave these keys
-        let s = parse(&format!("{old}clipboard_shortcut=2,83\tclipboard\tclipboard:remove\tRemove\n"));
-        assert_eq!(s.shortcut_of("clipboard:save"), None);
-    }
-
-    #[test]
-    fn new_actions_get_their_shortcut_once() {
-        let action = |id: &str| actions::saved(actions::find(id).unwrap());
-        let (d, shot) = (Hotkey { mods: CTRL_ALT, vk: 'D' as u32 }, Hotkey { mods: CTRL_ALT, vk: 'S' as u32 });
-        // saved before there were these
-        let old = "shortcuts_saved=1\nclipboard_shortcuts_saved=1\n";
-        let mut s = parse(old);
-        assert_eq!((hotkey_of(&s, "dictate"), hotkey_of(&s, "screenshot"), hotkey_of(&s, "clipboard")), (Some(d), Some(shot), None));
-        // removed or changed stays so
-        s.unbind(&action("dictate"));
-        s.bind(Hotkey { mods: CTRL_ALT, vk: 'M' as u32 }, action("screenshot")).unwrap();
-        let s = parse(&to_text(&s));
-        assert_eq!((hotkey_of(&s, "dictate"), hotkey_of(&s, "screenshot").map(|h| h.vk)), (None, Some('M' as u32)));
-        // not from what has the keys: anywhere, in any of the windows...
-        for (key, source, item) in [("shortcut", "apps", "x"), ("search_shortcut", "search", "search:pin"), ("clipboard_shortcut", "clipboard", "clipboard:pin"), ("dictation_shortcut", "dictation", "dictation:play")] {
-            let s = parse(&format!("{old}search_shortcuts_saved=1\ndictation_shortcuts_saved=1\n{key}={},{}\t{source}\t{item}\tX\n", d.mods, d.vk));
-            assert_eq!((hotkey_of(&s, "dictate"), s.shortcut_of(item)), (None, Some(d)), "{key}");
-            assert_eq!(hotkey_of(&s, "screenshot"), Some(shot));
-        }
-        // ...or before bindings
-        let s = parse(&format!("terminal_hotkey={},{}\n", d.mods, d.vk));
-        assert_eq!((hotkey_of(&s, "terminal"), hotkey_of(&s, "dictate"), hotkey_of(&s, "screenshot")), (Some(d), None, Some(shot)));
-    }
-
-    #[test]
-    fn enter_copies_where_it_pasted() {
-        let old = "shortcuts_saved=1\nclipboard_shortcuts_saved=1\nclipboard_shortcut=0,13\tclipboard\tclipboard:paste\tPaste\nclipboard_shortcut=2,80\tclipboard\tclipboard:pin\tPin\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n";
-        let s = parse(old);
-        assert_eq!(s.shortcut_of("clipboard:copy"), Some(Hotkey { mods: 0, vk: VK_RETURN as u32 }));
-        assert_eq!((s.shortcut_of("clipboard:paste"), s.shortcut_of("clipboard:gone")), (None, None));
-        assert_eq!(s.shortcut_of("clipboard:pin"), Some(Hotkey { mods: MOD_CONTROL, vk: 'P' as u32 }));
-        assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings);
-        // one we don't know goes, also with nothing to rename
-        let s = parse("shortcuts_known=clipboard:save,clipboard:copy-cleaned\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n");
-        assert!(s.clip_bindings.is_empty());
-    }
-
-    #[test]
     fn saved_texts_round_trip() {
         let mut s = parse("");
         assert!(s.saved_texts.is_empty());
@@ -1126,43 +1049,5 @@ mod tests {
             s.saved_texts.push(SavedText::plain(name, text));
         }
         assert_eq!(parse(&to_text(&s)).saved_texts, s.saved_texts);
-    }
-
-    #[test]
-    fn dictation_settings_round_trip() {
-        let s = parse("");
-        assert!(s.dictation_clean && s.dictation_keep == 200 && s.speech_dll.is_empty() && s.speech_model.is_empty());
-        let mut s = parse(&to_text(&s));
-        assert!(s.dictation_clean && s.speech_dll.is_empty());
-        (s.dictation_clean, s.dictation_keep) = (false, 5);
-        (s.speech_dll, s.speech_model) = (r"D:\a b\parakeet.dll".into(), r"D:\m.gguf".into());
-        s.unbind(&keys::of(keys::DICTATION).next().unwrap().saved());
-        let again = parse(&to_text(&s));
-        assert_eq!((again.dictation_clean, again.dictation_keep, &again.speech_dll, &again.speech_model), (false, 5, &s.speech_dll, &s.speech_model));
-        assert_eq!(again.dictation_bindings, s.dictation_bindings);
-    }
-
-    #[test]
-    fn off_rules_migrate_and_round_trip() {
-        let rule = |exe: &str, item: &str| OffRule { exe: exe.into(), item: item.into() };
-        // new install, and the old terminal-only list
-        assert_eq!(parse("").shortcuts_off, vec![rule("AfterFX.exe", "action:terminal")]);
-        let mut s = parse("terminal_skip=AfterFX.exe, Blender.exe\n");
-        assert_eq!(s.shortcuts_off, vec![rule("AfterFX.exe", "action:terminal"), rule("Blender.exe", "action:terminal")]);
-        s.shortcuts_off.push(rule("game.exe", "action:ocr"));
-        assert_eq!(parse(&to_text(&s)).shortcuts_off, s.shortcuts_off);
-        assert!(is_off(&s.shortcuts_off, "GAME.EXE", "action:ocr"));
-        assert!(is_off(&s.shortcuts_off, "afterfx.exe", "action:terminal"));
-        assert!(!is_off(&s.shortcuts_off, "afterfx.exe", "action:ocr"));
-        // a shortcut that's gone takes its rules with it, and only its own
-        bindings::remove(&mut s.bindings, "action:terminal");
-        assert_eq!(parse(&to_text(&s)).shortcuts_off, vec![rule("game.exe", "action:ocr")]);
-        // emptied stays empty
-        s.shortcuts_off.clear();
-        assert!(parse(&to_text(&s)).shortcuts_off.is_empty());
-    }
-
-    fn bias_item(source: &str, id: &str, title: &str) -> crate::spotlight::bias::Saved {
-        crate::spotlight::bias::Saved { source: source.into(), id: id.into(), title: title.into() }
     }
 }

@@ -189,7 +189,7 @@ impl Search {
 pub fn sure(query: &str, items: &[Item]) -> bool {
     let Some(top) = items.first() else { return false };
     let launches = matches!(top.source, super::sources::apps::NAME | crate::actions::SOURCE | crate::saved_texts::SOURCE);
-    top.alias.is_some() || top.source == crate::patterns::SOURCE || launches && fuzzy(query.trim(), &top.title).is_some_and(|m| m.score >= SURE)
+    top.alias.is_some() || top.source == crate::base::refs::PATTERNS || launches && fuzzy(query.trim(), &top.title).is_some_and(|m| m.score >= SURE)
 }
 
 /// A word-start match or better: where `rank::app_priority` gives its all.

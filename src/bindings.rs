@@ -5,10 +5,12 @@
 //! `shortcut=<modifiers>,<vk>\t<source>\t<item id>\t<title>`. Before
 //! bindings, each job had its own `<job>_hotkey=` key; `migrate` turns those
 //! (or their defaults) into bindings to the matching actions once.
+//!
+//! What a binding points at may not be there: a command that's gone, or not
+//! registered yet. It's kept all the same (`core::registry`).
 
-use crate::actions;
+use crate::base::refs::{ItemRef, ACTIONS};
 use crate::settings::{is_off, Hotkey, OffRule};
-use crate::spotlight::bias::Saved;
 use std::collections::HashMap;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -21,7 +23,7 @@ pub const SAVED_KEY: &str = "shortcuts_saved";
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binding {
     pub hotkey: Hotkey,
-    pub item: Saved,
+    pub item: ItemRef,
 }
 
 pub fn parse_hotkey(v: &str) -> Option<Hotkey> {
@@ -37,7 +39,7 @@ pub fn parse(v: &str) -> Option<Binding> {
     if hotkey.vk == 0 || source.is_empty() || id.is_empty() {
         return None;
     }
-    Some(Binding { hotkey, item: Saved { source: source.into(), id: id.into(), title: f.next().unwrap_or("").trim().into() } })
+    Some(Binding { hotkey, item: ItemRef { source: source.into(), id: id.into(), title: f.next().unwrap_or("").trim().into() } })
 }
 
 /// The `shortcut=` value for a binding.
@@ -46,33 +48,63 @@ pub fn format(b: &Binding) -> String {
     format!("{},{}\t{}\t{}\t{}", b.hotkey.mods, b.hotkey.vk, clean(&b.item.source), clean(&b.item.id), clean(&b.item.title))
 }
 
-/// Opening Everything had one of the old keys too.
+/// A command's id in `shortcuts_known`, which has actions without their prefix.
+pub fn known_as(id: &str) -> &str {
+    id.strip_prefix("action:").unwrap_or(id)
+}
+
+/// The keys from before bindings, and the actions they were for. Files still
+/// have them, so none goes, also if its action does.
+const LEGACY: [(&str, &str); 12] = [
+    ("lang_hotkey", "action:layout-swap"),
+    ("caps_hotkey", "action:caps-swap"),
+    ("clean_hotkey", "action:clean-selection"),
+    ("ocr_hotkey", "action:ocr"),
+    ("ocr_clean_hotkey", "action:ocr-clean"),
+    ("screenshot_hotkey", "action:screenshot"),
+    ("dictate_hotkey", "action:dictate"),
+    ("terminal_hotkey", "action:terminal"),
+    ("zip_hotkey", "action:7zip"),
+    ("zed_hotkey", "action:zed"),
+    ("spotlight_hotkey", "action:search-bar"),
+    ("clipboard_hotkey", "action:clipboard"),
+];
+/// Opening Everything had one of them too.
 const EVERYTHING_KEY: &str = "everything_hotkey";
 
 /// Whether it's one of the keys from before bindings, which `migrate` knows.
 pub fn is_legacy_key(key: &str) -> bool {
-    key == EVERYTHING_KEY || actions::ALL.iter().any(|a| a.legacy.is_some_and(|l| l.0 == key))
+    key == EVERYTHING_KEY || LEGACY.iter().any(|(k, _)| *k == key)
 }
 
-/// The bindings an ini from before bindings meant: each action's old key,
-/// or its default when the key is missing. A key set to vk 0 was turned
-/// off and stays off. `legacy` maps ini keys to their values.
-pub fn migrate(legacy: &HashMap<String, String>, everything_exe: &str) -> Vec<Binding> {
-    let binding = |(key, default): (&str, Hotkey), item: Saved| {
-        let hotkey = legacy.get(key).and_then(|v| parse_hotkey(v)).unwrap_or(default);
-        (hotkey.vk != 0).then_some(Binding { hotkey, item })
-    };
-    let find_files = (EVERYTHING_KEY, Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 });
-    actions::ALL.iter().filter_map(|a| binding(a.legacy?, actions::saved(a))).chain(binding(find_files, everything(everything_exe))).collect()
+/// The bindings an ini from before bindings meant: each action's old key, or
+/// its default (in `defaults`) when the key is missing. A key set to vk 0 was
+/// turned off and stays off. `legacy` maps ini keys to their values.
+pub fn migrate(legacy: &HashMap<String, String>, defaults: Vec<Binding>, everything_exe: &str) -> Vec<Binding> {
+    let old = |key: &str| legacy.get(key).and_then(|v| parse_hotkey(v));
+    let mut list = defaults;
+    for (key, id) in LEGACY {
+        let Some(hotkey) = old(key) else { continue };
+        match list.iter_mut().find(|b| b.item.id == id) {
+            Some(b) => b.hotkey = hotkey,
+            None => list.push(Binding { hotkey, item: ItemRef { source: ACTIONS.into(), id: id.into(), title: known_as(id).into() } }),
+        }
+    }
+    let find_files = old(EVERYTHING_KEY).unwrap_or(Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 });
+    list.push(Binding { hotkey: find_files, item: everything(everything_exe) });
+    list.retain(|b| b.hotkey.vk != 0);
+    list
 }
 
 /// Opening Everything was an action once; it's a program like any other. Until
 /// its path is known, settings just read have this in its place.
 pub const OLD_EVERYTHING: &str = "action:everything";
+/// The source of files and programs (`spotlight::sources::everything::NAME`).
+pub const FILES: &str = "everything";
 
 /// The Everything program as a bindable item.
-pub fn everything(exe: &str) -> Saved {
-    Saved { source: crate::spotlight::sources::everything::NAME.into(), id: exe.trim().trim_matches('"').into(), title: "Everything".into() }
+pub fn everything(exe: &str) -> ItemRef {
+    ItemRef { source: FILES.into(), id: exe.trim().trim_matches('"').into(), title: "Everything".into() }
 }
 
 // ------------------------------------------- off while focused ------------
@@ -86,6 +118,9 @@ pub enum Reg {
     /// Another app holds the keys. Asked again as the focus moves, in case
     /// they were let go, but reported only the first time.
     Refused,
+    /// Its command is missing, so the keys are left to other programs. It's
+    /// on again once the settings are loaded with the command there.
+    Missing,
 }
 
 /// Which bindings to register (true) or unregister (false) now that `exe` is
@@ -93,7 +128,7 @@ pub enum Reg {
 /// nothing. By place in `list`, as are `state`s.
 pub fn focus_changes(list: &[Binding], state: &[Reg], rules: &[OffRule], exe: &str) -> Vec<(usize, bool)> {
     let changes = list.iter().zip(state).enumerate().filter_map(|(i, (b, s))| {
-        let on = !is_off(rules, exe, &b.item.id);
+        let on = *s != Reg::Missing && !is_off(rules, exe, &b.item.id);
         (on != (*s == Reg::On)).then_some((i, on))
     });
     // Refused and unwanted: nothing is registered, so nothing to undo.
@@ -109,7 +144,7 @@ pub fn of<'a>(list: &'a [Binding], id: &str) -> Option<&'a Binding> {
 /// item: the item's old one goes (the new one takes its place in the list),
 /// and an item that had this combination loses it. Returns that item, so the
 /// caller can say so.
-pub fn assign(list: &mut Vec<Binding>, hotkey: Hotkey, item: Saved) -> Option<Saved> {
+pub fn assign(list: &mut Vec<Binding>, hotkey: Hotkey, item: ItemRef) -> Option<ItemRef> {
     let taken = list.iter().position(|b| b.hotkey == hotkey && b.item.id != item.id).map(|i| list.remove(i).item);
     match list.iter_mut().find(|b| b.item.id == item.id) {
         Some(b) => *b = Binding { hotkey, item },
@@ -240,8 +275,8 @@ pub fn vk_for(key: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    fn item(id: &str) -> Saved {
-        Saved { source: "everything".into(), id: id.into(), title: id.rsplit('\\').next().unwrap().into() }
+    fn item(id: &str) -> ItemRef {
+        ItemRef { source: "everything".into(), id: id.into(), title: id.rsplit('\\').next().unwrap().into() }
     }
 
     const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
@@ -251,11 +286,21 @@ mod tests {
         let b = Binding { hotkey: Hotkey { mods: CTRL_ALT, vk: 'Q' as u32 }, item: item(r"C:\Work\Q3 report.xlsx") };
         assert_eq!(parse(&format(&b)), Some(b.clone()));
         // tabs in a title can't break the line
-        let tabbed = Binding { item: Saved { title: "a\tb".into(), ..b.item.clone() }, ..b.clone() };
+        let tabbed = Binding { item: ItemRef { title: "a\tb".into(), ..b.item.clone() }, ..b.clone() };
         assert_eq!(parse(&format(&tabbed)).unwrap().item.title, "a b");
         assert_eq!(parse("3,0\tapps\tx\tX"), None); // off isn't a binding
         assert_eq!(parse("3,81\tapps"), None);
         assert_eq!(parse("junk"), None);
+    }
+
+    #[test]
+    fn an_old_key_outlives_its_action() {
+        let k = |c: char| Hotkey { mods: CTRL_ALT, vk: c as u32 };
+        let ocr = || Binding { hotkey: k('O'), item: ItemRef { source: ACTIONS.into(), id: "action:ocr".into(), title: "OCR".into() } };
+        let old: HashMap<String, String> = [("ocr_hotkey", "3,81"), ("zed_hotkey", "3,90"), ("zip_hotkey", "3,0"), ("everything_hotkey", "3,0")].map(|(k, v)| (k.into(), v.into())).into();
+        let got: Vec<_> = migrate(&old, vec![ocr()], "e.exe").into_iter().map(|b| (b.item.id, b.item.title, b.hotkey)).collect();
+        assert_eq!(got, [("action:ocr".into(), "OCR".into(), k('Q')), ("action:zed".into(), "zed".to_string(), k('Z'))]);
+        assert_eq!(migrate(&HashMap::new(), vec![ocr()], "e.exe"), [ocr(), Binding { hotkey: k('F'), item: everything("e.exe") }]);
     }
 
     #[test]
@@ -295,6 +340,9 @@ mod tests {
         // another app's keys: tried again where they'd be on, left alone where off
         assert_eq!(focus_changes(&list, &[Refused, On, On], &rules, "notepad.exe"), [(0, true)]);
         assert_eq!(focus_changes(&list, &[On, Refused, On], &rules, "AfterFX.exe"), []);
+        // a missing command's keys are never taken
+        assert_eq!(focus_changes(&list, &[Missing, Off, On], &rules, "notepad.exe"), [(1, true)]);
+        assert_eq!(focus_changes(&list, &[Missing, Off, Off], &rules, "game.exe"), []);
         // nothing registered (paused while recording): nothing to change
         assert_eq!(focus_changes(&list, &[], &rules, "game.exe"), []);
     }

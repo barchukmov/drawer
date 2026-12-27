@@ -8,12 +8,14 @@ pub mod pinned;
 pub mod texts;
 
 use super::source::Source;
+use crate::core::registry;
 use crate::settings::Settings;
 use std::sync::Arc;
 
 /// The sources for the current settings.
 pub fn all(s: &Settings) -> Vec<Arc<dyn Source>> {
-    let real: Vec<Arc<dyn Source>> = vec![Arc::new(patterns::Patterns), Arc::new(texts::Texts(s.saved_texts.clone())), Arc::new(actions::Actions), Arc::new(apps::Apps::new()), Arc::new(everything::Everything::new(&crate::programs::everything_path(s).to_string_lossy()))];
+    let commands = registry::shared();
+    let real: Vec<Arc<dyn Source>> = vec![Arc::new(patterns::Patterns(commands)), Arc::new(texts::Texts(s.saved_texts.clone())), Arc::new(actions::Actions(commands)), Arc::new(apps::Apps::new()), Arc::new(everything::Everything::new(&crate::programs::everything_path(s).to_string_lossy()))];
     // Pinned and nicknamed items, straight from the bias list.
     let mut all: Vec<Arc<dyn Source>> = vec![Arc::new(pinned::Pinned::new(real.clone()))];
     all.extend(real);

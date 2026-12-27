@@ -6,12 +6,12 @@
 use crate::platform::shell::LaunchOutcome;
 use super::bias::{self, Bias};
 use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
-use super::control::Mode;
 use super::engine;
 use super::preview::{self, Content, Preview};
 use super::watch::Watch;
 use super::sources::everything::FileHit;
-use crate::actions::{Action, How};
+use crate::core::commands::{Global, How};
+use crate::core::registry;
 use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, NOT_APPLIED, STILL_PAUSED};
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::jobs::{record_open, record_pick};
@@ -565,13 +565,9 @@ impl Bar {
         }
         let Some(item) = self.items.get(self.selected).cloned() else { return };
         // The histories are this window's other modes: no need to ask the tray.
-        let action = crate::actions::by_item_id(&item.id).filter(|_| item.source == crate::actions::SOURCE);
-        let mode = action.and_then(|a| match a.id {
-            "clipboard" => Some(Mode::Clipboard),
-            "dictations" => Some(Mode::Dictation),
-            "convert" => Some(Mode::Convert),
-            _ => None,
-        });
+        // Only Enter runs a command; its source says so of the other keys.
+        let action = registry::shared().find(&item.id).and_then(|c| c.global()).filter(|_| how == Activation::Open);
+        let mode = action.as_ref().and_then(|a| super::sources::actions::mode_of(&a.meta.id));
         if let Some(mode) = mode {
             record_pick(&self.shown_for, &item.id);
             return super::shell::switch_to(mode, window, cx);
@@ -582,13 +578,14 @@ impl Bar {
         let session = super::session();
         let (query, id) = (self.shown_for.clone(), item.id.clone());
         let (launch, typed) = (tray_launch(action), query.clone());
+        let counts_itself = launch.is_none();
         let done = crate::jobs::launch_then("search result".into(), move || match launch {
-            Some(a) => crate::actions::ask_tray(a, Some(&typed)).into(),
+            Some(a) => crate::actions::ask_tray(&a.meta, Some(&typed)).into(),
             None => src.activate(&item, how),
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = crate::jobs::launched(done.await);
-            if launch.is_none() {
+            if counts_itself {
                 // Also if the session has ended: it's still this query's.
                 record_open(&r, || record_pick(&query, &id));
             }
@@ -1183,7 +1180,7 @@ impl Render for Bar {
 /// The action, if the tray launches something for it. All the bar hears is
 /// that the tray took it, maybe before a UAC prompt is even up, so the tray
 /// counts the pick.
-fn tray_launch(action: Option<&'static Action>) -> Option<&'static Action> {
+fn tray_launch(action: Option<Global>) -> Option<Global> {
     action.filter(|a| a.how == How::Launch)
 }
 
@@ -1240,9 +1237,11 @@ mod tests {
     #[test]
     fn the_tray_counts_the_launches_it_does() {
         use super::tray_launch;
-        use crate::actions::find;
+        let r = crate::core::registry::Registry::default();
+        crate::register_commands(&r);
+        let find = |id: &str| r.find(&format!("action:{id}")).unwrap().global();
         for id in ["terminal", "7zip", "zed", "zoom-room"] {
-            assert_eq!(tray_launch(find(id)).map(|a| a.id), Some(id));
+            assert_eq!(tray_launch(find(id)).map(|a| a.meta.id.clone()), Some(format!("action:{id}")));
         }
         for id in ["layout-swap", "ocr", "dictate", "settings"] {
             assert!(tray_launch(find(id)).is_none(), "{id}");
