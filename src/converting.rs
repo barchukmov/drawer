@@ -111,7 +111,7 @@ fn files(jobs: &[Job], task: &Task) -> Result<Finished, String> {
         let what = if jobs.len() > 1 { format!("Converting {} of {}", i + 1, jobs.len()) } else { "Converting".into() };
         let say = |p: u32| task.say(format!("{what}, {p}%\n{}", name(&job.file)));
         say(0);
-        let done = media::probe(&job.file).and_then(|info| convert::convert(&ffmpeg, &info, job, &|child| task.own(child), &mut |p| say(p)));
+        let done = media::probe(&job.file, &|| task.canceled(), &|child| task.own(child)).and_then(|info| convert::convert(&ffmpeg, &info, job, &|child| task.own(child), &mut |p| say(p)));
         if task.canceled() {
             return Err("Canceled".into());
         }
@@ -152,7 +152,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ffmpeg = programs::FFMPEG.locate().unwrap();
         let make = |args: &[&str], to: &str| {
-            assert!(std::process::Command::new(&ffmpeg).args(["-v", "error"]).args(args).arg(dir.join(to)).status().unwrap().success());
+            use std::os::windows::process::CommandExt as _;
+            assert!(std::process::Command::new(&ffmpeg).creation_flags(0x0800_0000).args(["-v", "error"]).args(args).arg(dir.join(to)).status().unwrap().success());
             dir.join(to)
         };
         let clip = make(&["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=4", "-f", "lavfi", "-i", "sine=d=4", "-preset", "ultrafast"], "קליפ 1.mp4");
@@ -169,7 +170,7 @@ mod tests {
         let end = run(&Request::from_json(&serde_json::from_str(&sent).unwrap()).unwrap(), &Task::alone()).unwrap();
         println!("{}", end.text);
         assert!(end.text.starts_with("4 converted, 1 not\ngone.mp4: "), "{}", end.text);
-        let is = |name: &str| media::probe(&dir.join(name)).unwrap();
+        let is = |name: &str| media::probe(&dir.join(name), &|| false, &|_| {}).unwrap();
         let size = |i: &media::Info| i.video.as_ref().map(|v| (v.width, v.height));
         let small = is("קליפ 1 2.mp4");
         println!("{} | {} | {} | {}", small.line(), is("קליפ 1.webm").line(), is("קליפ 1.mp3").line(), is("photo.webp").line());

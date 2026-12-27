@@ -525,7 +525,10 @@ impl Work<'_> {
         if !hdr || matches!(self.job.format, H265 | ProRes) || self.job.format.makes() == Kind::Sound {
             return Ok(false);
         }
-        let out = Command::new(self.ffmpeg).args(["-v", "error", "-filters"]).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+        let mut run = Command::new(self.ffmpeg);
+        run.args(["-v", "error", "-filters"]);
+        // `spawned` has it like any other ffmpeg, so that stops it too.
+        let out = media::ask(run, media::PROBE_TIME, &|| false, self.spawned).map_err(|e| e.say("ffmpeg"))?;
         let all = String::from_utf8_lossy(&out.stdout);
         Ok([" zscale ", " tonemap "].iter().all(|f| all.contains(f)))
     }
@@ -1378,6 +1381,17 @@ mod tests {
         crate::tools::find_tool(name).unwrap()
     }
 
+    /// That tool, to run without a console window.
+    fn hidden(name: &str) -> Command {
+        let mut c = Command::new(tool(name));
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    }
+
+    fn probed(file: &Path) -> Result<Info, String> {
+        media::probe(file, &|| false, &|_| {})
+    }
+
     struct Dir(PathBuf);
 
     impl Dir {
@@ -1391,7 +1405,7 @@ mod tests {
         /// Makes a source, of ffmpeg's arguments.
         fn make(&self, name: &str, args: &str) -> PathBuf {
             let to = self.0.join(name);
-            let out = Command::new(tool("ffmpeg.exe")).args(["-nostdin", "-v", "error", "-y"]).args(args.split_whitespace()).arg(&to).output().unwrap();
+            let out = hidden("ffmpeg.exe").args(["-nostdin", "-v", "error", "-y"]).args(args.split_whitespace()).arg(&to).output().unwrap();
             assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
             to
         }
@@ -1412,7 +1426,7 @@ mod tests {
     }
 
     fn try_run(job: &Job) -> Result<PathBuf, String> {
-        let info = media::probe(&job.file)?;
+        let info = probed(&job.file)?;
         let mut all = Vec::new();
         let made = convert(&tool("ffmpeg.exe"), &info, job, &|_| {}, &mut |p| all.push(p));
         assert!(all.windows(2).all(|w| w[0] < w[1]) && all.iter().all(|p| *p <= 100), "{all:?}");
@@ -1429,7 +1443,7 @@ mod tests {
     }
 
     fn probe(file: &Path) -> Value {
-        let out = Command::new(tool("ffprobe.exe")).args(["-v", "error", "-show_streams", "-show_format", "-count_frames", "-of", "json"]).args(media::plain_name(file)).arg(file).output().unwrap();
+        let out = hidden("ffprobe.exe").args(["-v", "error", "-show_streams", "-show_format", "-count_frames", "-of", "json"]).args(media::plain_name(file)).arg(file).output().unwrap();
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
@@ -1448,7 +1462,7 @@ mod tests {
     }
 
     fn decode(file: &Path, before: &[&str], after: &[&str]) -> Vec<u8> {
-        let out = Command::new(tool("ffmpeg.exe")).args(["-nostdin", "-v", "error"]).args(before).args(media::plain_name(file)).arg("-i").arg(file).args(after).arg("-").output().unwrap();
+        let out = hidden("ffmpeg.exe").args(["-nostdin", "-v", "error"]).args(before).args(media::plain_name(file)).arg("-i").arg(file).args(after).arg("-").output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         out.stdout
     }
@@ -1630,7 +1644,7 @@ mod tests {
         let flat = d.make("flat.mp4", &format!("-f lavfi -i {QUARTERS} -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p"));
         // Shown a quarter turned: 200x320, blue and red above, white and green below.
         let turned = d.make("turned.mp4", &format!("-display_rotation -90 -i {} -c copy", flat.display()));
-        assert_eq!(media::probe(&turned).unwrap().video.map(|v| (v.width, v.height)), Some((200, 320)));
+        assert_eq!(probed(&turned).unwrap().video.map(|v| (v.width, v.height)), Some((200, 320)));
         let turned = &turned;
         std::thread::scope(|s| {
             for f in [H264, H265, WebM, ProRes, Gif] {
@@ -1696,7 +1710,7 @@ mod tests {
 
     /// When the picture turns white, in seconds.
     fn turns(file: &Path) -> f64 {
-        let out = Command::new(tool("ffprobe.exe")).args(["-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(file).output().unwrap();
+        let out = hidden("ffprobe.exe").args(["-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(file).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let times: Vec<f64> = text.lines().filter_map(|l| l.trim_matches([',', ' ', '\r']).parse().ok()).collect();
         let b = decode(file, &[], &["-an", "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo"]);
@@ -1768,7 +1782,7 @@ mod tests {
         // Frames at 0, 1, 4, 9… thirtieths, and sound from 0.5 s.
         let src = d.make("v.mkv", "-f lavfi -i testsrc2=s=160x120:d=0.4:r=30,setpts=N*N/30/TB -itsoffset 0.5 -f lavfi -i sine=d=2 -fps_mode passthrough -c:v libx264 -c:a flac");
         let times = |f: &Path| {
-            let out = Command::new(tool("ffprobe.exe")).args(["-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(f).output().unwrap();
+            let out = hidden("ffprobe.exe").args(["-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(f).output().unwrap();
             String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim_matches([',', ' ', '\r']).parse::<f64>().ok()).collect::<Vec<_>>()
         };
         let was = times(&src);
@@ -1781,7 +1795,7 @@ mod tests {
         }
         // No length in the file, as from a browser.
         let live = d.make("live.webm", &format!("{CLIP} -c:v libvpx -b:v 2M -c:a libopus -live 1"));
-        assert_eq!(media::probe(&live).unwrap().length, 0.);
+        assert_eq!(probed(&live).unwrap().length, 0.);
         fits(&live, H264, 60_000, 0.85);
         fits(&live, Mp3, 20_000, 0.85);
     }
@@ -1792,7 +1806,7 @@ mod tests {
         let d = Dir::new("sound");
         let art = d.make("art.jpg", &format!("-f lavfi -i {QUARTERS} -frames:v 1"));
         let song = d.make("song.mp3", &format!("-f lavfi -i sine=d=2 -i {} -map 0 -map 1 -c:v copy -disposition:v attached_pic -metadata artist=Someone", art.display()));
-        assert!(media::probe(&song).unwrap().video.is_none());
+        assert!(probed(&song).unwrap().video.is_none());
         assert_eq!(try_run(&job(&song, H264, Goal::High)), Err("There's no picture in it".into()));
         for (f, goal) in [(M4a, Goal::High), (Mp3, Goal::Medium), (Wav, Goal::High), (M4a, Goal::Bytes(20_000)), (Mp3, Goal::Rate(96))] {
             let j = probe(&run(job(&song, f, goal)));
@@ -1819,7 +1833,7 @@ mod tests {
         let d = Dir::new("hdr");
         let tags = "-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc";
         let hdr = d.make("hdr.mp4", &format!("-f lavfi -i {QUARTERS},scale=out_color_matrix=bt2020,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc -c:v libx265 -x265-params log-level=error:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400 {tags}"));
-        let v = media::probe(&hdr).unwrap().video.unwrap();
+        let v = probed(&hdr).unwrap().video.unwrap();
         assert!(v.hdr && v.deep);
         for f in [H265, H264, WebM, Gif, Jpg, ProRes] {
             let made = run(Job { size: Size::Short(101), ..job(&hdr, f, Goal::High) });
@@ -1843,7 +1857,7 @@ mod tests {
     }
 
     fn decode_info(file: &Path) -> Vec<u8> {
-        Command::new(tool("ffprobe.exe")).args(["-v", "error", "-show_frames", "-read_intervals", "%+#1"]).arg(file).output().unwrap().stdout
+        hidden("ffprobe.exe").args(["-v", "error", "-show_frames", "-read_intervals", "%+#1"]).arg(file).output().unwrap().stdout
     }
 
     #[test]
@@ -1855,7 +1869,7 @@ mod tests {
         let mov = d.make("a.mov", &format!("-f lavfi -i {look} -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le"));
         let png = d.make("a.png", &format!("-f lavfi -i {look} -frames:v 1"));
         let webm = run(job(&mov, WebM, Goal::High));
-        assert!(media::probe(&webm).unwrap().video.unwrap().alpha);
+        assert!(probed(&webm).unwrap().video.unwrap().alpha);
         for source in [&mov, &webm] {
             for (f, goal) in [(WebM, Goal::High), (WebM, Goal::Bytes(20_000)), (ProRes, Goal::High), (Gif, Goal::High), (H264, Goal::High), (H265, Goal::Small)] {
                 let made = run(job(source, f, goal));
@@ -1886,7 +1900,7 @@ mod tests {
             let photo = d.0.join(format!("way {way}.jpg"));
             fs::write(&photo, [&bytes[..2], &exif_part(way), &bytes[2..]].concat()).unwrap();
             let size = if way < 5 { (320, 200) } else { (200, 320) };
-            assert_eq!(media::probe(&photo).unwrap().video.map(|v| (v.width as u64, v.height as u64)), Some(size));
+            assert_eq!(probed(&photo).unwrap().video.map(|v| (v.width as u64, v.height as u64)), Some(size));
             for (f, goal) in [(Jpg, Goal::High), (Jpg, Goal::Bytes(6000)), (Png, Goal::High), (WebP, Goal::Medium)] {
                 let made = run(job(&photo, f, goal));
                 assert_eq!(wh(&made), size);
@@ -1961,7 +1975,7 @@ mod tests {
         });
         assert_eq!(d.names().iter().filter(|n| n.ends_with(".wav")).count(), 8);
 
-        let info = media::probe(&clip).unwrap();
+        let info = probed(&clip).unwrap();
         let gone = convert(&tool("ffmpeg.exe"), &info, &job(&d.0.join("gone.mp4"), Mp3, Goal::High), &|_| {}, &mut |_| {});
         assert_eq!(gone, Err("The file isn't there any more".into()));
         let junk = d.0.join("junk.mp4");
@@ -1977,7 +1991,7 @@ mod tests {
     fn killed_it_leaves_nothing() {
         let d = Dir::new("killed");
         let clip = d.make("c.mkv", "-f lavfi -i testsrc2=s=1280x720:d=4:r=60,noise=alls=30:allf=t -c:v libx264 -preset ultrafast");
-        let info = media::probe(&clip).unwrap();
+        let info = probed(&clip).unwrap();
         // In the only pass, in the first of two and in the second.
         for (goal, nth) in [(Goal::High, 1), (Goal::Bytes(500_000), 1), (Goal::Bytes(500_000), 2)] {
             let (count, dirs) = (RefCell::new(0), RefCell::new(String::new()));

@@ -4,6 +4,7 @@
 //! so that neither can hold up the other. The sound is the clock; without
 //! any, the wall clock is.
 
+use crate::platform::NtResumeProcess;
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Read};
 use std::os::windows::io::AsRawHandle as _;
@@ -39,11 +40,6 @@ const LATE: f64 = 0.15;
 const STILL: Duration = Duration::from_millis(250);
 /// Sound waits to be played for this long and nothing moves: the device is gone.
 const GONE: Duration = Duration::from_secs(2);
-
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn NtResumeProcess(process: HANDLE) -> i32;
-}
 
 /// What is known of the file before it's played.
 #[derive(Clone, Debug)]

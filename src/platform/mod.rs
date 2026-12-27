@@ -28,6 +28,12 @@ pub fn wide_path(path: &Path) -> Vec<u16> {
     }
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// Lets a program started with CREATE_SUSPENDED run.
+    pub fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
 /// A job object: closed, or gone with Drawer, it ends the programs in it.
 pub fn new_job() -> HANDLE {
     unsafe {
