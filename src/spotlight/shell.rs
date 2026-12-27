@@ -11,7 +11,7 @@ use super::bar::{self, Bar};
 use super::chrome::{HEIGHT, WIDTH};
 use super::control::{self, Mode};
 use super::convert::{self, Convert};
-use crate::base::messages::{to_tray, ToTray, ToWindow};
+use crate::base::messages::{to_tray, SendResult, ToTray, ToWindow};
 use crate::clipboard::window::Clipboard;
 use crate::dictation::window::Dictation;
 use futures::StreamExt as _;
@@ -136,7 +136,6 @@ impl Shell {
         // Apply a launcher's initial hidden state to the popup now, before
         // Windows can apply it to the first Settings window instead.
         super::hide();
-        to_tray(&ToTray::WindowReady);
         Shell { mode, search, clip, dictation, convert, fitting: None, _subs: subs }
     }
 
@@ -239,6 +238,15 @@ impl Render for Shell {
     }
 }
 
+/// Tells the tray, which keeps what the user asked for until it hears this: so
+/// again after a `pause` for as long as it's there but has no time to listen.
+/// Hearing it twice does nothing.
+async fn say_ready<P: std::future::Future<Output = ()>>(mut tell: impl FnMut() -> SendResult, pause: impl Fn() -> P) {
+    while tell() == SendResult::Refused {
+        pause().await;
+    }
+}
+
 /// `drawer.exe --spotlight [--show | --show-clipboard | --show-dictation]`:
 /// runs the search window, hidden unless a flag says which mode to show, until the tray
 /// closes it.
@@ -279,7 +287,7 @@ pub fn run(show: Option<Mode>) {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-        open_window(options, cx, move |window, cx| {
+        let opening = open_window(options, cx, move |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
             window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
             // A window opened hidden is created at Windows' default size
@@ -287,9 +295,13 @@ pub fn run(show: Option<Mode>) {
             // bounds asked for above when it activates the window itself.
             window.resize(start);
             cx.new(|cx| Shell::new(mode, window, cx))
-        })
-        .detach_and_log_err(cx);
+        });
         cx.spawn(async move |cx| {
+            // A request before the window is there would be dropped below.
+            if let Err(e) = opening.await {
+                crate::log!("search window: could not open: {e:#}");
+                return;
+            }
             if show.is_some() {
                 // Once the window exists; it's made on this thread.
                 for _ in 0..300 {
@@ -305,6 +317,8 @@ pub fn run(show: Option<Mode>) {
                     }
                 }
             }
+            let timer = cx.background_executor().clone();
+            say_ready(|| to_tray(&ToTray::WindowReady), || timer.timer(Duration::from_secs(1))).await;
             // The tray's shortcuts. The window shows after the mode switched,
             // outside the update: GPUI draws it as it shows.
             while let Some(request) = asked.next().await {
@@ -338,4 +352,41 @@ pub fn run(show: Option<Mode>) {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    // not `*`: gpui-kit has a `test` macro of its own
+    use super::{say_ready, SendResult};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_busy_tray_is_told_again_that_the_window_is_ready() {
+        use SendResult::*;
+        for (answers, pauses) in [(&[Accepted][..], 0), (&[NotRunning], 0), (&[Refused, Refused, Accepted], 2), (&[Refused, NotRunning], 1)] {
+            let (told, paused) = (Cell::new(0), Cell::new(0));
+            let tell = || answers[told.replace(told.get() + 1)];
+            let pause = || {
+                paused.set(paused.get() + 1);
+                std::future::ready(())
+            };
+            futures::executor::block_on(say_ready(tell, pause));
+            assert_eq!((told.get(), paused.get()), (answers.len(), pauses), "{answers:?}");
+        }
+    }
+
+    /// Reads the code: the tray sends what the user asked for as soon as it
+    /// hears this, so only the request loop says it, right before it starts.
+    #[test]
+    fn only_the_request_loop_says_that_the_window_is_ready() {
+        let source = include_str!("shell.rs");
+        let places = |what: &str| source.match_indices(what).map(|(at, _)| at).collect::<Vec<_>>();
+        let said = places(concat!("ToTray::", "WindowReady"));
+        let (opened, takes) = (places(concat!("opening", ".await")), places(concat!("asked", ".next().await")));
+        assert_eq!((said.len(), opened.len(), takes.len()), (1, 1, 1));
+        assert!(opened[0] < said[0] && said[0] < takes[0]);
+        for other in [include_str!("mod.rs"), include_str!("bar.rs"), include_str!("control.rs")] {
+            assert!(!other.contains(concat!("ToTray::", "WindowReady")));
+        }
+    }
 }
