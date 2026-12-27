@@ -179,9 +179,12 @@ fn import_copyq() -> Result<(), String> {
     let items = background(move || copyq::items(&exe, &dir))?;
     let found = items.len();
     let (n, kept) = with(true, move |s| Ok((s.import(items, "CopyQ")?, s.unpinned())))?;
-    if kept > crate::settings::get().clip_keep as usize {
+    if kept > crate::settings::get().clipboard_limit() {
         crate::settings::edit(|cfg| {
-            cfg.clip_keep = cfg.clip_keep.max(kept.div_ceil(100) as u32 * 100);
+            // Not over a limit that can't be read: it keeps everything.
+            if kept > cfg.clipboard_limit() {
+                cfg.clip_keep = kept.div_ceil(100) as u32 * 100;
+            }
             Ok(())
         })?;
     }
@@ -219,6 +222,26 @@ mod tests {
         assert!(!valid(Do::CopySaved, "Gone", &saved) && !valid(Do::CopySaved, "", &saved));
         // No history is open here: all of these need it.
         assert!(!asked(std::ptr::null_mut(), Do::Clear, String::new()));
+    }
+
+    #[test]
+    fn an_unreadable_limit_trims_nothing() {
+        let dir = std::env::temp_dir().join(format!("drawer-test-clip-unread-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = store::Store::open(dir.clone()).unwrap();
+        let text = |t: &str| store::Copied::Text { text: t.into(), html: None, rtf: None };
+        s.import((0..600).map(|i| text(&i.to_string())).collect(), "X").unwrap();
+        let ini = dir.join("drawer.ini");
+        let mut add = |line: &str, new: &str| {
+            std::fs::write(&ini, line).unwrap();
+            s.add(text(new), "X".into(), crate::settings::load_at(&ini).clipboard_limit()).unwrap();
+            s.unpinned()
+        };
+        // Not the default 500, which stands in for it.
+        assert_eq!(add("clipboard_keep=1,000", "a"), 601);
+        assert_eq!(add("clipboard_keep=10", "b"), 10);
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

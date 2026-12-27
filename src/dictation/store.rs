@@ -595,8 +595,10 @@ mod tests {
         };
         assert_eq!(add(&mut s), (801, 801));
         std::fs::remove_dir(&ini).unwrap();
-        std::fs::write(&ini, "dictation_keep=1000").unwrap();
+        std::fs::write(&ini, "dictation_keep=1,000").unwrap();
         assert_eq!(add(&mut s), (802, 802));
+        std::fs::write(&ini, "dictation_keep=1000").unwrap();
+        assert_eq!(add(&mut s), (803, 803));
         std::fs::write(&ini, "dictation_keep=700").unwrap();
         assert_eq!(add(&mut s), (700, 700));
     }
