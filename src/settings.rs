@@ -94,60 +94,47 @@ const NEW_ACTIONS: [&str; 3] = ["clipboard", "screenshot", "dictate"];
 /// The same for the windows' own keys (`spotlight::keys`).
 const NEW_KEYS: [&str; 2] = ["search:copy-url", "clipboard:save"];
 
-/// What a line's value is to its setting.
-enum Read<T> {
-    Set(T),
-    /// Not a value it can have: the setting stays as it was.
-    Keep,
-    /// The same, but the setting limits what's kept, so nothing may be deleted
-    /// until it can be read (`Settings::loaded_ok`).
-    Unsure,
-}
-
 /// How a setting's value is read from the file, and written to it.
 struct Codec<T> {
-    read: fn(&str) -> Read<T>,
+    /// None if it's not a value the setting can have: the setting then stays
+    /// as it was, and the line stays in the file (`Unread`).
+    read: fn(&str) -> Option<T>,
     print: fn(&T) -> String,
 }
 
 impl<T> Codec<T> {
-    fn new(read: fn(&str) -> Read<T>, print: fn(&T) -> String) -> Self {
+    fn new(read: fn(&str) -> Option<T>, print: fn(&T) -> String) -> Self {
         Codec { read, print }
     }
 }
 
 fn flag() -> Codec<bool> {
-    Codec::new(|v| Read::Set(v == "1"), |on| (*on as u8).to_string())
+    Codec::new(|v| Some(v == "1"), |on| (*on as u8).to_string())
 }
 
 fn number<T: std::str::FromStr + ToString>() -> Codec<T> {
-    Codec::new(|v| v.parse().map_or(Read::Keep, Read::Set), T::to_string)
-}
-
-/// A number of things to keep.
-fn limit() -> Codec<u32> {
-    Codec::new(|v| v.parse().map_or(Read::Unsure, Read::Set), u32::to_string)
+    Codec::new(|v| v.parse().ok(), T::to_string)
 }
 
 fn text() -> Codec<String> {
-    text_as(|v| Read::Set(v.into()))
+    text_as(|v| Some(v.into()))
 }
 
 /// For what can't be nothing.
 fn some_text() -> Codec<String> {
-    text_as(|v| if v.is_empty() { Read::Keep } else { Read::Set(v.into()) })
+    text_as(|v| (!v.is_empty()).then(|| v.into()))
 }
 
-fn text_as(read: fn(&str) -> Read<String>) -> Codec<String> {
+fn text_as(read: fn(&str) -> Option<String>) -> Codec<String> {
     Codec::new(read, String::clone)
 }
 
 fn secret() -> Codec<Secret> {
-    Codec::new(|v| Read::Set(Secret(v.into())), |s| s.0.clone())
+    Codec::new(|v| Some(Secret(v.into())), |s| s.0.clone())
 }
 
 fn engine() -> Codec<Engine> {
-    Codec::new(|v| Engine::parse(v).map_or(Read::Keep, Read::Set), |e| e.name().into())
+    Codec::new(Engine::parse, |e| e.name().into())
 }
 
 /// A setting with one line in the file, as `parse` and `to_text` see it.
@@ -155,7 +142,7 @@ struct Value<S> {
     key: &'static str,
     /// The lines above it in the file.
     above: &'static str,
-    /// Whether the value is known now.
+    /// False if the line's value couldn't be read.
     read: fn(&mut S, &str) -> bool,
     print: fn(&S) -> String,
 }
@@ -189,12 +176,7 @@ macro_rules! settings {
                 above: concat!($($above)?),
                 read: |s, v| {
                     let codec: Codec<$type> = $codec;
-                    match (codec.read)(v) {
-                        Read::Set(value) => s.$field = value,
-                        Read::Keep => {}
-                        Read::Unsure => return false,
-                    }
-                    true
+                    (codec.read)(v).map(|value| s.$field = value).is_some()
                 },
                 print: |s| {
                     let codec: Codec<$type> = $codec;
@@ -228,6 +210,8 @@ settings! {
         shortcuts_off: Vec<OffRule> = OffRule::from_terminal_skip("AfterFX.exe");
         /// What this version doesn't know, for the one that does.
         unknown: Unknown = Unknown::default();
+        /// The values whose lines couldn't be read.
+        unread: Vec<Unread> = Vec::new();
     }
 
     values {
@@ -250,7 +234,7 @@ settings! {
         /// llama.cpp's llama-server.exe, downloaded separately.
         llama_server: String = String::new(), "llama_server" as text();
         /// GGUF model; defaults to FluidVoice's Fluid-1.1 Pico.
-        fluid_model: String = String::new(), "fluid_model" as text_as(|v| Read::Set(programs::saved_path(v, default_model_path().as_ref())));
+        fluid_model: String = String::new(), "fluid_model" as text_as(|v| Some(programs::saved_path(v, default_model_path().as_ref())));
         fluid_port: u16 = 47611, "fluid_port" as number();
         /// Stop llama-server after this many idle minutes (0 = never).
         fluid_idle_min: u32 = 15, "fluid_idle_minutes" as number();
@@ -261,10 +245,10 @@ settings! {
         anthropic_model: String = "claude-haiku-5-5".into(), "anthropic_model" as some_text();
 
         /// Paths of the programs in `programs`; empty = Drawer looks for them.
-        everything_exe: String = String::new(), "everything_exe" as text_as(|v| Read::Set(programs::saved_path(v, &programs::default_everything()))),
+        everything_exe: String = String::new(), "everything_exe" as text_as(|v| Some(programs::saved_path(v, &programs::default_everything()))),
             above "\n; Programs. Empty paths: Drawer looks for them.\n";
-        seven_zip: String = String::new(), "seven_zip" as text_as(|v| Read::Set(programs::saved_path(v, &programs::default_seven_zip())));
-        zed_exe: String = String::new(), "zed_exe" as text_as(|v| Read::Set(programs::saved_path(v, &programs::default_zed())));
+        seven_zip: String = String::new(), "seven_zip" as text_as(|v| Some(programs::saved_path(v, &programs::default_seven_zip())));
+        zed_exe: String = String::new(), "zed_exe" as text_as(|v| Some(programs::saved_path(v, &programs::default_zed())));
         ffmpeg_exe: String = String::new(), "ffmpeg_exe" as text();
         yt_dlp_exe: String = String::new(), "yt_dlp_exe" as text();
         node_exe: String = String::new(), "node_exe" as text();
@@ -277,7 +261,7 @@ settings! {
         /// Clean up what's dictated before pasting it.
         dictation_clean: bool = true, "dictation_cleanup" as flag(), above "\n; Dictation. Empty paths: where FluidVoice has them.\n";
         /// Dictations kept, with their recordings.
-        dictation_keep: u32 = 200, "dictation_keep" as limit();
+        dictation_keep: u32 = 200, "dictation_keep" as number();
         /// parakeet.dll and the model for it; empty = where FluidVoice has them
         /// (`dictation::engine::paths`).
         speech_dll: String = String::new(), "speech_engine" as text();
@@ -296,7 +280,35 @@ impl std::fmt::Debug for Unknown {
     }
 }
 
+/// The lines of a value that couldn't all be read. They're saved as they are
+/// until the value is changed: writing what stands in for it over them would
+/// lose what the user meant, and make a limit look chosen.
+#[derive(Clone)]
+pub struct Unread {
+    key: &'static str,
+    lines: Vec<String>,
+    /// What's used instead, as it'd be written.
+    stand_in: String,
+}
+
+impl std::fmt::Debug for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "<{}>", self.key)
+    }
+}
+
 impl Settings {
+    /// The file's lines for `value`, while they're what's to be saved.
+    fn unread_lines(&self, value: &Value<Settings>) -> Option<&[String]> {
+        let unread = self.unread.iter().find(|u| u.key == value.key)?;
+        ((value.print)(self) == unread.stand_in).then_some(unread.lines.as_slice())
+    }
+
+    /// Whether the value under `key` is the user's, or a new install's.
+    fn known(&self, key: &str) -> bool {
+        self.loaded_ok && !Settings::VALUES.iter().any(|v| v.key == key && self.unread_lines(v).is_some())
+    }
+
     fn list_of(&mut self, item: &Saved) -> &mut Vec<Binding> {
         match keys::place(&item.source) {
             Where::Anywhere => &mut self.bindings,
@@ -308,7 +320,13 @@ impl Settings {
 
     /// How many dictations to keep; None if that isn't known.
     pub fn dictation_limit(&self) -> Option<usize> {
-        self.loaded_ok.then_some(self.dictation_keep as usize)
+        self.known("dictation_keep").then_some(self.dictation_keep as usize)
+    }
+
+    /// How many copies the clipboard history keeps, besides the pinned: all of
+    /// them while that isn't known.
+    pub fn clipboard_limit(&self) -> usize {
+        if self.known("clipboard_keep") { (self.clip_keep as usize).max(1) } else { usize::MAX }
     }
 
     /// The shortcut of an item, by id.
@@ -514,6 +532,8 @@ fn parse(text: &str) -> Settings {
     let mut clip_saved = false;
     let mut off = Vec::new();
     let mut off_saved = false;
+    // The lines of the values, and whose couldn't be read.
+    let (mut value_lines, mut bad) = (Vec::new(), Vec::new());
     // An editor may have put a byte order mark first.
     for line in text.trim_start_matches('\u{feff}').lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with(';')) {
         let Some((k, v)) = line.split_once('=') else {
@@ -542,10 +562,20 @@ fn parse(text: &str) -> Settings {
                 legacy.insert(k.to_string(), v.to_string());
             }
             k => match Settings::VALUES.iter().find(|x| x.key == k) {
-                Some(value) => s.loaded_ok &= (value.read)(&mut s, v),
+                Some(value) => {
+                    if !(value.read)(&mut s, v) {
+                        bad.push(value.key);
+                    }
+                    value_lines.push((value.key, line));
+                }
                 None => s.unknown.0.push(line.into()),
             },
         }
+    }
+    for value in Settings::VALUES.iter().filter(|x| bad.contains(&x.key)) {
+        let lines = value_lines.iter().filter(|(key, _)| *key == value.key).map(|(_, line)| line.to_string()).collect();
+        let stand_in = (value.print)(&s);
+        s.unread.push(Unread { key: value.key, lines, stand_in });
     }
     if off_saved || !off.is_empty() {
         s.shortcuts_off = off;
@@ -589,7 +619,11 @@ fn parse(text: &str) -> Settings {
 fn to_text(s: &Settings) -> String {
     let mut text = String::from("; drawer settings\n");
     for value in Settings::VALUES {
-        text += &format!("{}{}={}\n", value.above, value.key, (value.print)(s));
+        text += value.above;
+        match s.unread_lines(value) {
+            Some(lines) => lines.iter().for_each(|line| text += &format!("{line}\n")),
+            None => text += &format!("{}={}\n", value.key, (value.print)(s)),
+        }
     }
     text += "\n; To copy by name: saved_text=<name><TAB><text>, or saved_item=<JSON> if it's more than a line\n";
     for t in &s.saved_texts {
@@ -700,7 +734,7 @@ mod tests {
         let mut s = Probe::default();
         let [value] = Probe::VALUES else { panic!("one value") };
         assert_eq!((s.only_here, value.key, value.above), (7, "only_here", "; a note\n"));
-        assert!((value.read)(&mut s, "8") && (value.read)(&mut s, "x"));
+        assert!((value.read)(&mut s, "8") && !(value.read)(&mut s, "x"));
         assert_eq!((s.only_here, (value.print)(&s)), (8, "8".into()));
     }
 
@@ -881,6 +915,32 @@ mod tests {
         fs::write(&path, "dictation_keep=1000").unwrap();
         assert_eq!(edit_at(&path, |_| Ok(())).unwrap().0.dictation_limit(), Some(1000));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_limit_stays_until_it_is_changed() {
+        let path = temp("limits");
+        type Limit = fn(&Settings) -> usize;
+        type Change = fn(&mut Settings);
+        let cases: [(&str, &str, Limit, Change); 2] = [
+            ("dictation_keep", "  dictation_keep = 1,000\t", |s| s.dictation_limit().unwrap_or(usize::MAX), |s| s.dictation_keep = 700),
+            ("clipboard_keep", "clipboard_keep=5000000000", |s| s.clipboard_limit(), |s| s.clip_keep = 700),
+        ];
+        for (key, line, limit, change) in cases {
+            fs::write(&path, format!("copy_ms=500\r\n{line}\r\n")).unwrap();
+            let lines = || fs::read_to_string(&path).unwrap().split('\n').filter(|l| l.contains(key)).map(str::to_string).collect::<Vec<_>>();
+            assert_eq!(limit(&read_at(&path).unwrap()), usize::MAX, "{key}");
+            // Unrelated edits, and one of the other limit.
+            for _ in 0..2 {
+                let (s, ()) = edit_at(&path, |s| Ok(s.copy_ms += 1)).unwrap();
+                assert_eq!((limit(&s), limit(&read_at(&path).unwrap())), (usize::MAX, usize::MAX), "{key}");
+                assert_eq!(lines(), [line]);
+            }
+            let (s, ()) = edit_at(&path, |s| Ok(change(s))).unwrap();
+            assert_eq!((limit(&s), limit(&read_at(&path).unwrap())), (700, 700), "{key}");
+            assert_eq!(lines(), [format!("{key}=700")]);
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn hotkey_of(s: &Settings, action: &str) -> Option<Hotkey> {

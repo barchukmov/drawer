@@ -81,7 +81,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let s = crate::settings::get();
             if s.clip_history {
                 if let Some(copied) = read(hwnd) {
-                    if let Err(e) = super::submit(true, move |st| st.add(copied, app_name(&from), s.clip_keep.max(1) as usize))
+                    if let Err(e) = super::submit(true, move |st| st.add(copied, app_name(&from), s.clipboard_limit()))
                         .and_then(|rx| rx.recv().map_err(|_| "Clipboard history stopped.".to_owned())?)
                     {
                         crate::log!("{e}");
