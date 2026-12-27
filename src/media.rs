@@ -297,7 +297,14 @@ mod tests {
         }
 
         fn take(&self, child: &Child) {
-            assert_ne!(unsafe { AssignProcessToJobObject(self.job(), child.as_raw_handle() as _) }, 0, "{}", std::io::Error::last_os_error());
+            // Windows refuses for a few ms while the job the last program was
+            // also in goes away.
+            let until = Instant::now() + Duration::from_secs(1);
+            while unsafe { AssignProcessToJobObject(self.job(), child.as_raw_handle() as _) } == 0 {
+                let e = std::io::Error::last_os_error();
+                assert!(Instant::now() < until, "{e}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         /// How many programs it has had, and how many run.
