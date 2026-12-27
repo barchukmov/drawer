@@ -7,19 +7,21 @@
 
 pub mod capture;
 pub mod copyq;
-mod picture;
+pub mod picture;
 pub mod store;
 pub mod window;
 
 use crate::actions::Ctx;
 pub use crate::base::messages::ClipboardVerb as Do;
 use crate::base::messages::{to_tray, to_window, Mode, ToTray, ToWindow};
+use crate::core::content::Body;
+use crate::core::formats::Formats;
 use crate::saved_texts::SavedText;
 use crate::ui::{self, Kind as Toast};
 use crate::{background, clip, spotlight};
 use std::collections::VecDeque;
 use std::sync::{mpsc, Mutex, OnceLock};
-use store::{Entry, Kind, Store};
+use store::Store;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -125,19 +127,20 @@ pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
         Do::Remove => return with(true, move |s| s.remove(&id)),
         _ => {}
     }
-    enum Output { Formats(Vec<(u32, Vec<u8>)>), Ocr(Vec<u8>) }
+    enum Output { Formats(Formats), Ocr(Vec<u8>) }
     let (formats, id) = with(false, move |s| {
         let entry = s.get(&id).ok_or("That copy is gone.")?;
         // Plain text for images is OCR. Read the file on the store worker,
         // then release the worker before waiting for the network.
-        if what == Do::ReadImage || what == Do::CopyPlain && entry.kind == Kind::Image {
-            if entry.kind != Kind::Image {
-                return Err("There's no image to read.".into());
+        match &entry.content.body {
+            Body::Image(i) if matches!(what, Do::ReadImage | Do::CopyPlain) => {
+                let png = std::fs::read(&i.png).map_err(|e| format!("Could not read the image: {e}"))?;
+                return Ok((Output::Ocr(png), id));
             }
-            let png = std::fs::read(store::file(s.dir(), &id, "png")).map_err(|e| format!("Could not read the image: {e}"))?;
-            return Ok((Output::Ocr(png), id));
+            _ if what == Do::ReadImage => return Err("There's no image to read.".into()),
+            _ => {}
         }
-        Ok((Output::Formats(formats(entry, s.dir(), what == Do::CopyPlain)?), id))
+        Ok((Output::Formats(entry.content.formats(what == Do::CopyPlain)?), id))
     })?;
     let formats = match formats {
         Output::Formats(formats) => formats,
@@ -153,13 +156,15 @@ pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
 fn copy_saved(hwnd: HWND, name: &str) -> Result<(), String> {
     let list = crate::settings::get().saved_texts;
     let t = crate::saved_texts::find(&list, name).filter(|t| t.is_set()).ok_or("That saved item is gone.")?;
-    let formats = match t.entry() {
-        None => vec![(clip::CF_UNICODETEXT, utf16(&t.to_copy()))],
-        Some(e) if e.kind == Kind::Files && !background({ let files = e.files.clone(); move || files.iter().any(|f| std::path::Path::new(f).exists()) }) => {
-            return Err(format!("{} is gone.", e.files.join(", ")));
+    let content = t.content();
+    if let Body::Files(files) = &content.body {
+        let paths = files.clone();
+        if !background(move || paths.iter().any(|f| f.exists())) {
+            let files: Vec<_> = files.iter().map(|f| f.to_string_lossy()).collect();
+            return Err(format!("{} is gone.", files.join(", ")));
         }
-        Some(e) => background(move || formats(&e, &crate::saved_texts::dir(), false))?,
-    };
+    }
+    let formats = background(move || content.formats(false))?;
     if !clip::put(hwnd, &formats) {
         return Err("Could not write the clipboard".into());
     }
@@ -186,39 +191,6 @@ fn import_copyq() -> Result<(), String> {
     Ok(())
 }
 
-fn utf16(s: &str) -> Vec<u8> {
-    s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
-}
-
-/// An entry as clipboard formats. `plain`: text without its formatting, and
-/// files as their paths.
-fn formats(e: &Entry, dir: &std::path::Path, plain: bool) -> Result<Vec<(u32, Vec<u8>)>, String> {
-    let read = |what: &str| std::fs::read(store::file(dir, &e.id, what));
-    Ok(match e.kind {
-        Kind::Text => {
-            let text = match e.long {
-                true => String::from_utf8_lossy(&read("txt").map_err(|e| format!("Could not read the text: {e}"))?).into_owned(),
-                false => e.text.clone(),
-            };
-            let mut v = vec![(clip::CF_UNICODETEXT, utf16(&text))];
-            if !plain {
-                for (what, name) in [("html", "HTML Format"), ("rtf", "Rich Text Format")] {
-                    v.extend(read(what).ok().map(|b| (clip::register(name), b)));
-                }
-            }
-            v
-        }
-        Kind::Files if plain => vec![(clip::CF_UNICODETEXT, utf16(&e.files.join("\r\n")))],
-        // To copy, even if they were cut then.
-        Kind::Files => vec![(capture::CF_HDROP, capture::drop_files(&e.files)), (clip::register("Preferred DropEffect"), 1u32.to_le_bytes().into())],
-        Kind::Image => {
-            let png = read("png").map_err(|e| format!("Could not read the image: {e}"))?;
-            let dib = picture::Picture::from_png(&png).ok_or("The image can't be read any more.")?.to_dib();
-            vec![(clip::register("PNG"), png), (capture::CF_DIB, dib)]
-        }
-    })
-}
-
 /// The action: shows the search window in Clipboard mode, or hides it if it
 /// shows that already.
 pub fn toggle(_: &Ctx) -> Result<(), String> {
@@ -228,6 +200,9 @@ pub fn toggle(_: &Ctx) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::content::{Content, Origin};
+    use std::path::PathBuf;
+    use store::Copied;
 
     #[test]
     fn only_requests_about_our_ids() {
@@ -258,5 +233,70 @@ mod tests {
         assert_eq!(next_request(), Some((Do::Pin, "0".into())));
         assert!(queue(here, (Do::Pin, "more".into())));
         REQUESTS.lock().unwrap().clear();
+    }
+
+    // What an entry puts on the clipboard (`core::formats`).
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The content of an entry with its files in a folder of the test's.
+    fn kept(name: &str, new: Copied) -> (Temp, Content) {
+        let dir = std::env::temp_dir().join(format!("drawer-test-formats-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Temp(dir.clone()), store::write_to(new, dir).unwrap().content)
+    }
+
+    fn text_of(f: &Formats) -> String {
+        assert_eq!(f[0].0, clip::CF_UNICODETEXT);
+        clip::text_of(&f[0].1)
+    }
+
+    #[test]
+    fn texts_whole_with_or_without_their_formatting() {
+        for text in ["one\r\nשתיים".to_string(), format!("{}\r\nend", "ש".repeat(16 << 10))] {
+            let (_t, c) = kept(&text.len().to_string(), Copied::Text { text: text.clone(), html: Some(b"<b>".to_vec()), rtf: None });
+            let (all, plain) = (c.formats(false).unwrap(), c.formats(true).unwrap());
+            assert_eq!((text_of(&all), text_of(&plain)), (text.clone(), text));
+            assert_eq!((&all[1..], plain.len()), (&[(clip::register("HTML Format"), b"<b>".to_vec())][..], 1));
+        }
+        let c = Content::plain("x".into(), Origin::Cleaned);
+        assert_eq!(c.formats(false).unwrap(), c.formats(true).unwrap());
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_left_out() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_t, c) = kept("held", Copied::Text { text: "a".into(), html: Some(b"<b>".to_vec()), rtf: None });
+        let Body::Text(t) = &c.body else { panic!() };
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(t.html.as_ref().unwrap()).unwrap();
+        assert!(c.formats(false).is_err() && c.formats(true).is_ok());
+        drop(held);
+        assert_eq!(c.formats(false).unwrap().len(), 2);
+
+        // a long text without its file isn't its start
+        let (_t, c) = kept("gone", Copied::Text { text: "a".repeat(20_000), html: None, rtf: None });
+        let Body::Text(t) = &c.body else { panic!() };
+        std::fs::remove_file(t.full.as_ref().unwrap()).unwrap();
+        assert!(c.formats(true).unwrap_err().starts_with("Could not read the text"));
+    }
+
+    #[test]
+    fn files_and_images_as_formats() {
+        let files = vec![r"C:\a b\ג.mov".to_string(), "D:\\".into()];
+        let (_t, c) = kept("files", Copied::Files(files.clone()));
+        let all = c.formats(false).unwrap();
+        assert_eq!(all, [(capture::CF_HDROP, capture::drop_files(&files)), (clip::register("Preferred DropEffect"), vec![1, 0, 0, 0])]);
+        assert_eq!(text_of(&c.formats(true).unwrap()), "C:\\a b\\ג.mov\r\nD:\\");
+
+        let png = include_bytes!("../../assets/logo.png");
+        let (_t, c) = kept("image", store::tests::picture_of(png));
+        let all = c.formats(false).unwrap();
+        assert_eq!(all[0], (clip::register("PNG"), png.to_vec()));
+        assert_eq!(all[1], (capture::CF_DIB, picture::Picture::from_png(png).unwrap().to_dib()));
     }
 }

@@ -59,6 +59,8 @@ const LAYERS: &[(&str, Layer)] = &[
     ("platform::**", Platform),
     ("base::**", Base),
     ("core::**", Core),
+    // The list of text steps: it names the features that do them.
+    ("core::steps", Features),
     ("search::**", Search),
     ("collections::**", Collections),
     ("features::**", Features),
@@ -215,7 +217,6 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("spotlight::sources", "spotlight::sources::pinned", 1),
     ("spotlight::sources", "spotlight::sources::texts", 1),
     ("spotlight::sources::everything", "tools", 2),
-    ("spotlight::sources::texts", "clipboard::window", 1),
     ("spotlight::sources::texts", "icons", 1),
     ("tasks", "cleanup", 6),
     ("tasks", "main", 1),

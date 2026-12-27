@@ -1,6 +1,11 @@
 #![allow(dead_code)]
 #[path = "../src/base/mod.rs"]
 mod base;
+// Only what the store needs of it: the rest of core stands on more.
+#[path = "../src/core"]
+mod core {
+    pub mod content;
+}
 #[path = "../src/spotlight/history.rs"]
 mod history;
 #[path = "../src/log.rs"]
