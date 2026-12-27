@@ -5,6 +5,9 @@
 //! Test code is scanned too. To classify a module, edit `LAYERS`. `ALLOWED` is
 //! today's violations and may only shrink.
 //!
+//! Module names brought in by `use` (under any name) are followed by lexical
+//! scope, and so is `extern crate self as name`.
+//!
 //! It reads source text, so it does not see what a macro expands to, or the
 //! module behind an item that another module re-exports.
 
@@ -146,76 +149,85 @@ const LAYERS: &[(&str, Layer)] = &[
     ("spotlight::watch", Ui),
 ];
 
-/// Today's upward imports, as (importing module, imported module). Only delete
-/// from this list: the test also fails on an entry that no longer happens.
+/// Today's upward imports, as (importing module, imported module, sites).
+///
+/// An entry allows a pair of modules, not particular lines: while `settings` may
+/// import `actions`, moving or swapping one such import for another passes. The
+/// third field limits that. It counts the sites, meaning every path written out
+/// (each name in a `use` group, each path in an expression) that makes the pair.
+///
+/// - More sites than the count fails. Move the new one down a layer, or raise the
+///   count knowing that you are adding to the debt.
+/// - Fewer passes; lower the count when you notice.
+/// - None fails: delete the entry.
 #[rustfmt::skip]
-const ALLOWED: &[(&str, &str)] = &[
-    ("actions", "clipboard"),
-    ("actions", "dictation"),
-    ("actions", "icons"),
-    ("actions", "jobs"),
-    ("actions", "main"),
-    ("actions", "spotlight"),
-    ("actions", "spotlight::bias"),
-    ("actions", "spotlight::control"),
-    ("bindings", "spotlight::bias"),
-    ("bindings", "spotlight::sources::everything"),
-    ("calibrate", "keys"),
-    ("calibrate", "main"),
-    ("clip", "log"),
-    ("clip", "main"),
-    ("clipboard", "jobs"),
-    ("clipboard", "main"),
-    ("clipboard", "spotlight"),
-    ("clipboard", "spotlight::control"),
-    ("clipboard", "ui"),
-    ("clipboard::capture", "clipboard"),
-    ("clipboard::capture", "clipboard::store"),
-    ("clipboard::capture", "log"),
-    ("clipboard::capture", "settings"),
-    ("converting", "spotlight::views"),
-    ("converting", "ui"),
-    ("dictation", "spotlight"),
-    ("dictation", "spotlight::control"),
-    ("dictation::mic", "dictation::wav"),
-    ("dictation::mic", "log"),
-    ("dictation::session", "jobs"),
-    ("dictation::session", "keys"),
-    ("dictation::session", "main"),
-    ("dictation::session", "ui"),
-    ("dictation::store", "dictation::wav"),
-    ("elevate", "log"),
-    ("elevate", "programs"),
-    ("elevate", "update"),
-    ("patterns", "icons"),
-    ("programs", "cleanup"),
-    ("programs", "dictation::engine"),
-    ("programs", "tools"),
-    ("saved_texts", "spotlight::bias"),
-    ("settings", "actions"),
-    ("settings", "bindings"),
-    ("settings", "saved_texts"),
-    ("settings", "spotlight::bias"),
-    ("settings", "spotlight::keys"),
-    ("snip", "main"),
-    ("snip", "toast"),
-    ("spotlight::engine", "patterns"),
-    ("spotlight::engine", "saved_texts"),
-    ("spotlight::rank", "saved_texts"),
-    ("spotlight::sources", "spotlight::sources::patterns"),
-    ("spotlight::sources", "spotlight::sources::pinned"),
-    ("spotlight::sources", "spotlight::sources::texts"),
-    ("spotlight::sources::everything", "tools"),
-    ("spotlight::sources::texts", "clipboard::window"),
-    ("spotlight::sources::texts", "icons"),
-    ("tasks", "cleanup"),
-    ("tasks", "main"),
-    ("tasks", "toast"),
-    ("tasks", "ui"),
-    ("tools", "main"),
-    ("tools", "spotlight"),
-    ("update", "ui"),
-    ("youtube", "ui"),
+const ALLOWED: &[(&str, &str, usize)] = &[
+    ("actions", "clipboard", 1),
+    ("actions", "dictation", 2),
+    ("actions", "icons", 1),
+    ("actions", "jobs", 10),
+    ("actions", "main", 3),
+    ("actions", "spotlight", 1),
+    ("actions", "spotlight::bias", 2),
+    ("actions", "spotlight::control", 1),
+    ("bindings", "spotlight::bias", 1),
+    ("bindings", "spotlight::sources::everything", 1),
+    ("calibrate", "keys", 4),
+    ("calibrate", "main", 4),
+    ("clip", "log", 3),
+    ("clip", "main", 3),
+    ("clipboard", "jobs", 1),
+    ("clipboard", "main", 4),
+    ("clipboard", "spotlight", 2),
+    ("clipboard", "spotlight::control", 2),
+    ("clipboard", "ui", 4),
+    ("clipboard::capture", "clipboard", 2),
+    ("clipboard::capture", "clipboard::store", 1),
+    ("clipboard::capture", "log", 5),
+    ("clipboard::capture", "settings", 1),
+    ("converting", "spotlight::views", 1),
+    ("converting", "ui", 1),
+    ("dictation", "spotlight", 1),
+    ("dictation", "spotlight::control", 2),
+    ("dictation::mic", "dictation::wav", 1),
+    ("dictation::mic", "log", 3),
+    ("dictation::session", "jobs", 2),
+    ("dictation::session", "keys", 2),
+    ("dictation::session", "main", 9),
+    ("dictation::session", "ui", 12),
+    ("dictation::store", "dictation::wav", 5),
+    ("elevate", "log", 1),
+    ("elevate", "programs", 1),
+    ("elevate", "update", 1),
+    ("patterns", "icons", 1),
+    ("programs", "cleanup", 1),
+    ("programs", "dictation::engine", 2),
+    ("programs", "tools", 1),
+    ("saved_texts", "spotlight::bias", 2),
+    ("settings", "actions", 11),
+    ("settings", "bindings", 33),
+    ("settings", "saved_texts", 7),
+    ("settings", "spotlight::bias", 3),
+    ("settings", "spotlight::keys", 29),
+    ("snip", "main", 3),
+    ("snip", "toast", 1),
+    ("spotlight::engine", "patterns", 1),
+    ("spotlight::engine", "saved_texts", 1),
+    ("spotlight::rank", "saved_texts", 2),
+    ("spotlight::sources", "spotlight::sources::patterns", 1),
+    ("spotlight::sources", "spotlight::sources::pinned", 1),
+    ("spotlight::sources", "spotlight::sources::texts", 1),
+    ("spotlight::sources::everything", "tools", 2),
+    ("spotlight::sources::texts", "clipboard::window", 1),
+    ("spotlight::sources::texts", "icons", 1),
+    ("tasks", "cleanup", 6),
+    ("tasks", "main", 1),
+    ("tasks", "toast", 4),
+    ("tasks", "ui", 7),
+    ("tools", "main", 1),
+    ("tools", "spotlight", 1),
+    ("update", "ui", 2),
+    ("youtube", "ui", 1),
 ];
 
 #[test]
@@ -257,9 +269,10 @@ fn layer_of(module: &str) -> Option<Layer> {
 }
 
 /// Everything wrong with these sources; empty when they pass.
-fn check(files: &[(String, String)], allowed: &[(&str, &str)]) -> Vec<String> {
+fn check(files: &[(String, String)], allowed: &[(&str, &str, usize)]) -> Vec<String> {
     let mut problems = Vec::new();
-    let mut violated = BTreeSet::new();
+    // Each violating pair, with the places that make it.
+    let mut violated: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
     let (modules, imports) = scan(files);
     for (file, module) in &modules {
         if layer_of(module).is_none() {
@@ -273,8 +286,8 @@ fn check(files: &[(String, String)], allowed: &[(&str, &str)]) -> Vec<String> {
         if a.may_import(b) {
             continue;
         }
-        violated.insert((from.as_str(), to.as_str()));
-        if allowed.contains(&(from.as_str(), to.as_str())) {
+        violated.entry((from.as_str(), to.as_str())).or_default().push(format!("src/{file}:{line} `{path}`"));
+        if allowed.iter().any(|(f, t, _)| (*f, *t) == (from.as_str(), to.as_str())) {
             continue;
         }
         let (rule, fix) = if a.height() == b.height() {
@@ -294,11 +307,17 @@ fn check(files: &[(String, String)], allowed: &[(&str, &str)]) -> Vec<String> {
             b.name(),
         ));
     }
-    for (from, to) in allowed {
-        if !violated.contains(&(*from, *to)) {
-            problems.push(format!(
+    for (from, to, count) in allowed {
+        match violated.get(&(*from, *to)) {
+            None => problems.push(format!(
                 "tests/layers.rs: (\"{from}\", \"{to}\") is in ALLOWED but no longer happens. Delete the entry."
-            ));
+            )),
+            Some(sites) if sites.len() > *count => problems.push(format!(
+                "tests/layers.rs: (\"{from}\", \"{to}\") is allowed {count} import sites but now has {}. Fix the new one, or knowingly raise the count in ALLOWED. The sites: {}",
+                sites.len(),
+                sites.join(", "),
+            )),
+            Some(_) => {}
         }
     }
     problems
@@ -315,10 +334,11 @@ struct Import {
 
 /// A path as found in one file, before it is resolved.
 struct Found {
-    /// The module it is written in, inline modules included.
+    /// Where it is written, below the file's module: the name of each inline
+    /// module and `{n}` for each other pair of braces.
     scope: Vec<String>,
     path: Vec<String>,
-    /// The name a `use` binds; `None` for a glob or an expression.
+    /// The name a `use` binds, `*` for a glob; `None` for an expression.
     binds: Option<String>,
     line: usize,
 }
@@ -330,13 +350,22 @@ struct Moved {
     path: String,
 }
 
+/// What `parse` finds in one file.
+#[derive(Default)]
+struct Parsed {
+    found: Vec<Found>,
+    moved: Vec<Moved>,
+    /// `extern crate self as name`.
+    crate_names: Vec<String>,
+}
+
 /// Returns (file, module) for every file, and every path from one module to another.
 fn scan(files: &[(String, String)]) -> (Vec<(String, String)>, Vec<Import>) {
     let parsed: Vec<_> = files.iter().map(|(file, src)| (file, parse(&tokens(src)))).collect();
 
     // A file is named by where it sits, unless a `#[path]` declaration renames it.
     let mut names: BTreeMap<&str, Vec<String>> = files.iter().map(|(f, _)| (f.as_str(), module_of(f))).collect();
-    for (file, (_, moved)) in &parsed {
+    for (file, Parsed { moved, .. }) in &parsed {
         for m in moved {
             let target = target_file(file, &m.inline, &m.path);
             let Some((key, _)) = files.iter().find(|(f, _)| *f == target) else { continue };
@@ -346,30 +375,39 @@ fn scan(files: &[(String, String)]) -> (Vec<(String, String)>, Vec<Import>) {
             names.insert(key, name);
         }
     }
-    let known: BTreeSet<String> = names.values().map(|m| m.join("::")).collect();
+    let in_crate = |file: &str, local: &[String]| [names[file].as_slice(), local].concat();
+    let mut table = Names {
+        modules: names.values().map(|m| m.join("::")).collect(),
+        uses: BTreeMap::new(),
+        crate_names: parsed.iter().flat_map(|(_, p)| p.crate_names.iter().cloned()).collect(),
+    };
+    // Every `use` first, so that the order they are written in does not matter.
+    for (file, p) in &parsed {
+        for f in &p.found {
+            let Some(binds) = &f.binds else { continue };
+            let uses = table.uses.entry(in_crate(file, &f.scope)).or_default();
+            uses.entry(binds.clone()).or_default().push(f.path.clone());
+        }
+    }
 
     let mut imports = Vec::new();
-    for (file, (found, _)) in &parsed {
+    for (file, p) in &parsed {
         let module = &names[file.as_str()];
-        let scope = |inline: &[String]| [module.as_slice(), inline].concat();
-        // Names that stand for a module, so that `alias::deeper` is followed too.
-        let mut aliases: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
-        for f in found {
-            let Some(binds) = &f.binds else { continue };
-            for full in resolve(&scope(&f.scope), &f.path, &known, &aliases) {
-                if known.contains(&full.join("::")) {
-                    aliases.entry(binds.clone()).or_default().push(full);
-                }
-            }
-        }
-        for f in found {
-            for full in resolve(&scope(&f.scope), &f.path, &known, &aliases) {
-                // The deepest module on the path; what is left is an item in it.
-                let to = (0..=full.len()).rev().map(|n| full[..n].join("::")).find(|m| m.is_empty() || known.contains(m));
-                let (from, to) = (display(&module.join("::")), display(&to.unwrap_or_default()));
-                if from != to {
-                    imports.push(Import { file: file.to_string(), line: f.line, path: f.path.join("::"), from, to });
-                }
+        for f in &p.found {
+            // For each target, the deepest module on the path; the rest is an item in it.
+            let targets: BTreeSet<String> = table
+                .resolve(&in_crate(file, &f.scope), &f.path, f.binds.is_some(), &mut BTreeSet::new())
+                .iter()
+                .map(|full| {
+                    let to = (0..=full.len()).rev().map(|n| full[..n].join("::")).find(|m| m.is_empty() || table.modules.contains(m));
+                    display(&to.unwrap_or_default())
+                })
+                .collect();
+            let from = display(&module.join("::"));
+            // `use ::name` was stored with `::` as a segment of its own.
+            let path = f.path.join("::").replacen("::::", "::", 1);
+            for to in targets.into_iter().filter(|to| *to != from) {
+                imports.push(Import { file: file.to_string(), line: f.line, path: path.clone(), from: from.clone(), to });
             }
         }
     }
@@ -411,31 +449,126 @@ fn target_file(file: &str, inline: &[String], path: &str) -> String {
     parts.join("/")
 }
 
-/// The full paths from the crate root that `path` may stand for; none if it
-/// leads outside the crate.
-fn resolve(
-    scope: &[String],
-    path: &[String],
-    known: &BTreeSet<String>,
-    aliases: &BTreeMap<String, Vec<Vec<String>>>,
-) -> Vec<Vec<String>> {
-    let Some(first) = path.first() else { return Vec::new() };
-    let after = |base: &[String], skip: usize| [base, &path[skip..]].concat();
-    match first.as_str() {
-        "crate" => vec![after(&[], 1)],
-        "self" => vec![after(scope, 1)],
-        "super" => {
-            let supers = path.iter().take_while(|s| *s == "super").count();
-            vec![after(&scope[..scope.len().saturating_sub(supers)], supers)]
+/// The module a scope is in: the scope without its blocks.
+fn module_part(scope: &[String]) -> Vec<String> {
+    scope.iter().filter(|s| !s.starts_with('{')).cloned().collect()
+}
+
+/// The names that paths are resolved against. A scope is a module's path, then
+/// whatever `Found::scope` adds inside its file.
+struct Names {
+    /// The modules that have a file.
+    modules: BTreeSet<String>,
+    /// Scope to what its `use`s bring in: name (`*` for a glob) to paths.
+    uses: BTreeMap<Vec<String>, BTreeMap<String, Vec<Vec<String>>>>,
+    /// Other names for the crate root.
+    crate_names: BTreeSet<String>,
+}
+
+/// The (scope, name) lookups under way, to stop `use a::a` and longer circles.
+type Seen = BTreeSet<(Vec<String>, String)>;
+
+impl Names {
+    fn has_module(&self, path: &[String]) -> bool {
+        path.is_empty() || self.modules.contains(&path.join("::")) || self.uses.contains_key(path)
+    }
+
+    /// The full paths from the crate root that `path`, written in `scope`, may
+    /// stand for; none if it leads outside the crate. `is_use` says that it is in
+    /// a `use`, where even the last segment may name a module.
+    fn resolve(&self, scope: &[String], path: &[String], is_use: bool, seen: &mut Seen) -> Vec<Vec<String>> {
+        let Some(first) = path.first() else { return Vec::new() };
+        let here = module_part(scope);
+        let after = |base: &[String], skip: usize| [base, &path[skip..]].concat();
+        let full = match first.as_str() {
+            "crate" => vec![after(&[], 1)],
+            "self" => vec![after(&here, 1)],
+            "super" => {
+                let supers = path.iter().take_while(|s| *s == "super").count();
+                vec![after(&here[..here.len().saturating_sub(supers)], supers)]
+            }
+            "::" if path.get(1).is_some_and(|n| self.crate_names.contains(n)) => vec![after(&[], 2)],
+            "::" => Vec::new(),
+            name => self.lookup(scope, name, seen).iter().map(|to| after(to, 1)).collect(),
+        };
+        full.iter().flat_map(|path| self.follow(&here, path, is_use, seen)).collect()
+    }
+
+    /// What a bare first segment stands for: the innermost block that brings the
+    /// name in wins, up to the module around it. Outer modules are not visible.
+    fn lookup(&self, scope: &[String], name: &str, seen: &mut Seen) -> Vec<Vec<String>> {
+        let mut scope = scope.to_vec();
+        loop {
+            let block = scope.last().is_some_and(|s| s.starts_with('{'));
+            if !block {
+                let child = [module_part(&scope), vec![name.to_string()]].concat();
+                if self.has_module(&child) {
+                    return vec![child];
+                }
+            }
+            if let Some(found) = self.imported(&scope, name, seen) {
+                return found;
+            }
+            if !block {
+                return if self.crate_names.contains(name) { vec![Vec::new()] } else { Vec::new() };
+            }
+            scope.pop();
         }
-        name => {
-            let child = [scope, &path[..1]].concat().join("::");
-            if known.contains(&child) {
-                vec![after(scope, 0)]
-            } else {
-                aliases.get(name).into_iter().flatten().map(|to| after(to, 1)).collect()
+    }
+
+    /// The modules that the `use`s of exactly this scope bring in as `name`;
+    /// empty if the name is something outside the crate, which still shadows.
+    /// `None` if they do not bring it in, or only as an item of the crate.
+    fn imported(&self, scope: &[String], name: &str, seen: &mut Seen) -> Option<Vec<Vec<String>>> {
+        let uses = self.uses.get(scope)?;
+        let key = (scope.to_vec(), name.to_string());
+        if !seen.insert(key.clone()) {
+            return None;
+        }
+        let (mut modules, mut outside) = (Vec::new(), false);
+        for path in uses.get(name).into_iter().flatten() {
+            let to = self.resolve(scope, path, true, seen);
+            outside |= to.is_empty();
+            modules.extend(to.into_iter().filter(|m| self.has_module(m)));
+        }
+        if modules.is_empty() && !outside {
+            for glob in uses.get("*").into_iter().flatten() {
+                for from in self.resolve(scope, glob, true, seen) {
+                    let child = [from.as_slice(), &[name.to_string()]].concat();
+                    if self.has_module(&child) {
+                        modules.push(child);
+                    } else if module_part(scope).starts_with(&from) {
+                        modules.extend(self.imported(&from, name, seen).into_iter().flatten());
+                    }
+                }
             }
         }
+        seen.remove(&key);
+        (outside || !modules.is_empty()).then_some(modules)
+    }
+
+    /// Replaces the `use`d module names that a path goes through, as in
+    /// `super::alias::x`. Only those of `writer`, the module the path is in, and
+    /// of the modules around it: a private `use` is not visible from elsewhere.
+    fn follow(&self, writer: &[String], path: &[String], is_use: bool, seen: &mut Seen) -> Vec<Vec<String>> {
+        let mut at = vec![Vec::new()];
+        for (n, name) in path.iter().enumerate() {
+            // Outside a `use`, the last segment is an item, whatever its name.
+            let may_be_module = is_use || n + 1 < path.len();
+            at = at
+                .into_iter()
+                .flat_map(|base: Vec<String>| {
+                    let child = [base.as_slice(), std::slice::from_ref(name)].concat();
+                    if may_be_module && writer.starts_with(&base) && !self.has_module(&child) {
+                        if let Some(to) = self.imported(&base, name, seen).filter(|to| !to.is_empty()) {
+                            return to;
+                        }
+                    }
+                    vec![child]
+                })
+                .collect();
+        }
+        at
     }
 }
 
@@ -547,16 +680,17 @@ fn is(t: &[(Token, usize)], i: usize, token: Token) -> bool {
     t.get(i).is_some_and(|(x, _)| *x == token)
 }
 
-fn parse(t: &[(Token, usize)]) -> (Vec<Found>, Vec<Moved>) {
+/// Words that may stand before the `::` of a `::name` path.
+const BEFORE_A_PATH: &[&str] = &["as", "break", "dyn", "else", "for", "if", "impl", "in", "match", "mut", "pub", "return", "where", "while"];
+
+fn parse(t: &[(Token, usize)]) -> Parsed {
     use Token::{Punct, Sep};
-    let (mut found, mut moved) = (Vec::new(), Vec::new());
-    // The inline modules around us, each with the brace depth of its body.
-    let mut inline: Vec<(String, usize)> = Vec::new();
-    let mut depth = 0;
+    let mut out = Parsed::default();
+    // The braces around us, as in `Found::scope`.
+    let mut scope: Vec<String> = Vec::new();
     let mut path_attr: Option<String> = None;
     let mut i = 0;
     while i < t.len() {
-        let scope = |inline: &[(String, usize)]| inline.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
         match &t[i].0 {
             Punct('#') if is(t, i + 1, Punct('[')) && word(t, i + 2) == Some("path") && is(t, i + 3, Punct('=')) => {
                 if let Some((Token::Str(s), _)) = t.get(i + 4) {
@@ -566,25 +700,27 @@ fn parse(t: &[(Token, usize)]) -> (Vec<Found>, Vec<Moved>) {
                 continue;
             }
             Punct('{') => {
-                depth += 1;
+                scope.push(format!("{{{i}}}"));
                 path_attr = None;
             }
-            Punct('}') => {
-                if inline.last().is_some_and(|(_, d)| *d == depth) {
-                    inline.pop();
-                }
-                depth = depth.saturating_sub(1);
-            }
+            Punct('}') => drop(scope.pop()),
             Punct(';') => path_attr = None,
             Token::Ident(w) if w == "mod" && word(t, i + 1).is_some() => {
                 let name = word(t, i + 1).unwrap().to_string();
                 if is(t, i + 2, Punct('{')) {
-                    inline.push((name, depth + 1));
-                } else if let Some(path) = path_attr.take() {
-                    moved.push(Moved { inline: scope(&inline), name, path });
+                    scope.push(name);
+                    path_attr = None;
+                    i += 3;
+                } else {
+                    if let Some(path) = path_attr.take() {
+                        out.moved.push(Moved { inline: module_part(&scope), name, path });
+                    }
+                    i += 2;
                 }
-                i += 2;
                 continue;
+            }
+            Token::Ident(w) if w == "extern" && word(t, i + 1) == Some("crate") && word(t, i + 2) == Some("self") && word(t, i + 3) == Some("as") => {
+                out.crate_names.extend(word(t, i + 4).map(String::from));
             }
             // Not the `use<..>` of a return type.
             Token::Ident(w) if w == "use" && !is(t, i + 1, Punct('<')) => {
@@ -592,29 +728,37 @@ fn parse(t: &[(Token, usize)]) -> (Vec<Found>, Vec<Moved>) {
                 let mut paths = Vec::new();
                 use_tree(t, &mut i, &[], &mut paths);
                 for (path, binds, line) in paths {
-                    found.push(Found { scope: scope(&inline), path, binds, line });
+                    out.found.push(Found { scope: scope.clone(), path, binds, line });
                 }
                 continue;
             }
             Token::Ident(first) if is(t, i + 1, Sep) => {
                 // Skip the middle of a path and `.method::<T>`, but not `..path`.
                 let before = |n: usize| i.checked_sub(n).map(|j| &t[j].0);
-                let inside = before(1) == Some(&Sep) || (before(1) == Some(&Punct('.')) && before(2) != Some(&Punct('.')));
+                // `::name` starts a path too; `a::name` and `Vec<T>::name` do not.
+                let leading = before(1) == Some(&Sep)
+                    && match before(2) {
+                        Some(Token::Ident(w)) => BEFORE_A_PATH.contains(&w.as_str()),
+                        Some(Punct('>')) => matches!(before(3), Some(Punct('-' | '='))),
+                        other => other != Some(&Sep),
+                    };
+                let inside = !leading
+                    && (before(1) == Some(&Sep) || (before(1) == Some(&Punct('.')) && before(2) != Some(&Punct('.'))));
                 if !inside {
                     let line = t[i].1;
-                    let mut path = vec![first.clone()];
+                    let mut path = if leading { vec!["::".into(), first.clone()] } else { vec![first.clone()] };
                     while is(t, i + 1, Sep) && word(t, i + 2).is_some() {
                         path.push(word(t, i + 2).unwrap().to_string());
                         i += 2;
                     }
-                    found.push(Found { scope: scope(&inline), path, binds: None, line });
+                    out.found.push(Found { scope: scope.clone(), path, binds: None, line });
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    (found, moved)
+    out
 }
 
 /// One branch of a `use` tree, as (full path, name it binds, line).
@@ -656,7 +800,7 @@ fn use_tree(t: &[(Token, usize)], i: &mut usize, prefix: &[String], out: &mut Ve
                 }
                 *i += 1;
             }
-            Punct('*') => out.push((path, None, line)),
+            Punct('*') => out.push((path, Some("*".into()), line)),
             _ => {}
         }
         return;
@@ -665,7 +809,7 @@ fn use_tree(t: &[(Token, usize)], i: &mut usize, prefix: &[String], out: &mut Ve
 
 // The scanner itself, on made-up sources in the target layout's directories.
 
-fn problems(files: &[(&str, &str)], allowed: &[(&str, &str)]) -> Vec<String> {
+fn problems(files: &[(&str, &str)], allowed: &[(&str, &str, usize)]) -> Vec<String> {
     let files: Vec<_> = files.iter().map(|(f, s)| (f.to_string(), s.to_string())).collect();
     check(&files, allowed)
 }
@@ -808,12 +952,12 @@ fn upward_fails_and_the_rest_passes() {
     let found = problems(&files, &[]);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].starts_with("src/base/a.rs:1:"), "{found:?}");
-    assert!(problems(&files, &[("base::a", "features::saved")]).is_empty());
+    assert!(problems(&files, &[("base::a", "features::saved", 1)]).is_empty());
 }
 
 #[test]
 fn a_stale_allowance_and_an_unplaced_module_fail() {
-    let found = problems(&[("base/a.rs", EMPTY), ("surprise.rs", EMPTY)], &[("base::a", "ui")]);
+    let found = problems(&[("base/a.rs", EMPTY), ("surprise.rs", EMPTY)], &[("base::a", "ui", 1)]);
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found[0].contains("`surprise` has no layer"));
     assert!(found[1].contains("Delete the entry"));
@@ -827,4 +971,79 @@ fn a_path_attribute_renames_the_file() {
         ("ui/u.rs", "use crate::base::storage::read;"),
     ]);
     assert_eq!(found, ["base::storage>ui::u 1", "ui::u>base::storage 1"]);
+}
+
+#[test]
+fn a_name_for_the_crate_is_the_crate() {
+    let user = "use drawer::ui::Thing;\nfn f() { drawer::ui::u::g(); ::drawer::ui::u::g() }\nfn h() -> ::drawer::ui::u::T {}\nuse ::drawer as d;\nfn i() { d::ui::u::g() }";
+    let found = edges(&[("base/a.rs", user), ("ui/mod.rs", EMPTY), ("ui/u.rs", EMPTY), ("main.rs", "extern crate self as drawer;")]);
+    assert_eq!(
+        found,
+        [
+            "base::a>ui 1",
+            "base::a>ui::u 2",
+            "base::a>ui::u 2",
+            "base::a>ui::u 3",
+            "base::a>main 4",
+            "base::a>ui::u 5",
+        ]
+    );
+    // Declared anywhere; without it the name is another crate's.
+    let elsewhere = ("features/b.rs", "#[macro_use]\nextern crate self as drawer;");
+    assert_eq!(edges(&[("base/a.rs", "use drawer::ui::u;"), ("ui/u.rs", EMPTY), elsewhere]), ["base::a>ui::u 1"]);
+    assert!(edges(&[("base/a.rs", user), ("ui/u.rs", EMPTY)]).is_empty());
+}
+
+#[test]
+fn a_name_means_what_its_own_scope_says() {
+    let siblings = "mod one {\n    use crate::ui::u as dep;\n    fn f() { dep::g() }\n}\nmod two {\n    use crate::base::b as dep;\n    fn f() { dep::g() }\n}\nfn outside() { dep::g() }";
+    assert_eq!(
+        edges(&[("features/a.rs", siblings), ("ui/u.rs", EMPTY), ("base/b.rs", EMPTY)]),
+        ["features::a>ui::u 2", "features::a>ui::u 3", "features::a>base::b 6", "features::a>base::b 7"]
+    );
+    // A block shadows its module until it ends, also with another crate's name.
+    let blocks = "use crate::base::b as dep;\nfn f() {\n    use crate::ui::u as dep;\n    if x { dep::g() }\n}\nfn g() { dep::g() }\nfn h() {\n    use other::dep;\n    dep::g()\n}";
+    assert_eq!(
+        edges(&[("features/a.rs", blocks), ("ui/u.rs", EMPTY), ("base/b.rs", EMPTY)]),
+        ["features::a>base::b 1", "features::a>ui::u 3", "features::a>ui::u 4", "features::a>base::b 6"]
+    );
+}
+
+#[test]
+fn names_may_be_used_before_they_are_declared() {
+    let src = "fn f() { c::g() }\nuse b as c;\nuse a::u as b;\nuse crate::ui as a;";
+    assert_eq!(
+        edges(&[("features/a.rs", src), ("ui/mod.rs", EMPTY), ("ui/u.rs", EMPTY)]),
+        ["features::a>ui::u 1", "features::a>ui::u 2", "features::a>ui::u 3", "features::a>ui 4"]
+    );
+}
+
+#[test]
+fn a_child_module_reaches_its_parents_names_only_through_super() {
+    let src = "use crate::ui::u as dep;\nmod glob {\n    use super::*;\n    fn f() { dep::g() }\n}\nmod named {\n    use super::dep as other;\n    fn f() { other::g() }\n}\nmod neither {\n    fn f() { dep::g() }\n}";
+    assert_eq!(
+        edges(&[("features/a.rs", src), ("ui/u.rs", EMPTY)]),
+        ["features::a>ui::u 1", "features::a>ui::u 4", "features::a>ui::u 7", "features::a>ui::u 8"]
+    );
+}
+
+#[test]
+fn a_function_is_not_taken_for_a_module_imported_under_its_name() {
+    let files = [
+        ("features/a/mod.rs", "mod b;\nfn f() { b::dep() }"),
+        ("features/a/b.rs", "use crate::ui::u as dep;\npub fn dep() {}\nmod tests {\n    fn f() { super::dep() }\n}"),
+        ("ui/u.rs", EMPTY),
+    ];
+    assert_eq!(edges(&files), ["features::a>features::a::b 2", "features::a::b>ui::u 1"]);
+}
+
+#[test]
+fn an_allowance_counts_its_sites() {
+    let files = [("base/a.rs", "use crate::ui::u::{one, two};"), ("ui/u.rs", EMPTY)];
+    assert!(problems(&files, &[("base::a", "ui::u", 2)]).is_empty());
+    assert!(problems(&files, &[("base::a", "ui::u", 3)]).is_empty());
+    let found = problems(&files, &[("base::a", "ui::u", 1)]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("is allowed 1 import sites but now has 2"), "{found:?}");
+    assert!(found[0].contains("src/base/a.rs:1 `crate::ui::u::two`"), "{found:?}");
 }
