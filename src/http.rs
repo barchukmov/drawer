@@ -125,32 +125,75 @@ fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, 
     }
 }
 
-/// POSTs JSON and parses a JSON reply. Non-200 replies become an error with
-/// the API's own message when it has one.
+/// POSTs JSON and parses a JSON reply. Errors have the status and what it
+/// means, never the reply: that can quote the text that was sent.
 pub fn post_json(url: &str, headers: &[(&str, &str)], body: &serde_json::Value, receive_timeout_ms: i32) -> Result<serde_json::Value, String> {
     let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     let r = request("POST", url, headers, Some(&bytes), (10_000, receive_timeout_ms))?;
-    let json: Option<serde_json::Value> = serde_json::from_str(&r.body).ok();
     if r.status != 200 {
-        return Err(format!("HTTP {}: {}", r.status, json.as_ref().and_then(api_error).unwrap_or_else(|| short(&r.body))));
+        return Err(format!("HTTP {}: {}", r.status, describe_status(r.status)));
     }
-    json.ok_or_else(|| format!("bad JSON reply: {}", short(&r.body)))
+    serde_json::from_str(&r.body).map_err(|_| "the reply was not valid JSON".into())
 }
 
-/// `{"error":{"message":..}}` (Google, Anthropic) or `[{"error":..}]`.
-pub fn api_error(j: &serde_json::Value) -> Option<String> {
-    let e = j.get("error").or_else(|| j.get(0)?.get("error"))?;
-    e.get("message")
-        .or_else(|| e.get("type"))
-        .and_then(|m| m.as_str())
-        .map(str::to_string)
-        .or_else(|| e.as_str().map(str::to_string))
+fn describe_status(status: u32) -> &'static str {
+    match status {
+        // Google answers 400 to a wrong key.
+        400 => "the request was not accepted, often a wrong key or setting",
+        401 => "the key was not accepted",
+        402 => "there is a billing problem with the account",
+        403 => "the key has no access to this",
+        404 => "not found, often a wrong model name",
+        408 | 504 => "the service took too long",
+        413 => "the request was too large",
+        429 => "too many requests, or the quota is used up",
+        503 | 529 => "the service is overloaded",
+        500..=599 => "the service had an error",
+        _ => "unexpected reply",
+    }
 }
 
-pub fn short(s: &str) -> String {
-    let s = s.trim();
-    match s.char_indices().nth(200) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.to_string(),
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A server on this PC that answers one request, and what that was.
+    pub fn answer_once(status: &str, body: &str) -> (u16, std::thread::JoinHandle<String>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let asked = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got);
+                let whole = text.split_once("\r\n\r\n").is_some_and(|(head, _)| {
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                    got.len() >= head.len() + 4 + length.unwrap_or(0)
+                });
+                if whole || n == 0 {
+                    break;
+                }
+            }
+            s.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        (port, asked)
+    }
+
+    fn post(status: &str, body: &str) -> Result<serde_json::Value, String> {
+        let (port, _asked) = answer_once(status, body);
+        post_json(&format!("http://127.0.0.1:{port}/x"), &[], &serde_json::json!({"text": "hi"}), 10_000)
+    }
+
+    #[test]
+    fn errors_never_quote_the_reply() {
+        assert_eq!(post("401 Unauthorized", r#"{"error":{"message":"SECRET"}}"#), Err("HTTP 401: the key was not accepted".into()));
+        assert_eq!(post("418 SECRET", "SECRET"), Err("HTTP 418: unexpected reply".into()));
+        assert_eq!(post("200 OK", "SECRET {"), Err("the reply was not valid JSON".into()));
+        assert_eq!(post("200 OK", r#"{"a":1}"#), Ok(serde_json::json!({"a": 1})));
     }
 }
