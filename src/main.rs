@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod base;
 mod bindings;
 mod calibrate;
 mod cleanup;

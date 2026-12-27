@@ -1,14 +1,18 @@
 //! The searches something was opened from, newest first, for Up in the bar
 //! (as a shell's history). In `drawer-searches.txt` next to the exe.
 
+use crate::base::storage;
+use std::path::Path;
+
 const MAX: usize = 100;
 
 fn file() -> std::path::PathBuf {
     std::env::current_exe().map(|p| p.with_file_name("drawer-searches.txt")).unwrap_or_else(|_| "drawer-searches.txt".into())
 }
 
+/// To show: none if they can't be read.
 pub fn list() -> Vec<String> {
-    parse(&std::fs::read_to_string(file()).unwrap_or_default())
+    parse(&storage::read(&file()).ok().flatten().unwrap_or_default())
 }
 
 fn parse(text: &str) -> Vec<String> {
@@ -16,7 +20,7 @@ fn parse(text: &str) -> Vec<String> {
 }
 
 pub fn clear() -> Result<(), String> {
-    super::history::edit_file(&file(), |_| String::new()).map_err(|e| format!("Could not clear recent searches: {e}"))
+    storage::edit(&file(), |_| Ok(String::new())).map_err(|e| format!("Could not clear recent searches: {e}"))
 }
 
 /// To the front, once.
@@ -25,9 +29,13 @@ pub fn remember(query: &str) {
     if query.is_empty() || query.contains(['\n', '\r']) {
         return;
     }
-    if let Err(e) = super::history::edit_file(&file(), |text| added(parse(text), query).join("\n") + "\n") {
-        crate::log!("could not save the recent searches: {e}");
+    if let Err(e) = add_to(&file(), query) {
+        crate::log!("{e}");
     }
+}
+
+fn add_to(path: &Path, query: &str) -> Result<(), String> {
+    storage::edit(path, |old| Ok(added(parse(old.unwrap_or_default()), query).join("\n") + "\n")).map_err(|e| e.about("the recent searches"))
 }
 
 fn added(mut list: Vec<String>, query: &str) -> Vec<String> {
@@ -45,5 +53,19 @@ mod tests {
         assert_eq!(list, ["b", "a"]);
         let long = (0..150).fold(Vec::new(), |l, i| super::added(l, &i.to_string()));
         assert_eq!((long.len(), long[0].as_str()), (super::MAX, "149"));
+    }
+
+    #[test]
+    fn one_more_never_costs_the_others() {
+        let dir = std::env::temp_dir().join(format!("drawer-searches-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawer-searches.txt");
+        super::add_to(&path, "a").unwrap();
+        super::add_to(&path, "b c").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"b c\na\n");
+        std::fs::write(&path, b"b c\na\n\xff").unwrap();
+        assert!(super::add_to(&path, "d").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"b c\na\n\xff");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

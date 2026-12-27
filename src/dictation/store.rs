@@ -6,9 +6,9 @@
 //! a failed save or a crash in between loses nothing.
 
 use super::wav;
+use crate::base::storage;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -92,11 +92,7 @@ impl Entry {
 
 /// The list as saved; empty if there's none yet.
 pub fn read(dir: &Path) -> std::io::Result<Vec<Entry>> {
-    match std::fs::read_to_string(list_path(dir)) {
-        Ok(t) => parse(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
+    storage::read(&list_path(dir))?.map_or(Ok(Vec::new()), |t| parse(&t))
 }
 
 /// One bad line fails all: the next save would drop it, and its text.
@@ -117,24 +113,34 @@ impl Store {
     /// empty one over it.
     pub fn open(dir: PathBuf) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-        let entries = read(&dir).map_err(|e| format!("Could not read the dictations: {e}"))?;
+        let failed = |e: std::io::Error| format!("Could not read the dictations: {e}");
+        let list = storage::read(&list_path(&dir)).map_err(|e| failed(e.into()))?;
+        let entries = parse(list.as_deref().unwrap_or_default()).map_err(failed)?;
         let mut s = Store { dir, entries, ids: 0 };
-        s.settle_removed();
-        let mut changed = s.adopt();
-        for e in s.entries.iter_mut().filter(|e| e.state == State::Working) {
-            e.state = State::Failed(INTERRUPTED.into());
-            changed = true;
-        }
-        if changed {
-            s.save()?;
+        s.settle_removed(list.is_some());
+        if s.recover() {
+            s.edit(|s| {
+                s.recover();
+                Ok(())
+            })?;
         }
         Ok(s)
     }
 
+    /// What Drawer was in the middle of when it stopped. Tells if anything
+    /// was. Once done, there's nothing more to it.
+    fn recover(&mut self) -> bool {
+        let mut changed = self.adopt();
+        for e in self.entries.iter_mut().filter(|e| e.state == State::Working) {
+            e.state = State::Failed(INTERRUPTED.into());
+            changed = true;
+        }
+        changed
+    }
+
     /// Recordings being removed when Drawer stopped: back if the list still
     /// has them, or if there's no list to say; else they go now.
-    fn settle_removed(&self) {
-        let listed = list_path(&self.dir).exists();
+    fn settle_removed(&self, listed: bool) {
         for f in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_suffix(".gone").filter(|id| is_id(id)) else { continue };
@@ -186,32 +192,34 @@ impl Store {
         }
     }
 
-    fn save(&self) -> Result<(), String> {
-        let failed = |e| format!("Could not save the dictations: {e}");
-        let text: String = self.entries.iter().map(|e| e.to_line() + "\n").collect();
-        // Renamed into place, so the window never reads half a list.
-        let tmp = self.dir.join("history.tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(failed)?;
-        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
-        drop(file);
-        let mut tries = 0;
-        loop {
-            match std::fs::rename(&tmp, list_path(&self.dir)) {
-                Ok(()) => return Ok(()),
-                Err(e) if tries == 10 => return Err(failed(e)),
-                // The window may be reading it just now.
-                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+    /// `change` works on the list as it is on disk now, and is saved entirely
+    /// or not at all. A list that's damaged meanwhile is left alone, as in
+    /// `open`; if it's gone, ours is written again.
+    fn edit(&mut self, change: impl FnOnce(&mut Store) -> Result<(), String>) -> Result<(), String> {
+        let mut before = self.entries.clone();
+        let saved = storage::edit(&list_path(&self.dir), |old| {
+            if let Some(text) = old {
+                self.entries = parse(text).map_err(|e| format!("Could not save the dictations: {e}"))?;
+                before = self.entries.clone();
             }
-            tries += 1;
-        }
+            change(self)?;
+            Ok(self.entries.iter().map(|e| e.to_line() + "\n").collect())
+        });
+        saved.map_err(|e| {
+            self.entries = before;
+            e.about("the dictations")
+        })
     }
 
     /// A new one comes first; then the oldest past `keep` go.
     pub fn add(&mut self, id: String, app: String, ms: u64, keep: usize, state: State) -> Result<(), String> {
-        let before = self.entries.clone();
-        self.entries.insert(0, Entry { id, time: now().as_secs(), app, ms, state, ..Default::default() });
+        let new = Entry { id, time: now().as_secs(), app, ms, state, ..Default::default() };
+        let first = |s: &mut Store| {
+            s.entries.insert(0, new);
+            Ok(())
+        };
         let mut n = 0;
-        self.drop_where(before, |_| {
+        self.drop_where(first, |_| {
             n += 1;
             n > keep.max(1)
         })
@@ -219,52 +227,50 @@ impl Store {
 
     /// Changes an entry, if it's still there.
     pub fn update(&mut self, id: &str, f: impl FnOnce(&mut Entry)) -> Result<(), String> {
-        let Some(e) = self.entries.iter_mut().find(|e| e.id == id) else { return Ok(()) };
-        let before = e.clone();
-        f(e);
-        self.save().inspect_err(|_| {
-            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-                *e = before;
+        self.edit(|s| {
+            if let Some(e) = s.entries.iter_mut().find(|e| e.id == id) {
+                f(e);
             }
+            Ok(())
         })
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
-        match self.get(id) {
-            None => return Err("That dictation is gone.".into()),
-            Some(e) if e.state == State::Working => return Err("It can't be removed while it's being transcribed.".into()),
-            Some(_) => {}
-        }
-        self.drop_where(self.entries.clone(), |e| e.id == id)?;
+        let can = |s: &mut Store| match s.get(id) {
+            None => Err("That dictation is gone.".into()),
+            Some(e) if e.state == State::Working => Err("It can't be removed while it's being transcribed.".into()),
+            Some(_) => Ok(()),
+        };
+        self.drop_where(can, |e| e.id == id)?;
         // Playing, say. Gone from the list alone, it would come back.
         if self.get(id).is_some() { Err("Its recording is in use, so it wasn't removed.".into()) } else { Ok(()) }
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
-        self.drop_where(self.entries.clone(), |_| true)?;
+        self.drop_where(|_| Ok(()), |_| true)?;
         if self.entries.iter().all(|e| e.state == State::Working) { Ok(()) } else { Err("A recording is in use, so not all dictations were cleared.".into()) }
     }
 
-    /// An entry goes with its recording; it stays while that's in use, or
-    /// being transcribed. If the list can't be saved it's as `before` again,
-    /// and so are the recordings.
-    fn drop_where(&mut self, before: Vec<Entry>, mut gone: impl FnMut(&Entry) -> bool) -> Result<(), String> {
+    /// After `first`, an entry goes with its recording; it stays while that's
+    /// in use, or being transcribed. If the list can't be saved it's as before
+    /// again, and so are the recordings.
+    fn drop_where(&mut self, first: impl FnOnce(&mut Store) -> Result<(), String>, mut gone: impl FnMut(&Entry) -> bool) -> Result<(), String> {
         let dir = self.dir.clone();
         let mut removed = Vec::new();
-        self.entries.retain(|e| {
-            if !gone(e) || e.state == State::Working {
-                return true;
-            }
-            match set_aside(&dir, &e.id) {
-                Ok(()) => removed.push(e.id.clone()),
-                Err(err) => crate::log!("could not remove recording {}: {err}", e.id),
-            }
-            removed.last() != Some(&e.id)
+        let saved = self.edit(|s| {
+            first(s)?;
+            s.entries.retain(|e| {
+                if !gone(e) || e.state == State::Working {
+                    return true;
+                }
+                match set_aside(&dir, &e.id) {
+                    Ok(()) => removed.push(e.id.clone()),
+                    Err(err) => crate::log!("could not remove recording {}: {err}", e.id),
+                }
+                removed.last() != Some(&e.id)
+            });
+            Ok(())
         });
-        let saved = self.save();
-        if saved.is_err() {
-            self.entries = before;
-        }
         for id in removed {
             let aside = dir.join(format!("{id}.gone"));
             let _ = if saved.is_ok() { std::fs::remove_file(aside) } else { std::fs::rename(aside, recording(&dir, &id)) };
@@ -392,7 +398,7 @@ mod tests {
         done(&mut s, &b);
         s.clear().unwrap();
         assert!(s.entries.is_empty() && read(s.dir()).unwrap().is_empty());
-        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 1); // the list alone
+        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 2); // the list and its lock alone
     }
 
     #[test]
@@ -408,6 +414,36 @@ mod tests {
         assert!(s.add(b, "Zed".into(), 1, 1, State::Working).is_err()); // it would push `a` out
         assert_eq!((&s.entries, &read(s.dir()).unwrap()), (&before, &before));
         assert!(recording(s.dir(), &a).exists());
+    }
+
+    #[test]
+    fn edits_start_from_what_is_on_disk() {
+        let (_t, mut a) = temp("fresh");
+        let mut b = Store::open(a.dir().into()).unwrap();
+        let first = add(&mut a, 10);
+        let second = "4102444800000-1".to_string();
+        b.add(second.clone(), "Zed".into(), 1, 10, State::Done).unwrap();
+        a.update(&first, |e| e.text = "x".into()).unwrap();
+        assert_eq!(ids(&a), [second.as_str(), &first]);
+        assert_eq!(read(a.dir()).unwrap(), a.entries);
+        // the list lost while Drawer runs isn't an empty one
+        std::fs::remove_file(list_path(a.dir())).unwrap();
+        done(&mut a, &first);
+        assert_eq!((ids(&a).len(), read(a.dir()).unwrap()), (2, a.entries.clone()));
+    }
+
+    #[test]
+    fn a_list_damaged_meanwhile_is_left_alone() {
+        let (_t, mut s) = temp("damaged-meanwhile");
+        let a = add(&mut s, 10);
+        done(&mut s, &a);
+        let before = s.entries.clone();
+        for bad in [&b"{\"id\":\n"[..], &[0xff], &[0; 9]] {
+            std::fs::write(list_path(s.dir()), bad).unwrap();
+            assert!(s.remove(&a).is_err() && s.clear().is_err() && s.update(&a, |e| e.text = "x".into()).is_err());
+            assert_eq!((std::fs::read(list_path(s.dir())).unwrap(), &s.entries), (bad.to_vec(), &before));
+            assert!(recording(s.dir(), &a).exists());
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
+use crate::base::storage;
 use crate::bindings::{self, Binding, Where};
 use crate::programs;
 use crate::saved_texts::{self, SavedText};
@@ -8,8 +9,6 @@ use crate::spotlight::keys;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::path::Path;
-use std::fs;
-use std::io::{ErrorKind, Write};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// A global shortcut: RegisterHotKey MOD_* flags + virtual key. vk 0 = off.
@@ -253,23 +252,25 @@ pub fn set(s: Settings) {
     *CURRENT.lock().unwrap() = Some(s);
 }
 
-/// Reads `name` next to the exe, falling back to the file langswap (drawer's
-/// old name) used, so settings and counters survive the rename.
-pub fn read_with_legacy(name: &str, legacy: &str) -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    std::fs::read_to_string(exe.with_file_name(name)).or_else(|_| std::fs::read_to_string(exe.with_file_name(legacy))).ok()
+/// Without a drawer.ini, the settings are langswap's (drawer's old name).
+fn read_at(path: &Path) -> Result<Settings, String> {
+    from_file(storage::read(path).map_err(|e| e.to_string())?.as_deref(), path)
 }
 
-fn read_at(path: &Path) -> Result<Settings, String> {
-    for file in [path.to_owned(), path.with_file_name("langswap.ini")] {
-        match fs::read_to_string(&file) {
-            Ok(text) if text.lines().any(|line| !line.trim_start().starts_with(';') && line.contains('=')) => return Ok(parse(&text)),
-            Ok(_) => return Err(format!("No settings could be read from {}.", file.display())),
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("Could not read {}: {e}", file.display())),
-        }
+/// `text` is what's in the file at `path`, None if there is none.
+fn from_file(text: Option<&str>, path: &Path) -> Result<Settings, String> {
+    let legacy = path.with_file_name("langswap.ini");
+    let old = if text.is_none() { storage::read(&legacy).map_err(|e| e.to_string())? } else { None };
+    let (text, path) = match (text, &old) {
+        (Some(text), _) => (text, path),
+        (None, Some(old)) => (old.as_str(), legacy.as_path()),
+        (None, None) => return Ok(Settings::default()),
+    };
+    if text.lines().any(|line| !line.trim_start().starts_with(';') && line.contains('=')) {
+        Ok(parse(text))
+    } else {
+        Err(format!("No settings could be read from {}.", path.display()))
     }
-    Ok(Settings::default())
 }
 
 fn path() -> Result<std::path::PathBuf, String> {
@@ -288,32 +289,23 @@ pub fn load() -> Settings {
     })
 }
 
-/// All processes serialize the entire read/edit/replace sequence. Lock a
-/// stable sibling because replacing drawer.ini changes its file identity.
+/// Changes the settings as they are on disk now, and saves them. Returns them
+/// with what `change` did.
 pub fn edit<T>(change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
     edit_at(&path()?, change)
 }
 
 fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
-    let failed = |e: std::io::Error| format!("Could not save {}: {e}", path.display());
-    let lock = fs::File::options().create(true).truncate(false).read(true).write(true).open(path.with_extension("ini.lock")).map_err(failed)?;
-    lock.lock().map_err(failed)?;
-    let mut s = read_at(path)?;
-    let result = change(&mut s)?;
-    let tmp = path.with_extension("ini.tmp");
-    // A leftover from an interrupted save is never published.
-    match fs::remove_file(&tmp) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(e)),
-        _ => {}
-    }
-    let mut file = fs::File::create_new(&tmp).map_err(failed)?;
-    let written = file.write_all(to_text(&s).as_bytes()).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(failed(e));
-    }
-    Ok((s, result))
+    let mut done = None;
+    storage::edit(path, |old| {
+        let mut s = from_file(old, path)?;
+        let result = change(&mut s)?;
+        let text = to_text(&s);
+        done = Some((s, result));
+        Ok(text)
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(done.expect("a saved edit has a result"))
 }
 
 /// Settings from drawer.ini's text; defaults for what it doesn't say.
@@ -525,6 +517,7 @@ pub fn describe(h: Hotkey) -> String {
 mod tests {
     use super::*;
     use crate::actions;
+    use std::fs;
 
     #[test]
     fn settings_transactions_preserve_other_edits_and_reject_unreadable_files() {
@@ -562,6 +555,15 @@ mod tests {
         fs::write(&path, [0xff]).unwrap();
         assert!(edit_at(&path, |_| Ok(())).is_err());
         assert_eq!(fs::read(&path).unwrap(), [0xff]);
+        // Nor is langswap's file nothing, when it's there but can't be read.
+        fs::remove_file(&path).unwrap();
+        fs::write(dir.join("langswap.ini"), [0xff]).unwrap();
+        assert!(read_at(&path).is_err() && edit_at(&path, |_| Ok(())).is_err());
+        assert!(!path.exists());
+        // An edit that says no is not saved, and says why.
+        fs::write(&path, "copy_ms=500").unwrap();
+        assert_eq!(edit_at(&path, |_| Err::<(), _>("Taken.".into())).err().as_deref(), Some("Taken."));
+        assert_eq!(fs::read(&path).unwrap(), b"copy_ms=500");
         fs::remove_dir_all(&dir).unwrap();
     }
 

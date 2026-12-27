@@ -1,0 +1,364 @@
+//! Drawer's own text files: read, and changed, in one way.
+//!
+//! Only a missing file is "nothing there". One that can't be read is an
+//! error, and is never written over. Several processes may change a file, so
+//! an edit has it to itself from the read to the replace, and others see
+//! either the old text or all of the new.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Whatever it is, the file is as it was.
+#[derive(Debug)]
+pub enum StorageError {
+    Read { path: PathBuf, error: io::Error },
+    Write { path: PathBuf, error: io::Error },
+    /// The edit itself said no, and why.
+    Refused(String),
+}
+
+impl StorageError {
+    /// For the user, who knows the file as `what`, not by its path.
+    pub fn about(&self, what: &str) -> String {
+        match self {
+            StorageError::Read { error, .. } => format!("Could not read {what}: {error}"),
+            StorageError::Write { error, .. } => format!("Could not save {what}: {error}"),
+            StorageError::Refused(why) => why.clone(),
+        }
+    }
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let path = match self {
+            StorageError::Read { path, .. } | StorageError::Write { path, .. } => path.display().to_string(),
+            StorageError::Refused(_) => String::new(),
+        };
+        f.write_str(&self.about(&path))
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<StorageError> for io::Error {
+    fn from(e: StorageError) -> io::Error {
+        match e {
+            StorageError::Read { error, .. } | StorageError::Write { error, .. } => error,
+            StorageError::Refused(why) => io::Error::other(why),
+        }
+    }
+}
+
+/// The file's text; None if there's no file. Doesn't wait for an edit: it
+/// gets the text from before it or after it.
+pub fn read(path: &Path) -> Result<Option<String>, StorageError> {
+    text(path).map_err(|error| StorageError::Read { path: path.into(), error })
+}
+
+/// Replaces the file's text with what `change` makes of it. `change` gets it
+/// fresh, None if there's no file, while no other edit can come between. If
+/// it fails, or anything else does, the file stays as it is.
+///
+/// `change` can't edit the same file again: it would wait for itself.
+pub fn edit(path: &Path, change: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), StorageError> {
+    let failed = |error| StorageError::Write { path: path.into(), error };
+    // Not the file itself, as that's another one after each edit.
+    let lock = File::options().write(true).create(true).truncate(false).open(beside(path, "lock")).map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    let old = patiently(|| text(path)).map_err(|error| StorageError::Read { path: path.into(), error })?;
+    let new = change(old.as_deref()).map_err(StorageError::Refused)?;
+    replace(path, &new).map_err(failed)
+}
+
+fn text(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The file's lock or temporary file. Builds before this one, which may be
+/// running, know them by these names: `drawer.ini.lock`, but
+/// `drawer-history.lock` for `drawer-history.tsv`.
+fn beside(path: &Path, what: &str) -> PathBuf {
+    if path.extension().is_some_and(|e| e == "ini") {
+        path.with_extension(format!("ini.{what}"))
+    } else {
+        path.with_extension(what)
+    }
+}
+
+/// Only what was entirely written, just now, takes the file's place. A
+/// temporary file left by a crash is emptied first; if it can't be, that's
+/// the end of it.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = beside(path, "tmp");
+    let mut file = File::create(&tmp)?;
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let done = written.and_then(|()| patiently(|| fs::rename(&tmp, path)));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Another program, or a window reading the file, may have it open for a
+/// moment, and Windows says no meanwhile.
+fn patiently<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..10 {
+        match f() {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(10)),
+            result => return result,
+        }
+    }
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// A directory of its own, removed at the end.
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let dir = std::env::temp_dir().join(format!("drawer-storage-{name}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            Temp(dir)
+        }
+        fn file(&self) -> PathBuf {
+            self.0.join("list.tsv")
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SHARE_READ: u32 = 1;
+
+    /// Others can read it, but not replace it.
+    fn hold(path: &Path) -> File {
+        File::options().read(true).share_mode(SHARE_READ).open(path).unwrap()
+    }
+
+    fn put(path: &Path, text: &str) -> Result<(), StorageError> {
+        edit(path, |_| Ok(text.into()))
+    }
+
+    /// One more line, on what's there.
+    fn append(path: &Path, line: &str) {
+        edit(path, |old| Ok(format!("{}{line}\n", old.unwrap_or_default()))).unwrap();
+    }
+
+    #[test]
+    fn only_a_missing_file_is_nothing() {
+        let t = Temp::new("missing");
+        assert_eq!(read(&t.file()).unwrap(), None);
+        edit(&t.file(), |old| {
+            assert_eq!(old, None);
+            Ok("a\n".into())
+        }).unwrap();
+        assert_eq!(read(&t.file()).unwrap().as_deref(), Some("a\n"));
+        // an empty one isn't missing
+        put(&t.file(), "").unwrap();
+        assert_eq!(read(&t.file()).unwrap().as_deref(), Some(""));
+        // no temporary file stays
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_written() {
+        let t = Temp::new("unreadable");
+        let never = |_: Option<&str>| -> Result<String, String> { panic!("edited what it couldn't read") };
+        fs::create_dir(t.file()).unwrap();
+        assert!(matches!(read(&t.file()), Err(StorageError::Read { .. })));
+        assert!(matches!(edit(&t.file(), never), Err(StorageError::Read { .. })));
+        assert!(t.file().is_dir());
+        // not text
+        let other = t.0.join("other.tsv");
+        fs::write(&other, [b'a', 0xff]).unwrap();
+        assert!(read(&other).is_err());
+        assert!(matches!(edit(&other, never), Err(StorageError::Read { .. })));
+        assert_eq!(fs::read(&other).unwrap(), [b'a', 0xff]);
+        // another program has it to itself
+        fs::write(&other, "kept").unwrap();
+        let held = File::options().read(true).share_mode(0).open(&other).unwrap();
+        assert!(read(&other).is_err());
+        assert!(matches!(edit(&other, never), Err(StorageError::Read { .. })));
+        drop(held);
+        assert_eq!(fs::read(&other).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_refused_edit_writes_nothing() {
+        let t = Temp::new("refused");
+        let no = |_: Option<&str>| Err("Not that.".to_string());
+        assert_eq!(edit(&t.file(), no).unwrap_err().to_string(), "Not that.");
+        assert!(!t.file().exists());
+        put(&t.file(), "kept").unwrap();
+        assert_eq!(edit(&t.file(), no).unwrap_err().about("the list"), "Not that.");
+        assert_eq!(fs::read(t.file()).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_file() {
+        let t = Temp::new("failed");
+        let before = "one\r\ntwo\n\n";
+        fs::write(t.file(), before).unwrap();
+        let tmp = beside(&t.file(), "tmp");
+        // The new text can't be written...
+        fs::create_dir(&tmp).unwrap();
+        assert!(matches!(put(&t.file(), "new"), Err(StorageError::Write { .. })));
+        assert_eq!(fs::read(t.file()).unwrap(), before.as_bytes());
+        fs::remove_dir(&tmp).unwrap();
+        // ...or can't take the file's place.
+        let held = hold(&t.file());
+        let e = put(&t.file(), "new").unwrap_err();
+        assert!(e.to_string().contains("list.tsv") && e.about("the list").starts_with("Could not save the list: "), "{e}");
+        drop(held);
+        assert_eq!(fs::read(t.file()).unwrap(), before.as_bytes());
+        assert!(!tmp.exists());
+        put(&t.file(), "new").unwrap();
+        assert_eq!(fs::read(t.file()).unwrap(), b"new");
+    }
+
+    #[test]
+    fn what_a_crash_left_is_never_published() {
+        let t = Temp::new("stale");
+        let tmp = beside(&t.file(), "tmp");
+        put(&t.file(), "good").unwrap();
+        fs::write(&tmp, "stale, and longer than the new text").unwrap();
+        // Not by an edit that fails, before or after it's written over...
+        assert!(edit(&t.file(), |_| Err("no".into())).is_err());
+        let held = hold(&tmp);
+        assert!(put(&t.file(), "new").is_err());
+        assert_eq!(fs::read(t.file()).unwrap(), b"good");
+        drop(held);
+        // ...nor by one that doesn't.
+        put(&t.file(), "new").unwrap();
+        assert_eq!(fs::read(t.file()).unwrap(), b"new");
+        assert!(!tmp.exists());
+    }
+
+    /// Let go at the third try, not after some time: a busy PC would make
+    /// that too late.
+    #[test]
+    fn waits_for_a_file_that_is_briefly_in_use() {
+        let t = Temp::new("busy");
+        let (new, tries) = (t.0.join("new"), std::cell::Cell::new(0));
+        fs::write(t.file(), "old").unwrap();
+        fs::write(&new, "new").unwrap();
+        let in_use = |share: u32| {
+            tries.set(0);
+            Some(File::options().read(true).share_mode(share).open(t.file()).unwrap())
+        };
+        let third = |held: &mut Option<File>| {
+            tries.set(tries.get() + 1);
+            if tries.get() == 3 {
+                *held = None;
+            }
+        };
+        let mut held = in_use(0);
+        let old = patiently(|| {
+            third(&mut held);
+            text(&t.file())
+        });
+        assert_eq!((old.unwrap().as_deref(), tries.get()), (Some("old"), 3));
+        let mut held = in_use(SHARE_READ);
+        patiently(|| {
+            third(&mut held);
+            fs::rename(&new, t.file())
+        }).unwrap();
+        assert_eq!((fs::read(t.file()).unwrap(), tries.get()), (b"new".to_vec(), 3));
+        // An edit waits so for both, and not for ever.
+        for share in [0, SHARE_READ] {
+            let _held = in_use(share);
+            let start = std::time::Instant::now();
+            assert!(put(&t.file(), "no").is_err());
+            assert!(start.elapsed() >= Duration::from_millis(100));
+        }
+        assert_eq!(fs::read(t.file()).unwrap(), b"new");
+    }
+
+    /// A build from before this module, and one after, must meet at these.
+    #[test]
+    fn lock_files_keep_their_names() {
+        for (file, lock, tmp) in [
+            ("drawer.ini", "drawer.ini.lock", "drawer.ini.tmp"),
+            ("drawer-history.tsv", "drawer-history.lock", "drawer-history.tmp"),
+            ("drawer-searches.txt", "drawer-searches.lock", "drawer-searches.tmp"),
+            ("drawer-bias.tsv", "drawer-bias.lock", "drawer-bias.tmp"),
+            ("drawer-usage.ini", "drawer-usage.ini.lock", "drawer-usage.ini.tmp"),
+            ("history.jsonl", "history.lock", "history.tmp"),
+        ] {
+            let path = Path::new(r"C:\a.b").join(file);
+            assert_eq!((beside(&path, "lock"), beside(&path, "tmp")), (path.with_file_name(lock), path.with_file_name(tmp)));
+        }
+    }
+
+    #[test]
+    fn waits_for_whoever_has_the_lock() {
+        let t = Temp::new("lock");
+        put(&t.file(), "old\n").unwrap();
+        // As the settings and the search ranks did it themselves.
+        let theirs = File::options().write(true).create(true).truncate(false).open(t.0.join("list.lock")).unwrap();
+        theirs.lock().unwrap();
+        std::thread::scope(|s| {
+            let ours = s.spawn(|| append(&t.file(), "ours"));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!ours.is_finished());
+            fs::write(t.file(), "theirs\n").unwrap();
+            drop(theirs);
+        });
+        assert_eq!(fs::read(t.file()).unwrap(), b"theirs\nours\n");
+    }
+
+    #[test]
+    fn no_edit_is_lost_among_threads() {
+        let t = Temp::new("threads");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let file = t.file();
+                s.spawn(move || (0..10).for_each(|n| append(&file, &format!("{i}-{n}"))));
+            }
+        });
+        let text = read(&t.file()).unwrap().unwrap();
+        let lines: std::collections::HashSet<_> = text.lines().collect();
+        assert_eq!((lines.len(), text.lines().count()), (80, 80));
+    }
+
+    /// What `no_edit_is_lost_among_processes` runs in others; nothing by itself.
+    const CHILD: &str = "DRAWER_STORAGE_CHILD";
+
+    #[test]
+    fn edits_as_another_process() {
+        let Some(path) = std::env::var_os(CHILD) else { return };
+        (0..15).for_each(|n| append(Path::new(&path), &format!("{}-{n}", std::process::id())));
+    }
+
+    #[test]
+    fn no_edit_is_lost_among_processes() {
+        let t = Temp::new("processes");
+        let test = concat!(module_path!(), "::edits_as_another_process").split_once("::").unwrap().1;
+        let mut others: Vec<_> = (0..3)
+            .map(|_| {
+                let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+                c.args(["--exact", test]).env(CHILD, t.file()).stdout(std::process::Stdio::null()).spawn().unwrap()
+            })
+            .collect();
+        (0..15).for_each(|n| append(&t.file(), &format!("here-{n}")));
+        assert!(others.iter_mut().all(|c| c.wait().unwrap().success()));
+        let text = read(&t.file()).unwrap().unwrap();
+        let lines: std::collections::HashSet<_> = text.lines().collect();
+        assert_eq!((lines.len(), text.lines().count()), (60, 60));
+    }
+}
