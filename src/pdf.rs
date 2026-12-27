@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Read as _, Write as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -28,6 +29,7 @@ const OURS: u32 = 1 << 31;
 
 const LOCKED: &str = "It's protected with a password";
 const DAMAGED: &str = "It's too damaged to read";
+const CANCELED: &str = "Canceled";
 
 pub enum Split {
     EachPage,
@@ -53,10 +55,16 @@ pub fn ranges(text: &str, count: usize) -> Option<Vec<(usize, usize)>> {
     text.split(',').map(range).collect()
 }
 
+/// Stop through the same cleanup path as a failed write.
+fn check(flow: ControlFlow<()>) -> Result<(), String> {
+    if flow.is_break() { Err(CANCELED.into()) } else { Ok(()) }
+}
+
 /// All pages of each file, in this order, into a new file beside the first.
-/// `progress` gets percents.
-pub fn combine(files: &[PathBuf], progress: &mut dyn FnMut(u32)) -> Result<PathBuf, String> {
+/// Percents can repeat. Break even at 100 to discard the file.
+pub fn combine(files: &[PathBuf], progress: &mut dyn FnMut(u32) -> ControlFlow<()>) -> Result<PathBuf, String> {
     let first = files.first().ok_or("There's nothing to combine")?;
+    check(progress(0))?;
     let sizes: Vec<u64> = files.iter().map(|f| f.metadata().map_or(1, |m| m.len().max(1))).collect();
     let total = sizes.iter().sum::<u64>().max(1);
     let mut name = stem(first);
@@ -65,28 +73,31 @@ pub fn combine(files: &[PathBuf], progress: &mut dyn FnMut(u32)) -> Result<PathB
     write_new(&folder(first), &name, |file| {
         let mut out = Out::new(file)?;
         for (path, size) in files.iter().zip(&sizes) {
+            let mut report = |part: f64| progress((((done as f64 + *size as f64 * part) * 100. / total as f64) as u32).min(99));
+            check(report(0.))?;
             let mut one = || {
                 let doc = Doc::open(path)?;
                 let all: Vec<usize> = (0..doc.pages.len()).collect();
                 let title = (files.len() > 1).then(|| stem(path).to_string_lossy().into_owned());
-                out.add(&doc, &all, title.as_deref(), &mut |part| progress(((done as f64 + *size as f64 * part) * 100. / total as f64) as u32))
+                out.add(&doc, &all, title.as_deref(), &mut report)
             };
             // Which one it is, when there are several.
             one().map_err(|e| match path.file_name() {
-                Some(n) if files.len() > 1 => format!("{}: {e}", n.to_string_lossy()),
+                Some(n) if files.len() > 1 && e != CANCELED => format!("{}: {e}", n.to_string_lossy()),
                 _ => e,
             })?;
             done += size;
         }
-        out.finish()
+        out.finish()?;
+        check(progress(100))
     })
-    .inspect(|_| progress(100))
 }
 
 /// A file for each, in a new folder beside the source; for a single range just
-/// the file, beside the source. Returns the file or folder. `progress` gets
-/// percents.
-pub fn separate(file: &Path, how: &Split, progress: &mut dyn FnMut(u32)) -> Result<PathBuf, String> {
+/// the file, beside the source. Returns the file or folder. Break at any
+/// percent, including 100, to discard all parts.
+pub fn separate(file: &Path, how: &Split, progress: &mut dyn FnMut(u32) -> ControlFlow<()>) -> Result<PathBuf, String> {
+    check(progress(0))?;
     let doc = Doc::open(file)?;
     let count = doc.pages.len();
     let each: Vec<(usize, usize)>;
@@ -101,39 +112,48 @@ pub fn separate(file: &Path, how: &Split, progress: &mut dyn FnMut(u32)) -> Resu
         return Err("It doesn't have those pages".into());
     }
     let wide = count.to_string().len();
-    let mut write = |dir: &Path, i: usize, (a, b): (usize, usize)| {
+    let part_name = |(a, b): (usize, usize)| {
         let mut name = stem(file);
         // With zeros before it, so they sort by page.
         name.push(if a == b { format!(" {a:0wide$}") } else { format!(" {a}-{b}") });
+        name
+    };
+    // Writes one under a temporary name.
+    let mut write = |dir: &Path, temp: String, i: usize, (a, b): (usize, usize)| {
+        let percent = |part: f64| ((i as f64 + part) * 100. / parts.len() as f64) as u32;
+        check(progress(percent(0.)))?;
         let picked: Vec<usize> = (a - 1..b).collect();
-        write_new(dir, &name, |f| {
+        write_temp(dir, &temp, |f| {
             let mut out = Out::new(f)?;
-            out.add(&doc, &picked, None, &mut |part| progress(((i as f64 + part) * 100. / parts.len() as f64) as u32))?;
-            out.finish()
+            out.add(&doc, &picked, None, &mut |part| progress(percent(part).min(99)))?;
+            out.finish()?;
+            check(progress(percent(1.)))
         })
     };
-    let made = if let (Split::Ranges(_), &[only]) = (how, &parts[..]) {
-        write(&folder(file), 0, only)?
-    } else {
-        let mut name = stem(file);
-        name.push(" pages");
-        let dir = new_folder(&folder(file), &name)?;
-        let mut made = Vec::new();
-        for (i, &part) in parts.iter().enumerate() {
-            match write(&dir, i, part) {
-                Ok(f) => made.push(f),
-                Err(e) => {
-                    // Only what's ours, in case something else was put there meanwhile.
-                    made.iter().for_each(|f| drop(std::fs::remove_file(f)));
-                    let _ = std::fs::remove_dir(&dir);
-                    return Err(e);
-                }
-            }
-        }
-        dir
-    };
-    progress(100);
-    Ok(made)
+    let pid = std::process::id();
+    if let (Split::Ranges(_), &[only]) = (how, &parts[..]) {
+        let dir = folder(file);
+        let temp = write(&dir, format!("pdf-{pid}"), 0, only)?;
+        return publish(&temp, &dir, &part_name(only));
+    }
+    let mut name = stem(file);
+    name.push(" pages");
+    let dir = new_folder(&folder(file), &name)?;
+    // None gets its own name before all are whole.
+    let mut ours = Vec::new();
+    let done = parts
+        .iter()
+        .enumerate()
+        // A number in each temporary name, so finding a free one stays quick.
+        .try_for_each(|(i, &part)| write(&dir, format!("pdf-{pid}-{i}"), i, part).map(|temp| ours.push(temp)))
+        .and_then(|()| ours.iter_mut().zip(parts).try_for_each(|(f, &part)| publish(f, &dir, &part_name(part)).map(|path| *f = path)));
+    if let Err(e) = done {
+        // Only what's ours, in case something else was put there meanwhile.
+        ours.iter().for_each(|f| drop(std::fs::remove_file(f)));
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
+    }
+    Ok(dir)
 }
 
 fn said(e: std::io::Error) -> String {
@@ -171,22 +191,42 @@ fn new_folder(dir: &Path, name: &OsString) -> Result<PathBuf, String> {
     unused(dir, name, "", |p| std::fs::create_dir(p))
 }
 
+/// A file that wasn't there.
+fn create(path: &Path) -> std::io::Result<File> {
+    File::options().write(true).create_new(true).open(path)
+}
+
 /// Writes a new PDF under a temporary name, and gives it its own when it's whole.
 fn write_new(dir: &Path, name: &OsString, write: impl FnOnce(File) -> Result<(), String>) -> Result<PathBuf, String> {
-    let create = |p: &Path| File::options().write(true).create_new(true).open(p);
+    let temp = write_temp(dir, &format!("pdf-{}", std::process::id()), write)?;
+    publish(&temp, dir, name)
+}
+
+/// Writes a PDF under a temporary name, which is returned if it's whole.
+fn write_temp(dir: &Path, name: &str, write: impl FnOnce(File) -> Result<(), String>) -> Result<PathBuf, String> {
     let held = RefCell::new(None);
-    let temp = unused(dir, &format!("pdf-{}", std::process::id()).into(), ".tmp", |p| create(p).map(|f| *held.borrow_mut() = Some(f)))?;
-    let done = held.into_inner().ok_or_else(String::new).and_then(write).and_then(|()| {
-        // An empty file holds the name, as renaming would replace what's there.
-        let path = unused(dir, name, ".pdf", create)?;
-        std::fs::rename(&temp, &path).map_err(|e| {
+    let temp = unused(dir, &name.into(), ".tmp", |p| create(p).map(|f| *held.borrow_mut() = Some(f)))?;
+    match held.into_inner().ok_or_else(String::new).and_then(write) {
+        Ok(()) => Ok(temp),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(e)
+        }
+    }
+}
+
+/// Gives a whole one its own name, or removes it.
+fn publish(temp: &Path, dir: &Path, name: &OsString) -> Result<PathBuf, String> {
+    // An empty file holds the name, as renaming would replace what's there.
+    let done = unused(dir, name, ".pdf", create).and_then(|path| match std::fs::rename(temp, &path) {
+        Ok(()) => Ok(path),
+        Err(e) => {
             let _ = std::fs::remove_file(&path);
-            said(e)
-        })?;
-        Ok(path)
+            Err(said(e))
+        }
     });
     if done.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(temp);
     }
     done
 }
@@ -1455,7 +1495,7 @@ impl Out {
 
     /// Copies these pages of a file. With a title, its bookmarks go under one
     /// with that.
-    fn add(&mut self, doc: &Doc, picked: &[usize], title: Option<&str>, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
+    fn add(&mut self, doc: &Doc, picked: &[usize], title: Option<&str>, progress: &mut dyn FnMut(f64) -> ControlFlow<()>) -> Result<(), String> {
         doc.spent.set(0);
         let root = doc.root();
         let form = doc.entry(&root, "AcroForm").dict().unwrap_or_default();
@@ -1474,6 +1514,7 @@ impl Out {
         // All get their numbers first, for links between them.
         let mut pages = Vec::new();
         for (n, given) in picked.iter().filter_map(|&i| doc.pages.get(i)) {
+            check(progress(0.))?;
             let new = copy.out.number();
             // The same page can be there twice.
             copy.new.entry(*n).or_insert(new);
@@ -1481,17 +1522,13 @@ impl Out {
             pages.push((*n, new, given));
         }
         let count = pages.len().max(1) as f64;
-        let mut last = 0;
         for (i, (n, new, given)) in pages.into_iter().enumerate() {
             copy.page(n, new, given)?;
-            copy.rest()?;
-            let percent = (i as f64 * 95. / count) as u32;
-            if percent != last {
-                last = percent;
-                progress(f64::from(percent) / 100.);
-            }
+            let before = i as f64 * 0.95 / count;
+            copy.rest(&mut || progress(before))?;
+            check(progress((i + 1) as f64 * 0.95 / count))?;
         }
-        copy.form(&form, &fields)?;
+        copy.form(&form, &fields, &mut || progress(0.95))?;
         copy.layers(&doc.entry(&root, "OCProperties").dict().unwrap_or_default());
         let one = title.is_none();
         // To one page there's no need of them.
@@ -1519,13 +1556,12 @@ impl Out {
                 copy.out.info = Obj::Ref(n);
             }
         }
-        copy.rest()?;
+        copy.rest(&mut || progress(0.95))?;
         let names = copy.names;
         self.form.names.extend(names);
         // Without this a page could have been left half empty.
         doc.check_time()?;
-        progress(1.);
-        Ok(())
+        check(progress(1.))
     }
 
     fn finish(mut self) -> Result<(), String> {
@@ -1718,9 +1754,11 @@ impl Copy<'_> {
         self.out.write(new, &Obj::Dict(d))
     }
 
-    /// Copies all that what's copied so far needs.
-    fn rest(&mut self) -> Result<(), String> {
+    /// Copies all that what's copied so far needs. That can be very much for
+    /// one page, so `go` is asked before each object.
+    fn rest(&mut self, go: &mut dyn FnMut() -> ControlFlow<()>) -> Result<(), String> {
         while let Some((n, new)) = self.next.pop() {
+            check(go())?;
             let (o, data) = self.doc.load(n).unwrap_or((Obj::Null, None));
             let Obj::Dict(mut d) = o else {
                 let o = self.value(o);
@@ -1851,7 +1889,7 @@ impl Copy<'_> {
         self.names.push(name);
     }
 
-    fn form(&mut self, form: &Dict, fields: &[Obj]) -> Result<(), String> {
+    fn form(&mut self, form: &Dict, fields: &[Obj], go: &mut dyn FnMut() -> ControlFlow<()>) -> Result<(), String> {
         let here = |c: &Self, list: &[Obj]| list.iter().filter_map(|o| c.new.get(&o.reference().filter(|n| !c.signed.contains(n))?)).map(|n| Obj::Ref(*n)).collect::<Vec<_>>();
         let mine = here(self, fields);
         if mine.is_empty() {
@@ -1874,7 +1912,7 @@ impl Copy<'_> {
                 self.out.form.resources.entry(kind.clone()).or_default().insert(key, o);
             }
         }
-        self.rest()
+        self.rest(go)
     }
 
     /// Which layers there are, and which don't show.
@@ -1954,6 +1992,7 @@ impl Copy<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ControlFlow::{Break, Continue};
 
     /// A PDF of these objects, "12 0 obj" first, with a table of places.
     fn built(objects: &[&str], trailer: &str) -> Vec<u8> {
@@ -2051,11 +2090,203 @@ mod tests {
         }
     }
 
+    /// Every file and folder in `dir` and in those, with what the files hold.
+    fn everything(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut all = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                all.extend(everything(&path));
+                all.insert(path, None);
+            } else {
+                let b = std::fs::read(&path).unwrap();
+                all.insert(path, Some(b));
+            }
+        }
+        all
+    }
+
+    /// Stops the work at each of its questions in turn, the last one before
+    /// publication too.
+    #[test]
+    fn stopped_at_any_point_leaves_nothing() {
+        type Work<'a> = &'a dyn Fn(&mut dyn FnMut(u32) -> ControlFlow<()>) -> Result<PathBuf, String>;
+        let dir = Folder::new("cancel-anywhere");
+        let (a, b) = (dir.file("a.pdf", &two(&[])), dir.file("b.pdf", &two(&[])));
+        // What's there already, under the names the results would have.
+        dir.file("a combined.pdf", b"keep");
+        dir.file("a 1.pdf", b"keep");
+        std::fs::create_dir(dir.0.join("a pages")).unwrap();
+        dir.file("a pages/a 1.pdf", b"keep");
+        let before = everything(&dir.0);
+        let works: [Work; 4] = [
+            &|p| combine(&[a.clone(), b.clone()], p),
+            &|p| separate(&a, &Split::Ranges(vec![(1, 1)]), p),
+            &|p| separate(&a, &Split::EachPage, p),
+            &|p| separate(&a, &Split::Ranges(vec![(1, 2), (2, 2), (2, 2)]), p),
+        ];
+        for (i, work) in works.iter().enumerate() {
+            let mut said = Vec::new();
+            let made = work(&mut |p| {
+                said.push(p);
+                Continue(())
+            })
+            .unwrap();
+            assert!(said.is_sorted() && said.first() == Some(&0) && said.last() == Some(&100), "{i}: {said:?}");
+            // Only the last says it's all done.
+            assert_eq!(said.iter().filter(|p| **p == 100).count(), 1, "{i}: {said:?}");
+            if made.is_dir() {
+                std::fs::remove_dir_all(made).unwrap();
+            } else {
+                std::fs::remove_file(made).unwrap();
+            }
+            for stop in 0..said.len() {
+                let mut asked = 0;
+                let result = work(&mut |_| {
+                    asked += 1;
+                    if asked > stop { Break(()) } else { Continue(()) }
+                });
+                assert_eq!(result.unwrap_err(), CANCELED, "{i} at {stop}");
+                assert_eq!(asked, stop + 1, "{i}: went on after being stopped");
+                assert!(everything(&dir.0) == before, "{i} at {stop}: {:?}", everything(&dir.0).keys());
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_combine_after_some_pages() {
+        let dir = Folder::new("cancel-pages");
+        let pages = format!("2 0 obj\n<</Type/Pages/Kids[{}]/Count 300>>", "3 0 R ".repeat(300));
+        let pdf = built(&["1 0 obj\n<</Type/Catalog/Pages 2 0 R>>", &pages, "3 0 obj\n<</Type/Page/Parent 2 0 R>>"], "/Size 4/Root 1 0 R");
+        let src = dir.file("a.pdf", &pdf);
+        let temp = dir.0.join(format!("pdf-{}.tmp", std::process::id()));
+        // Numbering the pages is 300 questions, so this is 50 pages into copying.
+        let mut asked = 0;
+        let result = combine(&[src], &mut |_| {
+            asked += 1;
+            if asked < 352 {
+                return Continue(());
+            }
+            assert!(temp.is_file());
+            Break(())
+        });
+        assert_eq!(result.unwrap_err(), CANCELED);
+        assert_eq!(asked, 352);
+        assert_eq!(dir.names(), ["a.pdf"]);
+    }
+
+    /// One page can need much of the file.
+    #[test]
+    fn cancel_among_one_pages_objects() {
+        let dir = Folder::new("cancel-objects");
+        let refs: String = (10..210).map(|n| format!("{n} 0 R ")).collect();
+        let notes: Vec<String> = (10..210).map(|n| format!("{n} 0 obj\n<</Type/Annot/Subtype/Text>>")).collect();
+        let page = format!("3 0 obj\n<</Type/Page/Annots[{refs}]>>");
+        let mut objects = vec!["1 0 obj\n<</Type/Catalog/Pages 2 0 R>>", "2 0 obj\n<</Type/Pages/Kids[3 0 R]/Count 1>>", &page];
+        objects.extend(notes.iter().map(String::as_str));
+        let src = dir.file("a.pdf", &built(&objects, "/Root 1 0 R"));
+        let mut asked = 0;
+        let result = separate(&src, &Split::EachPage, &mut |_| {
+            asked += 1;
+            if asked < 50 { Continue(()) } else { Break(()) }
+        });
+        assert_eq!(result.unwrap_err(), CANCELED);
+        assert_eq!(asked, 50);
+        assert_eq!(dir.names(), ["a.pdf"]);
+    }
+
+    #[test]
+    fn parts_get_their_names_at_the_end_and_others_files_stay() {
+        let dir = Folder::new("cancel-parts");
+        let src = dir.file("a.pdf", &two(&[]));
+        let folder = dir.0.join("a pages");
+        let other = folder.join("other.pdf");
+        let result = separate(&src, &Split::EachPage, &mut |p| {
+            if p < 100 {
+                return Continue(());
+            }
+            // Both are written, and neither is out under its name.
+            assert!(!folder.join("a 1.pdf").exists() && !folder.join("a 2.pdf").exists());
+            std::fs::write(&other, b"keep").unwrap();
+            Break(())
+        });
+        assert_eq!(result.unwrap_err(), CANCELED);
+        assert_eq!(everything(&folder), BTreeMap::from([(other, Some(b"keep".to_vec()))]));
+    }
+
+    #[test]
+    fn a_part_that_cant_be_named_takes_the_others_with_it() {
+        let dir = Folder::new("failed-rename");
+        let src = dir.file("a.pdf", &two(&[]));
+        let second = dir.0.join("a pages").join(format!("pdf-{}-1.tmp", std::process::id()));
+        let result = separate(&src, &Split::EachPage, &mut |p| {
+            if p == 100 {
+                std::fs::remove_file(&second).unwrap();
+            }
+            Continue(())
+        });
+        assert!(result.is_err());
+        assert_eq!(dir.names(), ["a.pdf"]);
+    }
+
+    /// Windows takes names up to 255 long, so these can't be written.
+    #[test]
+    fn a_name_that_cant_be_written_leaves_nothing() {
+        let dir = Folder::new("too-long");
+        let go = |_: u32| Continue(());
+        // "… combined.pdf" is too long.
+        let src = dir.file(&format!("{}.pdf", "a".repeat(245)), &two(&[]));
+        assert!(combine(std::slice::from_ref(&src), &mut { go }).is_err());
+        assert_eq!(everything(&dir.0).len(), 1);
+        std::fs::remove_file(src).unwrap();
+        // The folder and the first part fit, the second part doesn't.
+        let stem = "a".repeat(249);
+        let src = dir.file(&format!("{stem}.pdf"), &two(&[]));
+        let mut last = 0;
+        let result = separate(&src, &Split::Ranges(vec![(1, 1), (1, 2)]), &mut |p| {
+            last = p;
+            Continue(())
+        });
+        assert!(result.is_err());
+        assert_eq!(last, 100, "both were written");
+        assert_eq!(everything(&dir.0).len(), 1);
+    }
+
+    /// The sizes and hashes of what was written before the work could be stopped
+    /// (commit b850574). A newer compressor can change them too.
+    #[test]
+    fn what_isnt_stopped_is_written_as_before() {
+        let dir = Folder::new("same-bytes");
+        let (a, b) = (dir.file("a.pdf", &two(&[])), dir.file("b.pdf", &two(&[])));
+        let go = &mut |_: u32| Continue(());
+        combine(&[a.clone(), b.clone()], go).unwrap();
+        separate(&a, &Split::EachPage, go).unwrap();
+        separate(&a, &Split::Ranges(vec![(1, 2)]), go).unwrap();
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+        let made: Vec<_> = everything(&dir.0)
+            .into_iter()
+            .filter_map(|(path, bytes)| {
+                let bytes = bytes?;
+                // FNV-1a.
+                let hash = bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01B3));
+                Some((path.strip_prefix(&dir.0).unwrap().to_string_lossy().replace('\\', "/"), bytes.len(), hash))
+            })
+            .collect();
+        let before = [
+            ("a 1-2.pdf", 854, 0x45D3_A863_CA2F_65DF),
+            ("a combined.pdf", 1146, 0x6EEE_F5C5_673A_6982),
+            ("a pages/a 1.pdf", 756, 0x25C8_0174_390C_75F8),
+            ("a pages/a 2.pdf", 720, 0x82F2_CE28_DE02_DD0A),
+        ];
+        assert_eq!(made, before.map(|(name, len, hash)| (name.to_string(), len, hash)));
+    }
+
     #[test]
     fn separated_page_has_only_what_it_needs() {
         let dir = Folder::new("one");
         let src = dir.file("a.pdf", &two(&[]));
-        let made = separate(&src, &Split::Ranges(vec![(1, 1)]), &mut |_| {}).unwrap();
+        let made = separate(&src, &Split::Ranges(vec![(1, 1)]), &mut |_| ControlFlow::Continue(())).unwrap();
         assert_eq!(made, dir.0.join("a 1.pdf"));
         let doc = Doc::open(&made).unwrap();
         let p = page(&doc, 0);
@@ -2071,7 +2302,7 @@ mod tests {
         assert_eq!(text.matches("/Widget").count(), 1);
         assert!(text.contains("/AcroForm") && !text.contains("/Outlines"));
         // Again: a new name, and the same bytes.
-        let again = separate(&src, &Split::Ranges(vec![(1, 1)]), &mut |_| {}).unwrap();
+        let again = separate(&src, &Split::Ranges(vec![(1, 1)]), &mut |_| ControlFlow::Continue(())).unwrap();
         assert_eq!(again, dir.0.join("a 1 2.pdf"));
         assert_eq!(std::fs::read(made).unwrap(), std::fs::read(again).unwrap());
     }
@@ -2081,17 +2312,20 @@ mod tests {
         let dir = Folder::new("each");
         let src = dir.file("a.pdf", &two(&[]));
         let mut said = Vec::new();
-        let made = separate(&src, &Split::EachPage, &mut |p| said.push(p)).unwrap();
+        let made = separate(&src, &Split::EachPage, &mut |p| {
+            said.push(p);
+            ControlFlow::Continue(())
+        }).unwrap();
         assert_eq!(made, dir.0.join("a pages"));
         assert_eq!(Folder(made).names(), ["a 1.pdf", "a 2.pdf"]);
         assert!(said.is_sorted() && said.last() == Some(&100));
-        let made = separate(&src, &Split::Ranges(vec![(1, 2), (2, 2), (2, 2)]), &mut |_| {}).unwrap();
+        let made = separate(&src, &Split::Ranges(vec![(1, 2), (2, 2), (2, 2)]), &mut |_| ControlFlow::Continue(())).unwrap();
         let both = Doc::open(&made.join("a 1-2.pdf")).unwrap();
         assert_eq!(both.pages.len(), 2);
         assert_eq!(both.bookmarks().len(), 1);
         assert_eq!(all_text(&both).matches("/Dest").count(), 3); // two links and a bookmark
         assert_eq!(Folder(made).names(), ["a 1-2.pdf", "a 2 2.pdf", "a 2.pdf"]);
-        assert!(separate(&src, &Split::Ranges(vec![(2, 3)]), &mut |_| {}).is_err());
+        assert!(separate(&src, &Split::Ranges(vec![(2, 3)]), &mut |_| ControlFlow::Continue(())).is_err());
         assert_eq!(dir.names(), ["a.pdf"]);
     }
 
@@ -2099,7 +2333,7 @@ mod tests {
     fn combined() {
         let dir = Folder::new("combine");
         let (a, b) = (dir.file("a.pdf", &two(&[])), dir.file("b é.pdf", &two(&[])));
-        let made = combine(&[a.clone(), b.clone(), a.clone()], &mut |_| {}).unwrap();
+        let made = combine(&[a.clone(), b.clone(), a.clone()], &mut |_| ControlFlow::Continue(())).unwrap();
         assert_eq!(made, dir.0.join("a combined.pdf"));
         let doc = Doc::open(&made).unwrap();
         assert_eq!(doc.pages.len(), 6);
@@ -2117,7 +2351,7 @@ mod tests {
         assert_eq!(names, [&b"name"[..], b"name 2", b"name 3"]);
         // One that can't be read leaves nothing behind.
         let bad = dir.file("bad.pdf", b"no");
-        assert_eq!(combine(&[a, bad], &mut |_| {}).unwrap_err(), "bad.pdf: It isn't a PDF");
+        assert_eq!(combine(&[a, bad], &mut |_| ControlFlow::Continue(())).unwrap_err(), "bad.pdf: It isn't a PDF");
         assert_eq!(dir.names(), ["a combined.pdf", "a.pdf", "b é.pdf", "bad.pdf"]);
     }
 
@@ -2137,7 +2371,7 @@ mod tests {
             ],
             "/Root 1 0 R",
         );
-        let doc = Doc::open(&combine(&[dir.file("a.pdf", &b)], &mut |_| {}).unwrap()).unwrap();
+        let doc = Doc::open(&combine(&[dir.file("a.pdf", &b)], &mut |_| ControlFlow::Continue(())).unwrap()).unwrap();
         let text = all_text(&doc);
         assert!(text.matches("/Stamp").count() == 2 && text.matches("/Widget").count() == 1 && !text.contains("/V "), "{text}");
         let form = doc.entry(&doc.root(), "AcroForm").dict().unwrap();
@@ -2158,7 +2392,7 @@ mod tests {
             ],
             "/Root 1 0 R",
         );
-        let doc = Doc::open(&combine(&[dir.file("a.pdf", &b)], &mut |_| {}).unwrap()).unwrap();
+        let doc = Doc::open(&combine(&[dir.file("a.pdf", &b)], &mut |_| ControlFlow::Continue(())).unwrap()).unwrap();
         let all = doc.entry(&doc.root(), "OCProperties").dict().unwrap();
         assert_eq!(doc.entry(&all, "OCGs").array().unwrap().len(), 2);
         let d = doc.entry(&all, "D").dict().unwrap();
@@ -2285,7 +2519,7 @@ mod tests {
     fn damaged_files() {
         let mut samples = vec![two(&[])];
         let dir = Folder::new("fuzz");
-        let packed = combine(&[dir.file("a.pdf", &two(&[])), dir.file("b.pdf", &two(&[]))], &mut |_| {}).unwrap();
+        let packed = combine(&[dir.file("a.pdf", &two(&[])), dir.file("b.pdf", &two(&[]))], &mut |_| ControlFlow::Continue(())).unwrap();
         samples.push(std::fs::read(packed).unwrap());
         if let Ok(list) = std::env::var("PDF_FUZZ") {
             let real = std::fs::read_to_string(list).unwrap();
@@ -2337,7 +2571,7 @@ mod tests {
                             read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let mut out = Out::new(File::create(dir.0.join(format!("{worker}.out"))).unwrap()).unwrap();
                             let all: Vec<usize> = (0..doc.pages.len()).collect();
-                            let done = out.add(&doc, &all, Some("t"), &mut |_| {}).and_then(|()| out.finish());
+                            let done = out.add(&doc, &all, Some("t"), &mut |_| ControlFlow::Continue(())).and_then(|()| out.finish());
                             if done.is_ok() {
                                 assert_eq!(pages(&dir.0.join(format!("{worker}.out"))), Ok(all.len()));
                             }

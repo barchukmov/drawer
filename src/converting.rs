@@ -9,6 +9,7 @@ use crate::tasks::{self, Finished, Task};
 use crate::ui::Place;
 use crate::{media, programs};
 use serde_json::{json, Value};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::HWND;
 
@@ -65,11 +66,29 @@ fn name(f: &Path) -> String {
     f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Says how far it is, and stops the work once Cancel is pressed. The toast
+/// then says "Canceled", as for any task that fails after that.
+fn pdf_progress<'a>(task: &'a Task, what: &'static str, detail: String) -> impl FnMut(u32) -> ControlFlow<()> + 'a {
+    let mut last = None;
+    move |p| {
+        if task.canceled() {
+            return ControlFlow::Break(());
+        }
+        // Check every page, but only post when the percentage changes.
+        if last != Some(p) {
+            task.say(format!("{what} {p}%\n{detail}"));
+            last = Some(p);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 fn run(r: &Request, task: &Task) -> Result<Finished, String> {
     match r {
         Request::Files(jobs) => files(jobs, task),
         Request::Combine(files) => {
-            let made = pdf::combine(files, &mut |p| task.say(format!("Combining {p}%\n{} PDFs", files.len()))).map_err(|e| format!("Could not combine them\n{e}"))?;
+            let mut progress = pdf_progress(task, "Combining", format!("{} PDFs", files.len()));
+            let made = pdf::combine(files, &mut progress).map_err(|e| format!("Could not combine them\n{e}"))?;
             Ok(Finished { text: format!("{} PDFs combined\n{}", files.len(), name(&made)), place: Some(Place::File(made)) })
         }
         Request::Separate(file, pages) => {
@@ -78,7 +97,8 @@ fn run(r: &Request, task: &Task) -> Result<Finished, String> {
                 None => Split::EachPage,
                 Some(text) => Split::Ranges(pdf::ranges(text, pdf::pages(file).map_err(fail)?).ok_or_else(|| fail("It has no such pages".into()))?),
             };
-            let made = pdf::separate(file, &how, &mut |p| task.say(format!("Separating {p}%\n{}", name(file)))).map_err(fail)?;
+            let mut progress = pdf_progress(task, "Separating", name(file));
+            let made = pdf::separate(file, &how, &mut progress).map_err(fail)?;
             Ok(Finished { text: format!("PDF separated\n{}", name(&made)), place: Some(Place::File(made)) })
         }
     }
