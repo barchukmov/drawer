@@ -834,7 +834,7 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         std::fs::write(real.join("elevated-launch.json"), encode(&t, now_secs())).unwrap();
         let link = d.join("link");
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap().status.success();
+        let ok = std::process::Command::new("cmd").creation_flags(CREATE_NO_WINDOW).args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap().status.success();
         if ok {
             let err = take_request_at(&link.join("elevated-launch.json")).unwrap_err();
             assert!(err.contains("redirected"), "{err}");

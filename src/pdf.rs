@@ -2222,6 +2222,7 @@ impl Copy<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::process::CommandExt as _;
     use super::*;
     use ControlFlow::{Break, Continue};
 
@@ -2685,7 +2686,7 @@ mod tests {
         let dir = Folder::new("left-behind");
         let src = dir.file("a.pdf", &two(&[]));
         // `ended` keeps its number from being given to a new process.
-        let mut ended = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let mut ended = std::process::Command::new("cmd").creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW).args(["/c", "exit"]).spawn().unwrap();
         ended.wait().unwrap();
         let folder = |name: String| {
             let path = dir.0.join(name);
