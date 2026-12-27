@@ -5,7 +5,7 @@ use crate::clip;
 use crate::clipboard::capture::{drop_files, CF_DIB, CF_HDROP};
 use crate::clipboard::picture::Picture;
 
-/// Clipboard formats and their bytes, as `clip::put` takes them.
+/// Clipboard formats and their bytes, as `clip::write` takes them.
 pub type Formats = Vec<(u32, Vec<u8>)>;
 
 impl Content {

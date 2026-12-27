@@ -36,6 +36,17 @@ pub enum Stage {
     CleaningCloud,
 }
 
+impl Stage {
+    /// What the user reads meanwhile.
+    pub fn says(self) -> &'static str {
+        match self {
+            Stage::LoadingModel => "Loading the cleanup model…",
+            Stage::CleaningLocal => "Cleaning up…",
+            Stage::CleaningCloud => "Cleaning up (cloud)…",
+        }
+    }
+}
+
 pub type Cancel = Arc<AtomicBool>;
 /// The engine and model lookup both use the settings snapshot.
 pub type CleanConfig = crate::settings::Settings;
@@ -55,11 +66,21 @@ pub struct StepContext<'a> {
     pub keyboard: Option<&'a Keyboard>,
 }
 
+/// How a step's results are told.
+#[derive(Clone, Copy, Debug)]
+pub struct Words {
+    /// The changed text, in the list of results to copy.
+    pub result: &'static str,
+    pub done: &'static str,
+    pub unchanged: &'static str,
+}
+
 /// Something done to a text, wherever it is. `run` blocks, so it's for a
 /// worker, and touches nothing but the text it's given.
 #[derive(Clone)]
 pub struct TextStep {
     pub meta: Arc<Meta>,
+    pub words: Words,
     /// Then it's only for a selection.
     pub needs_keyboard: bool,
     pub run: Arc<dyn Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync>,

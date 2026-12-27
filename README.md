@@ -168,7 +168,8 @@ never written to the log; keep the ini private.
 
 Drawer keeps what you copy: text (with its formatting), links, colours, files and images.
 `Ctrl+Alt+V` opens the search window on it (or the Clipboard tab), newest first under the pinned; Enter copies,
-and Shift+Enter copies as plain text (for an image, the text in it, read with OCR). It never
+and Shift+Enter copies as plain text (for an image, the text in it, read with OCR). `Ctrl+E` copies a text
+cleaned up (see *Text cleanup*) and leaves the entry as it is; if it goes to a cloud service, the window says so first. It never
 pastes: that's Ctrl+V, where you want it.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
 borrows the clipboard for. The history stays on this PC, unencrypted, in `clipboard\`
@@ -182,7 +183,8 @@ cancels: nothing is pasted, but the recording is in the dictation history, where
 turns it into text. The recording is turned into text on this PC, cleaned up like any other text
 (see *Text cleanup*), pasted into the window you're in when you stop, and left on the
 clipboard, so it's in the clipboard history too. If you've gone to another window
-by the time it's ready, it's only copied. If the clean-up fails you get the text as it was heard.
+by the time it's ready, it's only copied; and if you copied something else after you stopped talking, that stays on the
+clipboard. If the clean-up fails you get the text as it was heard.
 A dictation can be up to 10 minutes long.
 
 **What it needs:** [FluidVoice](https://github.com/altic-dev/FluidVoice) installed, with its
@@ -228,7 +230,7 @@ Drawer releases the clipboard while cleanup runs. If the original window loses f
 before replacement, Drawer cancels the paste. A newer copy takes priority over restoring
 an earlier clipboard snapshot. Clipboard checks are always on.
 
-A retyped text that couldn't be pasted isn't lost, and your clipboard isn't replaced by it: the message has a
+A result never replaces something you copied after asking for it. If it couldn't be pasted either, it isn't lost: the message has a
 **Copy** button, and right-clicking the tray icon offers the last five such results until you copy or
 forget them. They're kept in memory only, and Drawer doesn't restart for an update while there are any.
 

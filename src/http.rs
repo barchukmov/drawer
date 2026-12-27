@@ -160,10 +160,16 @@ pub mod tests {
 
     /// A server on this PC that answers one request, and what that was.
     pub fn answer_once(status: &str, body: &str) -> (u16, std::thread::JoinHandle<String>) {
+        answer_each(vec![(status.into(), body.into())])
+    }
+
+    /// The same for as many requests as there are answers (status and body),
+    /// and what the last one was.
+    pub fn answer_each(answers: Vec<(String, String)>) -> (u16, std::thread::JoinHandle<String>) {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
-        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        let asked = std::thread::spawn(move || {
+        let mut answers = answers.into_iter().map(|(status, body)| format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        let mut answer = move |reply: String| {
             let (mut s, _) = server.accept().unwrap();
             let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
             loop {
@@ -180,8 +186,8 @@ pub mod tests {
             }
             s.write_all(reply.as_bytes()).unwrap();
             String::from_utf8_lossy(&got).into_owned()
-        });
-        (port, asked)
+        };
+        (port, std::thread::spawn(move || answers.by_ref().map(&mut answer).last().unwrap()))
     }
 
     fn post(status: &str, body: &str) -> Result<serde_json::Value, String> {

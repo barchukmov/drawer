@@ -55,8 +55,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 // Callers know these by the crate's root, where they used to be. New code names
 // their own modules.
-pub use crate::core::delivery::paste_only as paste_text;
-pub use crate::core::selection::{copy as copy_selection, require_target, wait_for_target};
 pub use crate::layout::{caps_swap, lang_swap};
 pub use crate::platform::wait::{background, pump_for, pump_until, receive};
 pub use crate::platform::window::{in_front, process_name};
@@ -290,12 +288,6 @@ pub fn restore_target(target: HWND) -> bool {
     spotlight::give_focus_back(target) && in_front(target)
 }
 
-/// Ctrl+V, for a text that's on the clipboard already.
-pub fn paste_to(target: HWND) -> Result<(), String> {
-    require_target(target)?;
-    if keys::paste() { Ok(()) } else { Err("Windows could not send the paste shortcut".into()) }
-}
-
 /// Runs a job that uses the clipboard, keyboard or screen, unless another
 /// one is running.
 fn exclusive(hwnd: HWND, what: &str, job: impl FnOnce()) {
@@ -492,7 +484,7 @@ mod input_tests {
         HELD_ASKED.with_borrow_mut(|q| q.push_back(id));
         on_held(std::ptr::null_mut());
         assert_eq!((fake::text(), HELD_ASKED.with_borrow(|q| q.len())), (None, 1));
-        assert_eq!(clip::finish(TRAY, loan), clip::Written::Yes);
+        assert_eq!(clip::finish(TRAY, loan), Ok(clip::Written::Yes));
         assert_eq!((fake::text().as_deref(), held::any()), (Some("mine"), true));
     }
 
@@ -500,8 +492,7 @@ mod input_tests {
     fn missing_target_stops_before_any_clipboard_or_keyboard_action() {
         let none = std::ptr::null_mut();
         assert!(!restore_target(none));
-        assert!(paste_to(none).is_err());
-        assert!(paste_text(none, none, "marker", 0, &settings::Settings::default()).is_err());
+        assert!(core::delivery::paste_only(none, none, "marker", 0, &settings::Settings::default()).is_err());
     }
 }
 
@@ -527,7 +518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let Some(request) = clipboard::next_request() else { return 0 };
             exclusive(hwnd, "clipboard", || {
-                let what = request.0;
+                let what = request.what.clone();
                 let result = clipboard::run(hwnd, request);
                 ui::set_busy(None);
                 if let Err(e) = result {

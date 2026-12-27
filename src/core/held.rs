@@ -6,7 +6,7 @@
 //! What's in them is never logged, or shown in the menu.
 
 use crate::base::notices::{Button, HeldId, Problem};
-use crate::clip::{self, Record, Written};
+use crate::clip::{self, Record, Saved, Written};
 use crate::core::formats::Formats;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -73,10 +73,23 @@ pub fn copy(hwnd: HWND, id: HeldId) -> Result<&'static str, Problem> {
     Ok(held.what)
 }
 
-/// The user doesn't want them.
-pub fn forget_all() {
-    HELD.with_borrow_mut(Vec::clear);
+/// The user doesn't want these. Others may have come since they were listed.
+pub fn forget(ids: &[HeldId]) {
+    HELD.with_borrow_mut(|h| h.retain(|h| !ids.contains(&h.id)));
 }
+
+/// What the user had on the clipboard and couldn't be put back there. None if
+/// that was nothing.
+pub fn hold_clipboard(was: Saved) -> Option<HeldId> {
+    if was.formats.is_empty() {
+        return None;
+    }
+    crate::log!("the clipboard could not be put back, so what was on it is held");
+    Some(hold("Your clipboard", was.formats, if was.private { Record::Private } else { Record::Kept }))
+}
+
+/// For a notice, with the button that copies what [`hold_clipboard`] kept.
+pub const NOT_PUT_BACK: &str = "Your clipboard couldn't be put back";
 
 #[cfg(test)]
 mod tests {
@@ -144,7 +157,31 @@ mod tests {
         hold_text("secret", Record::History);
         assert_eq!(list()[0].1, "Test, just now");
         assert_eq!((ago(5), ago(150)), ("5 min ago".into(), "2 h ago".into()));
-        forget_all();
+    }
+
+    #[test]
+    fn only_what_was_listed_is_forgotten() {
+        hold_text("a", Record::History);
+        hold_text("b", Record::History);
+        let listed = ids();
+        // One more comes in while the menu is open.
+        let late = hold_text("c", Record::History);
+        forget(&listed);
+        assert_eq!(ids(), [late]);
+        forget(&[late]);
         assert!(!any());
+    }
+
+    #[test]
+    fn a_clipboard_is_held_as_private_as_it_was() {
+        let was = |formats, private| Saved { formats, private };
+        assert_eq!(hold_clipboard(was(vec![], false)), None);
+        let marker = clip::register("ExcludeClipboardContentFromMonitorProcessing");
+        for private in [false, true] {
+            let id = hold_clipboard(was(vec![(clip::CF_UNICODETEXT, clip::utf16("mine"))], private)).unwrap();
+            assert_eq!(copy(TRAY, id), Ok("Your clipboard"));
+            // It was copied before, so it's no new copy for the history either way.
+            assert_eq!((fake::has(marker), clip::restored()), (private, clip::seq()));
+        }
     }
 }

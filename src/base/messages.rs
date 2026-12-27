@@ -79,7 +79,7 @@ const TO_TRAY_MS: u32 = 2000;
 /// Short: the tray's thread waits, and with it every shortcut and copy.
 const TO_WINDOW_MS: u32 = 500;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardVerb {
     Copy,
     /// Text without its formatting, files as their paths, an image's text.
@@ -93,6 +93,13 @@ pub enum ClipboardVerb {
     ImportCopyq,
     /// One of the user's saved items (`crate::saved_texts`), by name.
     CopySaved,
+    /// A web address, which is the id.
+    CopyUrl,
+    /// What the text step with this id (`core::steps`) makes of its text goes
+    /// to the clipboard. The entry stays as it is.
+    Step(String),
+    /// The same of a saved item, by name.
+    StepSaved(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,7 +316,7 @@ mod tests {
         all.extend([None, Some(Recorder::Settings), Some(Recorder::Search)].map(ToTray::PauseHotkeys));
         all.extend([None, Some(true), Some(false)].map(|expect_capture| ToTray::SettingsChanged { expect_capture }));
         use ClipboardVerb as C;
-        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved].map(|what| ToTray::Clipboard { what, id: "1-1".into() }));
+        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard { what, id: "1-1".into() }));
         use DictationVerb as D;
         all.extend([D::Copy, D::CopyRaw, D::Again, D::Remove, D::Clear].map(|what| ToTray::Dictation { what, id: "1-1".into() }));
         all

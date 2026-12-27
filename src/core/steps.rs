@@ -6,7 +6,7 @@
 //! not with the rest of `core` (see `tests/layers.rs`).
 
 use super::commands::Meta;
-use super::text::{Cancel, Change, CleanConfig, CleanError, Keyboard, Stage, StepContext, TextStep};
+use super::text::{Cancel, Change, CleanConfig, CleanError, Keyboard, Stage, StepContext, TextStep, Words};
 use crate::actions::{self, Action};
 use crate::base::messages::Page;
 use crate::base::notices::{Button, Problem};
@@ -14,12 +14,20 @@ use crate::base::redact;
 use crate::bindings::Where;
 use crate::cleanup;
 use crate::layout;
+use crate::log;
+use crate::platform::wait::pump_until;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+/// The step that cleans a text up, which some features do unasked: dictation,
+/// say.
+pub const CLEAN: &str = "clean-selection";
 
 static STEPS: LazyLock<Vec<TextStep>> = LazyLock::new(|| {
     vec![
-        step("clean-selection", |text, c| clean(text, &crate::settings::get(), c.progress, c.cancel)),
+        step(CLEAN, Words { result: "Cleaned text", done: "Cleaned up", unchanged: "Already clean" }, |text, c| clean(text, &crate::settings::get(), c.progress, c.cancel)),
         keyboard_step("layout-swap", layout::swap),
         keyboard_step("caps-swap", layout::flip_caps),
         #[cfg(test)]
@@ -36,20 +44,49 @@ pub fn find(id: &str) -> Option<&'static TextStep> {
     all().iter().find(|s| s.meta.id == id)
 }
 
+pub fn clean_up() -> &'static TextStep {
+    find(CLEAN).expect("the clean-up step")
+}
+
 /// Those that can be offered on something kept: it has no keyboard.
 pub fn for_kept() -> impl Iterator<Item = &'static TextStep> {
     all().iter().filter(|s| !s.needs_keyboard)
 }
 
+/// Runs `f`, which does a step, on a worker, and waits while servicing
+/// messages. What it says of its progress goes to `say`, here.
+pub fn on_worker<T: Send + 'static>(say: &dyn Fn(Stage), f: impl FnOnce(&StepContext<'_>) -> Result<T, Problem> + Send + 'static) -> Result<T, Problem> {
+    let (stage, stages) = channel();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let progress = |s| {
+            let _ = stage.send(s);
+        };
+        let _ = tx.send(f(&StepContext { progress: &progress, cancel: &Cancel::default(), keyboard: None }));
+    });
+    let mut result = None;
+    pump_until(u64::MAX / 4, || {
+        let done = rx.try_recv();
+        stages.try_iter().for_each(say);
+        match done {
+            Err(TryRecvError::Empty) => return false,
+            done => result = done.ok(),
+        }
+        true
+    });
+    result.unwrap_or_else(|| Err("It stopped unexpectedly".into()))
+}
+
 /// A step that has an action of its own, which describes it.
-fn step(action: &str, run: impl Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync + 'static) -> TextStep {
+fn step(action: &str, words: Words, run: impl Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync + 'static) -> TextStep {
     let a = actions::find(action).expect("a text step's action");
-    TextStep { meta: Arc::new(meta(a)), needs_keyboard: false, run: Arc::new(run) }
+    TextStep { meta: Arc::new(meta(a)), words, needs_keyboard: false, run: Arc::new(run) }
 }
 
 fn keyboard_step(action: &str, run: fn(&str, &Keyboard) -> Change) -> TextStep {
     let run = move |text: &str, c: &StepContext<'_>| Ok(run(text, c.keyboard.ok_or("The keyboard layout isn't known")?));
-    TextStep { needs_keyboard: true, ..step(action, run) }
+    let words = Words { result: "Retyped text", done: "Retyped", unchanged: "Nothing to retype" };
+    TextStep { needs_keyboard: true, ..step(action, words, run) }
 }
 
 fn meta(a: &Action) -> Meta {
@@ -70,16 +107,17 @@ fn meta(a: &Action) -> Meta {
 /// first if needed. A request that's out can't be taken back, but once
 /// `cancel` is set its answer is dropped.
 pub fn clean(text: &str, cfg: &CleanConfig, progress: &dyn Fn(Stage), cancel: &Cancel) -> Result<Change, Problem> {
+    let (t, cloud) = (Instant::now(), cleanup::use_cloud(text, cfg));
     let go_on = || if cancel.load(Ordering::Relaxed) { Err(problem(CleanError::Cancelled)) } else { Ok(()) };
     let clean = || -> Result<Change, Problem> {
         go_on()?;
-        let change = if cleanup::use_cloud(text, cfg) {
+        let change = if cloud {
             progress(Stage::CleaningCloud);
             cleanup::clean_cloud(text, cfg)
         } else {
             if !cleanup::healthy(cfg) {
                 progress(Stage::LoadingModel);
-                cleanup::start_server(cfg).map_err(Problem::from)?;
+                cleanup::start_server(cfg)?;
                 go_on()?;
             }
             progress(Stage::CleaningLocal);
@@ -88,7 +126,23 @@ pub fn clean(text: &str, cfg: &CleanConfig, progress: &dyn Fn(Stage), cancel: &C
         go_on()?;
         change.map_err(problem)
     };
-    clean().map_err(|e| Problem { text: redact::text(&e.text), ..e })
+    let result = clean().map_err(|e| Problem { text: redact::text(&e.text), ..e });
+    let (length, how) = (text.chars().count(), if cloud { "cloud" } else { "local" });
+    let became = match &result {
+        Ok(Change::Unchanged) => "unchanged".into(),
+        Ok(Change::Changed(new)) => format!("{} characters", new.chars().count()),
+        Err(_) => "failed".into(),
+    };
+    log!("cleanup ({how}): {length} characters -> {became} in {} ms", t.elapsed().as_millis());
+    result
+}
+
+/// Whether cleaning up a text that starts so sends it to a cloud service.
+/// `whole`: that's all of it. None: it depends on the rest.
+pub fn uses_cloud(start: &str, whole: bool, cfg: &CleanConfig) -> Option<bool> {
+    let cloud = cleanup::use_cloud(start, cfg);
+    // Hebrew further on may decide.
+    if whole || cloud == cleanup::use_cloud(&format!("{start}\u{5D0}"), cfg) { Some(cloud) } else { None }
 }
 
 fn problem(e: CleanError) -> Problem {
@@ -104,8 +158,9 @@ fn problem(e: CleanError) -> Problem {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use serde_json::json;
     use crate::clip;
     use crate::clipboard::store::{self, Copied, Store};
     use crate::core::content::{Content, Origin};
@@ -114,14 +169,66 @@ mod tests {
     use std::sync::Mutex;
 
     /// A step only the tests have, registered as the others are.
-    pub fn shout() -> TextStep {
+    pub(super) fn shout() -> TextStep {
         let meta = Meta { id: "test-shout".into(), title: "Shout".into(), subtitle: String::new(), keywords: String::new(), icon: "type".into(), default_key: None, place: Where::Anywhere };
         let run = |text: &str, _: &StepContext<'_>| match text.to_uppercase() {
             _ if text.contains("fail") => Err("It didn't work".into()),
             new if new == text => Ok(Change::Unchanged),
             new => Ok(Change::Changed(new)),
         };
-        TextStep { meta: Arc::new(meta), needs_keyboard: false, run: Arc::new(run) }
+        let words = Words { result: "Shouted text", done: "Shouted", unchanged: "Loud already" };
+        TextStep { meta: Arc::new(meta), words, needs_keyboard: false, run: Arc::new(run) }
+    }
+
+    /// The clean-up with a stand-in for llama-server, which answers with this
+    /// once.
+    fn answering(reply: serde_json::Value) -> TextStep {
+        let (fluid_port, _) = crate::http::tests::answer_each(vec![("200 OK".into(), "{}".into()), ("200 OK".into(), reply.to_string())]);
+        let cfg = Settings { engine: crate::settings::Engine::Fluid, fluid_port, ..Settings::default() };
+        TextStep { run: Arc::new(move |text, c| clean(text, &cfg, c.progress, c.cancel)), ..clean_up().clone() }
+    }
+
+    /// The engine makes this of a text. It only ever knows bare `\n`s.
+    pub fn cleans_to(answer: &str) -> TextStep {
+        answering(json!({"stop_type": "eos", "content": answer}))
+    }
+
+    /// The engine's answer is cut off.
+    pub fn cut_off() -> TextStep {
+        answering(json!({"stop_type": "limit", "content": "The st"}))
+    }
+
+    pub const CUT_OFF: &str = "The text is too long to clean up";
+
+    #[test]
+    fn progress_is_told_on_the_thread_that_waits() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let step = cleans_to("Hi.");
+        let r = on_worker(&|s| said.borrow_mut().push(s), move |c| (step.run)("hi", c));
+        assert_eq!((r, said.take()), (Ok(Change::Changed("Hi.".into())), vec![Stage::CleaningLocal]));
+        let died = on_worker(&|_| {}, |_| -> Result<(), Problem> { std::panic::resume_unwind(Box::new(())) });
+        assert!(died.is_err());
+    }
+
+    #[test]
+    fn every_way_to_fail_has_its_words() {
+        for (e, text) in [(CleanError::Empty, "nothing"), (CleanError::TooLong, "too long"), (CleanError::Refused, "declined"), (CleanError::EngineFailed("Claude: HTTP 500".into()), "Claude: HTTP 500")] {
+            assert!(problem(e).text.contains(text), "{text}");
+        }
+        let cut = cut_off();
+        assert_eq!(on_worker(&|_| {}, move |c| (cut.run)("The start", c)).unwrap_err().text, CUT_OFF);
+    }
+
+    #[test]
+    fn whether_it_goes_to_the_cloud_is_known_before() {
+        use crate::settings::{Engine, Secret};
+        let auto = Settings { gemini_key: Secret("k".into()), ..Settings::default() };
+        assert_eq!((uses_cloud("hi", true, &auto), uses_cloud("שלום", true, &auto)), (Some(false), Some(true)));
+        assert_eq!((uses_cloud("hi", false, &auto), uses_cloud("שלום", false, &auto)), (None, Some(true)));
+        assert_eq!(uses_cloud("hi", false, &Settings::default()), Some(false)); // no key
+        for (engine, cloud) in [(Engine::Cloud, true), (Engine::Fluid, false)] {
+            assert_eq!(uses_cloud("hi", false, &Settings { engine, ..auto.clone() }), Some(cloud));
+        }
     }
 
     fn context<'a>(cancel: &'a Cancel, keyboard: Option<&'a Keyboard>) -> StepContext<'a> {

@@ -1,7 +1,9 @@
 //! The selection in another program's window: copied with the program's own
 //! Ctrl+C, on a clipboard that's the user's again before this returns.
 
+use super::held;
 use crate::actions::Ctx;
+use crate::base::notices::{Button, Problem};
 use crate::platform::wait::{pump_for, pump_until};
 use crate::platform::window::in_front;
 use crate::{clip, keys, settings};
@@ -21,13 +23,13 @@ pub fn wait_for_target(c: &Ctx) -> Result<(), String> {
 
 /// The selected text, and whether it's a whole line that wasn't selected.
 /// None: nothing was copied in time.
-pub fn copy(c: &Ctx) -> Result<Option<(String, bool)>, String> {
+pub fn copy(c: &Ctx) -> Result<Option<(String, bool)>, Problem> {
     copy_timed(c, settings::get().copy_ms)
 }
 
-pub fn copy_timed(c: &Ctx, timeout_ms: u64) -> Result<Option<(String, bool)>, String> {
+pub fn copy_timed(c: &Ctx, timeout_ms: u64) -> Result<Option<(String, bool)>, Problem> {
     require_target(c.target)?;
-    let loan = clip::begin_copy(c.hwnd, c.target)?;
+    let loan = clip::begin_copy(c.hwnd, c.target).map_err(String::from)?;
     let result = (|| {
         require_target(c.target)?;
         if !keys::copy() {
@@ -41,10 +43,14 @@ pub fn copy_timed(c: &Ctx, timeout_ms: u64) -> Result<Option<(String, bool)>, St
         require_target(c.target)?;
         Ok(Some(selected))
     })();
-    match clip::finish(c.hwnd, loan) {
-        clip::Written::Failed => Err(result.err().unwrap_or("The clipboard could not be restored".into())),
-        _ => result,
-    }
+    let owing = clip::finish(c.hwnd, loan).err().and_then(held::hold_clipboard);
+    let Some(id) = owing else { return result.map_err(Problem::from) };
+    // Whatever else went wrong, this is what the user has to know.
+    let text = match result {
+        Err(e) => format!("{e}. {}", held::NOT_PUT_BACK),
+        Ok(_) => held::NOT_PUT_BACK.into(),
+    };
+    Err(Problem::new(text, Button::CopyHeld(id)))
 }
 
 #[cfg(test)]
@@ -117,14 +123,14 @@ mod tests {
             fake::copies(EDITOR, "selected");
             fake::set_front(OTHER);
         });
-        assert!(copy_timed(&CTX, 50).unwrap_err().contains("lost focus"));
+        assert!(copy_timed(&CTX, 50).unwrap_err().text.contains("lost focus"));
         assert_eq!(fake::on_clipboard(), had);
         fake::set_front(EDITOR);
 
         // Windows doesn't let the keys through
         let had = before();
         fake::refuse_keys();
-        assert!(copy_timed(&CTX, 5).unwrap_err().contains("copy shortcut"));
+        assert!(copy_timed(&CTX, 5).unwrap_err().text.contains("copy shortcut"));
         assert_eq!(fake::on_clipboard(), had);
         assert_eq!(fake::pressed(VK_CONTROL), 0); // it goes with C, not by itself
     }
@@ -139,11 +145,34 @@ mod tests {
         assert_eq!(clip::user_copies(), copies + 1);
     }
 
+    /// Another program keeps the clipboard open when it's to be put back.
+    #[test]
+    fn a_clipboard_that_cannot_be_put_back_is_held() {
+        // The copy went well, or failed itself.
+        for (front, error) in [(EDITOR, "Your clipboard couldn't be put back"), (OTHER, "The target window lost focus. Your clipboard couldn't be put back")] {
+            let had = before();
+            fake::answer_copy(|| fake::copies(EDITOR, "selected"));
+            fake::at(fake::next_close(2), move || {
+                fake::set_front(front);
+                fake::lock(true);
+            });
+            let e = copy_timed(&CTX, 50).unwrap_err();
+            fake::lock(false);
+            fake::set_front(EDITOR);
+            assert_eq!(e.text, error);
+            assert!(!clip::borrowed());
+            let Some(Button::CopyHeld(id)) = e.button else { panic!() };
+            assert_eq!(held::copy(TRAY, id), Ok("Your clipboard"));
+            let there = fake::on_clipboard();
+            assert!(had.iter().all(|f| there.contains(f)));
+        }
+    }
+
     #[test]
     fn a_clipboard_that_stays_locked_is_left_alone() {
         let had = before();
         fake::lock(true);
-        assert!(copy_timed(&CTX, 5).unwrap_err().contains("unavailable"));
+        assert!(copy_timed(&CTX, 5).unwrap_err().text.contains("unavailable"));
         fake::lock(false);
         assert_eq!((fake::on_clipboard(), fake::pressed(b'C' as u16)), (had, 0));
     }

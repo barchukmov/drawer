@@ -73,12 +73,15 @@ impl From<&Ctx> for Target {
 /// The user's last copy when they asked for something, whatever Drawer did to
 /// the clipboard itself (`clip::user_copies`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Baseline(pub u64);
+pub struct Baseline {
+    copies: u64,
+    picks: u64,
+}
 
 impl Baseline {
     /// Take it as the user asks: at the shortcut, or when they stop talking.
     pub fn now() -> Baseline {
-        Baseline(clip::user_copies())
+        Baseline { copies: clip::user_copies(), picks: clip::picks() }
     }
 }
 
@@ -89,6 +92,9 @@ pub enum Outcome {
     Copied(Why),
     Held(HeldId, Why),
     Failed(Problem),
+    /// It went as the second says, but what the user had on the clipboard
+    /// couldn't be put back, and is held.
+    Owing(HeldId, Box<Outcome>),
 }
 
 /// Why it wasn't pasted, or not even copied.
@@ -131,6 +137,16 @@ impl From<Refusal> for Why {
 }
 
 impl Outcome {
+    /// Whether the text is where the selection was, whatever became of the
+    /// clipboard.
+    pub fn pasted(&self) -> bool {
+        match self {
+            Outcome::Pasted { .. } => true,
+            Outcome::Owing(_, rest) => rest.pasted(),
+            _ => false,
+        }
+    }
+
     /// What to tell the user: `done` if it went as they asked. Held, it has the
     /// button to copy it.
     pub fn notice(self, done: impl Into<Problem>) -> (Problem, Kind) {
@@ -139,6 +155,16 @@ impl Outcome {
             Outcome::Copied(why) => (format!("Copied\n{}", why.says()).into(), Kind::Hint),
             Outcome::Held(id, why) => (Problem::new(format!("Ready to copy\n{}", why.says()), Button::CopyHeld(id)), Kind::Hint),
             Outcome::Failed(e) => (e, Kind::Error),
+            Outcome::Owing(id, rest) if rest.pasted() => {
+                let done = done.into().text;
+                let title = done.lines().next().unwrap_or_default();
+                (Problem::new(format!("{title}\n{}", held::NOT_PUT_BACK), Button::CopyHeld(id)), Kind::Error)
+            }
+            // The button is for the result; the tray's menu has both.
+            Outcome::Owing(_, rest) => {
+                let (p, _) = rest.notice(done);
+                (Problem { text: format!("{}. {}: it's in the tray menu", p.text, held::NOT_PUT_BACK), ..p }, Kind::Error)
+            }
         }
     }
 }
@@ -168,7 +194,7 @@ fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
         Err(Why::KeyHeld)
     } else {
         // Without a newer copy the text is there to stay, and nothing is owed.
-        paste(hwnd, window, &text, lcid, (!swap).then_some(r.since.0), cfg, &mut loan)
+        paste(hwnd, window, &text, lcid, (!swap).then_some(r.since.copies), cfg, &mut loan)
     };
     let outcome = settle(hwnd, r.what, formats, r.history, landed, loan, swap, r.since);
     log!("{}: {} characters, {}", r.what, text.chars().count(), logged(&outcome));
@@ -178,29 +204,34 @@ fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
 /// After the one attempt to paste: leaves on the clipboard what belongs there.
 #[allow(clippy::too_many_arguments)]
 fn settle(hwnd: HWND, what: &'static str, formats: Formats, record: Record, landed: Result<(), Why>, loan: Option<Loan>, swap: bool, since: Baseline) -> Outcome {
+    let mut owing = None;
     let copied = match loan {
         Some(loan) if loan.is_owed() => {
-            if clip::finish(hwnd, loan) == Written::Failed {
-                log!("{what}: the clipboard could not be restored");
-            }
+            owing = clip::finish(hwnd, loan).err().and_then(held::hold_clipboard);
             false
         }
         _ if swap => false,
         // The same text again if it was offered, now for everyone to keep.
-        loan => clip::write(hwnd, &formats, record, false, Some(loan.map_or(since.0, |l| l.copies))) == Written::Yes,
+        loan => clip::write(hwnd, &formats, record, false, Some(loan.map_or(since.copies, |l| l.copies))) == Written::Yes,
     };
     clip::give_back();
-    match landed {
+    let outcome = match landed {
         Ok(()) => Outcome::Pasted { on_clipboard: copied },
         Err(why) if copied => Outcome::Copied(why),
         Err(why) => Outcome::Held(held::hold(what, formats, record), why),
+    };
+    match owing {
+        Some(id) => Outcome::Owing(id, Box::new(outcome)),
+        None => outcome,
     }
 }
 
 /// Puts what's in hand on the clipboard: as [`deliver`] for [`To::Copy`] and
-/// (`pick`) [`To::Pick`].
+/// (`pick`) [`To::Pick`]. Picks are made in the order they were asked for, so
+/// one that waited isn't stopped by one asked for before it.
 pub fn copy(hwnd: HWND, what: &'static str, formats: Formats, pick: bool, since: Baseline, record: Record) -> Outcome {
-    let why = match clip::write(hwnd, &formats, record, pick, Some(since.0)) {
+    let picked = if pick { clip::picks() - since.picks } else { 0 };
+    let why = match clip::write(hwnd, &formats, record, pick, Some(since.copies + picked)) {
         Written::Yes => return Outcome::Copied(Why::CopyRequested),
         Written::NewerCopy => Why::NewerCopy,
         Written::Failed => Why::ClipboardBusy,
@@ -224,6 +255,7 @@ fn logged(outcome: &Outcome) -> String {
         Outcome::Copied(why) => format!("copied ({why:?})"),
         Outcome::Held(_, why) => format!("held ({why:?})"),
         Outcome::Failed(_) => "failed".into(),
+        Outcome::Owing(_, rest) => format!("{}, the clipboard not put back", logged(rest)),
     }
 }
 
@@ -265,16 +297,16 @@ fn paste(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option<u64>, cf
 pub fn paste_only(hwnd: HWND, target: HWND, text: &str, lcid: u32, cfg: &Settings) -> Result<(), String> {
     let mut loan = None;
     let landed = paste(hwnd, target, text, lcid, None, cfg, &mut loan);
-    let back = loan.map_or(Written::Yes, |l| clip::finish(hwnd, l));
+    let back = loan.map_or(Ok(Written::Yes), |l| clip::finish(hwnd, l));
     landed.map_err(|why| why.says().to_string())?;
-    if back == Written::Yes { Ok(()) } else { Err("Clipboard changed or could not be restored".into()) }
+    if back == Ok(Written::Yes) { Ok(()) } else { Err("Clipboard changed or could not be restored".into()) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::content::Origin;
-    use crate::platform::fake::{self, EDITOR, OTHER, TRAY};
+    use crate::platform::fake::{self, When, EDITOR, OTHER, TRAY};
 
     const THERE: Target = Target { window: 20, key: 0 }; // EDITOR
     const PRIVATE: &str = "ExcludeClipboardContentFromMonitorProcessing";
@@ -476,6 +508,17 @@ mod tests {
         assert_eq!(run(To::Copy, Baseline::now()), Outcome::Copied(Why::CopyRequested));
     }
 
+    /// Two picked while a job ran: both are made, the last one last.
+    #[test]
+    fn a_pick_is_not_stopped_by_the_one_before_it() {
+        let since = Baseline::now();
+        assert_eq!(run(To::Pick, since), Outcome::Copied(Why::CopyRequested));
+        assert_eq!(run(To::Pick, since), Outcome::Copied(Why::CopyRequested));
+        mine("newer");
+        assert!(matches!(run(To::Pick, since), Outcome::Held(_, Why::NewerCopy)));
+        assert_eq!(fake::text().as_deref(), Some("newer"));
+    }
+
     /// The history reads what was copied, which makes the program produce it.
     #[test]
     fn reading_a_copy_does_not_make_it_a_new_one() {
@@ -562,6 +605,45 @@ mod tests {
         held_is_result(outcome, Why::FocusMoved);
     }
 
+    /// Another program keeps the clipboard open from the paste on.
+    #[test]
+    fn a_clipboard_that_cannot_be_given_back_is_held() {
+        for swap in [true, false] {
+            let had = mine("before");
+            let since = Baseline::now();
+            let newer = if swap { had } else { mine("newer") };
+            fake::at(When::Pasted, || fake::lock(true));
+            let outcome = run(if swap { To::Swap(THERE, 0x0409) } else { To::Replace(THERE) }, since);
+            fake::lock(false);
+            assert!(outcome.pasted());
+            let (notice, kind) = outcome.notice("Done\nCopied");
+            assert_eq!((notice.text.as_str(), kind), ("Done\nYour clipboard couldn't be put back", Kind::Error));
+            let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
+            assert_eq!(held::copy(TRAY, id), Ok("Your clipboard"));
+            let there = fake::on_clipboard();
+            assert!(newer.iter().all(|f| there.contains(f)));
+        }
+        assert_eq!(fake::pasted().len(), 2);
+    }
+
+    #[test]
+    fn a_result_and_the_clipboard_can_both_be_held() {
+        mine("before");
+        fake::at(fake::next_close(1), || {
+            fake::set_front(OTHER);
+            fake::lock(true);
+        });
+        let outcome = run(To::Swap(THERE, 0x0409), Baseline::now());
+        fake::lock(false);
+        assert!(!outcome.pasted() && fake::pasted().is_empty());
+        let (notice, _) = outcome.notice("");
+        assert!(notice.text.starts_with("Ready to copy") && notice.text.contains(held::NOT_PUT_BACK), "{notice}");
+        let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
+        assert_eq!(held::copy(TRAY, id), Ok("Test"));
+        assert_eq!(held::copy(TRAY, held::list()[0].0), Ok("Your clipboard"));
+        assert_eq!(fake::text().as_deref(), Some("before"));
+    }
+
     #[test]
     fn only_a_text_is_pasted() {
         let had = mine("before");
@@ -582,7 +664,7 @@ mod tests {
         fake::set_front(OTHER);
         assert!(paste_only(TRAY, EDITOR, "token", 0x0409, &cfg).is_err());
         assert_eq!(fake::text().as_deref(), Some("sentinel"));
-        assert_eq!(clip::finish(TRAY, loan), Written::Yes);
+        assert_eq!(clip::finish(TRAY, loan), Ok(Written::Yes));
         assert_eq!(fake::on_clipboard(), had);
     }
 }

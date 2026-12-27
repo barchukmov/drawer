@@ -4,17 +4,22 @@
 //! The tray's thread only starts and stops things here, and shows how it
 //! goes. The microphone has a thread of its own (`mic`), and one worker
 //! thread turns recordings into text, one after another. They report through
-//! [`EVENTS`] and WM_DICTATION. The paste uses the clipboard and the
-//! keyboard, so it waits for its turn among the other jobs that do.
+//! [`EVENTS`] and WM_DICTATION. The text goes out as every result does
+//! (`core::delivery`), and waits for its turn among the other jobs that use
+//! the clipboard and the keyboard.
 
 use super::mic::{self, Mic};
 use super::store::{self, Entry, State, Store};
 use super::{engine, wav, with};
 use crate::actions::{self, Ctx};
 use crate::base::{notices::{Button, Problem}, redact};
+use crate::core::content::{Content, Origin};
+use crate::core::delivery::{self, Baseline, Outcome, Record, Request, Target, To, Why};
+use crate::core::steps;
+use crate::core::text::{Cancel, Change, Stage, StepContext, TextStep};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
-use crate::{cleanup, clip, keys, log, WM_DICTATION};
+use crate::{cleanup, log, WM_DICTATION};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -79,7 +84,7 @@ struct Live {
 /// A text on its way out.
 enum Out {
     Paste(Heard),
-    Copy(String),
+    Copy(String, Baseline),
 }
 
 /// What became of a recording: the text, for the window it was meant for.
@@ -87,8 +92,9 @@ struct Heard {
     text: String,
     /// The dictation history has this text.
     saved: bool,
-    target: isize,
-    vk: u32,
+    target: Target,
+    /// The user's last copy as they stopped talking.
+    since: Baseline,
     /// Something to say with it: that it isn't cleaned up, say.
     note: Option<Problem>,
 }
@@ -99,13 +105,13 @@ enum Event {
     Step(&'static str),
     Finished(Result<Heard, (Problem, Kind)>),
     /// For the clipboard: the window asked.
-    Copy(String),
+    Copy(String, Baseline),
     /// What the window asked for failed.
     Failed(String),
 }
 
 enum Job {
-    New { mic: Mic, target: isize, app: String, vk: u32 },
+    New { mic: Mic, target: Target, app: String, since: Baseline },
     Again(String),
     /// Esc: the recording is only kept.
     Cancelled { mic: Mic, app: String },
@@ -138,9 +144,9 @@ pub fn listen(tray: HWND) {
 }
 
 /// From the store's thread: puts a text on the clipboard as soon as no job
-/// is using it.
-pub fn copy(text: String) {
-    post(Event::Copy(text));
+/// is using it. `since`: when the user asked.
+pub fn copy(text: String, since: Baseline) {
+    post(Event::Copy(text, since));
 }
 
 pub fn say(error: &str) {
@@ -231,6 +237,7 @@ fn app_of(window: HWND) -> String {
 
 /// Stops recording and hands it to the worker; the text is for `target`.
 fn finish(hwnd: HWND, live: Live, target: HWND) {
+    let since = Baseline::now();
     let_go(hwnd);
     live.mic.stop();
     let app = app_of(target);
@@ -239,7 +246,7 @@ fn finish(hwnd: HWND, live: Live, target: HWND) {
         STEP.set("Transcribing…");
     }
     IN_WORK.set(IN_WORK.get() + 1);
-    if let Err(e) = give(Job::New { mic: live.mic, target: target as isize, app, vk: live.vk }) {
+    if let Err(e) = give(Job::New { mic: live.mic, target: Target { window: target as isize, key: live.vk }, app, since }) {
         IN_WORK.set(IN_WORK.get() - 1);
         ui::notify(&e, Kind::Error);
     }
@@ -348,7 +355,7 @@ pub fn on_events(hwnd: HWND) -> bool {
                     show_status();
                 }
             }
-            Event::Copy(text) => OUT.with_borrow_mut(|o| o.push_back(Out::Copy(text))),
+            Event::Copy(text, since) => OUT.with_borrow_mut(|o| o.push_back(Out::Copy(text, since))),
             Event::Failed(e) => {
                 ui::notify(&e, Kind::Error);
                 settle(hwnd);
@@ -383,15 +390,12 @@ pub fn job_ended(hwnd: HWND) {
 /// Pastes and copies what's ready. An exclusive job (`exclusive` in main).
 pub fn deliver(hwnd: HWND) {
     while let Some(out) = OUT.with_borrow_mut(VecDeque::pop_front) {
-        let (text, kind) = match out {
-            Out::Copy(text) if clip::set_text(hwnd, &text) => continue,
-            Out::Copy(_) => ("Failed to copy to clipboard".into(), Kind::Error),
-            Out::Paste(heard) => paste(hwnd, heard),
+        let said = match out {
+            Out::Copy(text, since) => copy_out(hwnd, text, since),
+            Out::Paste(heard) => Some(paste(hwnd, heard)),
         };
-        ui::notify(text, kind);
-        if OUT.with_borrow(|o| !o.is_empty()) {
-            // The program must have read this one before the next replaces it.
-            crate::pump_for(settings::get().post_ms);
+        if let Some((text, kind)) = said {
+            ui::notify(text, kind);
         }
     }
     if status().is_none() {
@@ -399,31 +403,34 @@ pub fn deliver(hwnd: HWND) {
     }
 }
 
-/// Leaves the text on the clipboard and pastes it, if the window it's for is
-/// still in front. Returns what to say.
+fn request(text: String, to: To, since: Baseline) -> Request {
+    Request { what: "Dictation", content: Content::plain(text, Origin::Dictation), to, since, history: Record::History }
+}
+
+/// What the user picked in the window. Returns what to say, if it isn't on the
+/// clipboard now.
+fn copy_out(hwnd: HWND, text: String, since: Baseline) -> Option<(Problem, Kind)> {
+    let outcome = delivery::deliver(hwnd, request(text, To::Pick, since));
+    (outcome != Outcome::Copied(Why::CopyRequested)).then(|| outcome.notice(""))
+}
+
+/// Pastes the text and leaves it on the clipboard. Returns what to say.
 fn paste(hwnd: HWND, h: Heard) -> (Problem, Kind) {
-    let there = || h.target != 0 && unsafe { GetForegroundWindow() } as isize == h.target;
-    // What's held would mix with Ctrl+V.
-    let released = !there() || crate::pump_until(3000, || !keys::any_held(h.vk));
-    if !clip::set_text(hwnd, &h.text) {
-        return ("Failed to copy to clipboard\nCan be found in dictations".into(), Kind::Error);
-    }
-    crate::pump_for(30); // programs that watch the clipboard take note first
-    let in_time = released && there();
-    // Windows can refuse the keys, for a program run as administrator say.
-    let pasted = in_time && crate::paste_to(h.target as HWND).inspect_err(|_| log!("dictation: paste failed")).is_ok();
-    log!("dictation: {} characters {}, {}", h.text.chars().count(), if pasted { "pasted" } else { "copied" }, if h.saved { "saved" } else { "not saved" });
-    let done = match (pasted, released) {
-        (true, _) => format!("Dictated\n{}", h.text.split_whitespace().take(60).collect::<Vec<_>>().join(" ")),
-        (false, true) if in_time => "Copied\nThe program didn't take it".into(),
-        (false, true) => "Copied\nThe window changed meanwhile".into(),
-        (false, false) => "Copied\nA key was held down".into(),
+    let done = format!("Dictated\n{}", h.text.split_whitespace().take(60).collect::<Vec<_>>().join(" "));
+    log!("dictation: {} characters, {}", h.text.chars().count(), if h.saved { "saved" } else { "not saved" });
+    let outcome = delivery::deliver(hwnd, request(h.text, To::Replace(h.target), h.since));
+    let as_asked = matches!(outcome, Outcome::Pasted { .. });
+    let (went, kind) = outcome.notice(done);
+    let Some(note) = h.note else { return (went, kind) };
+    let said = if as_asked {
+        note
+    } else if went.button.is_some() {
+        // One button only: the note's own becomes words.
+        Problem { text: format!("{}. {}", went.text, note.to_string().replace('\n', ", ")), ..went }
+    } else {
+        Problem { text: format!("{}. {}", went.text, note.text.replace('\n', ", ")), ..note }
     };
-    match h.note {
-        Some(note) if pasted => (note, Kind::Error),
-        Some(note) => (Problem { text: format!("Copied\n{}", note.text.replace('\n', ", ")), ..note }, Kind::Error),
-        None => (done.into(), if pasted { Kind::Info } else { Kind::Hint }),
-    }
+    (said, Kind::Error)
 }
 
 // ---------------------------------------------------------- the worker ----
@@ -435,7 +442,7 @@ fn give(job: Job) -> Result<(), String> {
         let spawned = std::thread::Builder::new().name("dictation".into()).spawn(move || {
             for job in rx {
                 match job {
-                    Job::New { mic, target, app, vk } => post(Event::Finished(new(mic, target, app, vk))),
+                    Job::New { mic, target, app, since } => post(Event::Finished(new(mic, target, app, since))),
                     Job::Again(id) => again(&id),
                     Job::Cancelled { mic, app } => cancelled(mic, app),
                 }
@@ -478,11 +485,11 @@ fn not_kept(e: &str) {
     }
 }
 
-type Change = Box<dyn FnOnce(&mut Entry) + Send>;
+type Edit = Box<dyn FnOnce(&mut Entry) + Send>;
 
 /// Notes how an entry stands. Whether that's in the list now: not if there's
 /// no entry, or not any more.
-fn save(id: Option<&str>, f: Change) -> bool {
+fn save(id: Option<&str>, f: Edit) -> bool {
     let Some(id) = id.map(str::to_string) else { return false };
     with(true, move |s| s.update(&id, f)).inspect_err(|e| not_kept(e)).unwrap_or(false)
 }
@@ -521,7 +528,7 @@ fn unheard(samples: &[i16]) -> Option<Problem> {
     wav::silent(samples).then(|| "Nothing was heard".into())
 }
 
-fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (Problem, Kind)> {
+fn new(mic: Mic, target: Target, app: String, since: Baseline) -> Result<Heard, (Problem, Kind)> {
     let cfg = settings::get();
     let error = |e: Problem| (e, Kind::Error);
     let (samples, end) = mic.finish().map_err(|e| error(e.into()))?;
@@ -531,22 +538,15 @@ fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (Problem,
     }
     let id = keep(&samples, app, cfg.dictation_limit(), State::Working);
     let id = id.as_deref();
-    let raw = match hear(&samples, &cfg) {
-        Ok(raw) => raw,
-        Err(e) => {
-            let why = redact::text(&e.to_string());
-            save(id, Box::new(move |x| x.state = State::Failed(why)));
-            return Err(error(if id.is_some() { e.followed_by("The recording is kept.") } else { e }));
-        }
-    };
-    let Refined { text, failed, saved } = refine(|f| save(id, f), raw, &cfg, |step| post(Event::Step(step)));
+    let refined = transcribe(|f| save(id, f), || hear(&samples, &cfg), cleaner(&cfg), |stage| post(Event::Step(stage.says())));
+    let Refined { text, failed, saved } = refined.map_err(|e| error(if id.is_some() { e.followed_by("The recording is kept.") } else { e }))?;
     let note = match (failed, end) {
         (Some(e), _) => Some(e.context("Not cleaned up")),
         (None, mic::End::Gone) => Some("Microphone stopped\nStopped transcribing".into()),
         (None, mic::End::TooLong) => Some("Stopped at 10 minutes\nThe longest a dictation can be".into()),
         (None, mic::End::Stopped) => None,
     };
-    Ok(Heard { text, saved, target, vk, note })
+    Ok(Heard { text, saved, target, since, note })
 }
 
 /// A recording given up with Esc, kept to be transcribed later if wanted.
@@ -574,60 +574,65 @@ struct Refined {
     saved: bool,
 }
 
-/// Cleans the text up, if that's on, and notes both in the list with `save`,
-/// which tells if it did.
-fn refine(save: impl Fn(Change) -> bool, raw: String, cfg: &Settings, step: impl Fn(&'static str)) -> Refined {
+/// The step dictations go through, if they do.
+fn cleaner(cfg: &Settings) -> Option<&'static TextStep> {
+    cfg.dictation_clean.then(steps::clean_up)
+}
+
+/// From a recording to its text, noting in the list with `save` how it goes,
+/// which tells if it did. What an entry had before (it's transcribed again)
+/// stays until there's something whole to take its place.
+fn transcribe(save: impl Fn(Edit) -> bool, hear: impl FnOnce() -> Result<String, Problem>, step: Option<&TextStep>, say: impl Fn(Stage)) -> Result<Refined, Problem> {
+    match hear() {
+        Ok(raw) => Ok(refine(save, raw, step, say)),
+        Err(e) => {
+            let why = redact::text(&e.to_string());
+            save(Box::new(move |x| x.state = State::Failed(why)));
+            Err(e)
+        }
+    }
+}
+
+/// Cleans the text up, if there's a step for that.
+fn refine(save: impl Fn(Edit) -> bool, raw: String, step: Option<&TextStep>, say: impl Fn(Stage)) -> Refined {
     let heard = raw.clone();
-    if !cfg.dictation_clean {
+    let Some(step) = step else {
         let saved = save(Box::new(move |x| (x.raw, x.text, x.state) = (heard, String::new(), State::Done)));
         return Refined { text: raw, failed: None, saved };
-    }
+    };
     // Before cleaning up: if Drawer is closed meanwhile, this is there.
-    let raw_saved = save(Box::new(move |x| (x.raw, x.text) = (heard, String::new())));
-    match clean(&raw, cfg, step) {
-        Ok(text) => {
+    let raw_saved = save(Box::new(move |x| {
+        if x.raw.is_empty() && x.text.is_empty() {
+            x.raw = heard;
+        }
+    }));
+    let heard = raw.clone();
+    match (step.run)(&raw, &StepContext { progress: &say, cancel: &Cancel::default(), keyboard: None }) {
+        Ok(change) => {
+            let text = match change {
+                Change::Unchanged => raw,
+                Change::Changed(text) => text,
+            };
             let clean = text.clone();
-            let saved = save(Box::new(move |x| (x.text, x.state) = (clean, State::Done)));
+            let saved = save(Box::new(move |x| (x.raw, x.text, x.state) = (heard, clean, State::Done)));
             Refined { text, failed: None, saved }
         }
         Err(e) => {
             let why = redact::text(&format!("Not cleaned up: {e}"));
-            save(Box::new(move |x| x.state = State::Failed(why)));
+            save(Box::new(move |x| {
+                let old = !x.text.is_empty() || !x.raw.is_empty() && x.raw != heard;
+                x.state = State::Failed(if old { format!("The old text was kept. {why}") } else { why });
+            }));
             Refined { text: raw, failed: Some(e), saved: raw_saved }
         }
     }
 }
 
-fn clean(raw: &str, cfg: &Settings, step: impl Fn(&'static str)) -> Result<String, Problem> {
-    let t = Instant::now();
-    let cloud = cleanup::use_cloud(raw, cfg);
-    let r = if cloud {
-        step("Cleaning up (cloud)…");
-        cleanup::cloud(raw, cfg)
-    } else {
-        step("Cleaning up…");
-        let ready = if cleanup::healthy(cfg) { Ok(()) } else { cleanup::start_server(cfg) };
-        ready.and_then(|()| cleanup::local(raw, cfg))
-    };
-    let r = r.map(|s| s.trim().to_string()).and_then(|s| if s.is_empty() { Err("the clean-up returned nothing".into()) } else { Ok(s) });
-    let how = if cloud { "cloud" } else { "local" };
-    match &r {
-        Ok(s) => log!("dictation: cleanup ({how}) {} -> {} characters in {} ms", raw.chars().count(), s.chars().count(), t.elapsed().as_millis()),
-        Err(_) => log!("dictation: cleanup ({how}) failed after {} ms", t.elapsed().as_millis()),
-    }
-    r
-}
-
 fn again(id: &str) {
     let cfg = settings::get();
-    match wav::read(&store::recording(&store::dir(), id)).map_err(Problem::from).and_then(|s| hear(&s, &cfg)) {
-        Ok(raw) => {
-            refine(|f| save(Some(id), f), raw, &cfg, |_| {});
-        }
-        // What it had before stays.
-        Err(e) => {
-            save(Some(id), Box::new(move |x| x.state = State::Failed(redact::text(&e.to_string()))));
-        }
+    let hear = || wav::read(&store::recording(&store::dir(), id)).map_err(Problem::from).and_then(|s| hear(&s, &cfg));
+    if transcribe(|f| save(Some(id), f), hear, cleaner(&cfg), |_| {}).is_err() {
+        log!("dictation: could not transcribe again");
     }
 }
 
@@ -670,48 +675,166 @@ mod tests {
         assert_eq!(unheard(&tone(600, 500.)), None);
     }
 
+    use crate::clip;
+    use crate::core::held;
+    use crate::core::steps::tests::{cleans_to, cut_off, CUT_OFF};
+    use crate::platform::fake::{self, EDITOR, OTHER, TRAY};
+
+    const THERE: Target = Target { window: 20, key: 0 }; // EDITOR
+
+    /// An entry, and how it stood after each time it was written.
+    struct Noted(RefCell<Vec<Entry>>);
+
+    impl Noted {
+        fn new(e: Entry) -> Noted {
+            Noted(RefCell::new(vec![e]))
+        }
+
+        fn save(&self, f: Edit) -> bool {
+            let mut e = self.0.borrow().last().unwrap().clone();
+            f(&mut e);
+            self.0.borrow_mut().push(e);
+            true
+        }
+
+        /// The raw text, the clean one and the state, each time.
+        fn all(&self) -> Vec<(String, String, State)> {
+            self.0.borrow()[1..].iter().map(|e| (e.raw.clone(), e.text.clone(), e.state.clone())).collect()
+        }
+    }
+
+    fn entry(raw: &str, text: &str, state: State) -> Entry {
+        Entry { raw: raw.into(), text: text.into(), state, ..Entry::default() }
+    }
+
+    fn noted(raw: &str, text: &str, state: State) -> (String, String, State) {
+        (raw.into(), text.into(), state)
+    }
+
+    /// From what the engine hears to the window it's for.
+    fn dictate(heard: &str, step: Option<&TextStep>, since: Baseline) -> (Noted, (Problem, Kind)) {
+        let list = Noted::new(entry("", "", State::Working));
+        let r = transcribe(|f| list.save(f), || Ok(heard.into()), step, |_| {}).unwrap();
+        assert!(r.saved);
+        let note = r.failed.map(|e| e.context("Not cleaned up"));
+        (list, paste(TRAY, Heard { text: r.text, saved: r.saved, target: THERE, since, note }))
+    }
+
     #[test]
-    fn without_cleanup_the_raw_text_is_used() {
-        let mut cfg = Settings::default();
-        cfg.dictation_clean = false;
-        let r = refine(|_| true, "um hi".into(), &cfg, |_| panic!());
-        assert_eq!((r.text.as_str(), r.failed), ("um hi", None));
-        // no key for the cloud: raw, and it says why
-        cfg.dictation_clean = true;
-        cfg.engine = settings::Engine::Cloud;
-        let r = refine(|_| true, "um hi".into(), &cfg, |_| {});
-        assert_eq!(r.text, "um hi");
-        let error = r.failed.unwrap().context("Not cleaned up");
-        assert_eq!(error.button, Some(Button::Settings(crate::base::messages::Page::Refinement)));
-        assert!(error.to_string().contains("Settings → Text refinement"));
+    fn a_dictation_is_saved_raw_then_clean_and_pasted_once() {
+        for (step, text) in [(cleans_to("Hi."), "Hi."), (cleans_to("um hi"), "um hi")] {
+            let before = fake::pasted().len();
+            let (list, (notice, kind)) = dictate("um hi", Some(&step), Baseline::now());
+            assert_eq!(list.all(), [noted("um hi", "", State::Working), noted("um hi", text, State::Done)]);
+            assert_eq!((notice.text, kind), (format!("Dictated\n{text}"), Kind::Info));
+            assert_eq!((&fake::pasted()[before..], fake::text().as_deref()), (&[Some(text.to_string())][..], Some(text)));
+        }
+        assert!(!held::any());
+    }
+
+    #[test]
+    fn a_dictation_that_cannot_be_cleaned_goes_out_raw() {
+        let (list, (notice, kind)) = dictate("um hi", Some(&cut_off()), Baseline::now());
+        assert_eq!(list.all(), [noted("um hi", "", State::Working), noted("um hi", "", State::Failed(format!("Not cleaned up: {CUT_OFF}")))]);
+        assert_eq!((notice.text, kind), (format!("Not cleaned up: {CUT_OFF}"), Kind::Error));
+        assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("um hi".into())], Some("um hi")));
+    }
+
+    #[test]
+    fn without_a_clean_up_the_raw_text_goes_out() {
+        let (list, (notice, _)) = dictate("um hi", None, Baseline::now());
+        assert_eq!(list.all(), [noted("um hi", "", State::Done)]);
+        assert_eq!((notice.text.as_str(), fake::pasted()), ("Dictated\num hi", vec![Some("um hi".into())]));
+    }
+
+    #[test]
+    fn what_the_user_copied_after_talking_stays() {
+        let since = Baseline::now();
+        fake::copies(OTHER, "newer");
+        dictate("um hi", None, since);
+        assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("um hi".into())], Some("newer")));
+        // Nor can it be pasted: it waits for its button, whatever else there
+        // is to say.
+        fake::set_front(OTHER);
+        let (_, (notice, kind)) = dictate("um hi", Some(&cut_off()), since);
+        assert_eq!((notice.text, kind), (format!("Ready to copy\nThe window changed meanwhile. Not cleaned up: {CUT_OFF}"), Kind::Error));
+        assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("newer")));
+        let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
+        assert_eq!(held::copy(TRAY, id), Ok("Dictation"));
+        assert_eq!(fake::text().as_deref(), Some("um hi"));
+    }
+
+    #[test]
+    fn a_note_goes_with_a_copy_and_keeps_its_button() {
+        fake::set_front(OTHER);
+        let note = Problem::new("Not cleaned up: No key.", Button::Settings(crate::base::messages::Page::Refinement));
+        let heard = || Heard { text: "um hi".into(), saved: true, target: THERE, since: Baseline::now(), note: Some(note.clone()) };
+        let (notice, _) = paste(TRAY, heard());
+        assert_eq!((notice.text.as_str(), notice.button), ("Copied\nThe window changed meanwhile. Not cleaned up: No key.", note.button.clone()));
+        fake::set_front(EDITOR);
+        assert_eq!(paste(TRAY, heard()).0, note);
+    }
+
+    #[test]
+    fn picked_in_the_window_it_is_only_copied() {
+        let since = Baseline::now();
+        assert_eq!(copy_out(TRAY, "um hi".into(), since), None);
+        assert_eq!((fake::text().as_deref(), fake::pressed(b'V' as u16)), (Some("um hi"), 0));
+        assert!(clip::restored() != clip::seq()); // for the history, too
+        fake::copies(OTHER, "newer");
+        assert!(copy_out(TRAY, "um hi".into(), since).is_some());
+        assert_eq!(fake::text().as_deref(), Some("newer"));
+    }
+
+    /// Old text is only replaced by new text that's final.
+    #[test]
+    fn a_failed_transcribe_again_keeps_the_old_text() {
+        for (raw, text) in [("old raw", "Old."), ("old raw", "")] {
+            let start = || Noted::new(entry(raw, text, State::Working));
+            let list = start();
+            assert!(transcribe(|f| list.save(f), || Err("No words were heard.".into()), Some(steps::clean_up()), |_| {}).is_err());
+            assert_eq!(list.all(), [noted(raw, text, State::Failed("No words were heard.".into()))]);
+
+            let list = start();
+            transcribe(|f| list.save(f), || Ok("new raw".into()), Some(&cut_off()), |_| {}).unwrap();
+            assert_eq!(list.all(), [noted(raw, text, State::Working), noted(raw, text, State::Failed(format!("The old text was kept. Not cleaned up: {CUT_OFF}")))]);
+
+            let list = start();
+            transcribe(|f| list.save(f), || Ok("new raw".into()), Some(&cleans_to("New.")), |_| {}).unwrap();
+            assert_eq!(list.all(), [noted(raw, text, State::Working), noted("new raw", "New.", State::Done)]);
+
+            let list = start();
+            transcribe(|f| list.save(f), || Ok("new raw".into()), None, |_| {}).unwrap();
+            assert_eq!(list.all(), [noted("new raw", "", State::Done)]);
+        }
+        // Nothing of it reaches the clipboard.
+        assert_eq!((fake::on_clipboard(), fake::pasted()), (vec![], vec![]));
     }
 
     #[test]
     fn a_text_says_whether_it_was_saved() {
-        let mut cfg = Settings::default();
-        cfg.dictation_clean = false;
-        let entry = RefCell::new(Entry::default());
-        let save_it = |f: Change| {
-            f(&mut entry.borrow_mut());
-            true
-        };
-        assert!(refine(save_it, "um hi".into(), &cfg, |_| {}).saved);
-        assert_eq!((entry.borrow().raw.as_str(), &entry.borrow().state), ("um hi", &State::Done));
-        assert!(!refine(|_| false, "um hi".into(), &cfg, |_| {}).saved);
+        assert!(!refine(|_| false, "um hi".into(), None, |_| {}).saved);
         // The clean-up fails, so the raw text is the one used: whether that
         // was saved counts, not whether the failure was.
-        cfg.dictation_clean = true;
-        cfg.engine = settings::Engine::Cloud;
         for raw_saved in [true, false] {
             let n = Cell::new(0);
-            let save_one = |_: Change| {
+            let save_one = |_: Edit| {
                 n.set(n.get() + 1);
                 (n.get() == 1) == raw_saved
             };
-            assert_eq!(refine(save_one, "um hi".into(), &cfg, |_| {}).saved, raw_saved);
+            assert_eq!(refine(save_one, "um hi".into(), Some(&cut_off()), |_| {}).saved, raw_saved);
             assert_eq!(n.get(), 2);
         }
         // A recording that couldn't be added has no entry to be saved in.
         assert!(!save(None, Box::new(|_| panic!())));
+    }
+
+    #[test]
+    fn it_says_how_far_the_clean_up_is() {
+        let said = RefCell::new(Vec::new());
+        refine(|_| true, "um hi".into(), Some(&cleans_to("Hi.")), |s| said.borrow_mut().push(s));
+        assert_eq!(said.take(), [Stage::CleaningLocal]);
+        let cfg = |on| Settings { dictation_clean: on, ..Settings::default() };
+        assert_eq!((cleaner(&cfg(true)).map(|s| s.meta.id.clone()), cleaner(&cfg(false)).is_none()), (Some(steps::CLEAN.into()), true));
     }
 }

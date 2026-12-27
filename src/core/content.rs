@@ -218,6 +218,13 @@ pub fn file_name(path: &str) -> &str {
     path.trim_end_matches('\\').rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or(path)
 }
 
+/// `text` if it's an address for a browser: not steam:// and the like.
+pub fn web_address(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let rest = ["https://", "http://"].iter().find_map(|s| text.get(..s.len()).filter(|t| t.eq_ignore_ascii_case(s)).map(|_| &text[s.len()..]))?;
+    (!rest.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control())).then_some(text)
+}
+
 fn look(text: &str) -> Look {
     let t = text.trim();
     let link = t.starts_with("https://") || t.starts_with("http://");

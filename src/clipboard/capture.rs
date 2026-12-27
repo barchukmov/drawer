@@ -162,21 +162,11 @@ fn description(exe: &str) -> Option<String> {
     }
 }
 
-/// Password managers (and Drawer itself, while it borrows the clipboard)
-/// mark what no history should keep.
-fn is_private() -> bool {
-    let has = |name: &str| unsafe { IsClipboardFormatAvailable(clip::register(name)) != 0 };
-    if has("ExcludeClipboardContentFromMonitorProcessing") || has("Clipboard Viewer Ignore") {
-        return true;
-    }
-    clip::data(clip::register("CanIncludeInClipboardHistory")).is_some_and(|b| b.iter().take(4).all(|&x| x == 0))
-}
-
 /// The clipboard's content in the form that says most: files, then text
 /// (a spreadsheet offers a picture of its cells too), then an image.
 pub fn read(hwnd: HWND) -> Option<Copied> {
     let open = clip::open_waiting(hwnd)?;
-    if is_private() {
+    if clip::is_private() {
         return None;
     }
     if let Some(files) = clip::data(CF_HDROP).map(|b| dropped_files(&b)).filter(|f| !f.is_empty()) {
