@@ -82,15 +82,13 @@ fn flip(b: &mut Bias, action: Command, item: &Item, shown: &Bias) {
     }
 }
 
-/// Enter in the nickname box. Empty, it removes the item's nicknames, but only
-/// if the box opened with one (`had`): else they came since, unseen.
-fn name(b: &mut Bias, item: &Item, typed: &str, had: bool) -> Result<(), String> {
+/// Enter in the nickname box. Empty, it removes the nicknames the item had when
+/// the box opened (`seen`), not any that came since.
+fn name(b: &mut Bias, item: &Item, typed: &str, seen: &[String]) -> Result<(), String> {
     if !typed.trim().is_empty() {
         return b.set_nick(typed, saved(item));
     }
-    if had {
-        b.nicks.retain(|n| n.item.id != item.id);
-    }
+    b.nicks.retain(|n| n.item.id != item.id || !seen.contains(&n.nick));
     Ok(())
 }
 
@@ -121,8 +119,8 @@ struct Naming {
     item: Item,
     /// The query to go back to.
     query: String,
-    /// The box opened with a nickname in it.
-    had: bool,
+    /// The item's nicknames when the box opened, the first of them in it.
+    seen: Vec<String>,
 }
 
 pub(crate) struct Bar {
@@ -679,14 +677,15 @@ impl Bar {
                 // The query box takes the nickname; Enter saves, Esc cancels.
                 // From the file: the box can't be empty just because the
                 // nicknames couldn't be read.
-                let current = match bias::load() {
-                    Ok(b) => b.nicks_of(&item.id).next().unwrap_or_default().to_string(),
+                let seen: Vec<String> = match bias::load() {
+                    Ok(b) => b.nicks_of(&item.id).map(String::from).collect(),
                     Err(e) => {
                         crate::log!("spotlight: could not read the nicknames");
                         return self.show_error(e, cx);
                     }
                 };
-                self.naming = Some(Naming { item, query: self.query(cx), had: !current.is_empty() });
+                let current = seen.first().cloned().unwrap_or_default();
+                self.naming = Some(Naming { item, query: self.query(cx), seen });
                 self.input.update(cx, |s, cx| {
                     s.set_value(current, window, cx);
                     s.focus(window, cx);
@@ -776,12 +775,12 @@ impl Bar {
 
     /// Ends nickname typing: saves it (if `save`) and brings the query back.
     fn finish_naming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Naming { item, query, had }) = self.naming.take() else { return };
+        let Some(Naming { item, query, seen }) = self.naming.take() else { return };
         let mut result = Ok(());
         if save {
             let typed = self.query(cx);
             let mut named = Ok(());
-            let saving = bias::update(|b| named = name(b, &item, &typed, had));
+            let saving = bias::update(|b| named = name(b, &item, &typed, &seen));
             result = saving.and(named);
         }
         self.input.update(cx, |s, cx| s.set_value(query, window, cx));
@@ -1287,12 +1286,16 @@ mod tests {
     fn an_empty_nickname_removes_only_those_that_were_seen() {
         let (item, other) = (file(r"C:\a"), file(r"C:\b"));
         let mut b = Bias::default();
-        name(&mut b, &item, "one", false).unwrap();
-        name(&mut b, &other, "two", false).unwrap();
-        name(&mut b, &item, " ", false).unwrap();
+        name(&mut b, &item, "one", &[]).unwrap();
+        name(&mut b, &other, "two", &[]).unwrap();
+        name(&mut b, &item, " ", &[]).unwrap();
         assert_eq!(b.nicks.len(), 2);
-        name(&mut b, &item, " ", true).unwrap();
-        assert!(b.nicks_of(&item.id).next().is_none() && b.nicks_of(&other.id).eq(["two"]));
+        // While the box was open with "one" and "two", Settings gave "two" to
+        // the other item and added "three".
+        let seen = ["one".to_string(), "two".to_string()];
+        name(&mut b, &item, "three", &seen).unwrap();
+        name(&mut b, &item, " ", &seen).unwrap();
+        assert!(b.nicks_of(&item.id).eq(["three"]) && b.nicks_of(&other.id).eq(["two"]));
     }
 
     #[test]
