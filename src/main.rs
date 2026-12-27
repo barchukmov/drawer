@@ -7,6 +7,7 @@ mod calibrate;
 mod cleanup;
 mod clip;
 mod clipboard;
+mod collections;
 mod convert;
 mod converting;
 mod core;

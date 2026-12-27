@@ -152,13 +152,88 @@ fn temporary(path: &Path) -> io::Result<(PathBuf, File)> {
 /// Only what was entirely written, just now, takes the file's place.
 fn replace(path: &Path, text: &str) -> io::Result<()> {
     let (tmp, mut file) = temporary(path)?;
-    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    let written = cut::at(Step::Created)
+        .and_then(|()| cut::half_written(&mut file, text))
+        .and_then(|()| file.write_all(text.as_bytes()))
+        .and_then(|()| file.sync_all());
     drop(file);
-    let done = written.and_then(|()| patiently(|| fs::rename(&tmp, path)));
+    let done = written
+        .and_then(|()| cut::at(Step::Synced))
+        .and_then(|()| patiently(|| fs::rename(&tmp, path)))
+        .and_then(|()| cut::at(Step::Renamed));
     if done.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     done
+}
+
+/// Where a save can be cut off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Step {
+    /// The temporary file is there, empty.
+    Created,
+    /// Half of the new text is in it. Only tests stop there.
+    #[cfg_attr(not(test), allow(dead_code))]
+    HalfWritten,
+    /// All of it is, but the file is still the old one.
+    Synced,
+    /// The file is the new one, but nobody has been told.
+    Renamed,
+}
+
+#[cfg(not(test))]
+mod cut {
+    use super::*;
+    pub fn at(_: Step) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn half_written(_: &mut File, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// For tests, here and of what's built on this: cuts off this thread's next
+/// save at a step.
+#[cfg(test)]
+pub(crate) mod cut {
+    use super::*;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum How {
+        /// The system says no.
+        Error,
+        /// As if the process ended there: nothing after it runs, so nothing is
+        /// cleaned up, and only the lock is let go. It's a panic, to catch.
+        Kill,
+    }
+
+    thread_local!(static NEXT: Cell<Option<(Step, How)>> = const { Cell::new(None) });
+
+    pub fn next(step: Step, how: How) {
+        NEXT.set(Some((step, how)));
+    }
+
+    pub fn at(step: Step) -> io::Result<()> {
+        match NEXT.get() {
+            Some((s, how)) if s == step => {
+                NEXT.set(None);
+                match how {
+                    How::Error => Err(io::Error::other("cut off")),
+                    How::Kill => std::panic::resume_unwind(Box::new("cut off")), // without a message
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn half_written(file: &mut File, text: &str) -> io::Result<()> {
+        if !matches!(NEXT.get(), Some((Step::HalfWritten, _))) {
+            return Ok(());
+        }
+        file.write_all(&text.as_bytes()[..text.len() / 2])?;
+        at(Step::HalfWritten)
+    }
 }
 
 /// Another program, or a window reading the file, may have it open for a
