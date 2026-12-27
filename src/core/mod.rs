@@ -15,6 +15,8 @@ pub mod held;
 pub mod refs;
 #[allow(dead_code)]
 pub mod registry;
+#[allow(dead_code)] // Called by the saved-item migration coordinator once it lands.
+pub mod saved_migration;
 pub mod selection;
 #[allow(dead_code)]
 pub mod steps;
