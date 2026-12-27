@@ -5,24 +5,19 @@
 
 use super::bias::Saved;
 use crate::bindings::{self, Binding, Where};
+use crate::core::commands::{self, Does, Meta};
+use crate::core::registry::Registry;
 use crate::settings::{describe, Hotkey};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// The source names of these in a binding: one for each window. `Settings`
 /// keeps a list for each.
-pub const SEARCH: &str = "search";
-pub const CLIPBOARD: &str = "clipboard";
-pub const DICTATION: &str = "dictation";
+pub use crate::base::refs::{CLIPBOARD, DICTATION, SEARCH};
 
 /// Where an item's shortcut works, by its source.
 pub fn place(source: &str) -> Where {
-    match source {
-        SEARCH => Where::Search,
-        CLIPBOARD => Where::Clipboard,
-        DICTATION => Where::Dictation,
-        _ => Where::Anywhere,
-    }
+    Where::of(source)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,6 +120,23 @@ pub static ALL: [Key; 24] = [
 impl Key {
     pub fn saved(&self) -> Saved {
         Saved { source: self.source.into(), id: self.id.into(), title: self.title.into() }
+    }
+}
+
+/// As each process starts.
+pub fn register(to: &Registry) {
+    for k in &ALL {
+        let meta = Meta {
+            id: k.id.into(),
+            title: k.title.into(),
+            subtitle: String::new(),
+            keywords: String::new(),
+            icon: String::new(),
+            default_key: Some(k.default),
+            place: place(k.source),
+        };
+        let command = commands::Command { meta: Arc::new(meta), late: crate::settings::NEW_KEYS.contains(&k.id), does: Does::Offered };
+        to.register(command).unwrap_or_else(|e| crate::log!("{e}"));
     }
 }
 

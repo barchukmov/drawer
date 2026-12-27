@@ -90,9 +90,9 @@ pub fn is_off(rules: &[OffRule], exe: &str, item: &str) -> bool {
 }
 
 /// Actions added after shortcuts were first saved.
-const NEW_ACTIONS: [&str; 3] = ["clipboard", "screenshot", "dictate"];
+pub const NEW_ACTIONS: [&str; 3] = ["clipboard", "screenshot", "dictate"];
 /// The same for the windows' own keys (`spotlight::keys`).
-const NEW_KEYS: [&str; 3] = ["search:copy-url", "clipboard:save", "clipboard:copy-cleaned"];
+pub const NEW_KEYS: [&str; 3] = ["search:copy-url", "clipboard:save", "clipboard:copy-cleaned"];
 
 /// How a setting's value is read from the file, and written to it.
 struct Codec<T> {

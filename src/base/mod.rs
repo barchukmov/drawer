@@ -4,4 +4,6 @@ pub mod messages;
 #[allow(dead_code)]
 pub mod notices;
 pub mod redact;
+#[allow(dead_code)]
+pub mod refs;
 pub mod storage;

@@ -331,7 +331,7 @@ mod tests {
             assert!(!valid(&Do::CopyUrl, bad, &saved), "{bad}");
         }
         // Only steps that need no keyboard.
-        for (step, ok) in [(steps::CLEAN, true), ("test-shout", true), ("layout-swap", false), ("nope", false)] {
+        for (step, ok) in [(steps::CLEAN, true), ("test-shout", true), ("action:layout-swap", false), ("nope", false)] {
             assert_eq!((valid(&Do::Step(step.into()), "1-1", &saved), valid(&Do::StepSaved(step.into()), "Address", &saved)), (ok, ok), "{step}");
         }
         assert!(!valid(&Do::Step(steps::CLEAN.into()), "Address", &saved) && !valid(&Do::StepSaved(steps::CLEAN.into()), "1-1", &saved));

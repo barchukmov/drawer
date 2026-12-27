@@ -9,11 +9,15 @@
 //! off the UI thread, for as long as it takes.
 
 use crate::base::messages::{to_tray, ToTray};
+use crate::core::commands::{Command, Does, Meta};
+use crate::core::refs::Place;
+use crate::core::registry::Registry;
 use crate::tasks::{self, Finished, Task};
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::HWND;
 
 /// The search window's source of these.
-pub const SOURCE: &str = "patterns";
+pub use crate::base::refs::PATTERNS as SOURCE;
 /// Item ids are `pattern:<id>:<text>`.
 const PREFIX: &str = "pattern:";
 
@@ -39,6 +43,23 @@ pub const ALL: &[Pattern] = &[Pattern {
     read: crate::youtube::link,
     run: crate::youtube::download,
 }];
+
+/// As each process starts.
+pub fn register(to: &Registry) {
+    for p in ALL {
+        let meta = Meta {
+            id: format!("{PREFIX}{}", p.id),
+            title: p.title.into(),
+            subtitle: p.subtitle.into(),
+            keywords: String::new(),
+            icon: p.icon.into(),
+            default_key: None,
+            place: Place::Anywhere,
+        };
+        let does = Does::Text { read: Arc::new(p.read), run: Arc::new(p.run) };
+        to.register(Command { meta: Arc::new(meta), late: true, does }).unwrap_or_else(|e| crate::log!("{e}"));
+    }
+}
 
 /// What can be done with `text`, and the text tidied for each.
 pub fn matching(text: &str) -> impl Iterator<Item = (&'static Pattern, String)> + use<'_> {
