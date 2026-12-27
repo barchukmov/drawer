@@ -5,13 +5,11 @@
 //! The list names the features behind the steps, so it stands with them and
 //! not with the rest of `core` (see `tests/layers.rs`).
 
-use super::commands::Meta;
 use super::text::{Cancel, Change, CleanConfig, CleanError, Keyboard, Stage, StepContext, TextStep, Words};
-use crate::actions::{self, Action};
+use crate::actions;
 use crate::base::messages::Page;
 use crate::base::notices::{Button, Problem};
 use crate::base::redact;
-use crate::bindings::Where;
 use crate::cleanup;
 use crate::layout;
 use crate::log;
@@ -23,13 +21,13 @@ use std::time::Instant;
 
 /// The step that cleans a text up, which some features do unasked: dictation,
 /// say.
-pub const CLEAN: &str = "clean-selection";
+pub const CLEAN: &str = "action:clean-selection";
 
 static STEPS: LazyLock<Vec<TextStep>> = LazyLock::new(|| {
     vec![
         step(CLEAN, Words { result: "Cleaned text", done: "Cleaned up", unchanged: "Already clean" }, |text, c| clean(text, &crate::settings::get(), c.progress, c.cancel)),
-        keyboard_step("layout-swap", layout::swap),
-        keyboard_step("caps-swap", layout::flip_caps),
+        keyboard_step("action:layout-swap", layout::swap),
+        keyboard_step("action:caps-swap", layout::flip_caps),
         #[cfg(test)]
         tests::shout(),
     ]
@@ -79,26 +77,14 @@ pub fn on_worker<T: Send + 'static>(say: &dyn Fn(Stage), f: impl FnOnce(&StepCon
 
 /// A step that has an action of its own, which describes it.
 fn step(action: &str, words: Words, run: impl Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync + 'static) -> TextStep {
-    let a = actions::find(action).expect("a text step's action");
-    TextStep { meta: Arc::new(meta(a)), words, needs_keyboard: false, run: Arc::new(run) }
+    let a = actions::by_item_id(action).expect("a text step's action");
+    TextStep { meta: Arc::new(actions::meta(a)), words, needs_keyboard: false, run: Arc::new(run) }
 }
 
 fn keyboard_step(action: &str, run: fn(&str, &Keyboard) -> Change) -> TextStep {
     let run = move |text: &str, c: &StepContext<'_>| Ok(run(text, c.keyboard.ok_or("The keyboard layout isn't known")?));
     let words = Words { result: "Retyped text", done: "Retyped", unchanged: "Nothing to retype" };
     TextStep { needs_keyboard: true, ..step(action, words, run) }
-}
-
-fn meta(a: &Action) -> Meta {
-    Meta {
-        id: a.id.into(),
-        title: a.title.into(),
-        subtitle: a.subtitle.into(),
-        keywords: a.keywords.into(),
-        icon: a.icon.into(),
-        default_key: a.legacy.map(|(_, key)| key),
-        place: Where::Anywhere,
-    }
 }
 
 // --------------------------------------------------------- clean-up ----
@@ -163,14 +149,16 @@ pub mod tests {
     use serde_json::json;
     use crate::clip;
     use crate::clipboard::store::{self, Copied, Copies, Store};
+    use crate::core::commands::Meta;
     use crate::core::content::{Content, Origin};
+    use crate::core::refs::Place;
     use crate::settings::Settings;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
     /// A step only the tests have, registered as the others are.
     pub(super) fn shout() -> TextStep {
-        let meta = Meta { id: "test-shout".into(), title: "Shout".into(), subtitle: String::new(), keywords: String::new(), icon: "type".into(), default_key: None, place: Where::Anywhere };
+        let meta = Meta { id: "test-shout".into(), title: "Shout".into(), subtitle: String::new(), keywords: String::new(), icon: "type".into(), default_key: None, place: Place::Anywhere };
         let run = |text: &str, _: &StepContext<'_>| match text.to_uppercase() {
             _ if text.contains("fail") => Err("It didn't work".into()),
             new if new == text => Ok(Change::Unchanged),
@@ -238,9 +226,9 @@ pub mod tests {
     #[test]
     fn listed_once_and_described_by_their_actions() {
         let ids: Vec<_> = all().iter().map(|s| (s.meta.id.as_str(), s.needs_keyboard)).collect();
-        assert_eq!(ids, [("clean-selection", false), ("layout-swap", true), ("caps-swap", true), ("test-shout", false)]);
-        assert_eq!(for_kept().map(|s| s.meta.id.as_str()).collect::<Vec<_>>(), ["clean-selection", "test-shout"]);
-        let (clean, action) = (&find("clean-selection").unwrap().meta, actions::find("clean-selection").unwrap());
+        assert_eq!(ids, [(CLEAN, false), ("action:layout-swap", true), ("action:caps-swap", true), ("test-shout", false)]);
+        assert_eq!(for_kept().map(|s| s.meta.id.as_str()).collect::<Vec<_>>(), [CLEAN, "test-shout"]);
+        let (clean, action) = (&find("action:clean-selection").unwrap().meta, actions::find("clean-selection").unwrap());
         assert_eq!((clean.title.as_str(), clean.default_key), (action.title, action.legacy.map(|l| l.1)));
         assert!(find("nope").is_none());
     }
@@ -254,15 +242,15 @@ pub mod tests {
         let cancel = Cancel::default();
         let run = |id: &str, text: &str, k: &Keyboard| (find(id).unwrap().run)(text, &context(&cancel, Some(k))).unwrap();
         let changed = |t: &str| Change::Changed(t.into());
-        assert_eq!(run("layout-swap", "akuo", &on(en, false)), changed("שלום"));
-        assert_eq!(run("layout-swap", "שלום", &on(he, false)), changed("akuo"));
-        assert_eq!(run("layout-swap", "AKUO", &on(he, true)), changed("שלום"));
-        assert_eq!(run("layout-swap", "123", &on(en, false)), Change::Unchanged);
-        assert_eq!(run("layout-swap", "akuo", &Keyboard { others: vec![en], ..on(en, false) }), Change::Unchanged);
-        assert_eq!(run("layout-swap", "akuo", &on(0x0407, false)), Change::Unchanged); // German
-        assert_eq!(run("caps-swap", "hELLO", &on(en, true)), changed("Hello"));
+        assert_eq!(run("action:layout-swap", "akuo", &on(en, false)), changed("שלום"));
+        assert_eq!(run("action:layout-swap", "שלום", &on(he, false)), changed("akuo"));
+        assert_eq!(run("action:layout-swap", "AKUO", &on(he, true)), changed("שלום"));
+        assert_eq!(run("action:layout-swap", "123", &on(en, false)), Change::Unchanged);
+        assert_eq!(run("action:layout-swap", "akuo", &Keyboard { others: vec![en], ..on(en, false) }), Change::Unchanged);
+        assert_eq!(run("action:layout-swap", "akuo", &on(0x0407, false)), Change::Unchanged); // German
+        assert_eq!(run("action:caps-swap", "hELLO", &on(en, true)), changed("Hello"));
         // Without a keyboard there's nothing to go by.
-        let step = find("layout-swap").unwrap();
+        let step = find("action:layout-swap").unwrap();
         assert!((step.run)("akuo", &context(&cancel, None)).is_err());
         assert!(step.on(&Content::plain("akuo".into(), Origin::Unknown), &context(&cancel, None)).unwrap_err().text.contains("selection"));
     }

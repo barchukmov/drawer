@@ -159,17 +159,7 @@ pub enum Recorded {
     Refused(&'static str),
 }
 
-/// Where a shortcut works.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Where {
-    Anywhere,
-    /// Only in the search bar, or the clipboard history's window. Enter and
-    /// Tab can be used alone there, but not what types, moves or edits in
-    /// its box.
-    Search,
-    Clipboard,
-    Dictation,
-}
+pub use crate::base::refs::Place as Where;
 
 /// GPUI's modifiers as MOD_* flags.
 fn mod_flags(ctrl: bool, alt: bool, shift: bool, win: bool) -> u32 {

@@ -92,6 +92,7 @@ const LAYERS: &[(&str, Layer)] = &[
     ("spotlight::fuzzy", Search),
     ("spotlight::history", Search),
     ("spotlight::item", Search),
+    ("spotlight::names", Search),
     ("spotlight::rank", Search),
     ("spotlight::recent", Search),
     ("spotlight::source", Search),

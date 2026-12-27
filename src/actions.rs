@@ -7,48 +7,21 @@
 //! ([`ask_tray`]); the tray checks the id against this list before running.
 
 use crate::base::messages::{to_tray, Mode, ToTray};
+use crate::core::commands::{self, Command, Does, Meta};
+pub use crate::core::commands::{Ctx, How};
+use crate::core::refs::Place;
+use crate::core::registry::Registry;
 use crate::platform::shell::LaunchOutcome;
 use crate::settings::Hotkey;
-use windows_sys::Win32::Foundation::HWND;
+use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// The search bar's source name for actions; bindings to actions carry it.
-pub const SOURCE: &str = "actions";
+pub use crate::base::refs::ACTIONS as SOURCE;
 /// Item ids are `action:<id>`, so they never collide with paths or apps.
 const PREFIX: &str = "action:";
 /// The longest search the tray counts a pick for, in bytes.
 const MAX_QUERY: usize = 1000;
-
-/// What an action runs with.
-#[derive(Clone, Copy)]
-pub struct Ctx {
-    /// The tray's window (clipboard owner, hotkey window).
-    pub hwnd: HWND,
-    /// The window it's for: the one in front when it was asked for, or the
-    /// one the search bar was opened over. A launch must use this, since
-    /// by the time it runs another window may be in front.
-    pub target: HWND,
-    /// The key that triggered it, to wait until it's released.
-    pub vk: u32,
-}
-
-// Window handles are plain ids, good on any thread.
-unsafe impl Send for Ctx {}
-
-/// How an action shares the tray with the others.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum How {
-    /// Uses the clipboard, the keyboard or the screen, on the UI thread: one
-    /// at a time, and refused while another runs.
-    Exclusive,
-    /// Exclusive, and acts on the selection in a specific window.
-    Selection,
-    /// Opens a program on its own thread (`jobs::launch`): never refused,
-    /// and never in the way of anything else. Must not touch `ui`.
-    Launch,
-    /// Done at once on the UI thread, also while an exclusive one runs.
-    Instant,
-}
 
 /// What an action does.
 #[derive(Clone, Copy)]
@@ -280,6 +253,31 @@ pub fn by_item_id(item_id: &str) -> Option<&'static Action> {
 /// The action as a bindable item.
 pub fn saved(a: &Action) -> crate::spotlight::bias::Saved {
     crate::spotlight::bias::Saved { source: SOURCE.into(), id: item_id(a), title: a.title.into() }
+}
+
+pub fn meta(a: &Action) -> Meta {
+    Meta {
+        id: item_id(a),
+        title: a.title.into(),
+        subtitle: a.subtitle.into(),
+        keywords: a.keywords.into(),
+        icon: a.icon.into(),
+        default_key: a.legacy.map(|(_, key)| key),
+        place: Place::Anywhere,
+    }
+}
+
+/// As each process starts.
+pub fn register(to: &Registry) {
+    for a in &ALL {
+        let run = match a.run {
+            Run::Job(f) => commands::Run::Job(Arc::new(f)),
+            Run::Launch(f) => commands::Run::Launch(Arc::new(f)),
+        };
+        let does = Does::Global { how: a.how, in_bar: a.in_bar, run };
+        let command = Command { meta: Arc::new(meta(a)), late: crate::settings::NEW_ACTIONS.contains(&a.id), does };
+        to.register(command).unwrap_or_else(|e| crate::log!("{e}"));
+    }
 }
 
 /// From the search bar's process: asks the tray to run an action on the

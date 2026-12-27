@@ -347,6 +347,29 @@ fn run_pending(hwnd: HWND) {
 mod input_tests {
     use super::*;
 
+    /// The registry against the lists it's filled from, which it's to replace.
+    #[test]
+    fn the_registry_has_every_command() {
+        use crate::base::refs::Place;
+        use crate::core::registry::{known_as, Registry};
+        use spotlight::keys as window_keys;
+        let r = Registry::default();
+        register_commands(&r);
+        assert_eq!(r.all().len(), actions::ALL.len() + patterns::ALL.len() + window_keys::ALL.len());
+        for source in [window_keys::SEARCH, window_keys::CLIPBOARD, window_keys::DICTATION] {
+            assert_eq!(r.defaults(Place::of(source)), window_keys::defaults(source));
+        }
+        let first: Vec<_> = settings::Settings::default().bindings.into_iter().filter(|b| b.item.source == actions::SOURCE).collect();
+        assert_eq!(r.defaults(Place::Anywhere), first);
+        for a in &actions::ALL {
+            assert_eq!(r.find(&actions::item_id(a)).unwrap().item(), actions::saved(a));
+        }
+        let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
+        let late: Vec<&str> = late.iter().map(|b| known_as(&b.item.id)).collect();
+        assert_eq!(late.len(), settings::NEW_ACTIONS.len() + settings::NEW_KEYS.len());
+        assert!(settings::NEW_ACTIONS.iter().chain(&settings::NEW_KEYS).all(|id| late.contains(id)), "{late:?}");
+    }
+
     #[test]
     fn logged_settings_name_nothing() {
         let mut s = settings::Settings::default();
@@ -754,6 +777,14 @@ fn ask_running(message: ToTray) -> bool {
     answer != SendResult::NotRunning
 }
 
+/// Every command there is; each owner registers its own. Tests fill a list of
+/// their own with this.
+pub(crate) fn register_commands(to: &core::registry::Registry) {
+    actions::register(to);
+    patterns::register(to);
+    spotlight::keys::register(to);
+}
+
 fn main() {
     log::init();
     log::catch_panics();
@@ -772,6 +803,9 @@ fn main() {
         }
         _ => {}
     }
+
+    // The tray and the windows' process alike.
+    register_commands(core::registry::shared());
 
     if args.iter().any(|a| a == "--spotlight") {
         spotlight::run(spotlight::control::Mode::ALL.into_iter().find(|m| args.iter().any(|a| a == m.flag())));

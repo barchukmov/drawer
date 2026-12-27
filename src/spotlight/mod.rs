@@ -33,6 +33,8 @@ pub(crate) mod history;
 pub(crate) mod item;
 pub(crate) mod keys;
 mod links;
+#[allow(dead_code)]
+pub(crate) mod names;
 pub(crate) mod preview;
 pub(crate) mod rank;
 pub(crate) mod recent;

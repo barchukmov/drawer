@@ -51,15 +51,7 @@ pub const DEFAULT_BURIED: &[&str] = &["node_modules", ".git", "target", "$recycl
 /// The file's first line.
 const HEADING: &str = "# drawer search bias: pin / nick / bury / favorite-folder / buried-folder, tab-separated";
 
-/// An item, as the bias list remembers it: enough to find it again and to
-/// name it in settings.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Saved {
-    /// The source that made it (and can bring it back by id).
-    pub source: String,
-    pub id: String,
-    pub title: String,
-}
+pub use crate::core::refs::ItemRef as Saved;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Nick {
@@ -592,8 +584,16 @@ pub fn load() -> Result<Bias, String> {
 /// Changes the bias on a fresh read of the file and saves it. If either
 /// fails, the file stays as it is.
 pub fn update(f: impl FnOnce(&mut Bias)) -> Result<(), String> {
+    try_update(|b| {
+        f(b);
+        Ok(())
+    })
+}
+
+/// [`update`] for a change that may be refused: the file then stays as it is.
+pub fn try_update<E: From<String>>(f: impl FnOnce(&mut Bias) -> Result<(), E>) -> Result<(), E> {
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    let b = edit_at(&file(), f)?;
+    let b = try_edit_at(&file(), f)?;
     // No time: the file is no longer locked, so its time may already be that
     // of another process's edit. The next look reads it again.
     *g = Some(Cache { bias: Arc::new(b), stamp: None, checked: Instant::now(), problem: None });
@@ -602,16 +602,23 @@ pub fn update(f: impl FnOnce(&mut Bias)) -> Result<(), String> {
 
 /// The bar and settings take turns for the whole read, edit and replace (see
 /// [`storage::edit`]).
-fn edit_at(path: &Path, f: impl FnOnce(&mut Bias)) -> Result<Bias, String> {
+fn try_edit_at<E: From<String>>(path: &Path, f: impl FnOnce(&mut Bias) -> Result<(), E>) -> Result<Bias, E> {
     let mut done = None;
-    storage::edit(path, |old| {
+    let mut refused = None;
+    let saved = storage::edit(path, |old| {
         let mut b = whole(old)?;
-        f(&mut b);
+        if let Err(e) = f(&mut b) {
+            refused = Some(e);
+            return Err(String::new()); // `refused` says why
+        }
         let text = b.to_text();
         done = Some(b);
         Ok(text)
-    })
-    .map_err(failed)?;
+    });
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    saved.map_err(failed)?;
     Ok(done.expect("a saved edit made the list"))
 }
 
@@ -894,6 +901,30 @@ mod tests {
     fn hold(path: &Path, share: u32) -> fs::File {
         use std::os::windows::fs::OpenOptionsExt;
         fs::File::options().read(true).share_mode(share).open(path).unwrap()
+    }
+
+    /// An edit that can't be refused.
+    fn edit_at(path: &Path, f: impl FnOnce(&mut Bias)) -> Result<Bias, String> {
+        try_edit_at(path, |b| {
+            f(b);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_refused_edit_writes_nothing() {
+        use crate::spotlight::names::{add_in, NameError};
+        let dir = Fixture::new("refused");
+        let before = dir.filled();
+        let written = || fs::metadata(dir.path()).unwrap().modified().unwrap();
+        let time = written();
+        let e = try_edit_at(&dir.path(), |b| {
+            b.pinned.clear();
+            add_in(b, &saved("x", "X"), "B3.1")
+        });
+        assert_eq!(e, Err(NameError::Taken { by: saved("bl", "Blender") }));
+        dir.assert_kept(&before);
+        assert_eq!(written(), time);
     }
 
     #[test]
