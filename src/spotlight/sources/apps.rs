@@ -193,12 +193,7 @@ impl Source for Apps {
             },
             Activation::Reveal => {
                 if let Some(t) = hit.target.as_deref().filter(|t| is_file_path(t)) {
-                    return std::process::Command::new("explorer.exe")
-                        .arg(format!("/select,{t}"))
-                        .spawn()
-                        .map(|_| ())
-                        .map_err(|e| format!("Could not open Explorer: {e}"))
-                        .into();
+                    return shell::reveal(std::path::Path::new(t));
                 }
                 if let Some(d) = &hit.package_dir {
                     return shell::open(d);

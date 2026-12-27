@@ -534,7 +534,7 @@ impl Bar {
         self.launching = true;
         let session = super::session();
         let (query, id) = (self.shown_for.clone(), item.id.clone());
-        let done = crate::jobs::launch_then("spotlight".into(), move || src.activate(&item, how));
+        let done = crate::jobs::launch_then("search result".into(), move || src.activate(&item, how));
         cx.spawn_in(window, async move |this, cx| {
             let r = crate::jobs::launched(done.await);
             record_open(&r, || Self::record_pick(&query, &id));

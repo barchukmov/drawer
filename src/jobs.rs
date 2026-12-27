@@ -58,15 +58,17 @@ pub fn run(action: &'static Action, ctx: &Ctx) {
         ui::set_busy(None); // else the busy icon is another job's
     }
     if let Err(e) = result {
-        ui::notify(&failed(action.id, t, &e), Kind::Error);
+        let e = cleanup::redact(&e, &settings::get());
+        log!("{} failed after {} ms: {e}", action.id, t.elapsed().as_millis());
+        ui::notify(&e, Kind::Error);
     }
 }
 
-/// A launch error may include a path or URL. Only log the operation and duration.
+/// A launch's error, fit to show. It may name a file, a link or a saved item,
+/// so the log gets only what failed and after how long.
 fn failed(what: &str, since: Instant, e: &str) -> String {
-    let e = cleanup::redact(e, &settings::get());
     log!("{what} failed after {} ms", since.elapsed().as_millis());
-    e
+    cleanup::redact(e, &settings::get())
 }
 
 /// Opens something on its own thread, so shortcuts and the search bar keep

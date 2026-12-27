@@ -327,8 +327,9 @@ impl Clipboard {
                     match result {
                         LaunchOutcome::Opened => hide(),
                         LaunchOutcome::Declined => {}
+                        // Not logged: it names the copied file or link.
                         LaunchOutcome::Failed(e) => {
-                            let _ = this.update(cx, |this, cx| this.fail(e, cx));
+                            let _ = this.update(cx, |this, cx| this.show_error(e, cx));
                         }
                     }
                 })
@@ -347,7 +348,11 @@ impl Clipboard {
     }
 
     fn fail(&mut self, e: String, cx: &mut Context<Self>) {
-        crate::log!("clipboard window: operation failed");
+        crate::log!("clipboard window: {e}");
+        self.show_error(e, cx);
+    }
+
+    fn show_error(&mut self, e: String, cx: &mut Context<Self>) {
         self.error = Some(e);
         cx.notify();
     }
