@@ -8,7 +8,7 @@
 //! keyboard, so it waits for its turn among the other jobs that do.
 
 use super::mic::{self, Mic};
-use super::store::{State, Store};
+use super::store::{self, Entry, State, Store};
 use super::{engine, wav, with};
 use crate::actions::{self, Ctx};
 use crate::settings::{self, Settings};
@@ -16,7 +16,7 @@ use crate::ui::{self, Kind};
 use crate::{cleanup, clip, keys, log, WM_DICTATION};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -84,6 +84,8 @@ enum Out {
 /// What became of a recording: the text, for the window it was meant for.
 struct Heard {
     text: String,
+    /// The dictation history has this text.
+    saved: bool,
     target: isize,
     vk: u32,
     /// Something to say with it: that it isn't cleaned up, say.
@@ -409,7 +411,7 @@ fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
     let in_time = released && there();
     // Windows can refuse the keys, for a program run as administrator say.
     let pasted = in_time && crate::paste_to(h.target as HWND).inspect_err(|e| log!("dictation: {e}")).is_ok();
-    log!("dictation: {} characters {}", h.text.chars().count(), if pasted { "pasted" } else { "copied" });
+    log!("dictation: {} characters {}, {}", h.text.chars().count(), if pasted { "pasted" } else { "copied" }, if h.saved { "saved" } else { "not saved" });
     let done = match (pasted, released) {
         (true, _) => format!("Dictated\n{}", h.text.split_whitespace().take(60).collect::<Vec<_>>().join(" ")),
         (false, true) if in_time => "Copied\nThe program didn't take it".into(),
@@ -465,25 +467,35 @@ pub fn start_again(s: &mut Store, id: &str) -> Result<(), String> {
     })
 }
 
-/// Notes how an entry stands. The text matters more than the list, so a
-/// failure is only logged.
-fn save(id: Option<&str>, f: impl FnOnce(&mut super::store::Entry) + Send + 'static) {
-    let Some(id) = id.map(str::to_string) else { return };
-    if let Err(e) = with(true, move |s| s.update(&id, f)) {
-        log!("dictation: {e}");
+/// The text matters more than the list, so a failure is only logged; but that
+/// the list is gone, the user hears, once.
+fn not_kept(e: &str) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    log!("dictation: {e}");
+    if e == store::LOST && !TOLD.swap(true, Ordering::Relaxed) {
+        say(e);
     }
 }
 
+type Change = Box<dyn FnOnce(&mut Entry) + Send>;
+
+/// Notes how an entry stands. Whether that's in the list now: not if there's
+/// no entry, or not any more.
+fn save(id: Option<&str>, f: Change) -> bool {
+    let Some(id) = id.map(str::to_string) else { return false };
+    with(true, move |s| s.update(&id, f)).inspect_err(|e| not_kept(e)).unwrap_or(false)
+}
+
 /// Writes the recording, then the list. Without them there's still the text.
-fn keep(samples: &[i16], app: String, keep: usize, state: State) -> Option<String> {
+fn keep(samples: &[i16], app: String, keep: Option<usize>, state: State) -> Option<String> {
     let ms = wav::ms(samples);
     let kept = with(false, |s| Ok((s.new_id(), s.dir().to_path_buf()))).and_then(|(id, dir)| {
-        wav::write(&super::store::recording(&dir, &id), samples).map_err(|e| format!("Could not save the recording: {e}"))?;
+        wav::write(&store::recording(&dir, &id), samples).map_err(|e| format!("Could not save the recording: {e}"))?;
         let new = id.clone();
         with(true, move |s| s.add(new, app, ms, keep, state))?;
         Ok(id)
     });
-    kept.inspect_err(|e| log!("dictation: {e}")).ok()
+    kept.inspect_err(|e| not_kept(e)).ok()
 }
 
 /// Why a recording isn't worth transcribing. The engine would make words up.
@@ -505,24 +517,24 @@ fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (String, 
         log!("dictation: {} ms, not used: {why}", wav::ms(&samples));
         return Err((why.into(), Kind::Hint));
     }
-    let id = keep(&samples, app, cfg.dictation_keep as usize, State::Working);
+    let id = keep(&samples, app, cfg.dictation_limit(), State::Working);
     let id = id.as_deref();
     let raw = match hear(&samples, &cfg) {
         Ok(raw) => raw,
         Err(e) => {
             let why = e.clone();
-            save(id, move |x| x.state = State::Failed(why));
+            save(id, Box::new(move |x| x.state = State::Failed(why)));
             return Err(error(if id.is_some() { format!("{}. The recording is kept.", e.trim_end_matches('.')) } else { e }));
         }
     };
-    let (text, failed) = refine(id, raw, &cfg, |step| post(Event::Step(step)));
+    let Refined { text, failed, saved } = refine(|f| save(id, f), raw, &cfg, |step| post(Event::Step(step)));
     let note = match (failed, end) {
         (Some(e), _) => Some(format!("Not cleaned up: {e}")),
         (None, mic::End::Gone) => Some("Microphone stopped\nStopped transcribing".into()),
         (None, mic::End::TooLong) => Some("Stopped at 10 minutes\nThe longest a dictation can be".into()),
         (None, mic::End::Stopped) => None,
     };
-    Ok(Heard { text, target, vk, note })
+    Ok(Heard { text, saved, target, vk, note })
 }
 
 /// A recording given up with Esc, kept to be transcribed later if wanted.
@@ -532,7 +544,7 @@ fn cancelled(mic: Mic, app: String) {
         log!("dictation: {} ms, not kept: {why}", wav::ms(&samples));
         return;
     }
-    keep(&samples, app, settings::get().dictation_keep as usize, State::Cancelled);
+    keep(&samples, app, settings::get().dictation_limit(), State::Cancelled);
 }
 
 fn hear(samples: &[i16], cfg: &Settings) -> Result<String, String> {
@@ -542,27 +554,34 @@ fn hear(samples: &[i16], cfg: &Settings) -> Result<String, String> {
     if raw.is_empty() { Err("No words were heard.".into()) } else { Ok(raw) }
 }
 
-/// Cleans the text up, if that's on, and notes both in the list. Returns the
-/// text to use, and why it's the raw one if it had to be.
-fn refine(id: Option<&str>, raw: String, cfg: &Settings, step: impl Fn(&'static str)) -> (String, Option<String>) {
+struct Refined {
+    text: String,
+    /// Why it's the raw one, if it had to be.
+    failed: Option<String>,
+    /// `text` is in the list.
+    saved: bool,
+}
+
+/// Cleans the text up, if that's on, and notes both in the list with `save`,
+/// which tells if it did.
+fn refine(save: impl Fn(Change) -> bool, raw: String, cfg: &Settings, step: impl Fn(&'static str)) -> Refined {
+    let heard = raw.clone();
     if !cfg.dictation_clean {
-        let heard = raw.clone();
-        save(id, move |x| (x.raw, x.text, x.state) = (heard, String::new(), State::Done));
-        return (raw, None);
+        let saved = save(Box::new(move |x| (x.raw, x.text, x.state) = (heard, String::new(), State::Done)));
+        return Refined { text: raw, failed: None, saved };
     }
     // Before cleaning up: if Drawer is closed meanwhile, this is there.
-    let heard = raw.clone();
-    save(id, move |x| (x.raw, x.text) = (heard, String::new()));
+    let raw_saved = save(Box::new(move |x| (x.raw, x.text) = (heard, String::new())));
     match clean(&raw, cfg, step) {
         Ok(text) => {
             let clean = text.clone();
-            save(id, move |x| (x.text, x.state) = (clean, State::Done));
-            (text, None)
+            let saved = save(Box::new(move |x| (x.text, x.state) = (clean, State::Done)));
+            Refined { text, failed: None, saved }
         }
         Err(e) => {
             let why = format!("Not cleaned up: {e}");
-            save(id, move |x| x.state = State::Failed(why));
-            (raw, Some(e))
+            save(Box::new(move |x| x.state = State::Failed(why)));
+            Refined { text: raw, failed: Some(e), saved: raw_saved }
         }
     }
 }
@@ -590,12 +609,14 @@ fn clean(raw: &str, cfg: &Settings, step: impl Fn(&'static str)) -> Result<Strin
 
 fn again(id: &str) {
     let cfg = settings::get();
-    match wav::read(&super::store::recording(&super::store::dir(), id)).and_then(|s| hear(&s, &cfg)) {
+    match wav::read(&store::recording(&store::dir(), id)).and_then(|s| hear(&s, &cfg)) {
         Ok(raw) => {
-            refine(Some(id), raw, &cfg, |_| {});
+            refine(|f| save(Some(id), f), raw, &cfg, |_| {});
         }
         // What it had before stays.
-        Err(e) => save(Some(id), move |x| x.state = State::Failed(e)),
+        Err(e) => {
+            save(Some(id), Box::new(move |x| x.state = State::Failed(e)));
+        }
     }
 }
 
@@ -632,12 +653,42 @@ mod tests {
     fn without_cleanup_the_raw_text_is_used() {
         let mut cfg = Settings::default();
         cfg.dictation_clean = false;
-        assert_eq!(refine(None, "um hi".into(), &cfg, |_| panic!()), ("um hi".into(), None));
+        let r = refine(|_| true, "um hi".into(), &cfg, |_| panic!());
+        assert_eq!((r.text.as_str(), r.failed), ("um hi", None));
         // no key for the cloud: raw, and it says why
         cfg.dictation_clean = true;
         cfg.engine = settings::Engine::Cloud;
-        let (text, why) = refine(None, "um hi".into(), &cfg, |_| {});
-        assert_eq!(text, "um hi");
-        assert!(why.unwrap().contains("key"));
+        let r = refine(|_| true, "um hi".into(), &cfg, |_| {});
+        assert_eq!(r.text, "um hi");
+        assert!(r.failed.unwrap().contains("key"));
+    }
+
+    #[test]
+    fn a_text_says_whether_it_was_saved() {
+        let mut cfg = Settings::default();
+        cfg.dictation_clean = false;
+        let entry = RefCell::new(Entry::default());
+        let save_it = |f: Change| {
+            f(&mut entry.borrow_mut());
+            true
+        };
+        assert!(refine(save_it, "um hi".into(), &cfg, |_| {}).saved);
+        assert_eq!((entry.borrow().raw.as_str(), &entry.borrow().state), ("um hi", &State::Done));
+        assert!(!refine(|_| false, "um hi".into(), &cfg, |_| {}).saved);
+        // The clean-up fails, so the raw text is the one used: whether that
+        // was saved counts, not whether the failure was.
+        cfg.dictation_clean = true;
+        cfg.engine = settings::Engine::Cloud;
+        for raw_saved in [true, false] {
+            let n = Cell::new(0);
+            let save_one = |_: Change| {
+                n.set(n.get() + 1);
+                (n.get() == 1) == raw_saved
+            };
+            assert_eq!(refine(save_one, "um hi".into(), &cfg, |_| {}).saved, raw_saved);
+            assert_eq!(n.get(), 2);
+        }
+        // A recording that couldn't be added has no entry to be saved in.
+        assert!(!save(None, Box::new(|_| panic!())));
     }
 }

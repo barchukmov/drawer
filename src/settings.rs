@@ -95,6 +95,10 @@ const NEW_KEYS: [&str; 2] = ["search:copy-url", "clipboard:save"];
 
 #[derive(Clone, Debug)]
 pub struct Settings {
+    /// They're the user's: read from the file, or there's no file yet. If not,
+    /// they stand in for ones that couldn't be read, and nothing may be
+    /// deleted because of them.
+    pub loaded_ok: bool,
     /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
     pub bindings: Vec<Binding>,
     /// The search bar's own (`spotlight::keys`), only while it's open.
@@ -165,6 +169,11 @@ impl Settings {
         }
     }
 
+    /// How many dictations to keep; None if that isn't known.
+    pub fn dictation_limit(&self) -> Option<usize> {
+        self.loaded_ok.then_some(self.dictation_keep as usize)
+    }
+
     /// The shortcut of an item, by id.
     pub fn shortcut_of(&self, id: &str) -> Option<Hotkey> {
         [&self.bindings, &self.search_bindings, &self.clip_bindings, &self.dictation_bindings].into_iter().find_map(|l| bindings::of(l, id)).map(|b| b.hotkey)
@@ -205,6 +214,7 @@ pub fn default_model_path() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            loaded_ok: false,
             bindings: bindings::migrate(&HashMap::new(), &programs::default_everything().to_string_lossy()),
             search_bindings: keys::defaults(keys::SEARCH),
             clip_bindings: keys::defaults(keys::CLIPBOARD),
@@ -264,7 +274,7 @@ fn from_file(text: Option<&str>, path: &Path) -> Result<Settings, String> {
     let (text, path) = match (text, &old) {
         (Some(text), _) => (text, path),
         (None, Some(old)) => (old.as_str(), legacy.as_path()),
-        (None, None) => return Ok(Settings::default()),
+        (None, None) => return Ok(Settings { loaded_ok: true, ..Settings::default() }),
     };
     if text.lines().any(|line| !line.trim_start().starts_with(';') && line.contains('=')) {
         Ok(parse(text))
@@ -283,7 +293,16 @@ pub fn try_load() -> Result<Settings, String> {
 
 /// Startup and read-only lookups. Reload uses try_load to keep the last good snapshot.
 pub fn load() -> Settings {
-    try_load().unwrap_or_else(|e| {
+    or_defaults(try_load())
+}
+
+#[cfg(test)]
+pub fn load_at(path: &Path) -> Settings {
+    or_defaults(read_at(path))
+}
+
+fn or_defaults(read: Result<Settings, String>) -> Settings {
+    read.unwrap_or_else(|e| {
         crate::log!("{e}");
         Settings { clip_history: false, ..Settings::default() }
     })
@@ -310,7 +329,7 @@ fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, Strin
 
 /// Settings from drawer.ini's text; defaults for what it doesn't say.
 fn parse(text: &str) -> Settings {
-    let mut s = Settings::default();
+    let mut s = Settings { loaded_ok: true, ..Settings::default() };
     let mut found = Vec::new();
     // Old per-job `*_hotkey` keys, for `bindings::migrate`.
     let mut legacy = HashMap::new();
@@ -342,7 +361,10 @@ fn parse(text: &str) -> Settings {
             saved_texts::KEY => s.saved_texts.extend(saved_texts::parse(v)),
             saved_texts::ITEM_KEY => s.saved_texts.extend(saved_texts::parse_item(v)),
             "dictation_cleanup" => s.dictation_clean = v == "1",
-            "dictation_keep" => s.dictation_keep = v.parse().unwrap_or(s.dictation_keep),
+            "dictation_keep" => match v.parse() {
+                Ok(n) => s.dictation_keep = n,
+                Err(_) => s.loaded_ok = false, // there is a limit, but which?
+            },
             "speech_engine" => s.speech_dll = v.into(),
             "speech_model" => s.speech_model = v.into(),
             k if k.ends_with("_hotkey") => {
@@ -564,6 +586,24 @@ mod tests {
         fs::write(&path, "copy_ms=500").unwrap();
         assert_eq!(edit_at(&path, |_| Err::<(), _>("Taken.".into())).err().as_deref(), Some("Taken."));
         assert_eq!(fs::read(&path).unwrap(), b"copy_ms=500");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stand_ins_for_unread_settings_limit_nothing() {
+        let dir = std::env::temp_dir().join(format!("drawer-settings-unread-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawer.ini");
+        assert_eq!(Settings::default().dictation_limit(), None);
+        assert_eq!(load_at(&path).dictation_limit(), Some(200)); // a new install
+        fs::write(&path, "dictation_keep=1000").unwrap();
+        assert_eq!(load_at(&path).dictation_limit(), Some(1000));
+        for bad in [&[0xff][..], b"", b"dictation_keep=1x"] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(load_at(&path).dictation_limit(), None);
+        }
+        fs::write(&path, "dictation_keep=1000").unwrap();
+        assert_eq!(edit_at(&path, |_| Ok(())).unwrap().0.dictation_limit(), Some(1000));
         fs::remove_dir_all(&dir).unwrap();
     }
 
