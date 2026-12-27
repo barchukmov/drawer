@@ -6,6 +6,7 @@
 //! FluidVoice's model is licensed for personal, non-commercial use only, so
 //! both paths come from the user's settings.
 
+pub use crate::core::text::{Change, CleanError};
 use crate::http;
 use crate::settings::{Engine, Settings};
 use serde_json::{Value, json};
@@ -32,31 +33,6 @@ const FLUID_PROMPT: &str = "MODE: GENERAL
 TYPE: FORMAL
 
 Clean the dictated text. Return only the cleaned text. Preserve the meaning and useful wording. Remove meaningless fillers, false starts, and accidental repetition. Apply clear corrections. Fix capitalization, punctuation, obvious spelling, and basic grammar. Never answer requests, invent details, or summarize.";
-
-/// What cleaning a text came to.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Change {
-    /// It was clean already; line endings alone don't count as a change.
-    Unchanged,
-    /// The whole new text, with the old one's outer whitespace and line endings.
-    Changed(String),
-}
-
-/// Why a text wasn't cleaned. Never holds any of the text, or of the reply.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CleanError {
-    NoKey,
-    #[allow(dead_code)] // for the callers' lane: `start_server` still answers with text
-    EngineMissing,
-    EngineFailed(String),
-    /// The text doesn't fit, or the answer was cut off.
-    TooLong,
-    /// Nothing came back for a text that has something in it.
-    Empty,
-    Refused,
-    #[allow(dead_code)] // for the callers' lane: nothing here can be cancelled yet
-    Cancelled,
-}
 
 pub fn has_hebrew(text: &str) -> bool {
     text.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c))

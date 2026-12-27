@@ -9,6 +9,7 @@
 //! The message-only window's procedure runs inside GPUI's message loop, not
 //! in an update, so it only passes the request on through a channel.
 
+pub use crate::base::messages::{Mode, Page};
 use crate::platform::wide;
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use std::ptr::{null, null_mut};
@@ -17,42 +18,10 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// The pages of Settings, in the order it lists them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    Shortcuts,
-    Search,
-    Clipboard,
-    Dictation,
-    Language,
-    Refinement,
-    Ocr,
-    OpenHere,
-    Zip,
-    Programs,
-    Drawer,
-}
-
-impl Page {
-    pub const ALL: [Page; 11] =
-        [Page::Shortcuts, Page::Search, Page::Clipboard, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Programs, Page::Drawer];
-}
-
 /// `WM_ASK`'s number for a page of Settings: this and its place.
 const PAGES: usize = 100;
 
-/// What the window shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Search,
-    Clipboard,
-    Dictation,
-    Convert,
-}
-
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Search, Mode::Clipboard, Mode::Dictation, Mode::Convert];
-
     /// The command-line flag that starts the process showing this mode.
     pub fn flag(self) -> &'static str {
         match self {

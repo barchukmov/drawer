@@ -9,6 +9,7 @@ mod clip;
 mod clipboard;
 mod convert;
 mod converting;
+mod core;
 mod dictation;
 mod drag;
 mod elevate;
