@@ -115,6 +115,8 @@ Shift+click for a range), choose, and press Enter:
 
 The new file goes next to the original, which is never changed. It needs
 [FFmpeg](https://ffmpeg.org/) (PDFs don't). The message in the corner shows how far it is, and cancels it.
+If something else has taken its place, right-click the tray icon to cancel it, or ask for the same again to
+bring it back.
 
 ## OCR (Google Cloud Vision)
 

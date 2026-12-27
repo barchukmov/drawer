@@ -297,10 +297,61 @@ pub fn remove_tray(hwnd: HWND) {
 }
 
 /// Handles WM_TRAY on the main window.
-/// A click on the tray icon opens Settings (which has Quit). No menu.
-pub fn on_tray(_hwnd: HWND, lp: LPARAM) {
-    if matches!(lp as u32 & 0xFFFF, WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
-        open_settings();
+/// A click on the tray icon opens Settings (which has Quit); a right click, the menu.
+pub fn on_tray(hwnd: HWND, lp: LPARAM) {
+    match lp as u32 & 0xFFFF {
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_settings(),
+        WM_RBUTTONUP => show_menu(hwnd),
+        _ => {}
+    }
+}
+
+/// Every running task with its Cancel, as its toast may be gone, and Settings.
+fn show_menu(hwnd: HWND) {
+    const SETTINGS: usize = 1;
+    const TASKS: usize = 2;
+    // Tasks come and go while it's open: a choice is for one that was listed.
+    let tasks = crate::tasks::running();
+    let picked = unsafe {
+        let menu = CreatePopupMenu();
+        for (i, (_, text)) in tasks.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, TASKS + i, crate::platform::wide(&cancel_label(text)).as_ptr());
+        }
+        if !tasks.is_empty() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
+        AppendMenuW(menu, MF_STRING, SETTINGS, crate::platform::wide("Settings…").as_ptr());
+        let mut at: POINT = std::mem::zeroed();
+        GetCursorPos(&mut at);
+        // Else a click elsewhere doesn't close it.
+        SetForegroundWindow(hwnd);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, std::ptr::null()) as usize;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        picked
+    };
+    match picked {
+        0 => {}
+        SETTINGS => open_settings(),
+        n => crate::tasks::cancel(tasks[n - TASKS].0),
+    }
+}
+
+/// A task in the menu, from what its toast says. `&` would underline a letter,
+/// and a tab start a column.
+fn cancel_label(text: &str) -> String {
+    let text: String = text.trim().replace('\n', " · ").replace(char::is_control, " ");
+    let cut = if text.chars().count() > 60 { text.chars().take(59).chain(['…']).collect() } else { text };
+    format!("Cancel: {}", cut.replace('&', "&&"))
+}
+
+#[cfg(test)]
+mod menu_tests {
+    #[test]
+    fn a_task_is_one_plain_line_in_the_menu() {
+        assert_eq!(super::cancel_label("Converting 1 of 2, 40%\nCats & dogs\t1.mp4"), "Cancel: Converting 1 of 2, 40% · Cats && dogs 1.mp4");
+        let long = super::cancel_label(&"ש".repeat(200));
+        assert!(long.ends_with('…') && long.chars().count() < 70);
     }
 }
 

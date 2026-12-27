@@ -1,13 +1,15 @@
 //! Work that takes minutes, in the tray but out of the way: each task has its
 //! own thread, and shortcuts and other jobs go on meanwhile. What it says goes
-//! through [`NEWS`] to the UI thread, which has the toast.
+//! through [`NEWS`] to the UI thread, which has the toast. The toast may go to
+//! something else meanwhile: the task is a record in [`RUNNING`], and the tray's
+//! menu lists them all, each with its Cancel.
 
 use crate::ui::{self, Kind, Place};
 use crate::{cleanup, log, settings, toast, WM_TASK};
 use std::os::windows::io::AsRawHandle as _;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
@@ -37,8 +39,24 @@ impl Drop for Stop {
     }
 }
 
-/// The tasks that run: their number, what each does (its key), and its stop.
-static RUNNING: Mutex<Vec<(u64, String, Arc<Stop>)>> = Mutex::new(Vec::new());
+/// A task that runs.
+struct Record {
+    id: u64,
+    /// What it does: one at a time does the same.
+    key: String,
+    /// The last it said.
+    text: String,
+    stop: Arc<Stop>,
+}
+
+impl Record {
+    fn canceled(&self) -> bool {
+        self.stop.asked.load(Ordering::SeqCst)
+    }
+}
+
+/// Locked only to look something up: never while anything is shown.
+static RUNNING: Mutex<Vec<Record>> = Mutex::new(Vec::new());
 static NEWS: Mutex<Vec<(u64, News)>> = Mutex::new(Vec::new());
 
 /// A task's way to say how far it is.
@@ -81,38 +99,57 @@ impl Task {
 
 /// Something is running: Drawer shouldn't restart by itself.
 pub fn busy() -> bool {
-    !RUNNING.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    !records().is_empty()
 }
 
-/// The Cancel button. The task ends by itself, soon after.
+fn records() -> MutexGuard<'static, Vec<Record>> {
+    RUNNING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What can be canceled: each task's number, and the last it said.
+pub fn running() -> Vec<(u64, String)> {
+    records().iter().filter(|r| !r.canceled()).map(|r| (r.id, r.text.clone())).collect()
+}
+
+/// The Cancel button, and the tray menu's. The task ends by itself, soon
+/// after. Nothing if it ended already.
 pub fn cancel(id: u64) {
-    if let Some((_, _, stop)) = RUNNING.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|r| r.0 == id) {
-        stop.asked.store(true, Ordering::SeqCst);
-        unsafe { TerminateJobObject(stop.job as _, 1) };
+    if let Some(r) = records().iter().find(|r| r.id == id) {
+        r.stop.asked.store(true, Ordering::SeqCst);
+        unsafe { TerminateJobObject(r.stop.job as _, 1) };
     }
 }
 
-/// Runs `f`, unless a task with the same `key` runs already. On the UI thread.
-pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, String> + Send + 'static) {
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
-    let id = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    {
-        let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
-        if running.iter().any(|r| r.1 == key) {
-            return ui::notify("Already on it", Kind::Hint);
-        }
-        running.push((id, key, stop.clone()));
+/// Records a new task. If one with its `key` runs already, that one's number,
+/// and the last it said. One that's being canceled doesn't count: it's
+/// started again.
+fn enter(key: String, text: &str) -> Result<(u64, Arc<Stop>), (u64, String)> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mut running = records();
+    if let Some(r) = running.iter().find(|r| r.key == key && !r.canceled()) {
+        return Err((r.id, r.text.clone()));
     }
-    toast::task(id, &format!("{title}\nStarting"), true);
+    let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
+    running.push(Record { id, key, text: text.into(), stop: stop.clone() });
+    Ok((id, stop))
+}
+
+/// Runs `f`, unless a task with the same `key` runs already: then its toast
+/// comes back, with its Cancel. On the UI thread.
+pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, String> + Send + 'static) {
+    let text = format!("{title}\nStarting");
+    let (id, text, stop) = match enter(key, &text) {
+        Ok((id, stop)) => (id, text, Some(stop)),
+        Err((id, text)) => (id, text, None),
+    };
+    toast::task(id, &text, true);
+    let Some(stop) = stop else { return };
     let task = Task { id, tray: tray as isize, stop };
     let spawned = std::thread::Builder::new().name("task".into()).spawn(move || {
         let t = Instant::now();
         let end = f(&task);
-        match &end {
-            Ok(_) => log!("{title}: done in {} s", t.elapsed().as_secs()),
-            Err(e) => log!("{title}: failed after {} s: {}", t.elapsed().as_secs(), cleanup::redact(e, &settings::get())),
-        }
+        log!("{}", logged(title, &end, t.elapsed().as_secs()));
         task.post(News::End(end));
     });
     if let Err(e) = spawned {
@@ -121,11 +158,46 @@ pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task)
     }
 }
 
-/// Whether it was canceled.
-fn ended(id: u64) -> bool {
-    let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
-    let at = running.iter().position(|r| r.0 == id);
-    at.is_some_and(|i| running.remove(i).2.asked.load(Ordering::SeqCst))
+/// A task's end, for the log. Not what it made or why it failed: both can name
+/// the user's files, and only the toast says them.
+fn logged(title: &str, end: &Result<Finished, String>, secs: u64) -> String {
+    match end {
+        Ok(_) => format!("{title}: done in {secs} s"),
+        Err(_) => format!("{title}: failed after {secs} s"),
+    }
+}
+
+fn ended(id: u64) -> Option<Record> {
+    let mut running = records();
+    let at = running.iter().position(|r| r.id == id)?;
+    Some(running.remove(at))
+}
+
+/// What a task's news comes to, once its record is brought up to date.
+enum Shown {
+    Step(String),
+    Canceled,
+    End(Result<Finished, String>),
+}
+
+/// None for what isn't worth saying: how far a canceled task still got.
+fn take_in(id: u64, news: News) -> Option<Shown> {
+    match news {
+        News::Step(text) => {
+            let mut running = records();
+            let r = running.iter_mut().find(|r| r.id == id && !r.canceled())?;
+            r.text.clone_from(&text);
+            Some(Shown::Step(text))
+        }
+        // Canceled as it finished, it's still what was asked for.
+        News::End(end) => match ended(id) {
+            Some(r) if r.canceled() => {
+                let again = records().iter().any(|other| other.key == r.key);
+                (!again).then_some(Shown::Canceled) // else the toast is the new one's
+            }
+            _ => Some(Shown::End(end)),
+        },
+    }
 }
 
 /// On WM_TASK. A step only shows while the toast is still the task's: clicked
@@ -133,16 +205,12 @@ fn ended(id: u64) -> bool {
 pub fn show_news() {
     let news = std::mem::take(&mut *NEWS.lock().unwrap_or_else(|p| p.into_inner()));
     for (id, news) in news {
-        match news {
-            News::Step(text) => toast::task(id, &text, false),
-            News::End(end) => {
-                let canceled = ended(id);
-                match end {
-                    Err(_) if canceled => ui::notify("Canceled", Kind::Hint),
-                    Ok(f) => toast::done(&f.text, f.place),
-                    Err(e) => ui::notify(&cleanup::redact(&e, &settings::get()), Kind::Error),
-                }
-            }
+        match take_in(id, news) {
+            None => {}
+            Some(Shown::Step(text)) => toast::task(id, &text, false),
+            Some(Shown::Canceled) => ui::notify("Canceled", Kind::Hint),
+            Some(Shown::End(Ok(f))) => toast::done(&f.text, f.place),
+            Some(Shown::End(Err(e))) => ui::notify(&cleanup::redact(&e, &settings::get()), Kind::Error),
         }
     }
 }
@@ -155,9 +223,8 @@ mod tests {
     #[test]
     fn cancel_ends_its_programs() {
         let ping = || std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
-        let task = Task { id: u64::MAX, tray: 0, stop: stop.clone() };
-        RUNNING.lock().unwrap().push((task.id, "test".into(), stop));
+        let (id, stop) = enter("programs".into(), "").ok().unwrap();
+        let task = Task { id, tray: 0, stop };
         let t = Instant::now();
         let mut child = ping();
         task.own(&child);
@@ -169,6 +236,66 @@ mod tests {
         task.own(&late);
         late.wait().unwrap();
         assert!(t.elapsed().as_secs() < 10 && task.canceled());
-        assert!(ended(task.id) && !ended(task.id));
+        assert!(ended(task.id).is_some_and(|r| r.canceled()) && ended(task.id).is_none());
+    }
+
+    fn step(text: &str) -> News {
+        News::Step(text.into())
+    }
+
+    fn finished() -> News {
+        News::End(Ok(Finished { text: "Done".into(), place: None }))
+    }
+
+    /// Of the test's own: others run at the same time.
+    fn listed(ids: &[u64]) -> Vec<(u64, String)> {
+        running().into_iter().filter(|r| ids.contains(&r.0)).collect()
+    }
+
+    #[test]
+    fn the_log_names_no_file() {
+        let why = "Could not separate Tax 2025.pdf\nUnfinished files are left in C:\\Users\\me\\Tax 2025 pages";
+        assert_eq!(logged("Separating", &Err(why.into()), 3), "Separating: failed after 3 s");
+        let made = Finished { text: "PDF separated\nTax 2025 1.pdf".into(), place: None };
+        assert_eq!(logged("Separating", &Ok(made), 4), "Separating: done in 4 s");
+    }
+
+    #[test]
+    fn each_running_task_has_its_own_cancel() {
+        let start = |key: &str| enter(key.into(), "Starting").ok().unwrap().0;
+        let (a, b) = (start("list a"), start("list b"));
+        assert!(busy() && matches!(take_in(b, step("50%")), Some(Shown::Step(t)) if t == "50%"));
+        assert_eq!(listed(&[a, b]), [(a, "Starting".into()), (b, "50%".into())]);
+        cancel(b);
+        assert_eq!(listed(&[a, b]), [(a, "Starting".into())]);
+        // Nothing of it shows any more but that it was canceled, even if it
+        // got to its end.
+        assert!(take_in(b, step("90%")).is_none());
+        assert!(matches!(take_in(b, finished()), Some(Shown::Canceled)));
+        // One that's over can't be, and its number is no other's.
+        cancel(b);
+        let c = start("list b");
+        assert!(c != b && listed(&[a, b, c]).len() == 2);
+        // Those not canceled end as they do, and are off the list.
+        assert!(matches!(take_in(a, finished()), Some(Shown::End(Ok(f))) if f.text == "Done"));
+        assert!(matches!(take_in(c, News::End(Err("No".into()))), Some(Shown::End(Err(e))) if e == "No"));
+        assert!(listed(&[a, b, c]).is_empty());
+    }
+
+    #[test]
+    fn the_same_task_again_brings_its_toast_back() {
+        let enter = || enter("twice".into(), "Starting").map(|(id, _)| id);
+        let id = enter().unwrap();
+        assert_eq!(enter(), Err((id, "Starting".into())));
+        take_in(id, step("Converting, 40%\na.mp4"));
+        assert_eq!(enter(), Err((id, "Converting, 40%\na.mp4".into())));
+        assert_eq!(listed(&[id]).len(), 1);
+        // Canceled, it can be started again before it's quite over, and its end
+        // doesn't take the new one's toast.
+        cancel(id);
+        let again = enter().unwrap();
+        assert!(again != id && take_in(id, News::End(Err("Stopped".into()))).is_none());
+        assert_eq!(enter(), Err((again, "Starting".into())));
+        assert!(matches!(take_in(again, finished()), Some(Shown::End(Ok(_)))));
     }
 }
