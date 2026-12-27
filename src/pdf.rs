@@ -8,8 +8,18 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Read as _, Write as _};
 use std::ops::ControlFlow;
+use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION};
+use windows_sys::Win32::Storage::FileSystem::{
+    FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle, MoveFileExW, SetFileAttributesW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+    FILE_ATTRIBUTE_HIDDEN, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+};
 
 const LARGEST_FILE: u64 = 2 << 30;
 /// Of one packed list of objects, only so much is unpacked.
@@ -30,6 +40,11 @@ const OURS: u32 = 1 << 31;
 const LOCKED: &str = "It's protected with a password";
 const DAMAGED: &str = "It's too damaged to read";
 const CANCELED: &str = "Canceled";
+
+/// How often to try again what another program is in the way of, like an
+/// antivirus looking at a new file, and how long to wait before each.
+const TRIES: u32 = 20;
+const WAIT: Duration = Duration::from_millis(100);
 
 pub enum Split {
     EachPage,
@@ -94,8 +109,9 @@ pub fn combine(files: &[PathBuf], progress: &mut dyn FnMut(u32) -> ControlFlow<(
 }
 
 /// A file for each, in a new folder beside the source; for a single range just
-/// the file, beside the source. Returns the file or folder. Break at any
-/// percent, including 100, to discard all parts.
+/// the file, beside the source. Returns the file or folder. The folder appears
+/// with everything in it. Break at any percent, including 100, to discard all
+/// parts.
 pub fn separate(file: &Path, how: &Split, progress: &mut dyn FnMut(u32) -> ControlFlow<()>) -> Result<PathBuf, String> {
     check(progress(0))?;
     let doc = Doc::open(file)?;
@@ -118,42 +134,27 @@ pub fn separate(file: &Path, how: &Split, progress: &mut dyn FnMut(u32) -> Contr
         name.push(if a == b { format!(" {a:0wide$}") } else { format!(" {a}-{b}") });
         name
     };
-    // Writes one under a temporary name.
-    let mut write = |dir: &Path, temp: String, i: usize, (a, b): (usize, usize)| {
+    let mut write = |f: File, i: usize, (a, b): (usize, usize)| {
         let percent = |part: f64| ((i as f64 + part) * 100. / parts.len() as f64) as u32;
         check(progress(percent(0.)))?;
         let picked: Vec<usize> = (a - 1..b).collect();
-        write_temp(dir, &temp, |f| {
-            let mut out = Out::new(f)?;
-            out.add(&doc, &picked, None, &mut |part| progress(percent(part).min(99)))?;
-            out.finish()?;
-            check(progress(percent(1.)))
-        })
+        let mut out = Out::new(f)?;
+        out.add(&doc, &picked, None, &mut |part| progress(percent(part).min(99)))?;
+        out.finish()?;
+        check(progress(percent(1.)))
     };
-    let pid = std::process::id();
+    let dir = folder(file);
     if let (Split::Ranges(_), &[only]) = (how, &parts[..]) {
-        let dir = folder(file);
-        let temp = write(&dir, format!("pdf-{pid}"), 0, only)?;
-        return publish(&temp, &dir, &part_name(only));
+        return write_new(&dir, &part_name(only), |f| write(f, 0, only));
     }
     let mut name = stem(file);
     name.push(" pages");
-    let dir = new_folder(&folder(file), &name)?;
-    // None gets its own name before all are whole.
-    let mut ours = Vec::new();
-    let done = parts
-        .iter()
-        .enumerate()
-        // A number in each temporary name, so finding a free one stays quick.
-        .try_for_each(|(i, &part)| write(&dir, format!("pdf-{pid}-{i}"), i, part).map(|temp| ours.push(temp)))
-        .and_then(|()| ours.iter_mut().zip(parts).try_for_each(|(f, &part)| publish(f, &dir, &part_name(part)).map(|path| *f = path)));
-    if let Err(e) = done {
-        // Only what's ours, in case something else was put there meanwhile.
-        ours.iter().for_each(|f| drop(std::fs::remove_file(f)));
-        let _ = std::fs::remove_dir(&dir);
-        return Err(e);
-    }
-    Ok(dir)
+    // All go into a hidden folder, which gets the name when every one is whole.
+    let mut made = Made::default();
+    made.folder(&dir)
+        .and_then(|hidden| parts.iter().enumerate().try_for_each(|(i, &part)| write(made.file(&hidden, &part_name(part), ".pdf")?, i, part)))
+        .and_then(|()| made.publish(&dir, &name, ""))
+        .map_err(|e| made.undo(e))
 }
 
 fn said(e: std::io::Error) -> String {
@@ -187,48 +188,171 @@ fn unused<T>(dir: &Path, name: &OsString, end: &str, make: impl Fn(&Path) -> std
     Err("There are too many files with that name".into())
 }
 
-fn new_folder(dir: &Path, name: &OsString) -> Result<PathBuf, String> {
-    unused(dir, name, "", |p| std::fs::create_dir(p))
-}
-
-/// A file that wasn't there.
-fn create(path: &Path) -> std::io::Result<File> {
-    File::options().write(true).create_new(true).open(path)
-}
-
 /// Writes a new PDF under a temporary name, and gives it its own when it's whole.
 fn write_new(dir: &Path, name: &OsString, write: impl FnOnce(File) -> Result<(), String>) -> Result<PathBuf, String> {
-    let temp = write_temp(dir, &format!("pdf-{}", std::process::id()), write)?;
-    publish(&temp, dir, name)
+    let mut made = Made::default();
+    made.file(dir, &temporary(), ".tmp").and_then(write).and_then(|()| made.publish(dir, name, ".pdf")).map_err(|e| made.undo(e))
 }
 
-/// Writes a PDF under a temporary name, which is returned if it's whole.
-fn write_temp(dir: &Path, name: &str, write: impl FnOnce(File) -> Result<(), String>) -> Result<PathBuf, String> {
-    let held = RefCell::new(None);
-    let temp = unused(dir, &name.into(), ".tmp", |p| create(p).map(|f| *held.borrow_mut() = Some(f)))?;
-    match held.into_inner().ok_or_else(String::new).and_then(write) {
-        Ok(()) => Ok(temp),
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(e)
+fn temporary() -> OsString {
+    format!("pdf-{}", std::process::id()).into()
+}
+
+/// Which file or folder it is, whatever its name: the drive and its number there.
+#[derive(Clone, Copy, PartialEq)]
+struct Id(u32, u32, u32);
+
+fn id(file: &File) -> std::io::Result<Id> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    done(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
+    Ok(Id(info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+/// What a Windows call that returns a BOOL came to.
+fn done(result: i32) -> std::io::Result<()> {
+    if result == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// What one run has made. The first is what gets the final name: the only
+/// file, or the folder all others are in.
+#[derive(Default)]
+struct Made(Vec<(PathBuf, Id)>);
+
+impl Made {
+    /// A file that wasn't there.
+    fn file(&mut self, dir: &Path, name: &OsString, end: &str) -> Result<File, String> {
+        let held = RefCell::new(None);
+        let path = unused(dir, name, end, |p| File::options().write(true).create_new(true).open(p).map(|f| *held.borrow_mut() = Some(f)))?;
+        let file = held.into_inner().ok_or_else(String::new)?;
+        self.add(path, id(&file))?;
+        Ok(file)
+    }
+
+    /// A hidden folder that wasn't there.
+    fn folder(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        let path = unused(dir, &temporary(), ".tmp", |p| std::fs::create_dir(p))?;
+        self.add(path.clone(), open(&path, FILE_READ_ATTRIBUTES).and_then(|f| id(&f)))?;
+        // Not every drive can hide one, and it's no worse then.
+        let _ = hide(&path, true);
+        Ok(path)
+    }
+
+    fn add(&mut self, path: PathBuf, id: std::io::Result<Id>) -> Result<(), String> {
+        // Without knowing which it is, it can't be told from another later.
+        let id = id.map_err(|e| left(said(e), &path))?;
+        self.0.push((path, id));
+        Ok(())
+    }
+
+    /// Gives the first one the first free name, in one step. Windows itself
+    /// refuses a name that's taken, so one that appears meanwhile is safe too.
+    fn publish(&self, dir: &Path, name: &OsString, end: &str) -> Result<PathBuf, String> {
+        let (from, ours) = self.0.first().ok_or_else(String::new)?;
+        if open(from, FILE_READ_ATTRIBUTES).and_then(|f| id(&f)).map_err(said)? != *ours {
+            return Err("Another program changed the new file".into());
+        }
+        // Before the rename: if that fails, nothing hidden has the final name.
+        if self.is_folder() {
+            hide(from, false).map_err(said)?;
+        }
+        let tries = Cell::new(TRIES);
+        let wide_from = wide(from).map_err(said)?;
+        unused(dir, name, end, |to| {
+            let wide_to = wide(to)?;
+            // A file open in the folder keeps it from being renamed.
+            patiently(&tries, || match done(unsafe { MoveFileExW(wide_from.as_ptr(), wide_to.as_ptr(), 0) }) {
+                Err(_) if to.symlink_metadata().is_ok() => Err(std::io::ErrorKind::AlreadyExists.into()),
+                result => result,
+            })
+        })
+    }
+
+    fn is_folder(&self) -> bool {
+        self.0.first().is_some_and(|(path, _)| path.is_dir())
+    }
+
+    /// Removes what's still there of it, and nothing else. Returns why it's
+    /// undone, and where to look if something couldn't be removed.
+    fn undo(&self, why: String) -> String {
+        let tries = Cell::new(TRIES);
+        // The folder last. It stays if anything stays in it, ours or not.
+        let gone = self.0.iter().rev().fold(true, |_, (path, id)| match patiently(&tries, || remove(path, *id)) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        });
+        match self.0.first() {
+            Some((path, _)) if !gone => {
+                if self.is_folder() {
+                    let _ = hide(path, false);
+                }
+                left(why, path)
+            }
+            _ => why,
         }
     }
 }
 
-/// Gives a whole one its own name, or removes it.
-fn publish(temp: &Path, dir: &Path, name: &OsString) -> Result<PathBuf, String> {
-    // An empty file holds the name, as renaming would replace what's there.
-    let done = unused(dir, name, ".pdf", create).and_then(|path| match std::fs::rename(temp, &path) {
-        Ok(()) => Ok(path),
-        Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            Err(said(e))
+fn left(why: String, path: &Path) -> String {
+    format!("{why}\nUnfinished files are left in {}", path.display())
+}
+
+/// Again for a while, if another program has it open. `tries` is for all of a
+/// run's files together, so many of them don't add up.
+fn patiently(tries: &Cell<u32>, act: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match act() {
+            Err(e) if tries.get() > 0 && matches!(e.raw_os_error().map(|n| n as u32), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) => {
+                tries.set(tries.get() - 1);
+                std::thread::sleep(WAIT);
+            }
+            result => return result,
         }
-    });
-    if done.is_err() {
-        let _ = std::fs::remove_file(temp);
     }
-    done
+}
+
+/// Opens a file or folder itself, not what it links to.
+fn open(path: &Path, access: u32) -> std::io::Result<File> {
+    File::options().access_mode(access).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+}
+
+/// Removes the file or empty folder there if it's still this one. Asked and
+/// removed through one handle, so it can't be replaced in between.
+fn remove(path: &Path, ours: Id) -> std::io::Result<()> {
+    let file = open(path, DELETE | FILE_READ_ATTRIBUTES)?;
+    if id(&file)? != ours {
+        return Ok(());
+    }
+    let handle = file.as_raw_handle();
+    // Gone at once, even while something else has it open.
+    let how = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+    let size = std::mem::size_of_val(&how) as u32;
+    match done(unsafe { SetFileInformationByHandle(handle, FileDispositionInfoEx, (&raw const how).cast(), size) }) {
+        Err(e) if !matches!(e.raw_os_error().map(|n| n as u32), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DIR_NOT_EMPTY)) => {
+            // Not every drive knows that one.
+            let how = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            let size = std::mem::size_of_val(&how) as u32;
+            done(unsafe { SetFileInformationByHandle(handle, FileDispositionInfo, (&raw const how).cast(), size) })
+        }
+        result => result,
+    }
+}
+
+fn hide(path: &Path, hidden: bool) -> std::io::Result<()> {
+    let now = path.symlink_metadata()?.file_attributes();
+    let then = if hidden { now | FILE_ATTRIBUTE_HIDDEN } else { now & !FILE_ATTRIBUTE_HIDDEN };
+    if now == then { Ok(()) } else { done(unsafe { SetFileAttributesW(wide(path)?.as_ptr(), then) }) }
+}
+
+fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+    let path = std::path::absolute(path)?;
+    let mut all: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // Only so do long paths work.
+    if all.len() > 240 && !path.as_os_str().as_encoded_bytes().starts_with(br"\\?\") {
+        let (head, skip) = if path.as_os_str().as_encoded_bytes().starts_with(br"\\") { (r"\\?\UNC\", 2) } else { (r"\\?\", 0) };
+        all.splice(..skip, head.encode_utf16());
+    }
+    all.push(0);
+    Ok(all)
 }
 
 // What a PDF is built of.
@@ -2195,38 +2319,213 @@ mod tests {
         assert_eq!(dir.names(), ["a.pdf"]);
     }
 
+    /// Where parts are until all are whole, or a single file is.
+    fn staging(dir: &Folder) -> PathBuf {
+        dir.0.join(format!("pdf-{}.tmp", std::process::id()))
+    }
+
+    fn is_hidden(path: &Path) -> bool {
+        path.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+    }
+
+    /// Another file under this one's name.
+    fn replace(path: &Path) {
+        let new = path.with_extension("new");
+        std::fs::write(&new, b"keep").unwrap();
+        std::fs::rename(new, path).unwrap();
+    }
+
     #[test]
     fn parts_get_their_names_at_the_end_and_others_files_stay() {
         let dir = Folder::new("cancel-parts");
         let src = dir.file("a.pdf", &two(&[]));
-        let folder = dir.0.join("a pages");
+        let folder = staging(&dir);
         let other = folder.join("other.pdf");
         let result = separate(&src, &Split::EachPage, &mut |p| {
             if p < 100 {
                 return Continue(());
             }
-            // Both are written, and neither is out under its name.
-            assert!(!folder.join("a 1.pdf").exists() && !folder.join("a 2.pdf").exists());
+            // Both are written, and neither is out where it's looked for.
+            assert_eq!(everything(&folder).len(), 2);
+            assert!(!dir.0.join("a pages").exists());
             std::fs::write(&other, b"keep").unwrap();
             Break(())
         });
-        assert_eq!(result.unwrap_err(), CANCELED);
+        // The folder can't go with that in it, so it's said, and it can be seen.
+        assert_eq!(result.unwrap_err(), left(CANCELED.into(), &folder));
+        assert!(!is_hidden(&folder));
         assert_eq!(everything(&folder), BTreeMap::from([(other, Some(b"keep".to_vec()))]));
     }
 
     #[test]
-    fn a_part_that_cant_be_named_takes_the_others_with_it() {
-        let dir = Folder::new("failed-rename");
+    fn the_folder_appears_with_everything_in_it() {
+        let dir = Folder::new("at-once");
         let src = dir.file("a.pdf", &two(&[]));
-        let second = dir.0.join("a pages").join(format!("pdf-{}-1.tmp", std::process::id()));
-        let result = separate(&src, &Split::EachPage, &mut |p| {
+        let hidden = staging(&dir);
+        let mut asked = 0;
+        let made = separate(&src, &Split::EachPage, &mut |p| {
+            asked += 1;
+            assert!(asked == 1 || is_hidden(&hidden));
+            assert!(dir.names().iter().all(|n| n == "a.pdf" || dir.0.join(n) == hidden), "at {p}%: {:?}", dir.names());
+            Continue(())
+        })
+        .unwrap();
+        assert!(!is_hidden(&made));
+        assert_eq!(dir.names(), ["a pages", "a.pdf"]);
+        assert_eq!(everything(&made).len(), 2);
+    }
+
+    /// Something else takes the name after the last question.
+    #[test]
+    fn a_name_taken_meanwhile_is_left_alone() {
+        let dir = Folder::new("name-taken");
+        let src = dir.file("a.pdf", &two(&[]));
+        let taken = |name: &'static str| {
+            let path = dir.0.join(name);
+            move |p: u32| {
+                if p == 100 {
+                    std::fs::write(&path, b"keep").unwrap();
+                }
+                Continue(())
+            }
+        };
+        assert_eq!(combine(std::slice::from_ref(&src), &mut taken("a combined.pdf")).unwrap(), dir.0.join("a combined 2.pdf"));
+        assert_eq!(separate(&src, &Split::Ranges(vec![(1, 1)]), &mut taken("a 1.pdf")).unwrap(), dir.0.join("a 1 2.pdf"));
+        // A file has the name first, then a folder, and an empty one at that.
+        assert_eq!(separate(&src, &Split::EachPage, &mut taken("a pages")).unwrap(), dir.0.join("a pages 2"));
+        let third = dir.0.join("a pages 3");
+        let made = separate(&src, &Split::EachPage, &mut |p| {
             if p == 100 {
-                std::fs::remove_file(&second).unwrap();
+                std::fs::create_dir(&third).unwrap();
             }
             Continue(())
         });
+        assert_eq!(made.unwrap(), dir.0.join("a pages 4"));
+        assert!(everything(&third).is_empty());
+        for name in ["a combined.pdf", "a 1.pdf", "a pages"] {
+            assert_eq!(std::fs::read(dir.0.join(name)).unwrap(), b"keep", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_put_in_place_of_ours_survives() {
+        let dir = Folder::new("replaced");
+        let src = dir.file("a.pdf", &two(&[]));
+        let temp = staging(&dir);
+        // One of the parts.
+        let part = temp.join("a 1.pdf");
+        let result = separate(&src, &Split::EachPage, &mut |p| {
+            if p < 100 {
+                return Continue(());
+            }
+            replace(&part);
+            Break(())
+        });
+        assert_eq!(result.unwrap_err(), left(CANCELED.into(), &temp));
+        assert_eq!(everything(&temp), BTreeMap::from([(part, Some(b"keep".to_vec()))]));
+        std::fs::remove_dir_all(&temp).unwrap();
+        // The only file, when stopped and when not.
+        for go_on in [false, true] {
+            let result = combine(std::slice::from_ref(&src), &mut |p| {
+                if p < 100 {
+                    return Continue(());
+                }
+                replace(&temp);
+                if go_on { Continue(()) } else { Break(()) }
+            });
+            let e = result.unwrap_err();
+            assert!(go_on || e == CANCELED, "{e}");
+            assert_eq!(std::fs::read(&temp).unwrap(), b"keep");
+            assert_eq!(dir.names().len(), 2);
+            std::fs::remove_file(&temp).unwrap();
+        }
+    }
+
+    /// Held as a program does that lets nobody rename or delete what it shows.
+    fn hold(path: &Path) -> File {
+        File::options().read(true).share_mode(1).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_part_held_open_is_waited_for() {
+        let dir = Folder::new("held-a-moment");
+        let src = dir.file("a.pdf", &two(&[]));
+        let part = staging(&dir).join("a 1.pdf");
+        let made = separate(&src, &Split::EachPage, &mut |p| {
+            if p == 100 {
+                let held = hold(&part);
+                std::thread::spawn(move || {
+                    std::thread::sleep(WAIT * 3);
+                    drop(held);
+                });
+            }
+            Continue(())
+        });
+        assert_eq!(made.unwrap(), dir.0.join("a pages"));
+        assert_eq!(dir.names(), ["a pages", "a.pdf"]);
+    }
+
+    #[test]
+    fn what_cant_be_removed_is_said() {
+        let dir = Folder::new("held");
+        let src = dir.file("a.pdf", &two(&[]));
+        let temp = staging(&dir);
+        let part = temp.join("a 1.pdf");
+        let mut held = None;
+        let e = separate(&src, &Split::EachPage, &mut |p| {
+            if p == 100 {
+                held = Some(hold(&part));
+            }
+            Continue(())
+        })
+        .unwrap_err();
+        assert!(e.ends_with(&format!("\nUnfinished files are left in {}", temp.display())), "{e}");
+        // Nothing has the final name, and what could be removed was.
+        assert_eq!(dir.names(), ["a.pdf".into(), temp.file_name().unwrap().to_string_lossy().into_owned()]);
+        assert_eq!(everything(&temp).keys().collect::<Vec<_>>(), [&part]);
+        assert!(!is_hidden(&temp));
+    }
+
+    #[test]
+    fn long_paths_and_shares() {
+        let text = |p: &str| {
+            let w = wide(Path::new(p)).unwrap();
+            assert_eq!(w.last(), Some(&0));
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+        let long = "a".repeat(250);
+        assert_eq!(text(r"C:\a b.pdf"), r"C:\a b.pdf");
+        assert_eq!(text(&format!(r"C:\{long}")), format!(r"\\?\C:\{long}"));
+        assert_eq!(text(&format!(r"\\pc\share\{long}")), format!(r"\\?\UNC\pc\share\{long}"));
+        assert_eq!(text(&format!(r"\\?\C:\{long}")), format!(r"\\?\C:\{long}"));
+        // And for real.
+        let dir = Folder::new("long-path");
+        let deep = dir.0.join("b".repeat(120)).join("c".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let src = deep.join("a.pdf");
+        std::fs::write(&src, two(&[])).unwrap();
+        assert_eq!(combine(std::slice::from_ref(&src), &mut |_| Continue(())).unwrap(), deep.join("a combined.pdf"));
+        assert_eq!(everything(&separate(&src, &Split::EachPage, &mut |_| Continue(())).unwrap()).len(), 2);
+        assert_eq!(everything(&deep).len(), 5);
+    }
+
+    /// Windows takes names up to 255 long. The folder's fits, but it's taken,
+    /// and the next one doesn't.
+    #[test]
+    fn a_folder_that_cant_be_named_leaves_nothing() {
+        let dir = Folder::new("failed-rename");
+        let stem = "a".repeat(249);
+        let src = dir.file(&format!("{stem}.pdf"), &two(&[]));
+        std::fs::create_dir(dir.0.join(format!("{stem} pages"))).unwrap();
+        let before = everything(&dir.0);
+        let mut last = 0;
+        let result = separate(&src, &Split::EachPage, &mut |p| {
+            last = p;
+            Continue(())
+        });
         assert!(result.is_err());
-        assert_eq!(dir.names(), ["a.pdf"]);
+        assert_eq!(last, 100, "both were written");
+        assert!(everything(&dir.0) == before);
     }
 
     /// Windows takes names up to 255 long, so these can't be written.
@@ -2248,7 +2547,7 @@ mod tests {
             Continue(())
         });
         assert!(result.is_err());
-        assert_eq!(last, 100, "both were written");
+        assert_eq!(last, 50, "the first was written");
         assert_eq!(everything(&dir.0).len(), 1);
     }
 
