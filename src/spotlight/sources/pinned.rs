@@ -3,6 +3,7 @@
 //! after the first time). The sources' own answers replace these copies
 //! when they come; the ranker drops the duplicate.
 
+use crate::core::refs::ItemRef;
 use crate::platform::shell::LaunchOutcome;
 use crate::spotlight::bias;
 use crate::spotlight::item::{Item, Query};
@@ -29,7 +30,7 @@ impl Pinned {
         Pinned { others }
     }
 
-    fn resolve(&self, saved: &bias::Saved) -> Option<Item> {
+    fn resolve(&self, saved: &ItemRef) -> Option<Item> {
         if let Some((item, at)) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|c| c.get(&saved.id)) {
             if at.elapsed() < FRESH {
                 return Some(item.clone());
