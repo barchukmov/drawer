@@ -14,10 +14,12 @@ use super::sources::everything::FileHit;
 use crate::actions::{Action, How};
 use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, NOT_APPLIED, STILL_PAUSED};
 use crate::bindings::{self, Binding, Recorded, Where};
+use crate::core::refs::ItemRef;
 use crate::jobs::{record_open, record_pick};
 use crate::settings::{describe, Hotkey};
 use super::item::Item;
 use super::keys::{self, Command};
+use super::names::{self, NameBox};
 use super::rank::{Ranker, Relevance};
 use super::source::Activation;
 use super::view::Views;
@@ -64,8 +66,8 @@ fn folder_of(item: &Item) -> Option<String> {
     dir.map(|d| d.display().to_string())
 }
 
-fn saved(item: &Item) -> bias::Saved {
-    bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() }
+fn saved(item: &Item) -> ItemRef {
+    ItemRef { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() }
 }
 
 /// Pins it, pushes it down or favors its folder, or undoes that: the opposite
@@ -83,14 +85,9 @@ fn flip(b: &mut Bias, action: Command, item: &Item, shown: &Bias) {
     }
 }
 
-/// Enter in the nickname box. Empty, it removes the nicknames the item had when
-/// the box opened (`seen`), not any that came since.
-fn name(b: &mut Bias, item: &Item, typed: &str, seen: &[String]) -> Result<(), String> {
-    if !typed.trim().is_empty() {
-        return b.set_nick(typed, saved(item));
-    }
-    b.nicks.retain(|n| n.item.id != item.id || !seen.contains(&n.nick));
-    Ok(())
+/// The nickname box opens with the item's first one, and changes that one.
+fn name_box(item: &Item, b: &Bias) -> NameBox {
+    NameBox::new(saved(item), b.nicks_of(&item.id).next())
 }
 
 /// The files a result is dragged out as; none if it isn't any.
@@ -117,11 +114,9 @@ struct Menu {
 
 /// A nickname being typed.
 struct Naming {
-    item: Item,
+    name: NameBox,
     /// The query to go back to.
     query: String,
-    /// The item's nicknames when the box opened, the first of them in it.
-    seen: Vec<String>,
 }
 
 pub(crate) struct Bar {
@@ -678,15 +673,15 @@ impl Bar {
                 // The query box takes the nickname; Enter saves, Esc cancels.
                 // From the file: the box can't be empty just because the
                 // nicknames couldn't be read.
-                let seen: Vec<String> = match bias::load() {
-                    Ok(b) => b.nicks_of(&item.id).map(String::from).collect(),
+                let name = match bias::load() {
+                    Ok(b) => name_box(&item, &b),
                     Err(e) => {
                         crate::log!("spotlight: could not read the nicknames");
                         return self.show_error(e, cx);
                     }
                 };
-                let current = seen.first().cloned().unwrap_or_default();
-                self.naming = Some(Naming { item, query: self.query(cx), seen });
+                let current = name.nick().to_string();
+                self.naming = Some(Naming { name, query: self.query(cx) });
                 self.input.update(cx, |s, cx| {
                     s.set_value(current, window, cx);
                     s.focus(window, cx);
@@ -778,20 +773,14 @@ impl Bar {
 
     /// Ends nickname typing: saves it (if `save`) and brings the query back.
     fn finish_naming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Naming { item, query, seen }) = self.naming.take() else { return };
-        let mut result = Ok(());
-        if save {
-            let typed = self.query(cx);
-            let mut named = Ok(());
-            let saving = bias::update(|b| named = name(b, &item, &typed, &seen));
-            result = saving.and(named);
-        }
+        let Some(Naming { mut name, query }) = self.naming.take() else { return };
+        let result = if save { name.save(&self.query(cx), names::in_file) } else { Ok(()) };
         self.input.update(cx, |s, cx| s.set_value(query, window, cx));
         match result {
             Ok(()) => self.rerank(cx),
             Err(e) => {
                 crate::log!("spotlight: could not save a nickname");
-                self.show_error(e, cx);
+                self.show_error(e.to_string(), cx);
             }
         }
     }
@@ -1161,7 +1150,7 @@ impl Render for Bar {
         let chip = |text: String, bg: Hsla| div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(bg).text_sm().child(text).into_any_element();
         let (icon, extras) = match (&self.recording, &self.naming) {
             (Some(item), _) => ("keyboard", vec![chip(format!("Shortcut for {}", item.title), theme.primary.opacity(0.18))]),
-            (None, Some(Naming { item, .. })) => ("tag", vec![chip(format!("Nickname for {}", item.title), theme.secondary)]),
+            (None, Some(Naming { name, .. })) => ("tag", vec![chip(format!("Nickname for {}", name.item().title), theme.secondary)]),
             _ => ("search", vec![]),
         };
         chrome::frame(cx)
@@ -1200,7 +1189,7 @@ fn finish_launch(launching: &mut bool, outcome: LaunchOutcome) -> Option<Result<
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{dragged, flip, height, name, saved, Bias, Command, FileHit, Item, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::{dragged, flip, height, name_box, saved, Bias, Command, FileHit, Item, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1286,19 +1275,17 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_nickname_removes_only_those_that_were_seen() {
-        let (item, other) = (file(r"C:\a"), file(r"C:\b"));
-        let mut b = Bias::default();
-        name(&mut b, &item, "one", &[]).unwrap();
-        name(&mut b, &other, "two", &[]).unwrap();
-        name(&mut b, &item, " ", &[]).unwrap();
-        assert_eq!(b.nicks.len(), 2);
-        // While the box was open with "one" and "two", Settings gave "two" to
-        // the other item and added "three".
-        let seen = ["one".to_string(), "two".to_string()];
-        name(&mut b, &item, "three", &seen).unwrap();
-        name(&mut b, &item, " ", &seen).unwrap();
-        assert!(b.nicks_of(&item.id).eq(["three"]) && b.nicks_of(&other.id).eq(["two"]));
+    fn nicknames_keep_the_rules() {
+        use crate::spotlight::names::tests::World;
+        let item = file(r"C:\a");
+        let world = |name| World::new(name, saved(&item));
+        world("bar-add").check_adds(|| name_box(&item, &Bias::default()));
+        world("bar-edit").check_edits(|b, nick| {
+            // It opens with the first one: that's to be this one.
+            let mut b = b.clone();
+            b.nicks.sort_by_key(|n| n.nick != nick);
+            name_box(&item, &b)
+        });
     }
 
     #[test]

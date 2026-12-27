@@ -3,14 +3,15 @@
 //! Everything typed here is saved as it is typed.
 
 use super::rows::{chips, row, tool};
-use super::search::{check_nick, name_input, problem_row, try_change};
+use super::search::{name_input, problem_row, remove_nick, save_nick};
 use super::{cfg, commit, update};
 use crate::bindings::move_to;
 use crate::clipboard::{capture, store::Copied, window::lead};
 use crate::core::content::{Body, Content};
 use crate::saved_texts::{self as texts, Kept, SavedText};
 use crate::settings::Secret;
-use crate::spotlight::bias::{self, Bias, Saved};
+use crate::spotlight::bias::{self, Bias};
+use crate::spotlight::names::NameBox;
 use gpui_kit::component::{
     h_flex,
     input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState},
@@ -56,14 +57,15 @@ impl List for InFile {
 /// if they can't be read or saved, that's an error and nothing changes. `change`
 /// says whether the settings were saved; if not, the pins go back.
 fn change_item(list: &impl List, old: &str, to: Option<&str>, change: impl FnOnce() -> bool) -> Result<(), String> {
-    if !texts::is_in(&list.load()?, old) {
+    let (id, item) = (texts::item_id(old), to.map(texts::item));
+    if !list.load()?.refers_to(&id) {
         change();
         return Ok(());
     }
     let mut was = None;
     list.update(&mut |b| {
         let before = b.clone();
-        texts::follow(b, old, to);
+        b.follow(&id, item.as_ref());
         was = Some((before, b.clone()));
     })?;
     let Some((before, after)) = was.filter(|_| !change()) else { return Ok(()) };
@@ -76,7 +78,7 @@ fn put_back(b: &mut Bias, before: &Bias, after: &Bias, old: &str, to: Option<&st
     if b == after {
         *b = before.clone();
     } else if let Some(name) = to {
-        texts::follow(b, name, Some(old));
+        b.follow(&texts::item_id(name), Some(&texts::item(old)));
     } else {
         let id = texts::item_id(old);
         b.pinned.extend(before.pinned.iter().filter(|s| s.id == id).cloned());
@@ -117,6 +119,12 @@ impl Keys {
         let key = self.new_key();
         self.saved.push((name.into(), key));
         key
+    }
+
+    /// The box for a new nickname of the item in this row, by the name it has
+    /// now: it may have been renamed since the box opened. None: it's gone.
+    fn name_box(&self, key: u64) -> Option<NameBox> {
+        self.saved.iter().find(|(_, k)| *k == key).map(|(name, _)| NameBox::new(texts::item(name), None))
     }
 
     fn draft(&mut self) -> u64 {
@@ -424,10 +432,8 @@ fn other_names(key: u64, t: &SavedText, nicks: Vec<String>, window: &mut Window,
     if nicks.is_empty() && !naming {
         return None;
     }
-    let chips = chips(nicks, "Remove nickname", |nick, w, cx| {
-        try_change(w, cx, |b| Ok(b.remove_nick(nick)));
-    }, cx);
-    let item = Saved { source: texts::SOURCE.into(), id: texts::item_id(&t.name), title: t.name.clone() };
+    let item = texts::item(&t.name);
+    let chips = chips(nicks, "Remove nickname", move |nick, w, cx| remove_nick(&item, nick, w, cx), cx);
     let done = move |window: &mut Window| {
         keys(|k| k.naming = None);
         window.refresh();
@@ -438,13 +444,12 @@ fn other_names(key: u64, t: &SavedText, nicks: Vec<String>, window: &mut Window,
             format!("text-nick-{key}"),
             "",
             true,
-            Box::new(move |typed, enter, _, window, cx| {
+            Box::new(move |typed, _, window, cx| {
                 // Saving removes the box, and it loses the focus then too.
                 if keys(|k| k.naming != Some(key)) {
                     return;
                 }
-                let dropped = !enter && typed.trim().is_empty();
-                if dropped || try_change(window, cx, |b| check_nick(b, &typed, None).and_then(|nick| b.set_nick(&nick, item.clone()))) {
+                if keys(|k| k.name_box(key)).is_none_or(|mut name| save_nick(&mut name, &typed, window, cx)) {
                     done(window);
                 }
             }),
@@ -541,9 +546,10 @@ pub(super) fn press_add_nick(name: &str, window: &mut Window) {
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::{change_item, Keys, List};
-    use crate::saved_texts::{self as texts, SavedText};
+    use crate::saved_texts::{self as texts, item, SavedText};
     use crate::settings::Settings;
-    use crate::spotlight::bias::{Bias, Saved};
+    use crate::spotlight::bias::Bias;
+    use crate::spotlight::names::tests::World as Nicknames;
     use std::cell::{Cell, RefCell};
 
     /// Pins and nicknames whose file can be out of reach, or read-only.
@@ -621,10 +627,6 @@ mod tests {
         }
     }
 
-    fn item(name: &str) -> Saved {
-        Saved { source: texts::SOURCE.into(), id: texts::item_id(name), title: name.into() }
-    }
-
     #[test]
     fn nothing_is_renamed_or_removed_while_the_pins_cannot_follow() {
         let breaks: [fn(&Flaky) -> &Cell<bool>; 2] = [|l| &l.unreadable, |l| &l.unsaved];
@@ -678,6 +680,18 @@ mod tests {
         w.list.unsaved.set(false);
         assert_eq!(w.rename("m", "else"), Ok(())); // taken meanwhile, so not renamed
         assert_eq!((w.names(), w.pinned().as_deref()), (vec!["m", "else"], Some("m")));
+    }
+
+    #[test]
+    fn an_items_nicknames_keep_the_rules() {
+        let mut k = Keys::default();
+        let key = k.of("notes");
+        Nicknames::new("settings-saved", item("notes")).check_adds(|| k.name_box(key).unwrap());
+        // Renamed while the box is open, or removed.
+        k.renamed("notes", "ideas");
+        assert_eq!(k.name_box(key).unwrap().item(), &item("ideas"));
+        k.removed("ideas");
+        assert!(k.name_box(key).is_none());
     }
 
     #[test]

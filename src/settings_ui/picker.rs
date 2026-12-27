@@ -2,8 +2,8 @@
 //! bar finds them) or a running program.
 
 use super::fields::pick_path;
+use crate::core::refs::ItemRef;
 use crate::icons::icon;
-use crate::spotlight::bias::Saved;
 use crate::spotlight::engine;
 use crate::spotlight::item::Item;
 use crate::spotlight::rank::Relevance;
@@ -64,7 +64,7 @@ pub(super) fn open<D: ListDelegate>(delegate: D, placeholder: &'static str, foot
 /// Opens the item picker. It offers what the search bar finds, as long as
 /// its id passes `accept` and its source can bring it back by id (the tray
 /// opens saved items that way).
-pub fn pick_item(accept: fn(&str) -> bool, window: &mut Window, cx: &mut App, done: impl Fn(Saved, &mut Window, &mut App) + 'static) {
+pub fn pick_item(accept: fn(&str) -> bool, window: &mut Window, cx: &mut App, done: impl Fn(ItemRef, &mut Window, &mut App) + 'static) {
     let items = Items { items: Vec::new(), selected: None, views: views::standard(), accept, stale: false, enter: false, cancel: Arc::default(), done: Rc::new(done) };
     open(items, "Search apps, files and folders", None, window, cx);
 }
@@ -79,7 +79,7 @@ struct Items {
     /// Enter was pressed meanwhile: pick the top result once it's there.
     enter: bool,
     cancel: Arc<AtomicBool>,
-    done: Done<Saved>,
+    done: Done<ItemRef>,
 }
 
 impl Drop for Items {
@@ -110,7 +110,7 @@ fn keep_selected<S: PartialEq>(old: &[S], selected: Option<usize>, new: &[S]) ->
 impl Items {
     fn pick(&self, ix: usize, window: &mut Window, cx: &mut App) {
         let Some(item) = self.items.get(ix) else { return };
-        let saved = Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
+        let saved = ItemRef { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
         finish(saved, &self.done, window, cx);
     }
 

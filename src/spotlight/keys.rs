@@ -3,9 +3,9 @@
 //! it. They are bindings like the ones that work anywhere (recorded, saved
 //! and removed the same way), but only their window listens to them.
 
-use super::bias::Saved;
 use crate::bindings::{self, Binding, Where};
 use crate::core::commands::{self, Does, Meta};
+use crate::core::refs::ItemRef;
 use crate::core::registry::Registry;
 use crate::settings::{describe, Hotkey};
 use std::sync::{Arc, Mutex};
@@ -118,8 +118,8 @@ pub static ALL: [Key; 24] = [
 ];
 
 impl Key {
-    pub fn saved(&self) -> Saved {
-        Saved { source: self.source.into(), id: self.id.into(), title: self.title.into() }
+    pub fn saved(&self) -> ItemRef {
+        ItemRef { source: self.source.into(), id: self.id.into(), title: self.title.into() }
     }
 }
 
@@ -149,7 +149,7 @@ pub fn defaults(source: &str) -> Vec<Binding> {
     of(source).map(|k| Binding { hotkey: k.default, item: k.saved() }).collect()
 }
 
-pub fn exists(item: &Saved) -> bool {
+pub fn exists(item: &ItemRef) -> bool {
     of(&item.source).any(|k| k.id == item.id)
 }
 
@@ -224,7 +224,7 @@ mod tests {
     fn paste_keys_become_copy_keys() {
         let saved = |id: &str, mods, vk: u16| Binding {
             hotkey: Hotkey { mods, vk: vk as u32 },
-            item: Saved { source: CLIPBOARD.into(), id: id.into(), title: "old".into() },
+            item: ItemRef { source: CLIPBOARD.into(), id: id.into(), title: "old".into() },
         };
         let old = vec![
             saved("clipboard:paste", 0, VK_F7),

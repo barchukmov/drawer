@@ -199,7 +199,6 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("programs", "cleanup", 1),
     ("programs", "dictation::engine", 2),
     ("programs", "tools", 1),
-    ("saved_texts", "spotlight::bias", 2),
     ("settings", "actions", 11),
     ("settings", "bindings", 33),
     ("settings", "saved_texts", 7),
