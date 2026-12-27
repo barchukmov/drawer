@@ -257,7 +257,8 @@ pub fn set_busy(text: Option<&str>) {
 }
 
 pub use crate::base::notices::Kind;
-use crate::base::notices::{Button, Problem};
+use crate::base::notices::{Button, HeldId, Problem};
+use crate::core::held;
 
 /// A result or error. A line break ends the title.
 pub fn notify(message: impl Into<Problem>, kind: Kind) {
@@ -296,34 +297,82 @@ pub fn on_tray(hwnd: HWND, lp: LPARAM) {
     }
 }
 
-/// Every running task with its Cancel, as its toast may be gone, and Settings.
+/// What the menu offers, in its order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pick {
+    Cancel(u64),
+    CopyHeld(HeldId),
+    ForgetHeld,
+    Settings,
+}
+
+enum Row {
+    Item(String, Pick),
+    Line,
+    Menu(String, Vec<Row>),
+}
+
+/// Every running task with its Cancel and every held result with its Copy, as
+/// their toasts may be gone, and Settings.
+fn menu_rows(tasks: Vec<(u64, String)>, held: Vec<(HeldId, String)>) -> Vec<Row> {
+    let mut rows: Vec<Row> = tasks.iter().map(|(id, text)| Row::Item(cancel_label(text), Pick::Cancel(*id))).collect();
+    if let Some((newest, what)) = held.first() {
+        rows.push(Row::Item(format!("Copy last result: {what}"), Pick::CopyHeld(*newest)));
+        let mut all: Vec<Row> = held.iter().map(|(id, what)| Row::Item(format!("Copy: {what}"), Pick::CopyHeld(*id))).collect();
+        all.extend([Row::Line, Row::Item("Forget these results".into(), Pick::ForgetHeld)]);
+        rows.push(Row::Menu("Results not copied yet".into(), all));
+    }
+    if !rows.is_empty() {
+        rows.push(Row::Line);
+    }
+    rows.push(Row::Item("Settings…".into(), Pick::Settings));
+    rows
+}
+
+/// The menu, which the caller destroys; an item's id is its place in `picks`
+/// plus one.
+unsafe fn build_menu(rows: &[Row], picks: &mut Vec<Pick>) -> HMENU {
+    let menu = CreatePopupMenu();
+    for row in rows {
+        match row {
+            Row::Item(text, pick) => {
+                picks.push(*pick);
+                AppendMenuW(menu, MF_STRING, picks.len(), crate::platform::wide(text).as_ptr());
+            }
+            Row::Line => {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+            Row::Menu(text, rows) => {
+                let sub = build_menu(rows, picks);
+                AppendMenuW(menu, MF_POPUP, sub as usize, crate::platform::wide(text).as_ptr());
+            }
+        }
+    }
+    menu
+}
+
 fn show_menu(hwnd: HWND) {
-    const SETTINGS: usize = 1;
-    const TASKS: usize = 2;
-    // Tasks come and go while it's open: a choice is for one that was listed.
-    let tasks = crate::tasks::running();
+    // Tasks and results come and go while it's open: a choice is for one that
+    // was listed.
+    let rows = menu_rows(crate::tasks::running(), held::list());
+    let mut picks = Vec::new();
     let picked = unsafe {
-        let menu = CreatePopupMenu();
-        for (i, (_, text)) in tasks.iter().enumerate() {
-            AppendMenuW(menu, MF_STRING, TASKS + i, crate::platform::wide(&cancel_label(text)).as_ptr());
-        }
-        if !tasks.is_empty() {
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        }
-        AppendMenuW(menu, MF_STRING, SETTINGS, crate::platform::wide("Settings…").as_ptr());
+        let menu = build_menu(&rows, &mut picks);
         let mut at: POINT = std::mem::zeroed();
         GetCursorPos(&mut at);
         // Else a click elsewhere doesn't close it.
         SetForegroundWindow(hwnd);
         let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, std::ptr::null()) as usize;
         PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
+        DestroyMenu(menu); // and the ones in it
         picked
     };
-    match picked {
-        0 => {}
-        SETTINGS => open_settings(),
-        n => crate::tasks::cancel(tasks[n - TASKS].0),
+    match picked.checked_sub(1).and_then(|i| picks.get(i)) {
+        None => {}
+        Some(Pick::Settings) => open_settings(),
+        Some(Pick::Cancel(id)) => crate::tasks::cancel(*id),
+        Some(Pick::CopyHeld(id)) => crate::copy_held(hwnd, *id),
+        Some(Pick::ForgetHeld) => held::forget_all(),
     }
 }
 
@@ -337,11 +386,52 @@ fn cancel_label(text: &str) -> String {
 
 #[cfg(test)]
 mod menu_tests {
+    use super::*;
+
     #[test]
     fn a_task_is_one_plain_line_in_the_menu() {
         assert_eq!(super::cancel_label("Converting 1 of 2, 40%\nCats & dogs\t1.mp4"), "Cancel: Converting 1 of 2, 40% · Cats && dogs 1.mp4");
         let long = super::cancel_label(&"ש".repeat(200));
         assert!(long.ends_with('…') && long.chars().count() < 70);
+    }
+
+    /// The items with what they do, those of the submenu after a `>`.
+    fn shown(rows: &[Row]) -> Vec<(String, Option<Pick>)> {
+        rows.iter()
+            .flat_map(|r| match r {
+                Row::Item(text, pick) => vec![(text.clone(), Some(*pick))],
+                Row::Line => vec![("-".into(), None)],
+                Row::Menu(text, rows) => std::iter::once((text.clone(), None)).chain(shown(rows).into_iter().map(|(t, p)| (format!("> {t}"), p))).collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn held_results_are_offered_the_last_first() {
+        assert_eq!(shown(&menu_rows(vec![], vec![])), [("Settings…".into(), Some(Pick::Settings))]);
+        let held = vec![(HeldId(2), "Dictation, just now".to_string()), (HeldId(1), "Cleaned text, 3 min ago".into())];
+        let rows = menu_rows(vec![(7, "Converting".into())], held);
+        let (first, second) = (Some(Pick::CopyHeld(HeldId(2))), Some(Pick::CopyHeld(HeldId(1))));
+        assert_eq!(shown(&rows), [
+            ("Cancel: Converting".to_string(), Some(Pick::Cancel(7))),
+            ("Copy last result: Dictation, just now".into(), first),
+            ("Results not copied yet".into(), None),
+            ("> Copy: Dictation, just now".into(), first),
+            ("> Copy: Cleaned text, 3 min ago".into(), second),
+            ("> -".into(), None),
+            ("> Forget these results".into(), Some(Pick::ForgetHeld)),
+            ("-".into(), None),
+            ("Settings…".into(), Some(Pick::Settings)),
+        ]);
+        // An item's number leads to what it says.
+        let mut picks = Vec::new();
+        unsafe {
+            let menu = build_menu(&rows, &mut picks);
+            assert_eq!(GetMenuItemCount(menu), 5);
+            assert_eq!(GetMenuItemID(GetSubMenu(menu, 2), 1), 4);
+            DestroyMenu(menu);
+        }
+        assert_eq!((picks[3], picks.len()), (Pick::CopyHeld(HeldId(1)), 6));
     }
 }
 
@@ -351,7 +441,7 @@ impl Button {
             Button::ShowFile(_) => "Show in folder",
             Button::CancelTask(_) => "Cancel",
             Button::Settings(_) | Button::Windows(_) => "Open settings",
-            Button::CopyHeld(_) => "",
+            Button::CopyHeld(_) => "Copy",
         }
     }
 }
@@ -362,7 +452,7 @@ pub fn activate(button: Button) {
         Button::Settings(page) => show_settings(Some(page)),
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),
-        Button::CopyHeld(_) => {}
+        Button::CopyHeld(id) => crate::copy_held(MAIN_WND.get(), id),
     }
 }
 

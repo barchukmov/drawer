@@ -43,16 +43,23 @@ mod zoom;
 use crate::platform::wide;
 use actions::How;
 use base::messages::{self, to_tray, Recorder, SendResult, ToTray};
+use base::notices::HeldId;
 use bindings::Reg;
+use core::held;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// Callers know these by the crate's root, where they used to be. New code names
+// their own modules.
+pub use crate::core::delivery::paste_only as paste_text;
+pub use crate::core::selection::{copy as copy_selection, require_target, wait_for_target};
+pub use crate::layout::{caps_swap, lang_swap};
+pub use crate::platform::wait::{background, pump_for, pump_until, receive};
+pub use crate::platform::window::{in_front, process_name};
 
 /// The settings window's title, used to find and focus it.
 pub const SETTINGS_TITLE: &str = "Drawer Settings";
@@ -71,23 +78,15 @@ pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
 pub const WM_DICTATION: u32 = WM_APP + 9;
 /// A task has something to say (`tasks`).
 pub const WM_TASK: u32 = WM_APP + 11;
+/// A held result is wanted on the clipboard (`HELD_ASKED`).
+const WM_HELD: u32 = WM_APP + 12;
+/// Looks again whether the clipboard is free for it.
+const TIMER_HELD: usize = 0x5552;
 /// Recover global shortcuts if the recording window disappears.
 const TIMER_RECORDING: usize = 0x5551;
-/// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
-const PASTE_TIMEOUT_MS: u64 = 1000;
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Mode {
-    /// Retype the text on the other language's layout.
-    Lang,
-    /// Retype the text on the same layout with Caps Lock flipped.
-    Caps,
-}
 
 thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
-    static LAST_HE: Cell<isize> = const { Cell::new(0) };
-    static LAST_EN: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Shortcuts are off while this window records one: until it says it's
     /// done, or is seen not to (`messages::is_recording`).
@@ -106,6 +105,8 @@ thread_local! {
     /// What was accepted and is still to do, oldest first; each has a
     /// WM_ASKED on its way.
     static ASKED: RefCell<VecDeque<Asked>> = const { RefCell::new(VecDeque::new()) };
+    /// Held results the user asked to copy.
+    static HELD_ASKED: RefCell<VecDeque<HeldId>> = const { RefCell::new(VecDeque::new()) };
 }
 
 /// How many actions may wait for their turn.
@@ -289,14 +290,7 @@ pub fn restore_target(target: HWND) -> bool {
     spotlight::give_focus_back(target) && in_front(target)
 }
 
-pub fn in_front(target: HWND) -> bool {
-    !target.is_null() && unsafe { GetForegroundWindow() == target }
-}
-
-fn require_target(target: HWND) -> Result<(), String> {
-    if in_front(target) { Ok(()) } else { Err("The target window lost focus".into()) }
-}
-
+/// Ctrl+V, for a text that's on the clipboard already.
 pub fn paste_to(target: HWND) -> Result<(), String> {
     require_target(target)?;
     if keys::paste() { Ok(()) } else { Err("Windows could not send the paste shortcut".into()) }
@@ -319,12 +313,32 @@ fn exclusive(hwnd: HWND, what: &str, job: impl FnOnce()) {
     run_pending(hwnd);
 }
 
-pub fn lang_swap(c: &actions::Ctx) -> Result<(), String> {
-    run(c, Mode::Lang)
+/// From a toast's button or the tray's menu: copies a held result, as soon as
+/// no job is borrowing the clipboard. A job may be waiting right now, and this
+/// be called from inside that.
+pub fn copy_held(hwnd: HWND, id: HeldId) {
+    HELD_ASKED.with_borrow_mut(|q| q.push_back(id));
+    unsafe { PostMessageW(hwnd, WM_HELD, 0, 0) };
 }
 
-pub fn caps_swap(c: &actions::Ctx) -> Result<(), String> {
-    run(c, Mode::Caps)
+fn on_held(hwnd: HWND) {
+    if clip::borrowed() {
+        unsafe { SetTimer(hwnd, TIMER_HELD, 50, None) };
+        return;
+    }
+    let copy = || {
+        while let Some(id) = HELD_ASKED.with_borrow_mut(|q| q.pop_front()) {
+            match held::copy(hwnd, id) {
+                Ok(what) => ui::notify(format!("Copied\n{what}"), ui::Kind::Info),
+                Err(e) => ui::notify(e, ui::Kind::Error),
+            }
+        }
+    };
+    if BUSY.get() {
+        copy(); // a job that takes long, but isn't using the clipboard
+    } else if HELD_ASKED.with_borrow(|q| !q.is_empty()) {
+        exclusive(hwnd, "copy held", copy);
+    }
 }
 
 /// After a job: runs the shortcut pressed while it waited for the user.
@@ -336,188 +350,9 @@ fn run_pending(hwnd: HWND) {
     }
 }
 
-/// Runs `f` on a worker thread and waits for it while servicing messages,
-/// so clipboard requests, the tray and the settings window stay responsive.
-pub fn background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    receive(rx).expect("worker thread died")
-}
-
-/// Wait for either a one-off job or a reply from the store while servicing the tray.
-fn receive<T>(rx: std::sync::mpsc::Receiver<T>) -> Option<T> {
-    let mut out = None;
-    pump_until(u64::MAX / 4, || match rx.try_recv() {
-        Ok(v) => {
-            out = Some(v);
-            true
-        }
-        Err(std::sync::mpsc::TryRecvError::Empty) => false,
-        Err(_) => true,
-    });
-    out
-}
-
-/// Waits while still servicing messages (WM_RENDERFORMAT arrives as a sent
-/// message from the target app and must be answered during waits).
-pub fn pump_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_millis(ms);
-    // Quitting is for the main loop, after the job that waits here: put back
-    // at the end, or drawer would stay on without a window.
-    let mut quit = false;
-    let over = loop {
-        if done() {
-            break true;
-        }
-        let now = Instant::now();
-        if now >= end {
-            break false;
-        }
-        let left = (end - now).as_millis().min(10) as u32;
-        unsafe {
-            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, left, QS_ALLINPUT);
-            let mut msg: MSG = std::mem::zeroed();
-            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                quit |= msg.message == WM_QUIT;
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-    };
-    if quit {
-        unsafe { PostQuitMessage(0) };
-    }
-    over
-}
-
-pub fn pump_for(ms: u64) {
-    pump_until(ms, || false);
-}
-
-pub fn process_name(pid: u32) -> String {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return format!("pid {pid}");
-        }
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(h);
-        if ok == 0 {
-            return format!("pid {pid}");
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit('\\').next().unwrap_or(&full).to_string()
-    }
-}
-
-fn caps_on(target_tid: u32) -> bool {
-    unsafe {
-        let me = GetCurrentThreadId();
-        let attached = AttachThreadInput(me, target_tid, 1) != 0;
-        let on = GetKeyState(VK_CAPITAL as i32) & 1 != 0;
-        if attached {
-            AttachThreadInput(me, target_tid, 0);
-        }
-        on
-    }
-}
-
-fn pick_layout(lang: u16) -> Option<layout::Hkl> {
-    let remembered = if lang == layout::LANG_HEBREW { LAST_HE.get() } else { LAST_EN.get() };
-    let all = layout::installed();
-    all.iter()
-        .copied()
-        .find(|&h| h as isize == remembered && remembered != 0)
-        .or_else(|| all.iter().copied().find(|&h| layout::lang(h) == lang))
-}
-
-fn wait_for_target(c: &actions::Ctx) -> Result<(), String> {
-    if !pump_until(3000, || !keys::any_held(c.vk)) {
-        return Err("Release the shortcut keys and try again".into());
-    }
-    require_target(c.target)
-}
-
-// Each transfer restores the clipboard before leaving this function. In
-// particular, the model can run for minutes without holding a snapshot.
-fn copy_selection(c: &actions::Ctx) -> Result<Option<(String, bool)>, String> {
-    copy_selection_timed(c, settings::get().copy_ms)
-}
-
-fn copy_selection_timed(c: &actions::Ctx, timeout_ms: u64) -> Result<Option<(String, bool)>, String> {
-    require_target(c.target)?;
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(c.target, &mut pid) };
-    let (saved, before) = clip::begin_copy(c.hwnd, c.target)?;
-    let mut expected = before;
-    let result = (|| {
-        require_target(c.target)?;
-        if !keys::copy() {
-            return Err("Windows could not send the copy shortcut".to_string());
-        }
-        if !pump_until(timeout_ms, || clip::seq() != before && clip::has_text()) {
-            return Ok(None);
-        }
-        let copied = clip::seq();
-        pump_for(20);
-        let (text, line, after) = clip::selection(c.hwnd, pid, copied)?;
-        expected = after;
-        require_target(c.target)?;
-        Ok(Some((text, line)))
-    })();
-    clip::finish(c.hwnd, saved, Some(expected))?;
-    result
-}
-
-pub fn paste_text(hwnd: HWND, target: HWND, out: &str, lcid: u32, cfg: &settings::Settings) -> Result<(), String> {
-    require_target(target)?;
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(target, &mut pid) };
-    clip::TARGET_PID.store(pid, Ordering::SeqCst);
-    let saved = clip::offer_text(hwnd, target, out, lcid)?;
-    let result = send_paste(hwnd, target, cfg);
-    clip::finish(hwnd, saved, None)?;
-    result
-}
-
-fn send_paste(hwnd: HWND, target: HWND, cfg: &settings::Settings) -> Result<(), String> {
-    // Clipboard listeners may cache text before Ctrl+V.
-    pump_until(cfg.ready_ms, || clip::TARGET_READ.load(Ordering::SeqCst));
-    if !clip::still_ours(hwnd) {
-        return Err("Clipboard changed before paste".into());
-    }
-    paste_to(target)?;
-    // The paste reads the clipboard asynchronously. While our text is still
-    // unrendered, that read is the signal that it's done. If someone already
-    // fetched it (a clipboard listener caching it ahead of time), the paste
-    // read is invisible and only a fixed wait is left.
-    let t = Instant::now();
-    if clip::RENDERED.load(Ordering::SeqCst) {
-        pump_for(cfg.post_ms);
-    } else if pump_until(PASTE_TIMEOUT_MS, || clip::RENDERED.load(Ordering::SeqCst)) {
-        log!("paste read the clipboard after {} ms", t.elapsed().as_millis());
-    } else {
-        return Err("The application did not read the pasted text in time".into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod input_tests {
     use super::*;
-
-    #[test]
-    fn waiting_keeps_the_quit_message() {
-        unsafe { PostQuitMessage(0) };
-        assert!(!pump_until(30, || false));
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        assert!(unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0);
-        assert_eq!(msg.message, WM_QUIT);
-    }
 
     #[test]
     fn logged_settings_name_nothing() {
@@ -647,92 +482,27 @@ mod input_tests {
         }
     }
 
+    /// What's on the clipboard then is a job's, and the user's comes back.
+    #[test]
+    fn a_held_result_waits_while_the_clipboard_is_borrowed() {
+        use platform::fake::{self, EDITOR, OTHER, TRAY};
+        fake::copies(OTHER, "mine");
+        let id = held::hold("Test", vec![(clip::CF_UNICODETEXT, clip::utf16("result"))], clip::Record::History);
+        let loan = clip::begin_copy(TRAY, EDITOR).unwrap();
+        HELD_ASKED.with_borrow_mut(|q| q.push_back(id));
+        on_held(std::ptr::null_mut());
+        assert_eq!((fake::text(), HELD_ASKED.with_borrow(|q| q.len())), (None, 1));
+        assert_eq!(clip::finish(TRAY, loan), clip::Written::Yes);
+        assert_eq!((fake::text().as_deref(), held::any()), (Some("mine"), true));
+    }
+
     #[test]
     fn missing_target_stops_before_any_clipboard_or_keyboard_action() {
         let none = std::ptr::null_mut();
-        let c = actions::Ctx { hwnd: none, target: none, vk: 0 };
         assert!(!restore_target(none));
-        assert!(copy_selection_timed(&c, 0).is_err());
         assert!(paste_to(none).is_err());
         assert!(paste_text(none, none, "marker", 0, &settings::Settings::default()).is_err());
     }
-}
-
-fn run(c: &actions::Ctx, mode: Mode) -> Result<(), String> {
-    wait_for_target(c)?;
-    let t0 = Instant::now();
-    let cfg = settings::get();
-    let fg = c.target;
-    let mut pid = 0;
-    let tid = unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-    let mut gti: GUITHREADINFO = unsafe { std::mem::zeroed() };
-    gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    let focus = if unsafe { GetGUIThreadInfo(tid, &mut gti) } != 0 && !gti.hwndFocus.is_null() {
-        gti.hwndFocus
-    } else {
-        fg
-    };
-    let app = process_name(pid);
-
-    let src_hkl = unsafe { GetKeyboardLayout(tid) };
-    let caps = caps_on(tid);
-    let src_lang = layout::lang(src_hkl);
-    if src_lang == layout::LANG_HEBREW {
-        LAST_HE.set(src_hkl as isize);
-    } else if src_lang == layout::LANG_ENGLISH {
-        LAST_EN.set(src_hkl as isize);
-    }
-    // Lang: other language, as if typed with caps off.
-    // Caps: same layout, as if typed with caps flipped.
-    let (dst_hkl, dst_caps) = match mode {
-        Mode::Caps => (src_hkl, !caps),
-        Mode::Lang => {
-            let dst_lang = if caps || src_lang == layout::LANG_ENGLISH {
-                layout::LANG_HEBREW
-            } else if src_lang == layout::LANG_HEBREW {
-                layout::LANG_ENGLISH
-            } else {
-                log!("{app}: layout {:08X} is neither English nor Hebrew", src_hkl as usize);
-                return Ok(());
-            };
-            let Some(dst_hkl) = pick_layout(dst_lang) else {
-                log!("{app}: no installed layout for language {dst_lang:#x}");
-                return Ok(());
-            };
-            (dst_hkl, false)
-        }
-    };
-    log!("{app}: {mode:?} src {:08X} caps={caps} -> dst {:08X} caps={dst_caps}", src_hkl as usize, dst_hkl as usize);
-
-    let mut got = copy_selection(c)?;
-    if got.as_ref().is_none_or(|(text, line)| text.is_empty() || *line) {
-        if !keys::select_line(fg) {
-            return Err("Could not select the line in the original window".into());
-        }
-        pump_for(30);
-        got = copy_selection(c)?;
-    }
-    let Some((text, _)) = got.filter(|(t, _)| !t.is_empty()) else {
-        return Ok(());
-    };
-
-    let src = layout::Layout::load(src_hkl);
-    let dst = layout::Layout::load(dst_hkl);
-    let out = layout::convert(&text, &src, caps, &dst, dst_caps);
-    log!("{app}: converted {} characters", text.chars().count());
-    if out != text {
-        let lcid = dst_hkl as usize as u32 & 0xFFFF;
-        paste_text(c.hwnd, fg, &out, lcid, &cfg)?;
-    }
-    require_target(fg)?;
-    if caps != dst_caps {
-        keys::toggle_caps();
-    }
-    if mode == Mode::Lang && dst_hkl != src_hkl {
-        unsafe { PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, dst_hkl as isize) };
-    }
-    log!("{app}: done in {} ms", t0.elapsed().as_millis());
-    Ok(())
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -774,6 +544,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_HELD => {
+            on_held(hwnd);
+            0
+        }
+        WM_TIMER if wp == TIMER_HELD => {
+            KillTimer(hwnd, TIMER_HELD);
+            on_held(hwnd);
+            0
+        }
         WM_TASK => {
             tasks::show_news();
             0
@@ -799,7 +578,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == TIMER_UPDATE => {
             // Restarting would lose what's being said, or cut off a job: this
             // timer runs inside one while it waits (a screen capture, say).
-            if !BUSY.get() && !dictation::session::busy() && !tasks::busy() {
+            // So would a result nobody has copied yet.
+            if !BUSY.get() && !dictation::session::busy() && !tasks::busy() && !held::any() {
                 update::check(hwnd);
             }
             0

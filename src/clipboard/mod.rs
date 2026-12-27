@@ -152,7 +152,7 @@ pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), crate::base::notices::
     with(true, move |s| s.touch(&id)).map_err(Into::into)
 }
 
-/// Not a copy for the history: it has a place of its own.
+/// Not a copy for any history: it has a place of its own, and may be a key.
 fn copy_saved(hwnd: HWND, name: &str) -> Result<(), String> {
     let list = crate::settings::get().saved_texts;
     let t = crate::saved_texts::find(&list, name).filter(|t| t.is_set()).ok_or("That saved item is gone.")?;
@@ -165,7 +165,7 @@ fn copy_saved(hwnd: HWND, name: &str) -> Result<(), String> {
         }
     }
     let formats = background(move || content.formats(false))?;
-    if !clip::put(hwnd, &formats) {
+    if !clip::put_private(hwnd, &formats) {
         return Err("Could not write the clipboard".into());
     }
     ui::notify(&format!("Copied\n{}", t.name), Toast::Info);

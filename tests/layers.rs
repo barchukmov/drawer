@@ -70,6 +70,7 @@ const LAYERS: &[(&str, Layer)] = &[
     // Today's modules, by where they are headed.
     ("http", Platform),
     ("clip", Platform),
+    ("keys", Platform),
     ("elevate", Platform),
     ("startup", Platform),
     ("player", Platform),
@@ -130,7 +131,6 @@ const LAYERS: &[(&str, Layer)] = &[
 
     ("main", Tray),
     ("jobs", Tray),
-    ("keys", Tray),
 
     ("drag", Ui),
     ("icons", Ui),
@@ -173,10 +173,7 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("actions", "spotlight::bias", 2),
     ("bindings", "spotlight::bias", 1),
     ("bindings", "spotlight::sources::everything", 1),
-    ("calibrate", "keys", 4),
-    ("calibrate", "main", 4),
     ("clip", "log", 3),
-    ("clip", "main", 3),
     ("clipboard", "jobs", 1),
     ("clipboard", "main", 4),
     ("clipboard", "spotlight", 2),
@@ -190,7 +187,6 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("dictation::mic", "dictation::wav", 1),
     ("dictation::mic", "log", 3),
     ("dictation::session", "jobs", 2),
-    ("dictation::session", "keys", 2),
     ("dictation::session", "main", 9),
     ("dictation::session", "ui", 12),
     ("dictation::store", "dictation::wav", 5),

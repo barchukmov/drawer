@@ -1,9 +1,26 @@
 //! Layout tables are read from Windows itself: for every physical key we ask
 //! ToUnicodeEx what the layout produces in the four states
 //! plain / shift / caps / caps+shift. Nothing is hardcoded.
+//!
+//! On that stand the two shortcuts that retype a selection as another
+//! keyboard would have ([`run`]), and then switch the keyboard to it.
 
+use crate::actions::Ctx;
+use crate::base::notices::Problem;
+use crate::core::content::{Content, Origin};
+use crate::core::delivery::{self, Baseline, Outcome, Record, Request, To};
+use crate::core::selection;
+use crate::core::text::{Change, Keyboard};
+use crate::platform::wait::pump_for;
+use crate::platform::window::{pid_of, process_name};
+use crate::{keys, log};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::time::Instant;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, GUITHREADINFO, WM_INPUTLANGCHANGEREQUEST};
 
 pub type Hkl = HKL;
 
@@ -27,7 +44,6 @@ const ST_SHIFT: usize = 1;
 const ST_CAPS: usize = 2;
 
 pub struct Layout {
-
     /// out[state][key index]; state = shift | caps<<1
     pub out: [Vec<Option<String>>; 4],
 }
@@ -145,6 +161,163 @@ pub fn installed() -> Vec<Hkl> {
     }
 }
 
+// ----------------------------------------------- the wrong keyboard ----
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    /// Retype the text on the other language's layout, with Caps Lock off.
+    Lang,
+    /// Retype the text on the same layout with Caps Lock flipped.
+    Caps,
+}
+
+/// The keyboard a text should have been typed on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Destination {
+    pub layout: isize,
+    pub caps: bool,
+}
+
+/// None for a layout that's neither English nor Hebrew, or if the other one
+/// isn't installed.
+pub fn destination(k: &Keyboard, mode: Mode) -> Option<Destination> {
+    let to = match (mode, lang(k.source as Hkl)) {
+        (Mode::Caps, _) => return Some(Destination { layout: k.source, caps: !k.caps }),
+        // Caps Lock on the Hebrew layout types English letters.
+        (Mode::Lang, _) if k.caps => LANG_HEBREW,
+        (Mode::Lang, LANG_ENGLISH) => LANG_HEBREW,
+        (Mode::Lang, LANG_HEBREW) => LANG_ENGLISH,
+        _ => return None,
+    };
+    let layout = *k.others.iter().find(|&&h| lang(h as Hkl) == to)?;
+    Some(Destination { layout, caps: false })
+}
+
+/// As if typed on the other layout, with Caps Lock off.
+pub fn swap(text: &str, keyboard: &Keyboard) -> Change {
+    retype(text, keyboard, Mode::Lang)
+}
+
+/// As if typed on the same layout with Caps Lock the other way.
+pub fn flip_caps(text: &str, keyboard: &Keyboard) -> Change {
+    retype(text, keyboard, Mode::Caps)
+}
+
+fn retype(text: &str, k: &Keyboard, mode: Mode) -> Change {
+    let Some(to) = destination(k, mode) else { return Change::Unchanged };
+    let new = convert(text, &Layout::load(k.source as Hkl), k.caps, &Layout::load(to.layout as Hkl), to.caps);
+    if new == text { Change::Unchanged } else { Change::Changed(new) }
+}
+
+// ---------------------------------------------------- the shortcuts ----
+
+thread_local! {
+    /// The Hebrew and the English layout that were last used.
+    static LAST: Cell<[isize; 2]> = const { Cell::new([0; 2]) };
+}
+
+pub fn lang_swap(c: &Ctx) -> Result<(), Problem> {
+    run(c, Mode::Lang)
+}
+
+pub fn caps_swap(c: &Ctx) -> Result<(), Problem> {
+    run(c, Mode::Caps)
+}
+
+/// Of a window's thread.
+fn keyboard_of(thread: u32) -> Keyboard {
+    let source = unsafe { GetKeyboardLayout(thread) };
+    let mut last = LAST.get();
+    match lang(source) {
+        LANG_HEBREW => last[0] = source as isize,
+        LANG_ENGLISH => last[1] = source as isize,
+        _ => {}
+    }
+    LAST.set(last);
+    let all = installed().into_iter().map(|h| h as isize);
+    let (mut others, rest): (Vec<isize>, Vec<isize>) = all.partition(|h| last.contains(h));
+    others.extend(rest);
+    Keyboard { source: source as isize, caps: caps_on(thread), others }
+}
+
+fn caps_on(target_tid: u32) -> bool {
+    unsafe {
+        let me = GetCurrentThreadId();
+        let attached = AttachThreadInput(me, target_tid, 1) != 0;
+        let on = GetKeyState(VK_CAPITAL as i32) & 1 != 0;
+        if attached {
+            AttachThreadInput(me, target_tid, 0);
+        }
+        on
+    }
+}
+
+/// The control that types, in `window`.
+fn focus_in(window: HWND, thread: u32) -> HWND {
+    unsafe {
+        let mut gti: GUITHREADINFO = std::mem::zeroed();
+        gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(thread, &mut gti) != 0 && !gti.hwndFocus.is_null() { gti.hwndFocus } else { window }
+    }
+}
+
+fn run(c: &Ctx, mode: Mode) -> Result<(), Problem> {
+    let since = Baseline::now();
+    selection::wait_for_target(c)?;
+    let t0 = Instant::now();
+    let thread = unsafe { GetWindowThreadProcessId(c.target, std::ptr::null_mut()) };
+    let focus = focus_in(c.target, thread);
+    let app = process_name(pid_of(c.target));
+    let k = keyboard_of(thread);
+    let Some(to) = destination(&k, mode) else {
+        log!("{app}: no layout to swap to from {:08X}", k.source);
+        return Ok(());
+    };
+    log!("{app}: {mode:?} src {:08X} caps={} -> dst {:08X} caps={}", k.source, k.caps, to.layout, to.caps);
+    if !retype_selection(c, &k, &to, mode, since)? {
+        return Ok(());
+    }
+    if k.caps != to.caps {
+        keys::toggle_caps();
+    }
+    if to.layout != k.source {
+        unsafe { PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, to.layout) };
+    }
+    log!("{app}: done in {} ms", t0.elapsed().as_millis());
+    Ok(())
+}
+
+/// Whether the keyboard should follow: the text is as it should be now. Once
+/// it was pasted that's so, whatever happened after.
+fn retype_selection(c: &Ctx, k: &Keyboard, to: &Destination, mode: Mode, since: Baseline) -> Result<bool, Problem> {
+    let mut got = selection::copy(c)?;
+    if got.as_ref().is_none_or(|(text, line)| text.is_empty() || *line) {
+        if !keys::select_line(c.target) {
+            return Err("Could not select the line in the original window".into());
+        }
+        pump_for(30);
+        got = selection::copy(c)?;
+    }
+    let Some((text, _)) = got.filter(|(t, _)| !t.is_empty()) else {
+        return Ok(false);
+    };
+    let Change::Changed(new) = retype(&text, k, mode) else {
+        selection::require_target(c.target)?;
+        return Ok(true);
+    };
+    let outcome = delivery::deliver(c.hwnd, Request {
+        what: "Retyped text",
+        content: Content::plain(new, Origin::Unknown),
+        to: To::Swap(c.into(), to.layout as u32 & 0xFFFF),
+        since,
+        history: Record::History,
+    });
+    match outcome {
+        Outcome::Pasted { .. } => Ok(true),
+        other => Err(other.notice("").0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +389,83 @@ mod tests {
         let (en, he) = (load("00000409"), load("0002040D"));
         assert_eq!(convert("שלום akuo", &en, false, &he, false), "שלום שלום");
         assert_eq!(convert("שלום akuo", &he, false, &en, false), "akuo akuo");
+    }
+
+    // ------------------------------------------------ the shortcuts ----
+
+    use crate::clip;
+    use crate::platform::fake::{self, When, EDITOR, OTHER, TRAY};
+
+    const EN: isize = 0x0409_0409;
+    const HE: isize = 0xF03D_040D;
+    const GERMAN: isize = 0x0407_0407;
+
+    fn on(source: isize, caps: bool) -> Keyboard {
+        Keyboard { source, caps, others: vec![HE, EN] }
+    }
+
+    #[test]
+    fn where_each_keyboard_goes() {
+        let to = |layout, caps| Some(Destination { layout, caps });
+        assert_eq!(destination(&on(EN, false), Mode::Lang), to(HE, false));
+        assert_eq!(destination(&on(HE, false), Mode::Lang), to(EN, false));
+        // With Caps Lock on, Latin letters came from either: Hebrew was meant.
+        assert_eq!(destination(&on(EN, true), Mode::Lang), to(HE, false));
+        assert_eq!(destination(&on(HE, true), Mode::Lang), to(HE, false));
+        assert_eq!(destination(&on(GERMAN, false), Mode::Lang), None);
+        assert_eq!(destination(&Keyboard { others: vec![EN], ..on(EN, false) }, Mode::Lang), None);
+        for (source, caps) in [(EN, true), (HE, false), (GERMAN, false)] {
+            assert_eq!(destination(&on(source, caps), Mode::Caps), to(source, !caps));
+        }
+        // The one used last is offered first.
+        assert_eq!(destination(&Keyboard { others: vec![0x0C0D, HE], ..on(EN, false) }, Mode::Lang), to(0x0C0D, false));
+    }
+
+    /// Retypes what `selected` answers to each Ctrl+C, with Caps Lock flipped.
+    fn flip(selected: impl Fn() + 'static) -> Result<bool, Problem> {
+        let en = unsafe { LoadKeyboardLayoutW(crate::platform::wide("00000409").as_ptr(), KLF_NOTELLSHELL) } as isize;
+        let k = Keyboard { source: en, caps: true, others: vec![en] };
+        fake::copies(OTHER, "mine");
+        fake::answer_copy(selected);
+        let c = Ctx { hwnd: TRAY, target: EDITOR, vk: 0 };
+        retype_selection(&c, &k, &destination(&k, Mode::Caps).unwrap(), Mode::Caps, Baseline::now())
+    }
+
+    #[test]
+    fn a_selection_is_retyped_and_the_clipboard_given_back() {
+        assert_eq!(flip(|| fake::copies(EDITOR, "hELLO")), Ok(true));
+        assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("Hello".into())], Some("mine")));
+        // Nothing to change in it, but the keyboard is still the wrong one.
+        assert_eq!(flip(|| fake::copies(EDITOR, "123")), Ok(true));
+        assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("mine")));
+    }
+
+    #[test]
+    fn without_a_selection_it_is_the_line() {
+        let selected = |line: &'static str| {
+            let before = fake::pressed(VK_END);
+            move || fake::copies(EDITOR, if fake::pressed(VK_END) > before { line } else { "" })
+        };
+        assert_eq!(flip(selected("a LINE")), Ok(true));
+        assert_eq!(fake::pasted(), [Some("A line".into())]);
+        // There's none either: the keyboard stays, too.
+        assert_eq!(flip(selected("")), Ok(false));
+        assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("mine")));
+    }
+
+    #[test]
+    fn the_keyboard_follows_only_what_was_pasted() {
+        // Pasted, though the clipboard can't be given back then.
+        fake::at(When::Pasted, || fake::lock(true));
+        assert_eq!(flip(|| fake::copies(EDITOR, "hELLO")), Ok(true));
+        fake::lock(false);
+        assert_eq!(fake::pasted().len(), 1);
+
+        // Not pasted: said so, with the text to copy; the clipboard is as it was.
+        fake::refuse_keys_for(b'V' as u16);
+        let e = flip(|| fake::copies(EDITOR, "hELLO")).unwrap_err();
+        assert!(matches!(e.button, Some(crate::base::notices::Button::CopyHeld(_))));
+        assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("mine")));
+        assert!(!clip::borrowed());
     }
 }

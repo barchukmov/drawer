@@ -228,6 +228,10 @@ Drawer releases the clipboard while cleanup runs. If the original window loses f
 before replacement, Drawer cancels the paste. A newer copy takes priority over restoring
 an earlier clipboard snapshot. Clipboard checks are always on.
 
+A retyped text that couldn't be pasted isn't lost, and your clipboard isn't replaced by it: the message has a
+**Copy** button, and right-clicking the tray icon offers the last five such results until you copy or
+forget them. They're kept in memory only, and Drawer doesn't restart for an update while there are any.
+
 If history cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
 Back up the folder before repairing a damaged `history.jsonl`. Unreferenced attachments
 can remain after an interrupted write. The dictation history works the same way: a damaged
