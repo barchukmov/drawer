@@ -12,7 +12,8 @@
 //! passing after several clean trials in a row, and the final pair (plus a
 //! margin) must survive a longer confirmation run, growing until it does.
 
-use crate::core::{delivery, selection};
+use crate::base::notices::Button;
+use crate::core::{delivery, held, selection};
 use crate::platform::wait::pump_for;
 use crate::platform::wide;
 use crate::platform::window::process_name;
@@ -57,7 +58,13 @@ fn read_line(cx: &mut Ctx) -> Result<Option<String>, String> {
     pump_for(30);
     let c = crate::actions::Ctx { hwnd: cx.hwnd, target: cx.fg, vk: 0 };
     let t = Instant::now();
-    let Some((text, _)) = selection::copy_timed(&c, 1000)? else { return Ok(None) };
+    let copied = selection::copy_timed(&c, 1000).map_err(|e| {
+        if let Some(Button::CopyHeld(id)) = e.button {
+            held::forget(&[id]); // only the sentinel; the user's comes back at the end
+        }
+        e.text
+    })?;
+    let Some((text, _)) = copied else { return Ok(None) };
     cx.copy_max_ms = cx.copy_max_ms.max(t.elapsed().as_millis() as u64);
     Ok((!text.is_empty()).then_some(text))
 }
@@ -206,13 +213,26 @@ pub fn run(hwnd: HWND, interactive: bool) {
 
     let t0 = Instant::now();
     let mut cx = Ctx { hwnd, fg, lcid, base: base.clone(), tokens: 0, trials: 0, copy_max_ms: 0 };
-    let result = clip::begin_calibration(hwnd, fg, SENTINEL).and_then(|saved| {
-        let result = calibrate(&mut cx);
-        if clip::finish(hwnd, saved) != clip::Written::Yes {
-            return Err("clipboard changed or could not be restored".into());
+    let mut owed = None;
+    let mut result = match clip::begin_calibration(hwnd, fg, SENTINEL) {
+        Ok(loan) => {
+            let result = calibrate(&mut cx);
+            match clip::finish(hwnd, loan) {
+                Ok(clip::Written::Yes) => result,
+                back => {
+                    owed = back.err();
+                    Err("clipboard changed or could not be restored".into())
+                }
+            }
         }
-        result
-    });
+        Err((e, was)) => {
+            owed = was;
+            Err(e)
+        }
+    };
+    if owed.and_then(held::hold_clipboard).is_some() {
+        result = Err(format!("{}: right-click the tray icon to copy it", held::NOT_PUT_BACK));
+    }
     let secs = t0.elapsed().as_secs();
 
     let new = match result {

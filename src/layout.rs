@@ -274,7 +274,8 @@ fn run(c: &Ctx, mode: Mode) -> Result<(), Problem> {
         return Ok(());
     };
     log!("{app}: {mode:?} src {:08X} caps={} -> dst {:08X} caps={}", k.source, k.caps, to.layout, to.caps);
-    if !retype_selection(c, &k, &to, mode, since)? {
+    let (follow, trouble) = retype_selection(c, &k, &to, mode, since)?;
+    if !follow {
         return Ok(());
     }
     if k.caps != to.caps {
@@ -284,12 +285,12 @@ fn run(c: &Ctx, mode: Mode) -> Result<(), Problem> {
         unsafe { PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, to.layout) };
     }
     log!("{app}: done in {} ms", t0.elapsed().as_millis());
-    Ok(())
+    trouble.map_or(Ok(()), Err)
 }
 
 /// Whether the keyboard should follow: the text is as it should be now. Once
-/// it was pasted that's so, whatever happened after.
-fn retype_selection(c: &Ctx, k: &Keyboard, to: &Destination, mode: Mode, since: Baseline) -> Result<bool, Problem> {
+/// it was pasted that's so, whatever happened after; that comes with it.
+fn retype_selection(c: &Ctx, k: &Keyboard, to: &Destination, mode: Mode, since: Baseline) -> Result<(bool, Option<Problem>), Problem> {
     let mut got = selection::copy(c)?;
     if got.as_ref().is_none_or(|(text, line)| text.is_empty() || *line) {
         if !keys::select_line(c.target) {
@@ -299,11 +300,11 @@ fn retype_selection(c: &Ctx, k: &Keyboard, to: &Destination, mode: Mode, since: 
         got = selection::copy(c)?;
     }
     let Some((text, _)) = got.filter(|(t, _)| !t.is_empty()) else {
-        return Ok(false);
+        return Ok((false, None));
     };
     let Change::Changed(new) = retype(&text, k, mode) else {
         selection::require_target(c.target)?;
-        return Ok(true);
+        return Ok((true, None));
     };
     let outcome = delivery::deliver(c.hwnd, Request {
         what: "Retyped text",
@@ -313,7 +314,8 @@ fn retype_selection(c: &Ctx, k: &Keyboard, to: &Destination, mode: Mode, since: 
         history: Record::History,
     });
     match outcome {
-        Outcome::Pasted { .. } => Ok(true),
+        Outcome::Pasted { .. } => Ok((true, None)),
+        other if other.pasted() => Ok((true, Some(other.notice("Retyped").0))),
         other => Err(other.notice("").0),
     }
 }
@@ -422,7 +424,7 @@ mod tests {
     }
 
     /// Retypes what `selected` answers to each Ctrl+C, with Caps Lock flipped.
-    fn flip(selected: impl Fn() + 'static) -> Result<bool, Problem> {
+    fn flip(selected: impl Fn() + 'static) -> Result<(bool, Option<Problem>), Problem> {
         let en = unsafe { LoadKeyboardLayoutW(crate::platform::wide("00000409").as_ptr(), KLF_NOTELLSHELL) } as isize;
         let k = Keyboard { source: en, caps: true, others: vec![en] };
         fake::copies(OTHER, "mine");
@@ -433,10 +435,10 @@ mod tests {
 
     #[test]
     fn a_selection_is_retyped_and_the_clipboard_given_back() {
-        assert_eq!(flip(|| fake::copies(EDITOR, "hELLO")), Ok(true));
+        assert_eq!(flip(|| fake::copies(EDITOR, "hELLO")), Ok((true, None)));
         assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("Hello".into())], Some("mine")));
         // Nothing to change in it, but the keyboard is still the wrong one.
-        assert_eq!(flip(|| fake::copies(EDITOR, "123")), Ok(true));
+        assert_eq!(flip(|| fake::copies(EDITOR, "123")), Ok((true, None)));
         assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("mine")));
     }
 
@@ -446,18 +448,19 @@ mod tests {
             let before = fake::pressed(VK_END);
             move || fake::copies(EDITOR, if fake::pressed(VK_END) > before { line } else { "" })
         };
-        assert_eq!(flip(selected("a LINE")), Ok(true));
+        assert_eq!(flip(selected("a LINE")), Ok((true, None)));
         assert_eq!(fake::pasted(), [Some("A line".into())]);
         // There's none either: the keyboard stays, too.
-        assert_eq!(flip(selected("")), Ok(false));
+        assert_eq!(flip(selected("")), Ok((false, None)));
         assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("mine")));
     }
 
     #[test]
     fn the_keyboard_follows_only_what_was_pasted() {
-        // Pasted, though the clipboard can't be given back then.
+        // Pasted, though the clipboard can't be given back then. Said so.
         fake::at(When::Pasted, || fake::lock(true));
-        assert_eq!(flip(|| fake::copies(EDITOR, "hELLO")), Ok(true));
+        let (follow, trouble) = flip(|| fake::copies(EDITOR, "hELLO")).unwrap();
+        assert!(follow && trouble.unwrap().text.contains("couldn't be put back"));
         fake::lock(false);
         assert_eq!(fake::pasted().len(), 1);
 

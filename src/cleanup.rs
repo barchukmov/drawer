@@ -171,27 +171,6 @@ pub fn clean_cloud(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
     settle(text, &answer)
 }
 
-/// `clean_cloud` for callers that still take text and a message.
-pub fn cloud(text: &str, cfg: &Settings) -> Result<String, Problem> {
-    as_text(text, clean_cloud(text, cfg), "The text is too long for the cloud clean-up")
-}
-
-/// The result as the callers of `cloud` and `local` know it. They have their
-/// own words for an empty answer, so that stays an empty text.
-fn as_text(text: &str, r: Result<Change, CleanError>, too_long: &str) -> Result<String, Problem> {
-    Err(match r {
-        Ok(Change::Unchanged) => return Ok(text.to_string()),
-        Ok(Change::Changed(new)) => return Ok(new),
-        Err(CleanError::Empty) => return Ok(String::new()),
-        Err(CleanError::NoKey) => Problem::new("No cloud cleanup key. Set a Gemini or Anthropic one.", Button::Settings(Page::Refinement)),
-        Err(CleanError::EngineMissing) => "The cleanup model isn't installed".into(),
-        Err(CleanError::EngineFailed(why)) => why.into(),
-        Err(CleanError::TooLong) => too_long.into(),
-        Err(CleanError::Refused) => "The cleanup service declined this text".into(),
-        Err(CleanError::Cancelled) => "The clean-up was cancelled".into(),
-    })
-}
-
 fn cloud_prompt(text: &str) -> String {
     format!("{CLEANUP_PROMPT}\n{}", to_lf(text.trim()))
 }
@@ -448,11 +427,6 @@ pub fn clean_local(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
     settle(text, &local_answer(&j, text)?)
 }
 
-/// `clean_local` for callers that still take text and a message.
-pub fn local(text: &str, cfg: &Settings) -> Result<String, Problem> {
-    as_text(text, clean_local(text, cfg), "The text is too long for the local cleanup model")
-}
-
 /// ChatML's control tokens all start with `<|`, and the server reads them out
 /// of the prompt wherever they are. A mark in between makes them text.
 const CONTROL: &str = "<|";
@@ -570,9 +544,8 @@ mod tests {
             "the meeting is on monday monday and and we need to to bring the the slides",
         ] {
             let t = Instant::now();
-            let out = local(text, &s).unwrap();
+            let Change::Changed(out) = clean_local(text, &s).unwrap() else { panic!("{text}: unchanged") };
             println!("{} ms\n  in:  {text}\n  out: {out}", t.elapsed().as_millis());
-            assert!(!out.is_empty());
             if has_hebrew(text) {
                 assert!(has_hebrew(&out), "Hebrew must stay Hebrew");
             }
@@ -868,16 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn callers_get_the_messages_they_know() {
-        let say = |r| as_text(" in\r\n", r, "too long");
-        assert_eq!(say(Ok(Change::Unchanged)), Ok(" in\r\n".into()));
-        assert_eq!(say(Ok(Change::Changed("out".into()))), Ok("out".into()));
-        assert_eq!(say(Err(CleanError::Empty)), Ok(String::new()));
-        assert_eq!(say(Err(CleanError::TooLong)), Err("too long".into()));
-        assert_eq!(say(Err(CleanError::EngineFailed("Claude: HTTP 500".into()))), Err("Claude: HTTP 500".into()));
+    fn without_a_key_there_is_no_cloud() {
         assert_eq!(clean_cloud("hi", &Settings::default()), Err(CleanError::NoKey));
-        let no_key = cloud("hi", &Settings::default()).unwrap_err();
-        assert_eq!(no_key.button, Some(Button::Settings(Page::Refinement)));
-        assert!(no_key.text.starts_with("No cloud cleanup key."), "{no_key}");
     }
 }

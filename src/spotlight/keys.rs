@@ -50,6 +50,8 @@ pub enum Command {
     CopyAgain,
     /// Text without its formatting; an image's text; files as their paths.
     CopyPlain,
+    /// The text, cleaned up. The entry stays as it is.
+    CopyCleaned,
     /// A link, or the folder of files.
     OpenCopy,
     /// OCR: an image's text goes to the clipboard.
@@ -93,7 +95,7 @@ const fn dict(command: Command, id: &'static str, title: &'static str, mods: u32
     Key { command, source: DICTATION, id, title, default: Hotkey { mods, vk: vk as u32 } }
 }
 
-pub static ALL: [Key; 23] = [
+pub static ALL: [Key; 24] = [
     key(Command::Open, "search:open", "Open", 0, VK_RETURN),
     key(Command::Reveal, "search:reveal", "Show in folder", MOD_CONTROL, VK_RETURN),
     key(Command::Admin, "search:admin", "Open as administrator", MOD_CONTROL | MOD_SHIFT, VK_RETURN),
@@ -106,6 +108,7 @@ pub static ALL: [Key; 23] = [
     key(Command::CopyUrl, "search:copy-url", "Copy URL", MOD_CONTROL | MOD_SHIFT, VK_C),
     clip(Command::CopyAgain, "clipboard:copy", "Copy", 0, VK_RETURN),
     clip(Command::CopyPlain, "clipboard:copy-plain", "Copy as plain text", MOD_SHIFT, VK_RETURN),
+    clip(Command::CopyCleaned, "clipboard:copy-cleaned", "Copy cleaned text", MOD_CONTROL, VK_E),
     clip(Command::OpenCopy, "clipboard:open", "Open link or folder", MOD_CONTROL, VK_RETURN),
     clip(Command::ReadImage, "clipboard:read-image", "Copy text from image", MOD_CONTROL, VK_T),
     clip(Command::PinCopy, "clipboard:pin", "Pin", MOD_CONTROL, VK_P),

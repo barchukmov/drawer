@@ -7,6 +7,8 @@ use super::{ask, Do};
 use crate::base::messages::NOT_APPLIED;
 use crate::bindings;
 use crate::core::content::{file_name, Body, Content, Icon, Look};
+use crate::core::steps;
+use crate::settings::{self, Settings};
 use crate::icons::{icon, nick_icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
 use crate::spotlight::keys::{self, Command};
@@ -293,6 +295,7 @@ impl Clipboard {
             Command::CopyAgain => (Do::Copy, true),
             Command::CopyPlain => (Do::CopyPlain, true),
             Command::ReadImage if matches!(e.content.body, Body::Image(_)) => (Do::ReadImage, true),
+            Command::CopyCleaned if clean_up(&e.content, &settings::get()).is_some() => (Do::Step(steps::CLEAN.into()), true),
             Command::PinCopy => (Do::Pin, false),
             Command::Remove => (Do::Remove, false),
             Command::OpenCopy => {
@@ -460,6 +463,10 @@ impl Clipboard {
         if matches!(c.body, Body::Image(_)) {
             tools = tools.child(tool("scan-text", "Copy text from image", Command::ReadImage, false, cx));
         }
+        if let Some(how) = clean_up(c, &settings::get()) {
+            let tip = if how.is_empty() { "Copy cleaned text".into() } else { format!("Copy cleaned text, {how}") };
+            tools = tools.child(tool("sparkles", tip, Command::CopyCleaned, false, cx));
+        }
         if matches!(c.body, Body::Files(_)) {
             tools = tools.child(tool("folder", "Show in folder", Command::OpenCopy, false, cx));
         }
@@ -489,10 +496,14 @@ impl Clipboard {
 }
 
 /// A button for one of the window's commands; its keys show on hover.
-fn tool(name: &'static str, what: &'static str, command: Command, on: bool, cx: &mut Context<Clipboard>) -> impl IntoElement {
+fn tool(name: &'static str, what: impl Into<String>, command: Command, on: bool, cx: &mut Context<Clipboard>) -> impl IntoElement {
     let theme = cx.theme();
     let (accent, muted) = (theme.primary, theme.muted_foreground);
-    let tip = SharedString::from(keys::hint(command).map_or(what.to_string(), |keys| format!("{what} ({keys})")));
+    let what = what.into();
+    let tip = SharedString::from(match keys::hint(command) {
+        Some(keys) => format!("{what} ({keys})"),
+        None => what,
+    });
     div()
         .id(name)
         .p_1p5()
@@ -534,6 +545,20 @@ fn opener(c: &Content) -> Option<impl FnOnce() -> LaunchOutcome + Send + 'static
         (None, Some(f)) if !f.exists() => LaunchOutcome::Failed(format!("{} is gone.", f.display())),
         (None, Some(f)) => crate::platform::shell::reveal(&f),
         (None, None) => unreachable!(),
+    })
+}
+
+/// Whether there's a text to clean up here, and the user has to know before
+/// that it goes to a cloud service: else that's empty.
+fn clean_up(c: &Content, cfg: &Settings) -> Option<&'static str> {
+    let Body::Text(t) = &c.body else { return None };
+    if c.look() != Look::Plain || t.start.trim().is_empty() {
+        return None;
+    }
+    Some(match steps::uses_cloud(&t.start, t.full.is_none(), cfg) {
+        Some(true) => "with a cloud service",
+        Some(false) => "",
+        None => "maybe with a cloud service",
     })
 }
 
@@ -580,10 +605,13 @@ impl Render for Clipboard {
                     this.input.update(cx, |s, cx| s.focus(window, cx));
                 }))
         });
-        let hints = [(Command::CopyAgain, "Copy"), (Command::CopyPlain, "Copy as plain text"), (Command::PinCopy, "Pin"), (Command::Remove, "Remove")];
+        let clean = self.current().filter(|_| !self.shown.is_empty()).and_then(|e| clean_up(&e.content, &settings::get()));
+        let clean = clean.map(|how| (Command::CopyCleaned, if how.is_empty() { "Copy cleaned" } else { "Copy cleaned (cloud)" }));
+        let hints = [(Command::CopyAgain, "Copy"), (Command::CopyPlain, "Copy as plain text")];
+        let hints = hints.into_iter().chain(clean).chain([(Command::PinCopy, "Pin"), (Command::Remove, "Remove")]);
         let hints: Vec<_> = match &self.naming {
             Some(_) => vec![h_flex().child("Enter saves · Esc cancels")],
-            None => hints.into_iter().filter_map(|(c, what)| key_hint(c, what, cx)).collect(),
+            None => hints.filter_map(|(c, what)| key_hint(c, what, cx)).collect(),
         };
         let theme = cx.theme();
         let (sign, extras) = match &self.naming {
@@ -611,7 +639,7 @@ impl Render for Clipboard {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{failed, matching, Entry, Filter};
+    use super::{clean_up, failed, matching, Entry, Filter, Settings};
     use crate::clipboard::store;
 
     fn entries() -> Vec<Entry> {
@@ -634,6 +662,26 @@ mod tests {
         assert_eq!(matching(&all, Filter::Text, ""), [0]);
         assert_eq!(matching(&all, Filter::Links, ""), [3]);
         assert_eq!(matching(&all, Filter::Pinned, "hello"), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn a_text_is_cleaned_and_the_cloud_is_named_first() {
+        use crate::core::content::{Content, Origin};
+        use crate::settings::{Engine, Secret};
+        let all = entries();
+        let local = Settings::default();
+        assert_eq!([0, 1, 2, 3].map(|i: usize| clean_up(&all[i].content, &local)), [Some(""), None, None, None]);
+        let text = |t: &str| Content::plain(t.into(), Origin::Unknown);
+        assert_eq!([" \n", "#fa0"].map(|t| clean_up(&text(t), &local)), [None, None]);
+        let auto = Settings { gemini_key: Secret("k".into()), ..Settings::default() };
+        assert_eq!([" hi", "שלום"].map(|t| clean_up(&text(t), &auto)), [Some(""), Some("with a cloud service")]);
+        assert_eq!(clean_up(&text("hi"), &Settings { engine: Engine::Cloud, ..auto.clone() }), Some("with a cloud service"));
+        // Only the start of a long one is known here.
+        let mut long = text("hi");
+        if let super::Body::Text(t) = &mut long.body {
+            t.full = Some("x.txt".into());
+        }
+        assert_eq!((clean_up(&long, &auto), clean_up(&long, &local)), (Some("maybe with a cloud service"), Some("")));
     }
 
     #[test]

@@ -49,6 +49,8 @@ struct Changes {
     seq: u32,
     /// How often it had changed by the user's doing.
     copies: u64,
+    /// How many of those were made through Drawer.
+    picks: u64,
     /// Drawer's window that writes: what it owns is Drawer's.
     ours: usize,
     /// The program that was sent Ctrl+C: what it copies is for Drawer.
@@ -64,7 +66,7 @@ impl State {
             rendered: AtomicBool::new(false),
             borrowed: AtomicBool::new(false),
             restored: AtomicU32::new(0),
-            changes: Mutex::new(Changes { seq: 0, copies: 0, ours: 0, asked: 0 }),
+            changes: Mutex::new(Changes { seq: 0, copies: 0, picks: 0, ours: 0, asked: 0 }),
         }
     }
 }
@@ -136,12 +138,23 @@ pub fn user_copies() -> u64 {
     c.copies
 }
 
+/// How many of [`user_copies`] were made through Drawer.
+pub fn picks() -> u64 {
+    changes().picks
+}
+
 /// With the clipboard open: what changed since the last look was our doing.
 fn own_changes() {
     changes().seq = win::seq();
 }
 
-struct Saved(Vec<(u32, Vec<u8>)>);
+/// What was on the clipboard.
+#[derive(Debug, PartialEq)]
+pub struct Saved {
+    pub formats: Vec<(u32, Vec<u8>)>,
+    /// Marked as not to be kept.
+    pub private: bool,
+}
 
 /// The clipboard while Drawer uses it: what it's owed back.
 #[must_use]
@@ -355,13 +368,13 @@ pub fn text_of(b: &[u8]) -> String {
 }
 
 fn snapshot() -> Option<Saved> {
-    let formats = win::formats();
+    let (formats, private) = (win::formats(), is_private());
     let kept = formats.iter().filter(|f| !skip_format(**f, &format_name(**f)));
     let saved: Vec<_> = kept.filter_map(|f| Some((*f, win::get(*f)?))).collect();
     if saved.is_empty() && !formats.is_empty() {
         return None;
     }
-    Some(Saved(saved))
+    Some(Saved { formats: saved, private })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -439,29 +452,34 @@ pub fn selection(hwnd: HWND, loan: &Loan) -> Result<(String, bool), String> {
 }
 
 /// Puts back what was borrowed, whatever happened meanwhile, unless the user
-/// copied something: that stays.
-pub fn finish(hwnd: HWND, loan: Loan) -> Written {
+/// copied something: that stays. Failed, it's the error, and there's no other
+/// copy of it: it goes to `core::held`.
+pub fn finish(hwnd: HWND, loan: Loan) -> Result<Written, Saved> {
     let back = match loan.saved {
-        // Nobody else has it: worth waiting for once more.
-        Some(saved) => match write_as(hwnd, &saved.0, None, Some(loan.copies)) {
-            Written::Failed => write_as(hwnd, &saved.0, None, Some(loan.copies)),
-            back => back,
+        // Worth waiting for once more.
+        Some(saved) => match write_as(hwnd, &saved.formats, None, Some(loan.copies)) {
+            Written::Failed => match write_as(hwnd, &saved.formats, None, Some(loan.copies)) {
+                Written::Failed => Err(saved),
+                back => Ok(back),
+            },
+            back => Ok(back),
         },
-        None => Written::Yes,
+        None => Ok(Written::Yes),
     };
     give_back();
     back
 }
 
-/// Borrows the clipboard for a calibration, with `sentinel` on it.
-pub fn begin_calibration(hwnd: HWND, target: HWND, sentinel: &str) -> Result<Loan, String> {
+/// Borrows the clipboard for a calibration, with `sentinel` on it. After an
+/// error what was there is back, but for what comes with it (see [`finish`]).
+pub fn begin_calibration(hwnd: HWND, target: HWND, sentinel: &str) -> Result<Loan, (String, Option<Saved>)> {
+    let refused = |r: Refusal| (r.into(), None);
     let loan = {
-        let _o = open(hwnd).ok_or(Refusal::Unavailable)?;
-        borrow(hwnd, target, None)?
+        let _o = open(hwnd).ok_or(refused(Refusal::Unavailable))?;
+        borrow(hwnd, target, None).map_err(refused)?
     };
     if write_as(hwnd, &[(CF_UNICODETEXT, utf16(sentinel))], None, Some(loan.copies)) != Written::Yes {
-        finish(hwnd, loan);
-        return Err("The clipboard changed or is unavailable".into());
+        return Err(("The clipboard changed or is unavailable".into(), finish(hwnd, loan).err()));
     }
     give_back(); // the trials borrow it themselves
     Ok(loan)
@@ -505,7 +523,9 @@ fn write_as(hwnd: HWND, formats: &Formats, new: Option<(Record, bool)>, since: O
         // Noted before anyone hears of the change, which is on closing.
         own_changes();
         if new.is_some_and(|n| n.1) {
-            changes().copies += 1;
+            let mut c = changes();
+            c.copies += 1;
+            c.picks += 1;
         }
         if !for_history {
             state().restored.store(win::seq(), Ordering::SeqCst);
@@ -527,18 +547,23 @@ pub fn register(name: &str) -> u32 {
     unsafe { RegisterClipboardFormatW(w.as_ptr()) }
 }
 
+const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
+const IN_HISTORY: &str = "CanIncludeInClipboardHistory";
+/// Older convention honoured by CopyQ, Ditto, ClipX and most clipboard managers.
+const IGNORE: &str = "Clipboard Viewer Ignore";
+
 /// Keeps a text out of Win+V history, cloud clipboard and clipboard managers
 /// (Ditto etc. honour the first marker).
 fn mark_private() {
-    for name in [
-        "ExcludeClipboardContentFromMonitorProcessing",
-        "CanIncludeInClipboardHistory",
-        "CanUploadToCloudClipboard",
-        // Older convention honoured by CopyQ, Ditto, ClipX and most clipboard managers.
-        "Clipboard Viewer Ignore",
-    ] {
+    for name in [EXCLUDE, IN_HISTORY, "CanUploadToCloudClipboard", IGNORE] {
         win::set(register(name), Some(&0u32.to_le_bytes()));
     }
+}
+
+/// Whether whoever copied this marked it as not to be kept, as password
+/// managers do. With the clipboard open.
+pub fn is_private() -> bool {
+    [EXCLUDE, IGNORE].iter().any(|m| win::has(register(m))) || data(register(IN_HISTORY)).is_some_and(|b| b.iter().take(4).all(|&x| x == 0))
 }
 
 /// The language of a text, for CF_LOCALE: programs that ask for ANSI CF_TEXT
@@ -607,26 +632,4 @@ pub fn still_ours(hwnd: HWND) -> bool {
 
 fn forget() {
     *state().pending.lock().unwrap() = None;
-}
-
-// For what doesn't go through `core::delivery` yet.
-
-/// Puts these formats on the clipboard, not as a new copy for the history.
-pub fn put(hwnd: HWND, formats: &Formats) -> bool {
-    write(hwnd, formats, Record::Kept, true, None) == Written::Yes
-}
-
-/// The same, and other clipboard managers don't keep it either.
-pub fn put_private(hwnd: HWND, formats: &Formats) -> bool {
-    write(hwnd, formats, Record::Private, true, None) == Written::Yes
-}
-
-/// The same as a copy of the user's own, which the history keeps.
-pub fn copy(hwnd: HWND, formats: &Formats) -> bool {
-    write(hwnd, formats, Record::History, true, None) == Written::Yes
-}
-
-/// Leaves a job's text on the clipboard. The history keeps it.
-pub fn set_text(hwnd: HWND, text: &str) -> bool {
-    write(hwnd, &[(CF_UNICODETEXT, utf16(text))], Record::History, false, None) == Written::Yes
 }

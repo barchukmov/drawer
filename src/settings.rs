@@ -92,7 +92,7 @@ pub fn is_off(rules: &[OffRule], exe: &str, item: &str) -> bool {
 /// Actions added after shortcuts were first saved.
 const NEW_ACTIONS: [&str; 3] = ["clipboard", "screenshot", "dictate"];
 /// The same for the windows' own keys (`spotlight::keys`).
-const NEW_KEYS: [&str; 2] = ["search:copy-url", "clipboard:save"];
+const NEW_KEYS: [&str; 3] = ["search:copy-url", "clipboard:save", "clipboard:copy-cleaned"];
 
 /// How a setting's value is read from the file, and written to it.
 struct Codec<T> {
@@ -1069,8 +1069,12 @@ mod tests {
         let save = Hotkey { mods: MOD_CONTROL, vk: 'S' as u32 };
         let old = "shortcuts_saved=1\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,80\tclipboard\tclipboard:pin\tPin\n";
         let mut s = parse(old);
-        assert_eq!((s.clip_bindings.len(), s.shortcut_of("clipboard:save")), (2, Some(save)));
-        s.unbind(&s.clip_bindings[1].item.clone());
+        let clean = Hotkey { mods: MOD_CONTROL, vk: 'E' as u32 };
+        assert_eq!((s.clip_bindings.len(), s.shortcut_of("clipboard:save"), s.shortcut_of("clipboard:copy-cleaned")), (3, Some(save), Some(clean)));
+        for new in s.clip_bindings[1..].to_vec() {
+            s.unbind(&new.item);
+        }
+        assert_eq!(s.clip_bindings.len(), 1);
         assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings); // removed for good
         // not from something else the user gave these keys
         let s = parse(&format!("{old}clipboard_shortcut=2,83\tclipboard\tclipboard:remove\tRemove\n"));
@@ -1110,7 +1114,7 @@ mod tests {
         assert_eq!(s.shortcut_of("clipboard:pin"), Some(Hotkey { mods: MOD_CONTROL, vk: 'P' as u32 }));
         assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings);
         // one we don't know goes, also with nothing to rename
-        let s = parse("shortcuts_known=clipboard:save\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n");
+        let s = parse("shortcuts_known=clipboard:save,clipboard:copy-cleaned\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n");
         assert!(s.clip_bindings.is_empty());
     }
 

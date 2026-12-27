@@ -298,11 +298,12 @@ pub fn on_tray(hwnd: HWND, lp: LPARAM) {
 }
 
 /// What the menu offers, in its order.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Pick {
     Cancel(u64),
     CopyHeld(HeldId),
-    ForgetHeld,
+    /// Those listed: more may come while the menu is open.
+    ForgetHeld(Vec<HeldId>),
     Settings,
 }
 
@@ -319,7 +320,7 @@ fn menu_rows(tasks: Vec<(u64, String)>, held: Vec<(HeldId, String)>) -> Vec<Row>
     if let Some((newest, what)) = held.first() {
         rows.push(Row::Item(format!("Copy last result: {what}"), Pick::CopyHeld(*newest)));
         let mut all: Vec<Row> = held.iter().map(|(id, what)| Row::Item(format!("Copy: {what}"), Pick::CopyHeld(*id))).collect();
-        all.extend([Row::Line, Row::Item("Forget these results".into(), Pick::ForgetHeld)]);
+        all.extend([Row::Line, Row::Item("Forget these results".into(), Pick::ForgetHeld(held.iter().map(|h| h.0).collect()))]);
         rows.push(Row::Menu("Results not copied yet".into(), all));
     }
     if !rows.is_empty() {
@@ -336,7 +337,7 @@ unsafe fn build_menu(rows: &[Row], picks: &mut Vec<Pick>) -> HMENU {
     for row in rows {
         match row {
             Row::Item(text, pick) => {
-                picks.push(*pick);
+                picks.push(pick.clone());
                 AppendMenuW(menu, MF_STRING, picks.len(), crate::platform::wide(text).as_ptr());
             }
             Row::Line => {
@@ -372,7 +373,7 @@ fn show_menu(hwnd: HWND) {
         Some(Pick::Settings) => open_settings(),
         Some(Pick::Cancel(id)) => crate::tasks::cancel(*id),
         Some(Pick::CopyHeld(id)) => crate::copy_held(hwnd, *id),
-        Some(Pick::ForgetHeld) => held::forget_all(),
+        Some(Pick::ForgetHeld(ids)) => held::forget(ids),
     }
 }
 
@@ -399,7 +400,7 @@ mod menu_tests {
     fn shown(rows: &[Row]) -> Vec<(String, Option<Pick>)> {
         rows.iter()
             .flat_map(|r| match r {
-                Row::Item(text, pick) => vec![(text.clone(), Some(*pick))],
+                Row::Item(text, pick) => vec![(text.clone(), Some(pick.clone()))],
                 Row::Line => vec![("-".into(), None)],
                 Row::Menu(text, rows) => std::iter::once((text.clone(), None)).chain(shown(rows).into_iter().map(|(t, p)| (format!("> {t}"), p))).collect(),
             })
@@ -414,12 +415,12 @@ mod menu_tests {
         let (first, second) = (Some(Pick::CopyHeld(HeldId(2))), Some(Pick::CopyHeld(HeldId(1))));
         assert_eq!(shown(&rows), [
             ("Cancel: Converting".to_string(), Some(Pick::Cancel(7))),
-            ("Copy last result: Dictation, just now".into(), first),
+            ("Copy last result: Dictation, just now".into(), first.clone()),
             ("Results not copied yet".into(), None),
-            ("> Copy: Dictation, just now".into(), first),
+            ("> Copy: Dictation, just now".into(), first.clone()),
             ("> Copy: Cleaned text, 3 min ago".into(), second),
             ("> -".into(), None),
-            ("> Forget these results".into(), Some(Pick::ForgetHeld)),
+            ("> Forget these results".into(), Some(Pick::ForgetHeld(vec![HeldId(2), HeldId(1)]))),
             ("-".into(), None),
             ("Settings…".into(), Some(Pick::Settings)),
         ]);
@@ -431,7 +432,7 @@ mod menu_tests {
             assert_eq!(GetMenuItemID(GetSubMenu(menu, 2), 1), 4);
             DestroyMenu(menu);
         }
-        assert_eq!((picks[3], picks.len()), (Pick::CopyHeld(HeldId(1)), 6));
+        assert_eq!((picks[3].clone(), picks.len()), (Pick::CopyHeld(HeldId(1)), 6));
     }
 }
 

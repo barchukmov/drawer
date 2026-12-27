@@ -3,6 +3,7 @@
 use super::item::Item;
 use super::sources::apps::AppHit;
 use super::sources::everything::FileHit;
+use crate::core::content::web_address;
 use crate::{patterns, saved_texts};
 use std::io::Read as _;
 use std::path::Path;
@@ -24,11 +25,8 @@ pub fn url_of(item: &Item) -> Option<String> {
     web(item.data::<AppHit>()?.target.as_deref()?)
 }
 
-/// `text` if it's an address for a browser: not steam:// and the like.
 fn web(text: &str) -> Option<String> {
-    let text = text.trim();
-    let rest = ["https://", "http://"].iter().find_map(|s| text.get(..s.len()).filter(|t| t.eq_ignore_ascii_case(s)).map(|_| &text[s.len()..]))?;
-    (!rest.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control())).then(|| text.into())
+    web_address(text).map(Into::into)
 }
 
 fn of_file(path: &Path) -> Option<String> {

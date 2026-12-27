@@ -17,6 +17,7 @@ mod wav;
 pub mod window;
 
 use crate::actions::Ctx;
+use crate::core::delivery::Baseline;
 pub use crate::base::messages::DictationVerb as Do;
 use crate::base::messages::{to_tray, to_window, Mode, ToTray, ToWindow};
 use std::sync::{mpsc, OnceLock};
@@ -85,9 +86,10 @@ pub fn asked(tray: HWND, what: Do, id: String) -> bool {
         return false;
     }
     session::listen(tray);
+    let since = Baseline::now();
     submit(!matches!(what, Do::Copy | Do::CopyRaw), move |s| {
         let result = match what {
-            Do::Copy | Do::CopyRaw => text_of(s, &id, what == Do::CopyRaw).map(session::copy),
+            Do::Copy | Do::CopyRaw => text_of(s, &id, what == Do::CopyRaw).map(|text| session::copy(text, since)),
             Do::Again => session::start_again(s, &id),
             Do::Remove => s.remove(&id),
             Do::Clear => s.clear(),

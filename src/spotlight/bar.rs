@@ -648,21 +648,20 @@ impl Bar {
                 return;
             }
             Command::CopyUrl => {
+                use crate::clipboard::{ask, Do};
                 match super::links::url_of(&item) {
-                    // It may hold a key, so it stays out of the clipboard history too.
-                    Some(_) if item.source == crate::saved_texts::SOURCE => {
-                        let name = crate::saved_texts::name_of(&item.id).unwrap_or_default();
-                        match crate::clipboard::ask(crate::clipboard::Do::CopySaved, name) {
+                    // The tray copies it, as it does everything. A saved item may
+                    // hold a key, so that stays out of the clipboard history too.
+                    Some(url) => {
+                        let saved = item.source == crate::saved_texts::SOURCE;
+                        let asked = if saved { ask(Do::CopySaved, crate::saved_texts::name_of(&item.id).unwrap_or_default()) } else { ask(Do::CopyUrl, &url) };
+                        match asked {
                             Ok(()) => super::hide(),
                             Err(e) => {
-                                crate::log!("spotlight: could not copy a saved item");
+                                crate::log!("spotlight: could not copy a URL");
                                 self.show_error(e, cx);
                             }
                         }
-                    }
-                    Some(url) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(url));
-                        super::hide();
                     }
                     None => {
                         crate::log!("spotlight: no URL to copy");
