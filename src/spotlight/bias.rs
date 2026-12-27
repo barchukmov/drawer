@@ -575,8 +575,8 @@ fn refresh<'a>(cache: &'a mut Option<Cache>, path: &Path) -> &'a Cache {
             let (last, known) = old.map_or((None, None), |c| (Some(c.bias), c.problem));
             let (bias, read) = show_at(path, last);
             let problem = read.err();
-            if let (Some(e), None) = (&problem, known) {
-                crate::log!("search bias: {e}");
+            if problem.is_some() && known.is_none() {
+                crate::log!("could not load search preferences");
             }
             Cache { bias, stamp, checked: Instant::now(), problem }
         }
@@ -617,6 +617,7 @@ fn edit_at(path: &Path, f: impl FnOnce(&mut Bias)) -> Result<Bias, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::process::CommandExt as _;
     use super::*;
 
     fn saved(id: &str, title: &str) -> Saved {
@@ -1020,7 +1021,7 @@ mod tests {
         let path = dir.path();
         let children: Vec<_> = (0..3)
             .map(|_| {
-                std::process::Command::new(std::env::current_exe().unwrap())
+                std::process::Command::new(std::env::current_exe().unwrap()).creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
                     .args(["--exact", "spotlight::bias::tests::edits_at_once_all_stay"])
                     .env(LIST, &path)
                     .stdout(std::process::Stdio::null())

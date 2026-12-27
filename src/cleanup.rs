@@ -6,7 +6,8 @@
 //! FluidVoice's model is licensed for personal, non-commercial use only, so
 //! both paths come from the user's settings.
 
-pub use crate::core::text::{Change, CleanError};
+use crate::base::{messages::Page, notices::{Button, Problem}};
+use crate::core::text::{Change, CleanError};
 use crate::http;
 use crate::settings::{Engine, Settings};
 use serde_json::{Value, json};
@@ -50,17 +51,6 @@ pub fn use_cloud(text: &str, cfg: &Settings) -> bool {
         Engine::Fluid => false,
         Engine::Auto => has_hebrew(text) && has_cloud(cfg),
     }
-}
-
-/// Replaces any configured API key in `s` (for errors that get logged/shown).
-pub fn redact(s: &str, cfg: &Settings) -> String {
-    let mut out = s.to_string();
-    for k in [&cfg.vision_key, &cfg.gemini_key, &cfg.anthropic_key] {
-        if k.0.len() >= 8 {
-            out = out.replace(&k.0, "***");
-        }
-    }
-    out
 }
 
 // ----------------------------------------------- the text around it ----
@@ -182,20 +172,20 @@ pub fn clean_cloud(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
 }
 
 /// `clean_cloud` for callers that still take text and a message.
-pub fn cloud(text: &str, cfg: &Settings) -> Result<String, String> {
+pub fn cloud(text: &str, cfg: &Settings) -> Result<String, Problem> {
     as_text(text, clean_cloud(text, cfg), "The text is too long for the cloud clean-up")
 }
 
 /// The result as the callers of `cloud` and `local` know it. They have their
 /// own words for an empty answer, so that stays an empty text.
-fn as_text(text: &str, r: Result<Change, CleanError>, too_long: &str) -> Result<String, String> {
+fn as_text(text: &str, r: Result<Change, CleanError>, too_long: &str) -> Result<String, Problem> {
     Err(match r {
         Ok(Change::Unchanged) => return Ok(text.to_string()),
         Ok(Change::Changed(new)) => return Ok(new),
         Err(CleanError::Empty) => return Ok(String::new()),
-        Err(CleanError::NoKey) => "No cloud cleanup key. Set a Gemini or Anthropic one. See Settings → Text refinement.".into(),
+        Err(CleanError::NoKey) => Problem::new("No cloud cleanup key. Set a Gemini or Anthropic one.", Button::Settings(Page::Refinement)),
         Err(CleanError::EngineMissing) => "The cleanup model isn't installed".into(),
-        Err(CleanError::EngineFailed(why)) => why,
+        Err(CleanError::EngineFailed(why)) => why.into(),
         Err(CleanError::TooLong) => too_long.into(),
         Err(CleanError::Refused) => "The cleanup service declined this text".into(),
         Err(CleanError::Cancelled) => "The clean-up was cancelled".into(),
@@ -406,7 +396,7 @@ fn alive(process: isize) -> bool {
 
 /// Starts llama-server unless something already answers on the port, and
 /// waits up to 60 s for the model to load.
-pub fn start_server(cfg: &Settings) -> Result<(), String> {
+pub fn start_server(cfg: &Settings) -> Result<(), Problem> {
     let _one = STARTING.lock().unwrap_or_else(|p| p.into_inner());
     if healthy(cfg) {
         return Ok(());
@@ -423,14 +413,14 @@ pub fn start_server(cfg: &Settings) -> Result<(), String> {
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         if CreateProcessW(std::ptr::null(), wcmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NO_WINDOW, std::ptr::null(), wdir.as_ptr(), &si, &mut pi) == 0 {
-            return Err(format!("Could not start llama-server (error {})", GetLastError()));
+            return Err(format!("Could not start llama-server (error {})", GetLastError()).into());
         }
         AssignProcessToJobObject(job(), pi.hProcess);
         CloseHandle(pi.hThread);
         (pi.hProcess as isize, pi.dwProcessId)
     };
     lock(&LOCAL).server = Some(Server { process, pid });
-    crate::log!("llama-server starting (pid {pid}): {cmd}");
+    crate::log!("llama-server starting (pid {pid})");
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(300));
@@ -440,7 +430,7 @@ pub fn start_server(cfg: &Settings) -> Result<(), String> {
         }
         if !alive(process) {
             stop_server();
-            return Err("llama-server exited while starting (wrong model file? see drawer.log)".into());
+            return Err(Problem::new("llama-server exited while starting. The cleanup model may be the wrong file.", Button::Settings(Page::Programs)));
         }
     }
     stop_server();
@@ -459,7 +449,7 @@ pub fn clean_local(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
 }
 
 /// `clean_local` for callers that still take text and a message.
-pub fn local(text: &str, cfg: &Settings) -> Result<String, String> {
+pub fn local(text: &str, cfg: &Settings) -> Result<String, Problem> {
     as_text(text, clean_local(text, cfg), "The text is too long for the local cleanup model")
 }
 
@@ -887,6 +877,7 @@ mod tests {
         assert_eq!(say(Err(CleanError::EngineFailed("Claude: HTTP 500".into()))), Err("Claude: HTTP 500".into()));
         assert_eq!(clean_cloud("hi", &Settings::default()), Err(CleanError::NoKey));
         let no_key = cloud("hi", &Settings::default()).unwrap_err();
-        assert!(no_key.starts_with("No cloud cleanup key."), "{no_key}");
+        assert_eq!(no_key.button, Some(Button::Settings(Page::Refinement)));
+        assert!(no_key.text.starts_with("No cloud cleanup key."), "{no_key}");
     }
 }

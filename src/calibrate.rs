@@ -41,7 +41,7 @@ struct Ctx {
 }
 
 fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let (t, c) = (wide(text), wide("Drawer calibration"));
+    let (t, c) = (wide(&crate::base::redact::text(text)), wide("Drawer calibration"));
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags | MB_SETFOREGROUND | MB_TOPMOST) }
 }
 
@@ -215,7 +215,7 @@ pub fn run(hwnd: HWND, interactive: bool) {
     let new = match result {
         Ok(s) => s,
         Err(e) => {
-            log!("calibrate: {app}: failed after {} trials, {secs}s: {e}", cx.trials);
+            log!("calibrate: {app}: failed after {} trials, {secs}s", cx.trials);
             if interactive {
                 message(&format!("Calibration in {app} stopped: {e}"), MB_OK | MB_ICONWARNING);
             }
@@ -237,7 +237,7 @@ pub fn run(hwnd: HWND, interactive: bool) {
         (s.copy_ms, s.ready_ms, s.post_ms) = (new.copy_ms, new.ready_ms, new.post_ms);
         Ok(())
     }) {
-        log!("saving settings failed: {e}");
+        log!("saving settings failed");
         if interactive {
             message(&e, MB_OK | MB_ICONWARNING);
         }

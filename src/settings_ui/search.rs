@@ -38,12 +38,12 @@ pub(super) fn try_change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut 
     let mut done = Ok(());
     let saved = bias::update(|b| done = f(b));
     // Not `done`: it may say a nickname and what it's for.
-    if let Err(e) = &saved {
-        crate::log!("search bias: {e}");
+    if saved.is_err() {
+        crate::log!("could not save search preferences");
     }
     let r = saved.and(done);
     if let Err(e) = &r {
-        window.push_notification(Notification::error(e.clone()), cx);
+        window.push_notification(Notification::error(crate::base::redact::text(e)), cx);
     }
     window.refresh();
     r.is_ok()
@@ -387,7 +387,7 @@ pub fn page(cx: &App) -> SettingPage {
     let ranks = add_row("Ranking", "Show ranking…", "list-ordered", super::ranking::show);
     let clear = add_row("Recent searches", "Clear recent searches", "rotate-ccw", |window, cx| {
         if let Err(e) = crate::spotlight::recent::clear() {
-            window.push_notification(Notification::error(e), cx);
+            window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
         }
     });
     SettingPage::new("Search").icon(icon("search")).group(problem).groups(lists.map(|g| if unknown { SettingGroup::new() } else { g })).groups([

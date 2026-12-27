@@ -254,6 +254,7 @@ pub fn run(show: Option<Mode>) {
     if !super::find().is_null() {
         return; // already running
     }
+    crate::settings::set(crate::settings::load());
     // Read the installed apps now, so they're ready by the first search.
     super::sources::apps::prewarm();
     let mode = show.unwrap_or(Mode::Search);

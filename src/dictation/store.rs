@@ -183,7 +183,7 @@ impl Store {
             if !listed {
                 return Err(e);
             }
-            crate::log!("dictation: {e}");
+            crate::log!("dictation: could not reconcile recordings");
             Ok(())
         };
         let files = match self.files() {
@@ -351,7 +351,7 @@ impl Store {
                 }
                 match set_aside(&dir, &e.id) {
                     Ok(()) => removed.push(e.id.clone()),
-                    Err(err) => crate::log!("could not remove recording {}: {err}", e.id),
+                    Err(_) => crate::log!("could not remove recording"),
                 }
                 removed.last() != Some(&e.id)
             });
@@ -361,8 +361,8 @@ impl Store {
         // read again: another tray may have changed it since. If that fails,
         // the next edit does it.
         if !removed.is_empty() {
-            if let Err(e) = self.locked(|_| Ok(false)) {
-                crate::log!("dictation: {e}");
+            if self.locked(|_| Ok(false)).is_err() {
+                crate::log!("dictation: could not reconcile recordings");
             }
         }
         saved

@@ -192,7 +192,7 @@ impl Watch {
             let still = Arc::downgrade(&wanted);
             let info = cx.background_executor().spawn(async move { media::probe(&file, &|| still.strong_count() == 0, &|_| {}) }).await;
             let _ = this.update(cx, |this, cx| {
-                this.info = Some(info);
+                this.info = Some(info.map_err(|e| crate::base::redact::text(&e.to_string())));
                 this.at = this.edit().trim.map_or(0., |t| t.0);
                 cx.notify();
             });
@@ -351,8 +351,8 @@ impl Watch {
             // ends by itself.
             (self.player, self.at) = (None, self.range().0);
             if let Err(e) = end {
-                crate::log!("player: {e}");
-                self.info = Some(Err(e));
+                crate::log!("media playback failed");
+                self.info = Some(Err(crate::base::redact::text(&e)));
             }
         }
         cx.notify();

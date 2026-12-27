@@ -115,13 +115,13 @@ pub fn watch_recording() -> impl IntoElement {
 /// `h` loses it, and we say so). False if another app holds `h`.
 fn set_shortcut(item: &Saved, h: Hotkey, window: &mut Window, cx: &mut App) -> bool {
     if let Err(e) = bindings::check_free(h) {
-        window.push_notification(Notification::error(e), cx);
+        window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
         return false;
     }
     let Some(taken) = super::commit(cx, |s| s.bind(h, item.clone())) else { return false };
     if let Some(old) = taken {
         let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), old.title, item.title);
-        window.push_notification(Notification::warning(msg), cx);
+        window.push_notification(Notification::warning(crate::base::redact::text(&msg)), cx);
     }
     true
 }
@@ -137,7 +137,7 @@ fn on_record_key(item: &Saved, ks: &Keystroke, window: &mut Window, cx: &mut App
     match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, keys::place(&item.source)) {
         Recorded::Wait => {}
         Recorded::Cancel => stop(window, cx),
-        Recorded::Refused(why) => window.push_notification(Notification::warning(why), cx),
+        Recorded::Refused(why) => window.push_notification(Notification::warning(crate::base::redact::text(why)), cx),
         Recorded::Clear => {
             remove_shortcut(item, cx);
             stop(window, cx);

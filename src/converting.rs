@@ -7,7 +7,7 @@ use crate::convert::{self, Job};
 use crate::pdf::{self, Split};
 use crate::spotlight::views::size_text;
 use crate::tasks::{self, Finished, Task};
-use crate::ui::Place;
+use crate::base::notices::{Button, Problem};
 use crate::{media, programs};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -85,13 +85,13 @@ fn pdf_progress<'a>(task: &'a Task, what: &'static str, detail: String) -> impl 
     }
 }
 
-fn run(r: &Request, task: &Task) -> Result<Finished, String> {
+fn run(r: &Request, task: &Task) -> Result<Finished, Problem> {
     match r {
         Request::Files(jobs) => files(jobs, task),
         Request::Combine(files) => {
             let mut progress = pdf_progress(task, "Combining", format!("{} PDFs", files.len()));
             let made = pdf::combine(files, &mut progress).map_err(|e| format!("Could not combine them\n{e}"))?;
-            Ok(Finished { text: format!("{} PDFs combined\n{}", files.len(), name(&made)), place: Some(Place::File(made)) })
+            Ok(Finished { text: format!("{} PDFs combined\n{}", files.len(), name(&made)), button: Some(Button::ShowFile(made)) })
         }
         Request::Separate(file, pages) => {
             let fail = |e| format!("Could not separate {}\n{e}", name(file));
@@ -101,19 +101,19 @@ fn run(r: &Request, task: &Task) -> Result<Finished, String> {
             };
             let mut progress = pdf_progress(task, "Separating", name(file));
             let made = pdf::separate(file, &how, &mut progress).map_err(fail)?;
-            Ok(Finished { text: format!("PDF separated\n{}", name(&made)), place: Some(Place::File(made)) })
+            Ok(Finished { text: format!("PDF separated\n{}", name(&made)), button: Some(Button::ShowFile(made)) })
         }
     }
 }
 
-fn files(jobs: &[Job], task: &Task) -> Result<Finished, String> {
+fn files(jobs: &[Job], task: &Task) -> Result<Finished, Problem> {
     let ffmpeg = programs::FFMPEG.locate()?;
     let (mut made, mut failed) = (Vec::new(), Vec::new());
     for (i, job) in jobs.iter().enumerate() {
         let what = if jobs.len() > 1 { format!("Converting {} of {}", i + 1, jobs.len()) } else { "Converting".into() };
         let say = |p: u32| task.say(format!("{what}, {p}%\n{}", name(&job.file)));
         say(0);
-        let done = media::probe(&job.file, &|| task.canceled(), &|child| task.own(child)).and_then(|info| convert::convert(&ffmpeg, &info, job, &|child| task.own(child), &mut |p| say(p)));
+        let done = media::probe(&job.file, &|| task.canceled(), &|child| task.own(child)).and_then(|info| convert::convert(&ffmpeg, &info, job, &|child| task.own(child), &mut |p| say(p)).map_err(Problem::from));
         if task.canceled() {
             return Err("Canceled".into());
         }
@@ -121,14 +121,15 @@ fn files(jobs: &[Job], task: &Task) -> Result<Finished, String> {
             Ok(file) => made.push(file),
             Err(e) => {
                 // Not why: that can name the user's files.
-                crate::log!("converting: a file failed");
-                failed.push(format!("{}: {}", name(&job.file), e.replace('\n', ". ")));
+                crate::log!("converting: file {} of {} failed", i + 1, jobs.len());
+                failed.push(Problem { text: format!("{}: {}", name(&job.file), e.text.replace('\n', ". ")), ..e });
             }
         }
     }
     let Some(last) = made.last().cloned() else {
-        let first = &failed[0];
-        return Err(if failed.len() == 1 { format!("Could not convert it\n{first}") } else { format!("Could not convert any of the {} files\n{first}", failed.len()) });
+        let title = if failed.len() == 1 { "Could not convert it".into() } else { format!("Could not convert any of the {} files", failed.len()) };
+        let first = failed.remove(0);
+        return Err(Problem { text: format!("{title}\n{}", first.text), ..first });
     };
     let text = match (made.len(), failed.first()) {
         (n, Some(first)) => format!("{n} converted, {} not\n{first}", failed.len()),
@@ -138,7 +139,7 @@ fn files(jobs: &[Job], task: &Task) -> Result<Finished, String> {
         }
         (n, None) => format!("{n} files converted\nEach is next to its original"),
     };
-    Ok(Finished { text, place: Some(Place::File(last)) })
+    Ok(Finished { text, button: Some(Button::ShowFile(last)) })
 }
 
 #[cfg(test)]
@@ -204,7 +205,7 @@ mod tests {
         assert_eq!(pdf::pages(&whole), Ok(3));
         println!("{} | {}", ask(Request::Separate(whole.clone(), None)).unwrap().text, ask(Request::Separate(whole.clone(), Some("1-2".into()))).unwrap().text);
         assert_eq!(std::fs::read_dir(dir.join("b combined pages")).unwrap().count(), 3);
-        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not separate b combined.pdf\nIt has no such pages");
+        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not separate b combined.pdf\nIt has no such pages".into());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

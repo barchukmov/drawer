@@ -435,8 +435,8 @@ impl Bar {
         if query != self.query(cx) {
             return;
         }
-        for e in &outcome.errors {
-            crate::log!("spotlight: {e}");
+        if !outcome.errors.is_empty() {
+            crate::log!("spotlight: {} search errors", outcome.errors.len());
         }
         // Later results for the same query: keep the selection on the item
         // the user moved to; otherwise the top result stays selected.
@@ -446,7 +446,7 @@ impl Bar {
             self.hovered = None;
         }
         self.items = outcome.items;
-        self.errors = outcome.errors;
+        self.errors = outcome.errors.iter().map(|e| crate::base::redact::text(e)).collect();
         self.shown_for = query;
         self.pending = pending;
         if self.menu.as_ref().is_some_and(|m| !self.items.iter().any(|i| i.id == m.id)) {
@@ -761,7 +761,7 @@ impl Bar {
                     self.read_shortcuts();
                     self.errors.extend(told.or_warn(NOT_APPLIED));
                 }
-                Err(e) => self.errors = vec![e],
+                Err(e) => self.errors = vec![crate::base::redact::text(&e)],
             }
         }
         // After the reload, so the tray registers the new set.
@@ -773,7 +773,7 @@ impl Bar {
 
     /// Not logged here: it may name the item, which the log must not.
     fn show_error(&mut self, e: String, cx: &mut Context<Self>) {
-        self.errors = vec![e];
+        self.errors = vec![crate::base::redact::text(&e)];
         cx.notify();
     }
 
@@ -818,7 +818,7 @@ impl Bar {
                 Recorded::Clear => self.finish_recording(None, true, window, cx),
                 Recorded::Set(h) => self.finish_recording(Some(h), true, window, cx),
                 Recorded::Refused(why) => {
-                    crate::log!("spotlight: {why}");
+                    crate::log!("spotlight: shortcut refused");
                     self.show_error(why.into(), cx);
                 }
             }
@@ -1144,7 +1144,7 @@ impl Bar {
                 .filter_map(|(c, what)| key_hint(c, what, cx))
                 .collect()
         };
-        let said = if self.errors.is_empty() { self.notice.clone() } else { Some(self.errors.join(" · ")) };
+        let said = if self.errors.is_empty() { self.notice.as_deref().map(crate::base::redact::text) } else { Some(self.errors.join(" · ")) };
         chrome::footer(said.as_deref(), hints, cx)
     }
 }

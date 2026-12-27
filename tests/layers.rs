@@ -186,7 +186,6 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("clipboard::capture", "log", 5),
     ("clipboard::capture", "settings", 1),
     ("converting", "spotlight::views", 1),
-    ("converting", "ui", 1),
     ("dictation", "spotlight", 1),
     ("dictation::mic", "dictation::wav", 1),
     ("dictation::mic", "log", 3),
@@ -218,14 +217,12 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("spotlight::sources", "spotlight::sources::texts", 1),
     ("spotlight::sources::everything", "tools", 2),
     ("spotlight::sources::texts", "icons", 1),
-    ("tasks", "cleanup", 6),
     ("tasks", "main", 1),
     ("tasks", "toast", 4),
-    ("tasks", "ui", 7),
+    ("tasks", "ui", 6),
     ("tools", "main", 1),
     ("tools", "spotlight", 1),
     ("update", "ui", 2),
-    ("youtube", "ui", 1),
 ];
 
 #[test]

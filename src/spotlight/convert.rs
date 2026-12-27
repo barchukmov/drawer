@@ -297,7 +297,7 @@ impl Convert {
         let found = match found {
             Ok(f) => f,
             Err(e) => {
-                self.error = Some(e);
+                self.error = Some(crate::base::redact::text(&e));
                 return cx.notify();
             }
         };
@@ -506,7 +506,7 @@ impl Convert {
                 super::hide();
             }
             Err(e) => {
-                self.error = Some(e);
+                self.error = Some(crate::base::redact::text(&e));
                 cx.notify();
             }
         }
@@ -598,7 +598,7 @@ impl Convert {
             Some(What::Pdf) => {
                 let pages = match self.count.as_ref().filter(|c| c.0 == *first) {
                     Some((_, Ok(n))) => format!("{n} page{}. Tick more PDFs to combine them.", if *n == 1 { "" } else { "s" }),
-                    Some((_, Err(e))) => e.clone(),
+                    Some((_, Err(e))) => crate::base::redact::text(e),
                     None => String::new(),
                 };
                 let each = "Empty: each page on its own.";

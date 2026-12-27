@@ -29,7 +29,7 @@ const LINES: usize = 8;
 const LINE: Pixels = px(38.);
 
 fn failed(e: String, window: &mut Window, cx: &mut App) {
-    window.push_notification(Notification::error(e), cx);
+    window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
 }
 
 /// Where the pins and nicknames are: the file, or a test's.

@@ -94,7 +94,7 @@ fn found(p: &'static Program, cx: &mut App) -> Option<Result<PathBuf, String>> {
         seen.looking = true;
         let set = seen.set.clone();
         let settings = cfg(cx).clone();
-        let look = cx.background_executor().spawn(async move { p.find(&settings) });
+        let look = cx.background_executor().spawn(async move { p.find(&settings).map_err(|e| crate::base::redact::text(&e.to_string())) });
         cx.spawn(async move |cx| {
             let now = look.await;
             cx.update(|cx| {
@@ -150,7 +150,7 @@ pub fn program_field(p: &'static Program) -> SettingItem {
                 let target = target.clone();
                 pick_path(false, window, cx, move |path, window, cx| {
                     if !std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case(p.ext)) {
-                        window.push_notification(Notification::error(format!("{} is a .{} file.", p.name, p.ext)), cx);
+                        window.push_notification(Notification::error(crate::base::redact::text(&format!("{} is a .{} file.", p.name, p.ext))), cx);
                         return;
                     }
                     // set_value doesn't emit Change, so store it ourselves

@@ -28,7 +28,7 @@ pub struct Pattern {
     /// quick and touch nothing.
     pub read: fn(&str) -> Option<String>,
     /// Does it, given what `read` gave. On its own thread, in the tray.
-    pub run: fn(&str, &Task) -> Result<Finished, String>,
+    pub run: fn(&str, &Task) -> Result<Finished, crate::base::notices::Problem>,
 }
 
 pub const ALL: &[Pattern] = &[Pattern {

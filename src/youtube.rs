@@ -1,7 +1,7 @@
 //! Downloads a YouTube video with yt-dlp, into Downloads.
 
 use crate::tasks::{Finished, Task};
-use crate::ui::Place;
+use crate::base::notices::{Button, Problem};
 use crate::{elevate, programs};
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::windows::process::CommandExt as _;
@@ -75,16 +75,16 @@ fn why(errors: &str) -> String {
     e.trim().to_string()
 }
 
-pub fn download(link: &str, task: &Task) -> Result<Finished, String> {
+pub fn download(link: &str, task: &Task) -> Result<Finished, Problem> {
     let folder = elevate::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads).ok_or("Windows has no Downloads folder.")?;
     let file = fetch(link, &folder, |text| task.say(text), |child| task.own(child))?;
     let name = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Without the video's id, which only keeps the file's name its own.
     let name = name.rsplit_once(" [").map_or(name.as_str(), |n| n.0);
-    Ok(Finished { text: format!("Video downloaded\n{name}"), place: Some(Place::File(file)) })
+    Ok(Finished { text: format!("Video downloaded\n{name}"), button: Some(Button::ShowFile(file)) })
 }
 
-fn fetch(link: &str, folder: &Path, say: impl Fn(String), own: impl Fn(&std::process::Child)) -> Result<PathBuf, String> {
+fn fetch(link: &str, folder: &Path, say: impl Fn(String), own: impl Fn(&std::process::Child)) -> Result<PathBuf, Problem> {
     let exe = programs::YT_DLP.locate()?;
     let ffmpeg = programs::FFMPEG.locate()?;
     let mut run = Command::new(exe);
@@ -121,7 +121,7 @@ fn fetch(link: &str, folder: &Path, say: impl Fn(String), own: impl Fn(&std::pro
     let errors = errors.join().unwrap_or_default();
     match file {
         Some(f) if ok && f.is_file() => Ok(f),
-        _ => Err(format!("Could not download the video\n{}", why(&errors))),
+        _ => Err(format!("Could not download the video\n{}", why(&errors)).into()),
     }
 }
 
@@ -177,7 +177,7 @@ mod tests {
         let file = good.unwrap();
         assert!(file.extension().is_some_and(|e| e == "mp4") && std::fs::metadata(&file).unwrap().len() > 100_000);
         assert!(steps.borrow().iter().any(|s| s.starts_with("Downloading video 100%\nMe at the zoo")));
-        assert!(bad.unwrap_err().contains("unavailable"));
+        assert!(bad.unwrap_err().text.contains("unavailable"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

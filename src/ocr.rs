@@ -1,5 +1,6 @@
 //! Screen snip -> PNG -> Google Cloud Vision DOCUMENT_TEXT_DETECTION.
 
+use crate::base::{messages::Page, notices::{Button, Problem}};
 use crate::http;
 use crate::settings::Settings;
 use serde_json::json;
@@ -85,17 +86,19 @@ fn used_at(path: &std::path::Path, month: &str) -> Result<u32, String> {
 
 /// Counts one Vision call against the monthly cap, or refuses past it. A
 /// call that can't be counted isn't made, as the cap is there to avoid costs.
-fn reserve_call(limit: u32) -> Result<u32, String> {
+fn reserve_call(limit: u32) -> Result<u32, Problem> {
     reserve_at(&usage_path(), &this_month(), limit)
 }
 
-fn reserve_at(path: &std::path::Path, month: &str, limit: u32) -> Result<u32, String> {
+fn reserve_at(path: &std::path::Path, month: &str, limit: u32) -> Result<u32, Problem> {
     let mut n = 0;
+    let mut button = None;
     crate::base::storage::edit(path, |own| {
         let old = own.map_or_else(|| legacy_usage(path), |t| Ok(t.to_string()))?;
         let used = calls_in(&old, month)?;
         if used >= limit {
-            return Err(format!("Monthly Vision limit reached ({used}/{limit}). See Settings → OCR."));
+            button = Some(Button::Settings(Page::Ocr));
+            return Err(format!("Monthly Vision limit reached ({used}/{limit})."));
         }
         n = used + 1;
         let mut lines: Vec<String> = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != month)).map(str::to_string).collect();
@@ -105,17 +108,22 @@ fn reserve_at(path: &std::path::Path, month: &str, limit: u32) -> Result<u32, St
         lines.push(format!("{month}={n}"));
         Ok(lines.join("\n") + "\n")
     })
-    .map_err(|e| e.about("the count of Vision calls"))?;
+    .map_err(|e| Problem { text: e.about("the count of Vision calls"), button })?;
     Ok(n)
 }
 
 // ------------------------------------------------------------ vision ----
 
-/// OCRs a PNG; returns the text (empty if none was found). Blocks.
-pub fn vision(png: &[u8], cfg: &Settings) -> Result<String, String> {
+pub fn require_key(cfg: &Settings) -> Result<(), Problem> {
     if !cfg.vision_key.is_set() {
-        return Err("Set a Google Cloud Vision API key. See Settings → OCR.".into());
+        return Err(Problem::new("Set a Google Cloud Vision API key.", Button::Settings(Page::Ocr)));
     }
+    Ok(())
+}
+
+/// OCRs a PNG; returns the text (empty if none was found). Blocks.
+pub fn vision(png: &[u8], cfg: &Settings) -> Result<String, Problem> {
+    require_key(cfg)?;
     let n = reserve_call(cfg.vision_limit)?;
     crate::log!("Vision call {n}/{} this month, {} KB image", cfg.vision_limit, png.len() / 1024);
     let mut req = json!({"image": {"content": base64(png)}, "features": [{"type": "DOCUMENT_TEXT_DETECTION"}]});
@@ -127,7 +135,7 @@ pub fn vision(png: &[u8], cfg: &Settings) -> Result<String, String> {
     let j = http::post_json(VISION_URL, &[("x-goog-api-key", &cfg.vision_key.0)], &json!({"requests": [req]}), 60_000).map_err(|e| format!("Vision: {e}"))?;
     let r = &j["responses"][0];
     if let Some(m) = r["error"]["message"].as_str() {
-        return Err(format!("Vision: {m}"));
+        return Err(format!("Vision: {m}").into());
     }
     Ok(r["fullTextAnnotation"]["text"].as_str().unwrap_or("").trim().to_string())
 }
@@ -136,6 +144,11 @@ pub fn vision(png: &[u8], cfg: &Settings) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::platform::png::{hbitmap_to_png, tests::sample_bitmap};
+
+    #[test]
+    fn missing_key_opens_ocr_settings() {
+        assert_eq!(vision(&[], &Settings::default()).unwrap_err().button, Some(Button::Settings(Page::Ocr)));
+    }
 
     #[test]
     fn base64_matches_rfc4648() {
@@ -154,7 +167,7 @@ mod tests {
         s.vision_limit = u32::MAX;
         let err = vision(&png, &s).unwrap_err();
         println!("{err}");
-        assert!(err.contains("API key not valid"), "{err}");
+        assert!(err.text.contains("API key not valid"), "{err}");
     }
 
     #[test]
@@ -175,7 +188,7 @@ mod tests {
             for file in [&legacy, &path] {
                 fs::write(file, bad).unwrap();
                 assert!(used_at(&path, month).is_err());
-                assert!(reserve_at(&path, month, 1000).unwrap_err().contains("damaged"));
+                assert!(reserve_at(&path, month, 1000).unwrap_err().text.contains("damaged"));
                 assert_eq!(fs::read_to_string(file).unwrap(), bad);
                 fs::remove_file(file).unwrap();
                 assert!(!path.exists());
@@ -204,7 +217,7 @@ mod tests {
             calls.into_iter().map(|c| c.join().unwrap()).collect()
         });
         assert_eq!(done.iter().filter(|r| r.is_ok()).count(), 4);
-        assert!(done.iter().flat_map(|r| r.as_ref().err()).all(|e| e.contains("limit reached (9/9)")));
+        assert!(done.iter().flat_map(|r| r.as_ref().err()).all(|e| e.button == Some(Button::Settings(Page::Ocr)) && e.text.contains("limit reached (9/9)")));
         assert_eq!(text(), "; calls\n2026-11=70\n2026-12=9\n");
         assert_eq!(reserve_at(&path, "2027-01", 9), Ok(1));
         // one that can't be read isn't 0, nor langswap's

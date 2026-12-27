@@ -101,7 +101,7 @@ pub fn check(hwnd: HWND) {
     if SEEN.replace(Some(s)) != Some(s) {
         return;
     }
-    crate::log!("update: new build at {}", src.display());
+    crate::log!("update: new build found");
     let done = swap(&src, &cur).and_then(|old| {
         spawn_unelevated(&cur, &["--background", AFTER_UPDATE]).inspect_err(|_| {
             // Put the running version back, so the next start still works.
@@ -117,7 +117,7 @@ pub fn check(hwnd: HWND) {
         Err(e) => {
             FAILED.set(Some((s, tries + 1)));
             let msg = format!("Couldn't update drawer: {e}");
-            crate::log!("{msg} (try {} of {TRIES})", tries + 1);
+            crate::log!("update failed (try {} of {TRIES})", tries + 1);
             if tries + 1 == TRIES {
                 crate::ui::notify(&msg, crate::ui::Kind::Error);
             }

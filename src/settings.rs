@@ -373,6 +373,7 @@ pub fn get() -> Settings {
 }
 
 pub fn set(s: Settings) {
+    crate::base::redact::set([&s.vision_key.0, &s.gemini_key.0, &s.anthropic_key.0]);
     *CURRENT.lock().unwrap() = Some(s);
 }
 
@@ -440,8 +441,8 @@ pub fn load_at(path: &Path) -> Settings {
 }
 
 fn or_defaults(read: Result<Settings, String>) -> Settings {
-    read.unwrap_or_else(|e| {
-        crate::log!("{e}");
+    read.unwrap_or_else(|_| {
+        crate::log!("could not load settings");
         Settings { clip_history: false, ..Settings::default() }
     })
 }

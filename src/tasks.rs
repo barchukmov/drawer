@@ -4,8 +4,9 @@
 //! something else meanwhile: the task is a record in [`RUNNING`], and the tray's
 //! menu lists them all, each with its Cancel.
 
-use crate::ui::{self, Kind, Place};
-use crate::{cleanup, log, settings, toast, WM_TASK};
+use crate::ui::{self, Kind};
+use crate::base::notices::{Button, Problem};
+use crate::{log, toast, WM_TASK};
 use std::os::windows::io::AsRawHandle as _;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,12 +20,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// What a task ends with: a message, and where its button leads.
 pub struct Finished {
     pub text: String,
-    pub place: Option<Place>,
+    pub button: Option<Button>,
 }
 
 enum News {
     Step(String),
-    End(Result<Finished, String>),
+    End(Result<Finished, Problem>),
 }
 
 /// The way to stop a task: its programs are in a job object, which goes with
@@ -140,7 +141,7 @@ fn enter(key: String, text: &str) -> Result<(u64, Arc<Stop>), (u64, String)> {
 
 /// Runs `f`, unless a task with the same `key` runs already: then its toast
 /// comes back, with its Cancel. On the UI thread.
-pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, String> + Send + 'static) {
+pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static) {
     let text = format!("{title}\nStarting");
     let (id, text, stop) = match enter(key, &text) {
         Ok((id, stop)) => (id, text, Some(stop)),
@@ -163,7 +164,7 @@ pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task)
 
 /// A task's end, for the log. Not what it made or why it failed: both can name
 /// the user's files, and only the toast says them.
-fn logged(title: &str, end: &Result<Finished, String>, secs: u64) -> String {
+fn logged(title: &str, end: &Result<Finished, Problem>, secs: u64) -> String {
     match end {
         Ok(_) => format!("{title}: done in {secs} s"),
         Err(_) => format!("{title}: failed after {secs} s"),
@@ -180,7 +181,7 @@ fn ended(id: u64) -> Option<Record> {
 enum Shown {
     Step(String),
     Canceled,
-    End(Result<Finished, String>),
+    End(Result<Finished, Problem>),
 }
 
 /// None for what isn't worth saying: how far a canceled task still got.
@@ -212,8 +213,8 @@ pub fn show_news() {
             None => {}
             Some(Shown::Step(text)) => toast::task(id, &text, false),
             Some(Shown::Canceled) => ui::notify("Canceled", Kind::Hint),
-            Some(Shown::End(Ok(f))) => toast::done(&f.text, f.place),
-            Some(Shown::End(Err(e))) => ui::notify(&cleanup::redact(&e, &settings::get()), Kind::Error),
+            Some(Shown::End(Ok(f))) => toast::done(&f.text, f.button),
+            Some(Shown::End(Err(e))) => ui::notify(e, Kind::Error),
         }
     }
 }
@@ -247,7 +248,7 @@ mod tests {
     }
 
     fn finished() -> News {
-        News::End(Ok(Finished { text: "Done".into(), place: None }))
+        News::End(Ok(Finished { text: "Done".into(), button: None }))
     }
 
     /// Of the test's own: others run at the same time.
@@ -259,7 +260,7 @@ mod tests {
     fn the_log_names_no_file() {
         let why = "Could not separate Tax 2025.pdf\nUnfinished files are left in C:\\Users\\me\\Tax 2025 pages";
         assert_eq!(logged("Separating", &Err(why.into()), 3), "Separating: failed after 3 s");
-        let made = Finished { text: "PDF separated\nTax 2025 1.pdf".into(), place: None };
+        let made = Finished { text: "PDF separated\nTax 2025 1.pdf".into(), button: None };
         assert_eq!(logged("Separating", &Ok(made), 4), "Separating: done in 4 s");
     }
 
@@ -281,7 +282,7 @@ mod tests {
         assert!(c != b && listed(&[a, b, c]).len() == 2);
         // Those not canceled end as they do, and are off the list.
         assert!(matches!(take_in(a, finished()), Some(Shown::End(Ok(f))) if f.text == "Done"));
-        assert!(matches!(take_in(c, News::End(Err("No".into()))), Some(Shown::End(Err(e))) if e == "No"));
+        assert!(matches!(take_in(c, News::End(Err("No".into()))), Some(Shown::End(Err(e))) if e.text == "No"));
         assert!(listed(&[a, b, c]).is_empty());
     }
 

@@ -10,6 +10,7 @@ use super::text::{Cancel, Change, CleanConfig, CleanError, Keyboard, Stage, Step
 use crate::actions::{self, Action};
 use crate::base::messages::Page;
 use crate::base::notices::{Button, Problem};
+use crate::base::redact;
 use crate::bindings::Where;
 use crate::cleanup;
 use crate::layout::{convert, lang, Hkl, Layout, LANG_ENGLISH, LANG_HEBREW};
@@ -87,7 +88,7 @@ pub fn clean(text: &str, cfg: &CleanConfig, progress: &dyn Fn(Stage), cancel: &C
         go_on()?;
         change.map_err(problem)
     };
-    clean().map_err(|e| Problem { text: cleanup::redact(&e.text, cfg), ..e })
+    clean().map_err(|e| Problem { text: redact::text(&e.text), ..e })
 }
 
 fn problem(e: CleanError) -> Problem {

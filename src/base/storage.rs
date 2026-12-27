@@ -176,6 +176,7 @@ fn patiently<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::process::CommandExt as _;
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -423,6 +424,7 @@ mod tests {
         let mut others: Vec<_> = (0..3)
             .map(|_| {
                 let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+                c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
                 c.args(["--exact", test]).env(CHILD, t.file()).stdout(std::process::Stdio::null()).spawn().unwrap()
             })
             .collect();

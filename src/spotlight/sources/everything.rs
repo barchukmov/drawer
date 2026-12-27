@@ -665,7 +665,7 @@ impl Source for Everything {
         if let Some(Fix::Start(exe)) = item.data::<Fix>() {
             if !exe.is_file() {
                 if let Err(e) = crate::programs::EVERYTHING.locate() {
-                    return LaunchOutcome::Failed(e);
+                    return LaunchOutcome::Failed(e.to_string());
                 }
             }
             return shell::open_file(None, exe, Some("-startup"));
