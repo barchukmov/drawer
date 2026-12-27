@@ -4,7 +4,7 @@
 use crate::platform::shell::LaunchOutcome;
 use super::store::{self, Entry};
 use super::{ask, Do};
-use crate::base::messages::{to_tray, ToTray};
+use crate::base::messages::{to_tray, ToTray, NOT_APPLIED};
 use crate::bindings;
 use crate::core::content::{file_name, Body, Content, Icon, Look};
 use crate::icons::{icon, nick_icon};
@@ -266,7 +266,9 @@ impl Clipboard {
             let result = saved.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok((settings, ())) => {
-                    to_tray(&ToTray::SettingsChanged { expect_capture: None });
+                    if let Some(warning) = to_tray(&ToTray::SettingsChanged { expect_capture: None }).or_warn(NOT_APPLIED) {
+                        this.show_error(warning, cx);
+                    }
                     crate::settings_ui::changed(settings, cx);
                     cx.notify();
                 }
