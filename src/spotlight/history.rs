@@ -2,7 +2,9 @@
 //! UserSelectedRecord). Counted per item, and per item for the query typed,
 //! in `drawer-history.tsv` next to the exe.
 
+use crate::base::storage;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,25 +32,36 @@ fn modified() -> Option<SystemTime> {
     std::fs::metadata(file()).and_then(|m| m.modified()).ok()
 }
 
-fn parse(text: &str) -> Counts {
+/// The counts, and the number of the first line that isn't one: the file is
+/// damaged, and saving would drop that line.
+fn parse(text: &str) -> (Counts, Option<usize>) {
     let mut c = Counts::default();
-    for line in text.lines() {
+    let mut damaged = None;
+    for (i, line) in text.lines().enumerate() {
         // n \t query (may be empty) \t id
         let mut parts = line.splitn(3, '\t');
-        let (Some(n), Some(q), Some(id)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let Ok(n) = n.parse::<u32>() else { continue };
+        let (Some(Ok(n)), Some(q), Some(id)) = (parts.next().map(str::parse::<u32>), parts.next(), parts.next()) else {
+            if !line.is_empty() {
+                damaged.get_or_insert(i + 1);
+            }
+            continue;
+        };
+        if id.contains('\0') {
+            damaged.get_or_insert(i + 1); // a write that lost power can leave zeros
+        }
         if q.is_empty() {
             c.by_item.insert(id.to_string(), n);
         } else {
             c.by_query.insert(format!("{q}\t{id}"), n);
         }
     }
-    c
+    (c, damaged)
 }
 
 static CACHE: Mutex<Option<State>> = Mutex::new(None);
 
-/// Only reads use the short-lived cache.
+/// For showing and ranking, which make do with what can be read. Edits don't
+/// use the short-lived cache.
 fn with<R>(f: impl FnOnce(&Counts) -> R) -> R {
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let stale = match g.as_mut() {
@@ -61,38 +74,27 @@ fn with<R>(f: impl FnOnce(&Counts) -> R) -> R {
     };
     if stale {
         let stamp = modified();
-        let c = parse(&std::fs::read_to_string(file()).unwrap_or_default());
+        let (c, _) = parse(&storage::read(&file()).ok().flatten().unwrap_or_default());
         *g = Some(State { stamp, c, checked: Instant::now() });
     }
     f(&g.as_ref().unwrap().c)
 }
 
-/// Settings and the shell share one exclusive writer at a time. Lock a
-/// stable neighbor because the history file itself is replaced on commit.
-pub(super) fn edit_file(path: &std::path::Path, edit: impl FnOnce(&str) -> String) -> std::io::Result<()> {
-    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
-    lock.lock()?;
-    let old = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    let tmp = path.with_extension("tmp");
-    let result = std::fs::write(&tmp, edit(&old)).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-fn update(edit: impl FnOnce(&mut Counts)) -> Result<(), String> {
-    edit_file(&file(), |text| {
-        let mut c = parse(text);
-        edit(&mut c);
-        serialize(&mut c)
-    }).map_err(|e| format!("Could not save search ranks: {e}"))?;
+fn save(path: &Path, change: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), String> {
+    storage::edit(path, change).map_err(|e| e.about("the search ranks"))?;
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     Ok(())
+}
+
+fn update(path: &Path, edit: impl FnOnce(&mut Counts)) -> Result<(), String> {
+    save(path, |old| {
+        let (mut c, damaged) = parse(old.unwrap_or_default());
+        if let Some(line) = damaged {
+            return Err(format!("Line {line} of drawer-history.tsv is damaged, so the search ranks stay as they are. Reset all ranks to start over."));
+        }
+        edit(&mut c);
+        Ok(serialize(&mut c))
+    })
 }
 
 fn key(query: &str) -> String {
@@ -144,7 +146,7 @@ pub fn record(query: &str, id: &str) {
     if id.contains(['\t', '\n']) {
         return;
     }
-    if let Err(e) = update(|c| {
+    if let Err(e) = update(&file(), |c| {
         let n = c.by_item.entry(id.to_string()).or_default();
         *n = n.saturating_add(1);
         let q = key(query);
@@ -160,14 +162,15 @@ pub fn record(query: &str, id: &str) {
 /// Forgets every pick of one item, so it ranks as if never picked.
 pub fn reset(id: &str) -> Result<(), String> {
     let tail = format!("\t{id}");
-    update(|c| {
+    update(&file(), |c| {
         c.by_item.remove(id);
         c.by_query.retain(|k, _| !k.ends_with(&tail));
     })
 }
 
+/// Whatever the file says, so also when it's damaged.
 pub fn reset_all() -> Result<(), String> {
-    update(|c| *c = Counts::default())
+    save(&file(), |_| Ok(String::new()))
 }
 
 /// Times this item was picked at all.
@@ -201,8 +204,38 @@ mod tests {
 
     #[test]
     fn most_picked_first() {
-        let c = parse("2\t\ta\n5\t\tb\n1\tbee\tb\n4\tb\tb\n2\t\tC:\\x y\n9\tgone\tz\n");
+        let (c, _) = parse("2\t\ta\n5\t\tb\n1\tbee\tb\n4\tb\tb\n2\t\tC:\\x y\n9\tgone\tz\n");
         let p = |id: &str, times, queries: &[&str]| Picked { id: id.into(), times, queries: queries.iter().map(|q| q.to_string()).collect() };
         assert_eq!(ranked(&c), [p("b", 5, &["b", "bee"]), p("C:\\x y", 2, &[]), p("a", 2, &[])]);
+    }
+
+    #[test]
+    fn a_pick_never_costs_the_others() {
+        let dir = std::env::temp_dir().join(format!("drawer-ranks-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawer-history.tsv");
+        let pick = |id: &str| update(&path, |c| *c.by_item.entry(id.into()).or_default() += 1);
+        pick("a").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| pick("a").unwrap());
+            }
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"5\t\ta\n");
+        // Not text, cut short, zeros after a power cut, or another line than ours.
+        for bad in [&b"5\t\ta\n\xff"[..], b"5\t\ta\n2\tb", b"5\t\ta\0\0", &[0; 20], b"5\t\ta\nx\t\tb\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(pick("b").is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
+        assert!(pick("b").unwrap_err().starts_with("Line 2 of"));
+        save(&path, |_| Ok(String::new())).unwrap(); // as `reset_all`
+        pick("b").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"1\t\tb\n");
+        // Something else in its place.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(pick("b").is_err() && path.is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

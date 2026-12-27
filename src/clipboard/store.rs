@@ -4,6 +4,7 @@
 //! window reads the list and asks the tray for changes.
 
 use super::picture::Picture;
+use crate::base::storage;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -176,11 +177,7 @@ pub fn list_path(dir: &Path) -> PathBuf {
 
 /// The list as saved; empty if there's none yet.
 pub fn read(dir: &Path) -> std::io::Result<Vec<Entry>> {
-    match std::fs::read_to_string(list_path(dir)) {
-        Ok(t) => parse(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
+    storage::read(&list_path(dir))?.map_or(Ok(Vec::new()), |t| parse(&t))
 }
 
 pub(super) fn parse(text: &str) -> std::io::Result<Vec<Entry>> {
@@ -266,42 +263,31 @@ impl Store {
         &self.dir
     }
 
-    /// Only an entirely written index may enter the rename retry loop.
-    fn save(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        let tmp = self.dir.join("history.tmp");
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        for e in &self.entries {
-            writeln!(out, "{}", e.to_json())?;
-        }
-        out.flush()?;
-        out.get_ref().sync_all()?;
-        drop(out);
-        let index = list_path(&self.dir);
-        for _ in 0..9 {
-            match std::fs::rename(&tmp, &index) {
-                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(10)),
-                result => return result,
-            }
-        }
-        std::fs::rename(tmp, index)
-    }
-
-    /// The store has a single owner. No reader sees an edit before the index commits.
+    /// `change` works on the list as it is on disk now, and is saved entirely
+    /// or not at all. A list that's damaged meanwhile is left alone, as in
+    /// `open`; if it's gone, ours is written again.
     fn edit<T>(&mut self, change: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-        let before = self.entries.clone();
-        let result = change(self).and_then(|value| {
-            self.save().map_err(|e| format!("Could not save the clipboard history: {e}"))?;
-            Ok(value)
+        let mut before = self.entries.clone();
+        let mut value = None;
+        let saved = storage::edit(&list_path(&self.dir), |old| {
+            if let Some(text) = old {
+                self.entries = parse(text).map_err(|e| e.to_string())?;
+                before = self.entries.clone();
+            }
+            value = Some(change(self)?);
+            Ok(self.entries.iter().map(|e| format!("{}\n", e.to_json())).collect())
         });
-        let discard = if result.is_ok() { before } else { std::mem::replace(&mut self.entries, before) };
+        // Files go only after the list without them is saved, or with the
+        // entries that weren't.
+        let discard = if saved.is_ok() { before } else { std::mem::replace(&mut self.entries, before) };
         let live: HashSet<_> = self.entries.iter().map(|e| e.id.as_str()).collect();
         for e in discard {
             if !live.contains(e.id.as_str()) {
                 self.delete_files(&e);
             }
         }
-        result
+        saved.map_err(|e| e.about("the clipboard history"))?;
+        Ok(value.expect("a saved edit has a result"))
     }
 
     fn new_id(&mut self) -> String {
@@ -311,6 +297,16 @@ impl Store {
             if self.get(&id).is_none() && FILES.iter().all(|what| !file(&self.dir, &id, what).exists()) {
                 return id;
             }
+        }
+    }
+
+    /// A format the entry has. One that can't be read isn't one it hasn't: a
+    /// new entry without it would take its place.
+    fn format(&self, e: &Entry, what: &str) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::read(file(&self.dir, &e.id, what)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("Could not read the formatting of the earlier copy: {err}")),
         }
     }
 
@@ -328,8 +324,8 @@ impl Store {
             let entry = match (old, new) {
                 (Some(e), Copied::Text { text, html, rtf }) if html.is_some() || rtf.is_some() => {
                     // Keep the committed files intact until their replacement is durable.
-                    let html = html.or_else(|| std::fs::read(file(&s.dir, &e.id, "html")).ok());
-                    let rtf = rtf.or_else(|| std::fs::read(file(&s.dir, &e.id, "rtf")).ok());
+                    let html = if html.is_some() { html } else { s.format(&e, "html")? };
+                    let rtf = if rtf.is_some() { rtf } else { s.format(&e, "rtf")? };
                     let mut newer = s.make(Copied::Text { text, html, rtf }, app, time, hash)?;
                     newer.pinned = e.pinned;
                     newer
@@ -456,8 +452,8 @@ impl Store {
 
     /// Used again: to the front.
     pub fn touch(&mut self, id: &str) -> Result<(), String> {
-        let Some(i) = self.entries.iter().position(|e| e.id == id) else { return Ok(()) };
         self.edit(|s| {
+            let Some(i) = s.entries.iter().position(|e| e.id == id) else { return Ok(()) };
             let mut e = s.entries.remove(i);
             e.time = now().as_secs();
             s.entries.insert(0, e);
@@ -474,20 +470,17 @@ impl Store {
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
-        if self.get(id).is_none() {
-            return Err("That copy is gone.".into());
-        }
-        self.drop_where(|e| e.id == id)
+        self.edit(|s| {
+            s.get(id).ok_or("That copy is gone.")?;
+            s.entries.retain(|e| e.id != id);
+            Ok(())
+        })
     }
 
     /// Everything but the pinned.
     pub fn clear(&mut self) -> Result<(), String> {
-        self.drop_where(|e| !e.pinned)
-    }
-
-    fn drop_where(&mut self, gone: impl Fn(&Entry) -> bool) -> Result<(), String> {
         self.edit(|s| {
-            s.entries.retain(|e| !gone(e));
+            s.entries.retain(|e| e.pinned);
             Ok(())
         })
     }
@@ -565,7 +558,7 @@ pub(crate) mod tests {
         assert_eq!(s.entries, original);
         assert_eq!(read(s.dir()).unwrap(), original);
         assert!(payload.exists());
-        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 4); // the list, its lock, `history.tmp` and the payload
     }
 
     #[test]
@@ -577,6 +570,61 @@ pub(crate) mod tests {
         let mut reopened = Store::open(s.dir().into()).unwrap();
         reopened.add(text("fresh"), "X".into(), 1).unwrap();
         assert!(payload.exists());
+    }
+
+    #[test]
+    fn edits_start_from_what_is_on_disk() {
+        let (_t, mut a) = temp("fresh");
+        let mut b = Store::open(a.dir().into()).unwrap();
+        a.add(text("1"), "X".into(), 10).unwrap();
+        b.add(text(&"b".repeat(INLINE + 1)), "X".into(), 10).unwrap();
+        a.add(text("3"), "X".into(), 10).unwrap();
+        assert_eq!(texts(&a), ["3", &"b".repeat(INLINE), "1"]);
+        assert_eq!(read(a.dir()).unwrap(), a.entries);
+        // an edit that fails doesn't take the other's files with it
+        let long = a.entries[1].id.clone();
+        b.remove(&a.entries[0].id.clone()).unwrap();
+        assert!(a.edit(|_| Err::<(), _>("no".into())).is_err() && a.remove("1-1").is_err());
+        assert_eq!(a.entries, b.entries);
+        assert!(file(a.dir(), &long, "txt").exists());
+        // the list lost while Drawer runs isn't an empty one
+        std::fs::remove_file(list_path(a.dir())).unwrap();
+        a.toggle_pin(&long).unwrap();
+        assert_eq!((texts(&a).len(), read(a.dir()).unwrap()), (2, a.entries.clone()));
+    }
+
+    #[test]
+    fn a_list_damaged_meanwhile_is_left_alone() {
+        let (_t, mut s) = temp("damaged");
+        s.add(text(&"a".repeat(INLINE + 1)), "X".into(), 10).unwrap();
+        let before = s.entries.clone();
+        let good = std::fs::read(list_path(s.dir())).unwrap();
+        for bad in [&good[..good.len() / 2], &[0xff][..], &[0; 9]] {
+            std::fs::write(list_path(s.dir()), bad).unwrap();
+            assert!(s.add(text("new"), "X".into(), 1).is_err() && s.clear().is_err());
+            assert_eq!((std::fs::read(list_path(s.dir())).unwrap(), &s.entries), (bad.to_vec(), &before));
+            assert!(Store::open(s.dir().into()).is_err());
+        }
+        assert!(file(s.dir(), &before[0].id, "txt").exists());
+    }
+
+    #[test]
+    fn formatting_that_cannot_be_read_is_not_dropped() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_t, mut s) = temp("formats");
+        let with = |html: Option<&str>, rtf: Option<&str>| Copied::Text { text: "a".into(), html: html.map(|t| t.into()), rtf: rtf.map(|t| t.into()) };
+        s.add(with(Some("<b>"), None), "X".into(), 10).unwrap();
+        let before = s.entries.clone();
+        let html = file(s.dir(), &before[0].id, "html");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&html).unwrap();
+        assert!(s.add(with(None, Some("{rtf}")), "X".into(), 10).is_err());
+        drop(held);
+        assert_eq!((&s.entries, &read(s.dir()).unwrap()), (&before, &before));
+        assert_eq!(std::fs::read(&html).unwrap(), b"<b>");
+        s.add(with(None, Some("{rtf}")), "X".into(), 10).unwrap();
+        let id = &s.entries[0].id;
+        assert!(s.entries.len() == 1 && !html.exists());
+        assert_eq!((std::fs::read(file(s.dir(), id, "html")).unwrap(), std::fs::read(file(s.dir(), id, "rtf")).unwrap()), (b"<b>".to_vec(), b"{rtf}".to_vec()));
     }
 
     #[test]
@@ -628,7 +676,7 @@ pub(crate) mod tests {
             s.add(text(t), "X".into(), 3).unwrap();
         }
         assert_eq!(texts(&s), ["3", "2", "1", "pin"]);
-        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 1); // the image's files went with it
+        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 2); // the list and its lock: the image's files went with it
         s.clear().unwrap();
         assert_eq!(texts(&s), ["pin"]);
         s.remove(&s.entries[0].id.clone()).unwrap();

@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../src/base/mod.rs"]
+mod base;
 #[path = "../src/spotlight/history.rs"]
 mod history;
 #[path = "../src/log.rs"]

@@ -76,33 +76,58 @@ fn this_month() -> String {
     format!("{:04}-{:02}", t.wYear, t.wMonth)
 }
 
-/// Vision calls made this month, from the local counter.
-pub fn used_this_month() -> u32 {
-    let month = this_month();
-    crate::settings::read_with_legacy("drawer-usage.ini", "langswap-usage.ini").ok_or(())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_once('='))
-        .find(|(k, _)| k.trim() == month)
-        .and_then(|(_, v)| v.trim().parse().ok())
-        .unwrap_or(0)
+/// The counter langswap (drawer's old name) kept, for as long as there's no
+/// drawer-usage.ini; empty if there's none either.
+fn legacy_usage(path: &std::path::Path) -> Result<String, String> {
+    let old = crate::base::storage::read(&path.with_file_name("langswap-usage.ini")).map_err(|e| e.to_string())?;
+    Ok(old.unwrap_or_default())
 }
 
-/// Counts one Vision call against the monthly cap, or refuses past it.
+/// The calls counted in `month`. None yet is 0; a count that isn't a number
+/// is an error, as it would start again from there.
+fn calls_in(text: &str, month: &str) -> Result<u32, String> {
+    match text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == month) {
+        Some((_, n)) => n.trim().parse().map_err(|_| format!("The number of Vision calls in {month} can't be read from the usage file.")),
+        None => Ok(0),
+    }
+}
+
+/// Vision calls made this month, from the local counter. To show: 0 if it
+/// can't be read.
+pub fn used_this_month() -> u32 {
+    let path = usage_path();
+    let text = match crate::base::storage::read(&path) {
+        Ok(Some(text)) => Ok(text),
+        Ok(None) => legacy_usage(&path),
+        Err(e) => Err(e.to_string()),
+    };
+    text.and_then(|t| calls_in(&t, &this_month())).unwrap_or(0)
+}
+
+/// Counts one Vision call against the monthly cap, or refuses past it. A
+/// call that can't be counted isn't made, as the cap is there to avoid costs.
 fn reserve_call(limit: u32) -> Result<u32, String> {
-    let used = used_this_month();
-    if used >= limit {
-        return Err(format!("Monthly Vision limit reached ({used}/{limit}). See Settings → OCR."));
-    }
-    let month = this_month();
-    let old = crate::settings::read_with_legacy("drawer-usage.ini", "langswap-usage.ini").ok_or(()).unwrap_or_default();
-    let mut lines: Vec<String> = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != month)).map(str::to_string).collect();
-    if lines.is_empty() {
-        lines.push("; Google Cloud Vision calls per month, counted by Drawer".into());
-    }
-    lines.push(format!("{month}={}", used + 1));
-    let _ = std::fs::write(usage_path(), lines.join("\n") + "\n");
-    Ok(used + 1)
+    reserve_at(&usage_path(), &this_month(), limit)
+}
+
+fn reserve_at(path: &std::path::Path, month: &str, limit: u32) -> Result<u32, String> {
+    let mut n = 0;
+    crate::base::storage::edit(path, |own| {
+        let old = own.map_or_else(|| legacy_usage(path), |t| Ok(t.to_string()))?;
+        let used = calls_in(&old, month)?;
+        if used >= limit {
+            return Err(format!("Monthly Vision limit reached ({used}/{limit}). See Settings → OCR."));
+        }
+        n = used + 1;
+        let mut lines: Vec<String> = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != month)).map(str::to_string).collect();
+        if lines.is_empty() {
+            lines.push("; Google Cloud Vision calls per month, counted by Drawer".into());
+        }
+        lines.push(format!("{month}={n}"));
+        Ok(lines.join("\n") + "\n")
+    })
+    .map_err(|e| e.about("the count of Vision calls"))?;
+    Ok(n)
 }
 
 // ------------------------------------------------------------ vision ----
@@ -175,5 +200,40 @@ mod tests {
         let err = vision(&png, &s).unwrap_err();
         println!("{err}");
         assert!(err.contains("API key not valid"), "{err}");
+    }
+
+    #[test]
+    fn calls_are_counted_or_not_made() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("drawer-usage-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawer-usage.ini");
+        let text = || fs::read_to_string(&path).unwrap();
+        // langswap's count goes on, unless it can't be read
+        let legacy = dir.join("langswap-usage.ini");
+        fs::write(&legacy, [0xff]).unwrap();
+        assert!(reserve_at(&path, "2026-12", 9).is_err() && !path.exists());
+        fs::write(&legacy, "; calls\n2026-11=70\n2026-12=4\n").unwrap();
+        assert_eq!(reserve_at(&path, "2026-12", 9), Ok(5));
+        assert_eq!(text(), "; calls\n2026-11=70\n2026-12=5\n");
+        // from here on it's ours that counts; each call once, to the limit
+        let done: Vec<_> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..6).map(|_| s.spawn(|| reserve_at(&path, "2026-12", 9))).collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert_eq!(done.iter().filter(|r| r.is_ok()).count(), 4);
+        assert!(done.iter().flat_map(|r| r.as_ref().err()).all(|e| e.contains("limit reached (9/9)")));
+        assert_eq!(text(), "; calls\n2026-11=70\n2026-12=9\n");
+        assert_eq!(reserve_at(&path, "2027-01", 9), Ok(1));
+        // one that can't be read isn't 0, nor langswap's
+        for bad in [&b"2026-12=8\n\xff"[..], b"2026-12=8x\n"] {
+            fs::write(&path, bad).unwrap();
+            assert!(reserve_at(&path, "2026-12", 9).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(reserve_at(&path, "2026-12", 9).is_err() && path.is_dir());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
