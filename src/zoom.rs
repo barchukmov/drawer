@@ -13,21 +13,20 @@ const ROOM: &str = "https://meet.barchuk.mov";
 
 /// Blocks on the network: call it on a launch thread. When the app can't be
 /// used, the link opens in the browser instead.
-pub fn open_room() -> Result<(), String> {
-    match in_app() {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            crate::log!("Zoom room: {e}; opening it in the browser");
-            match shell::open(ROOM) {
-                LaunchOutcome::Failed(e) => Err(e),
-                _ => Ok(()),
-            }
-        }
-    }
+pub fn open_room() -> LaunchOutcome {
+    or_browser(in_app(), || shell::open(ROOM))
+}
+
+/// The browser is for when the app can't, not for when the user said no.
+fn or_browser(app: Result<LaunchOutcome, String>, browser: impl FnOnce() -> LaunchOutcome) -> LaunchOutcome {
+    app.unwrap_or_else(|e| {
+        crate::log!("Zoom room: {e}; opening it in the browser");
+        browser()
+    })
 }
 
 /// Errors are logged, so they never have the link in them.
-fn in_app() -> Result<(), String> {
+fn in_app() -> Result<LaunchOutcome, String> {
     if !installed() {
         return Err("the Zoom app isn't installed".into());
     }
@@ -35,7 +34,7 @@ fn in_app() -> Result<(), String> {
     let app = app_link(&link).ok_or("the redirect isn't to a Zoom meeting")?;
     match shell::open(&app) {
         LaunchOutcome::Failed(_) => Err("the Zoom app didn't start".into()),
-        _ => Ok(()),
+        outcome => Ok(outcome),
     }
 }
 
@@ -82,6 +81,17 @@ mod tests {
         assert_eq!(app_link("https://zoom.us/j/123?a=b#success").as_deref(), Some("zoommtg://zoom.us/join?action=join&confno=123"));
         for bad in ["", "http://zoom.us/j/123", "https://zoom.us.evil.com/j/1", "https://evilzoom.us/j/1", "https://zoom.us/my/name", "https://zoom.us/j/", "https://zoom.us/j/12\" --x", "https://zoom.us/j/1?pwd=a\"b"] {
             assert_eq!(app_link(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_failure_goes_to_the_browser() {
+        use LaunchOutcome::*;
+        for outcome in [Opened, Declined] {
+            assert_eq!(or_browser(Ok(outcome.clone()), || panic!("went to the browser")), outcome);
+        }
+        for outcome in [Opened, Declined, Failed("no".into())] {
+            assert_eq!(or_browser(Err("no app".into()), || outcome.clone()), outcome);
         }
     }
 

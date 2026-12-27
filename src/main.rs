@@ -43,6 +43,7 @@ use crate::platform::wide;
 use actions::How;
 use bindings::Reg;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -64,7 +65,7 @@ pub const WM_CALIBRATE: u32 = WM_APP + 2;
 pub const WM_PAUSE_HOTKEYS: u32 = WM_APP + 4;
 /// From the settings window: drawer.ini changed, load it.
 pub const WM_RELOAD_SETTINGS: u32 = WM_APP + 5;
-/// Runs `actions::ALL[wParam]`, asked for by the search bar.
+/// Runs the next action the search bar asked for (`ASKED`).
 const WM_RUN_ACTION: u32 = WM_APP + 6;
 /// From a launch's thread: it failed (`jobs::show_failures`).
 pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
@@ -111,6 +112,9 @@ thread_local! {
     /// How each binding's hotkey (id = its place + 1) stands; empty while
     /// the shortcuts are paused.
     static REGISTERED: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) };
+    /// What the search bar asked for and the window it's for, oldest first;
+    /// each has a WM_RUN_ACTION on its way.
+    static ASKED: RefCell<VecDeque<(actions::Asked, HWND)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 fn register(hwnd: HWND, ix: usize, h: settings::Hotkey) -> bool {
@@ -240,7 +244,7 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
         target = before;
     }
     match action {
-        Some(a) => run_action(a, &actions::Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, false),
+        Some(a) => run_action(a, &actions::Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, false, None),
         None => {
             let item = b.item.clone();
             jobs::launch(hwnd, format!("shortcut {}", settings::describe(b.hotkey)), move || spotlight::open(&item));
@@ -248,9 +252,10 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
     }
 }
 
-fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, from_search: bool) {
+/// `picked`: see `actions::Asked`.
+fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, from_search: bool, picked: Option<String>) {
     if !matches!(a.how, How::Exclusive | How::Selection) {
-        jobs::run(a, ctx);
+        jobs::run(a, ctx, picked);
         return;
     }
     exclusive(ctx.hwnd, a.id, || {
@@ -258,7 +263,7 @@ fn run_action(a: &'static actions::Action, ctx: &actions::Ctx, from_search: bool
             ui::notify("Could not return to the original window. Selection left unchanged.", ui::Kind::Error);
             return;
         }
-        jobs::run(a, ctx);
+        jobs::run(a, ctx, picked);
     });
 }
 
@@ -601,20 +606,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some((converting::COPYDATA, bytes)) => converting::asked(hwnd, bytes) as LRESULT,
                 Some((patterns::COPYDATA, bytes)) => patterns::asked(hwnd, bytes) as LRESULT,
                 Some((actions::COPYDATA_RUN, bytes)) => match actions::asked(bytes) {
-                    Some(ix) => {
-                        PostMessageW(hwnd, WM_RUN_ACTION, ix, spotlight::opened_over() as isize) as LRESULT
+                    Some(asked) if ASKED.with_borrow(|q| q.len() < 64) && PostMessageW(hwnd, WM_RUN_ACTION, 0, 0) != 0 => {
+                        ASKED.with_borrow_mut(|q| q.push_back((asked, spotlight::opened_over())));
+                        1
                     }
-                    None => 0,
+                    _ => 0,
                 },
                 _ => 0,
             }
         }
         WM_RUN_ACTION => {
-            let Some(action) = actions::ALL.get(wp) else { return 0 };
+            let Some((asked, target)) = ASKED.with_borrow_mut(|q| q.pop_front()) else { return 0 };
             // It's for the window the bar was over. A launch is told which;
             // a job acts on the one in front, so that one goes there first.
-            let ctx = actions::Ctx { hwnd, target: lp as HWND, vk: VK_RETURN as u32 };
-            run_action(action, &ctx, true);
+            let ctx = actions::Ctx { hwnd, target, vk: VK_RETURN as u32 };
+            run_action(asked.action, &ctx, true, asked.picked);
             0
         }
         WM_SPOTLIGHT_READY => {

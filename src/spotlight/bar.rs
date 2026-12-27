@@ -11,7 +11,9 @@ use super::engine;
 use super::preview::{self, Content, Preview};
 use super::watch::Watch;
 use super::sources::everything::FileHit;
+use crate::actions::{Action, How};
 use crate::bindings::{self, Binding, Recorded, Where};
+use crate::jobs::{record_open, record_pick};
 use crate::settings::{describe, Hotkey};
 use super::item::Item;
 use super::keys::{self, Command};
@@ -563,14 +565,15 @@ impl Bar {
         }
         let Some(item) = self.items.get(self.selected).cloned() else { return };
         // The histories are this window's other modes: no need to ask the tray.
-        let mode = crate::actions::by_item_id(&item.id).filter(|_| item.source == crate::actions::SOURCE).and_then(|a| match a.id {
+        let action = crate::actions::by_item_id(&item.id).filter(|_| item.source == crate::actions::SOURCE);
+        let mode = action.and_then(|a| match a.id {
             "clipboard" => Some(Mode::Clipboard),
             "dictations" => Some(Mode::Dictation),
             "convert" => Some(Mode::Convert),
             _ => None,
         });
         if let Some(mode) = mode {
-            Self::record_pick(&self.shown_for, &item.id);
+            record_pick(&self.shown_for, &item.id);
             return super::shell::switch_to(mode, window, cx);
         }
         let sources = super::sources::all(&crate::settings::load());
@@ -578,20 +581,22 @@ impl Bar {
         self.launching = true;
         let session = super::session();
         let (query, id) = (self.shown_for.clone(), item.id.clone());
-        let done = crate::jobs::launch_then("search result".into(), move || src.activate(&item, how));
+        let (launch, typed) = (tray_launch(action), query.clone());
+        let done = crate::jobs::launch_then("search result".into(), move || match launch {
+            Some(a) => crate::actions::ask_tray(a, Some(&typed)).into(),
+            None => src.activate(&item, how),
+        });
         cx.spawn_in(window, async move |this, cx| {
             let r = crate::jobs::launched(done.await);
-            record_open(&r, || Self::record_pick(&query, &id));
+            if launch.is_none() {
+                // Also if the session has ended: it's still this query's.
+                record_open(&r, || record_pick(&query, &id));
+            }
             if session.is_current() {
                 let _ = this.update(cx, |this, cx| this.launched(&query, r, cx));
             }
         })
         .detach();
-    }
-
-    fn record_pick(query: &str, id: &str) {
-        super::history::record(query, id);
-        super::recent::remember(query);
     }
 
     fn launched(&mut self, query: &str, outcome: LaunchOutcome, cx: &mut Context<Self>) {
@@ -1173,11 +1178,11 @@ impl Render for Bar {
     }
 }
 
-/// A successful pick belongs to the original query even if its session has ended.
-fn record_open(outcome: &LaunchOutcome, record_pick: impl FnOnce()) {
-    if *outcome == LaunchOutcome::Opened {
-        record_pick();
-    }
+/// The action, if the tray launches something for it. All the bar hears is
+/// that the tray took it, maybe before a UAC prompt is even up, so the tray
+/// counts the pick.
+fn tray_launch(action: Option<&'static Action>) -> Option<&'static Action> {
+    action.filter(|a| a.how == How::Launch)
 }
 
 /// A declined prompt leaves the bar as it was, with no error to display.
@@ -1227,6 +1232,20 @@ mod tests {
         assert_eq!(finish_launch(&mut launching, failure), Some(Err("failed".into())));
         assert!(!launching);
         assert_eq!(picks, 1);
+    }
+
+    /// "The tray took it" isn't "it opened".
+    #[test]
+    fn the_tray_counts_the_launches_it_does() {
+        use super::tray_launch;
+        use crate::actions::find;
+        for id in ["terminal", "7zip", "zed", "zoom-room"] {
+            assert_eq!(tray_launch(find(id)).map(|a| a.id), Some(id));
+        }
+        for id in ["layout-swap", "ocr", "dictate", "settings"] {
+            assert!(tray_launch(find(id)).is_none(), "{id}");
+        }
+        assert!(tray_launch(None).is_none()); // an app, a file
     }
 
     #[test]

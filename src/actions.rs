@@ -6,6 +6,7 @@
 //! search bar is another process, so it hands the tray the action's id
 //! ([`ask_tray`]); the tray checks the id against this list before running.
 
+use crate::platform::shell::LaunchOutcome;
 use crate::settings::Hotkey;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -16,6 +17,8 @@ pub const SOURCE: &str = "actions";
 const PREFIX: &str = "action:";
 /// WM_COPYDATA tag of "run this action" from the search bar.
 pub const COPYDATA_RUN: usize = 0x4452_4143;
+/// The longest search the tray counts a pick for, in bytes.
+const MAX_QUERY: usize = 1000;
 
 /// What an action runs with.
 #[derive(Clone, Copy)]
@@ -48,6 +51,15 @@ pub enum How {
     Instant,
 }
 
+/// What an action does.
+#[derive(Clone, Copy)]
+pub enum Run {
+    Job(fn(&Ctx) -> Result<(), String>),
+    /// For [`How::Launch`]: the user may also decline it, which is neither a
+    /// success nor an error.
+    Launch(fn(&Ctx) -> LaunchOutcome),
+}
+
 pub struct Action {
     /// Stable: saved in drawer.ini.
     pub id: &'static str,
@@ -63,7 +75,7 @@ pub struct Action {
     pub legacy: Option<(&'static str, Hotkey)>,
     /// Offered in the search bar (toggling the bar from the bar isn't).
     pub in_bar: bool,
-    pub run: fn(&Ctx) -> Result<(), String>,
+    pub run: Run,
 }
 
 const fn hk(mods: u32, vk: u32) -> Hotkey {
@@ -83,7 +95,7 @@ pub static ALL: [Action; 16] = [
         how: How::Selection,
         legacy: Some(("lang_hotkey", hk(CTRL_SHIFT, VK_F10 as u32))),
         in_bar: true,
-        run: crate::lang_swap,
+        run: Run::Job(crate::lang_swap),
     },
     Action {
         id: "caps-swap",
@@ -94,7 +106,7 @@ pub static ALL: [Action; 16] = [
         how: How::Selection,
         legacy: Some(("caps_hotkey", hk(CTRL_SHIFT, VK_F11 as u32))),
         in_bar: true,
-        run: crate::caps_swap,
+        run: Run::Job(crate::caps_swap),
     },
     Action {
         id: "clean-selection",
@@ -105,7 +117,7 @@ pub static ALL: [Action; 16] = [
         how: How::Selection,
         legacy: Some(("clean_hotkey", hk(CTRL_ALT, 'C' as u32))),
         in_bar: true,
-        run: crate::jobs::clean,
+        run: Run::Job(crate::jobs::clean),
     },
     Action {
         id: "ocr",
@@ -116,7 +128,7 @@ pub static ALL: [Action; 16] = [
         how: How::Exclusive,
         legacy: Some(("ocr_hotkey", hk(CTRL_ALT, 'O' as u32))),
         in_bar: true,
-        run: crate::jobs::snip_text,
+        run: Run::Job(crate::jobs::snip_text),
     },
     Action {
         id: "ocr-clean",
@@ -127,7 +139,7 @@ pub static ALL: [Action; 16] = [
         how: How::Exclusive,
         legacy: Some(("ocr_clean_hotkey", hk(CTRL_ALT, 'P' as u32))),
         in_bar: true,
-        run: crate::jobs::snip_text_clean,
+        run: Run::Job(crate::jobs::snip_text_clean),
     },
     Action {
         id: "screenshot",
@@ -138,7 +150,7 @@ pub static ALL: [Action; 16] = [
         how: How::Exclusive,
         legacy: Some(("screenshot_hotkey", hk(CTRL_ALT, 'S' as u32))),
         in_bar: true,
-        run: crate::jobs::screenshot,
+        run: Run::Job(crate::jobs::screenshot),
     },
     Action {
         id: "dictate",
@@ -149,7 +161,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: Some(("dictate_hotkey", hk(CTRL_ALT, 'D' as u32))),
         in_bar: true,
-        run: crate::dictation::toggle,
+        run: Run::Job(crate::dictation::toggle),
     },
     Action {
         id: "dictations",
@@ -160,7 +172,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: None,
         in_bar: true,
-        run: crate::dictation::toggle_window,
+        run: Run::Job(crate::dictation::toggle_window),
     },
     Action {
         id: "terminal",
@@ -171,7 +183,7 @@ pub static ALL: [Action; 16] = [
         how: How::Launch,
         legacy: Some(("terminal_hotkey", hk(CTRL_ALT, 'T' as u32))),
         in_bar: true,
-        run: crate::jobs::terminal,
+        run: Run::Launch(crate::jobs::terminal),
     },
     Action {
         id: "7zip",
@@ -182,7 +194,7 @@ pub static ALL: [Action; 16] = [
         how: How::Launch,
         legacy: Some(("zip_hotkey", hk(CTRL_ALT, 'X' as u32))),
         in_bar: true,
-        run: crate::jobs::seven_zip,
+        run: Run::Launch(crate::jobs::seven_zip),
     },
     Action {
         id: "zed",
@@ -193,7 +205,7 @@ pub static ALL: [Action; 16] = [
         how: How::Launch,
         legacy: Some(("zed_hotkey", hk(CTRL_ALT, 'Z' as u32))),
         in_bar: true,
-        run: crate::jobs::zed,
+        run: Run::Launch(crate::jobs::zed),
     },
     Action {
         id: "zoom-room",
@@ -204,7 +216,7 @@ pub static ALL: [Action; 16] = [
         how: How::Launch,
         legacy: None,
         in_bar: true,
-        run: crate::jobs::zoom_room,
+        run: Run::Launch(crate::jobs::zoom_room),
     },
     Action {
         id: "convert",
@@ -215,7 +227,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: None,
         in_bar: true,
-        run: |_| crate::spotlight::toggle_mode(crate::spotlight::control::Mode::Convert),
+        run: Run::Job(|_| crate::spotlight::toggle_mode(crate::spotlight::control::Mode::Convert)),
     },
     Action {
         id: "search-bar",
@@ -226,7 +238,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: Some(("spotlight_hotkey", hk(MOD_ALT, VK_SPACE as u32))),
         in_bar: false,
-        run: crate::jobs::search_bar,
+        run: Run::Job(crate::jobs::search_bar),
     },
     Action {
         id: "clipboard",
@@ -237,7 +249,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: Some(("clipboard_hotkey", hk(CTRL_ALT, 'V' as u32))),
         in_bar: true,
-        run: crate::clipboard::toggle,
+        run: Run::Job(crate::clipboard::toggle),
     },
     Action {
         id: "settings",
@@ -248,7 +260,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: None,
         in_bar: true,
-        run: crate::jobs::open_settings,
+        run: Run::Job(crate::jobs::open_settings),
     },
 ];
 
@@ -274,8 +286,17 @@ pub fn saved(a: &Action) -> crate::spotlight::bias::Saved {
 /// From the search bar's process: asks the tray to run an action on the
 /// window that was in front before the bar opened. The bar hides right
 /// after; the tray waits for that and gives the focus back before running.
-pub fn ask_tray(a: &Action) -> Result<(), String> {
-    if send_tray(COPYDATA_RUN, a.id.as_bytes())? { Ok(()) } else { Err(format!("Drawer didn't take \"{}\".", a.title)) }
+///
+/// Ok means the tray took it, not that it's done. Only the tray hears how a
+/// launch ends, so it counts the pick, once something opened: `picked` is the
+/// search the action was found with.
+pub fn ask_tray(a: &Action, picked: Option<&str>) -> Result<(), String> {
+    if send_tray(COPYDATA_RUN, message(a, picked).as_bytes())? { Ok(()) } else { Err(format!("Drawer didn't take \"{}\".", a.title)) }
+}
+
+/// The action's id and, on a second line, the search.
+fn message(a: &Action, picked: Option<&str>) -> String {
+    picked.map_or(a.id.into(), |query| format!("{}\n{query}", a.id))
 }
 
 /// Sends the tray a tagged message, and lets it choose the window in front
@@ -311,11 +332,21 @@ pub unsafe fn copydata<'a>(lp: isize) -> Option<(usize, &'a [u8])> {
     Some((cds.dwData, std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)))
 }
 
-/// In the tray: the action the bar asks for, checked against the list (any
-/// process can send one).
-pub fn asked(bytes: &[u8]) -> Option<usize> {
-    let id = std::str::from_utf8(bytes).ok()?;
-    ALL.iter().position(|a| a.id == id)
+/// An action the bar asks the tray for.
+pub struct Asked {
+    pub action: &'static Action,
+    /// Of a launch: the search it was picked from, to count once it opened.
+    pub picked: Option<String>,
+}
+
+/// In the tray: what the bar asks for, checked against the list (any process
+/// can send one). A search that isn't one line of text isn't counted.
+pub fn asked(bytes: &[u8]) -> Option<Asked> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (id, query) = text.split_once('\n').map_or((text, None), |(id, q)| (id, Some(q)));
+    let action = find(id)?;
+    let picked = query.filter(|q| action.how == How::Launch && q.len() <= MAX_QUERY && !q.contains(char::is_control));
+    Some(Asked { action, picked: picked.map(String::from) })
 }
 
 #[cfg(test)]
@@ -349,9 +380,31 @@ mod tests {
     fn only_launches_run_on_their_own_thread() {
         let launches: Vec<&str> = ALL.iter().filter(|a| a.how == How::Launch).map(|a| a.id).collect();
         assert_eq!(launches, ["terminal", "7zip", "zed", "zoom-room"]);
+        for a in &ALL {
+            assert_eq!(matches!(a.run, Run::Launch(_)), a.how == How::Launch, "{}", a.id);
+        }
         // These show a window of ours; a cleanup must not hold them up.
         for id in ["search-bar", "clipboard", "settings"] {
             assert_eq!(find(id).unwrap().how, How::Instant);
+        }
+    }
+
+    #[test]
+    fn the_tray_checks_what_it_is_asked() {
+        let zed = find("zed").unwrap();
+        fn ask(a: &Action, picked: Option<&str>) -> Option<(&'static str, Option<String>)> {
+            asked(message(a, picked).as_bytes()).map(|x| (x.action.id, x.picked))
+        }
+        assert_eq!(ask(zed, None), Some(("zed", None)));
+        assert_eq!(ask(zed, Some("open שלום")), Some(("zed", Some("open שלום".into()))));
+        // The bar counts the others itself.
+        assert_eq!(ask(find("ocr").unwrap(), Some("ocr")), Some(("ocr", None)));
+        // These run, but aren't counted.
+        for bad in ["a\nb".to_string(), "a\0".into(), "x".repeat(MAX_QUERY + 1)] {
+            assert_eq!(ask(zed, Some(&bad)), Some(("zed", None)));
+        }
+        for bad in [&b""[..], b"nope", b"nope\nzed", b"zed ", b"\xff"] {
+            assert!(asked(bad).is_none());
         }
     }
 
