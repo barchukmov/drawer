@@ -380,26 +380,31 @@ pub fn setup(sid: Option<&str>) -> Result<(), String> {
         return Err("approved with a different account; this only works for an administrator account's own sign-in".into());
     }
     let dir = helper_dir().ok_or("no Program Files folder")?;
-    let result = (|| {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-        // Written as a new file, so it takes the folder's admin-only ACL.
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let bytes = std::fs::read(&exe).map_err(|e| format!("can't read {}: {e}", exe.display()))?;
-        let helper = dir.join(HELPER);
-        std::fs::write(&helper, bytes).map_err(|e| format!("can't write {}: {e}", helper.display()))?;
-        // The XML also stays in the admin-only folder until schtasks has read it.
-        let xml_path = dir.join("task.xml");
-        let xml: Vec<u8> = [0xFEFFu16].into_iter().chain(task_xml(&me, &helper.display().to_string()).encode_utf16()).flat_map(u16::to_le_bytes).collect();
-        std::fs::write(&xml_path, xml).map_err(|e| format!("can't write the task: {e}"))?;
-        let created = schtasks(&["/create", "/tn", TASK, "/xml", &xml_path.display().to_string(), "/f"]);
-        let _ = std::fs::remove_file(&xml_path);
-        created?;
-        std::fs::write(dir.join(PROTOCOL_FILE), PROTOCOL.to_string()).map_err(|e| format!("can't write the version: {e}"))
-    })();
+    let result = install(&dir, &me);
     if result.is_err() {
         let _ = remove();
     }
     result
+}
+
+/// The helper and the task for `sid`, the helper in `dir`. The errors here and
+/// in `remove_files` are logged, so they name no paths (a path has the user's
+/// name in it).
+fn install(dir: &Path, sid: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create the helper's folder: {e}"))?;
+    // Written as a new file, so it takes the folder's admin-only ACL.
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&exe).map_err(|e| format!("can't read drawer.exe: {e}"))?;
+    let helper = dir.join(HELPER);
+    std::fs::write(&helper, bytes).map_err(|e| format!("can't write the helper: {e}"))?;
+    // The XML also stays in the admin-only folder until schtasks has read it.
+    let xml_path = dir.join("task.xml");
+    let xml: Vec<u8> = [0xFEFFu16].into_iter().chain(task_xml(sid, &helper.display().to_string()).encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&xml_path, xml).map_err(|e| format!("can't write the task: {e}"))?;
+    let created = schtasks(&["/create", "/tn", TASK, "/xml", &xml_path.display().to_string(), "/f"]);
+    let _ = std::fs::remove_file(&xml_path);
+    created?;
+    std::fs::write(dir.join(PROTOCOL_FILE), PROTOCOL.to_string()).map_err(|e| format!("can't write the version: {e}"))
 }
 
 /// `--remove-elevation`, elevated: deletes the task and the helper. Only our
@@ -409,14 +414,17 @@ pub fn remove() -> Result<(), String> {
     if schtasks(&["/query", "/tn", TASK]).is_ok() {
         schtasks(&["/delete", "/tn", TASK, "/f"])?;
     }
-    let dir = helper_dir().ok_or("no Program Files folder")?;
+    remove_files(&helper_dir().ok_or("no Program Files folder")?)
+}
+
+fn remove_files(dir: &Path) -> Result<(), String> {
     for f in [HELPER, PROTOCOL_FILE, "task.xml", "drawer.log"] {
         let p = dir.join(f);
         if p.exists() {
-            std::fs::remove_file(&p).map_err(|e| format!("can't remove {}: {e}", p.display()))?;
+            std::fs::remove_file(&p).map_err(|e| format!("can't remove {f}: {e}"))?;
         }
     }
-    let _ = std::fs::remove_dir(&dir);
+    let _ = std::fs::remove_dir(dir);
     Ok(())
 }
 
@@ -489,23 +497,24 @@ fn run(l: &Launch) -> Result<(), String> {
 
 /// Zed.exe sits in a user-writable folder, so it's opened denying writes
 /// and deletes, its signature is checked on that handle, and the exact file
-/// behind the handle is what gets started.
+/// behind the handle is what gets started. The errors are logged, so they
+/// name no paths.
 fn launch_zed(exe: &str, paths: &[String], cwd: Option<String>) -> Result<(), String> {
     let named_zed = Path::new(exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("Zed.exe"));
     let is_dir = check_path(exe)?;
     if !named_zed || is_dir {
-        return Err(format!("not Zed.exe: {exe}"));
+        return Err("not Zed.exe".into());
     }
     let w = wide(exe);
     let h = unsafe { CreateFileW(w.as_ptr(), GENERIC_READ, FILE_SHARE_READ, null(), OPEN_EXISTING, 0, null_mut()) };
     if h == INVALID_HANDLE_VALUE {
-        return Err(format!("can't open {exe} (error {})", unsafe { GetLastError() }));
+        return Err(format!("can't open Zed.exe (error {})", unsafe { GetLastError() }));
     }
     let result = (|| {
         let real = final_path(h).ok_or("can't resolve Zed's path")?;
-        let who = signer(h, &real)?;
+        let who = signer(h, &real).map_err(|e| format!("Zed.exe {e}"))?;
         if normalize_name(&who) != ZED_SIGNER {
-            return Err(format!("{real} is signed by {who:?}, not Zed Industries"));
+            return Err(format!("Zed.exe is signed by {who:?}, not Zed Industries"));
         }
         let mut line = quote(&real);
         for p in paths {
@@ -534,7 +543,8 @@ fn normalize_name(s: &str) -> String {
 }
 
 /// The common name of the Authenticode signer of the file open as `h`, if
-/// its embedded signature is valid and chains to a trusted root.
+/// its embedded signature is valid and chains to a trusted root. An error
+/// reads on from the file's name, and leaves out `path`.
 fn signer(h: HANDLE, path: &str) -> Result<String, String> {
     let wpath = wide(path);
     let mut file = WINTRUST_FILE_INFO { cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32, pcwszFilePath: wpath.as_ptr(), hFile: h, pgKnownSubject: null_mut() };
@@ -552,19 +562,19 @@ fn signer(h: HANDLE, path: &str) -> Result<String, String> {
     let status = unsafe { WinVerifyTrust(no_ui, &mut action, (&mut data as *mut WINTRUST_DATA).cast()) };
     let name = (|| unsafe {
         if status != 0 {
-            return Err(format!("{path}: no valid signature (0x{:08X})", status as u32));
+            return Err(format!("has no valid signature (0x{:08X})", status as u32));
         }
         let prov = WTHelperProvDataFromStateData(data.hWVTStateData);
         let sgnr = if prov.is_null() { null_mut() } else { WTHelperGetProvSignerFromChain(prov, 0, 0, 0) };
         if sgnr.is_null() || (*sgnr).csCertChain == 0 || (*sgnr).pasCertChain.is_null() {
-            return Err(format!("{path}: no signer"));
+            return Err("has no signer".into());
         }
         let cert = (*(*sgnr).pasCertChain).pCert;
         let oid = b"2.5.4.3\0"; // common name
         let mut buf = [0u16; 256];
         let n = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, oid.as_ptr().cast(), buf.as_mut_ptr(), buf.len() as u32) as usize;
         if n <= 1 {
-            return Err(format!("{path}: signer has no name"));
+            return Err("has a signer with no name".into());
         }
         Ok(String::from_utf16_lossy(&buf[..n - 1]))
     })();
@@ -652,7 +662,7 @@ fn spawn_checked(app: &str, cmdline: &str, cwd: &str) -> Result<(), String> {
             }
         }
         if ok == 0 {
-            return Err(format!("can't start {app} (error {})", GetLastError()));
+            return Err(format!("can't start the program (error {})", GetLastError()));
         }
         let mut buf = [0u16; 1024];
         let mut n = buf.len() as u32;
@@ -662,7 +672,7 @@ fn spawn_checked(app: &str, cmdline: &str, cwd: &str) -> Result<(), String> {
             Ok(())
         } else {
             TerminateProcess(pi.hProcess, 1);
-            Err(format!("started {image:?} instead of {app}"))
+            Err("another program started instead".into())
         };
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
@@ -731,6 +741,46 @@ mod tests {
         std::fs::write(&fake, b"MZ not really").unwrap();
         let err = launch_zed(&fake.display().to_string(), &[], None).unwrap_err();
         assert!(err.contains("no valid signature"), "{err}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What's refused or fails is logged: never with where it was.
+    #[test]
+    fn errors_name_no_paths() {
+        let d = temp("someones-name");
+        let path = |name: &str| d.join(name).display().to_string();
+        let mut errors = Vec::new();
+        let mut refused = |r: Result<(), String>, why: &str| {
+            let e = r.expect_err(why);
+            assert!(e.contains(why), "{e}");
+            errors.push(e);
+        };
+        std::fs::write(path("cmd.exe"), "x").unwrap();
+        refused(launch_zed(&path("cmd.exe"), &[], None), "not Zed.exe");
+
+        let zed = path("Zed.exe");
+        std::fs::copy(r"C:\Windows\explorer.exe", &zed).unwrap();
+        refused(launch_zed(&zed, &[], None), "is signed by");
+        std::fs::write(&zed, b"MZ not really").unwrap();
+        refused(launch_zed(&zed, &[], None), "no valid signature (0x");
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::File::options().read(true).share_mode(0).open(&zed).unwrap();
+        refused(launch_zed(&zed, &[], None), "can't open Zed.exe (error ");
+        drop(held);
+
+        // Not there, so nothing can start.
+        refused(spawn_checked(&path("gone.exe"), "gone", &d.display().to_string()), "can't start the program (error ");
+
+        // Each fails before the task is made: no folder to be had, then a
+        // folder where the helper goes.
+        refused(install(&d.join("cmd.exe").join("Drawer"), "S-1-5-18"), "can't create");
+        std::fs::create_dir_all(d.join("installed").join(HELPER)).unwrap();
+        refused(install(&d.join("installed"), "S-1-5-18"), "can't write the helper");
+        refused(remove_files(&d.join("installed")), "can't remove drawer-elevate.exe");
+
+        for e in errors {
+            assert!(!e.contains('\\') && !e.contains("someones-name"), "{e}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
