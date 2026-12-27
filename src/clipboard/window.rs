@@ -4,6 +4,7 @@
 use crate::platform::shell::LaunchOutcome;
 use super::store::{self, Entry, Kind, Look};
 use super::{ask, Do};
+use crate::base::messages::{to_tray, ToTray};
 use crate::bindings;
 use crate::icons::{icon, nick_icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
@@ -288,7 +289,7 @@ impl Clipboard {
             let result = saved.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok((settings, ())) => {
-                    crate::tell_tray(crate::WM_RELOAD_SETTINGS, 0);
+                    to_tray(&ToTray::SettingsChanged { expect_capture: None });
                     crate::settings_ui::changed(settings, cx);
                     cx.notify();
                 }

@@ -44,6 +44,7 @@ pub(crate) mod views;
 
 pub use shell::{run, session};
 
+use crate::base::messages::{to_window, SendResult, ToWindow};
 use crate::platform::shell::LaunchOutcome;
 use crate::platform::wide;
 use sources::everything;
@@ -69,37 +70,41 @@ pub fn find_titled(title: &str) -> HWND {
 // Only the tray thread starts a shell. Hold on to the child until it
 // announces readiness so quick shortcuts during prewarm cannot spawn peers.
 thread_local! {
-    static STARTING: std::cell::RefCell<Option<(std::process::Child, Option<control::Request>)>> = const { std::cell::RefCell::new(None) };
+    static STARTING: std::cell::RefCell<Option<(std::process::Child, Option<ToWindow>)>> = const { std::cell::RefCell::new(None) };
 }
 
-fn request(mode: Option<control::Request>) -> Result<(), String> {
-    STARTING.with_borrow_mut(|starting| {
+fn request(mode: Option<ToWindow>) -> Result<(), String> {
+    let there = STARTING.with_borrow_mut(|starting| {
         if let Some((child, wanted)) = starting {
-            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            // With its window up, it can be asked, even if we never heard that
+            // it's ready.
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() && find().is_null() {
                 if mode.is_some() {
                     *wanted = mode;
                 }
-                return Ok(());
+                return Ok(false);
             }
             *starting = None;
         }
         if !find().is_null() {
-            return match mode {
-                Some(mode) if !control::ask(mode) => Err("Drawer's windows aren't responding.".into()),
-                _ => Ok(()),
-            };
+            return Ok(true);
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let child = std::process::Command::new(exe).arg("--spotlight").spawn()
             .map_err(|e| format!("Could not start the interface: {e}"))?;
         *starting = Some((child, mode));
-        Ok(())
-    })
+        Ok::<_, String>(false)
+    })?;
+    // Not in the borrow above: other processes' messages come in meanwhile.
+    match mode {
+        Some(mode) if there && to_window(&mode) != SendResult::Accepted => Err("Drawer's windows aren't responding.".into()),
+        _ => Ok(()),
+    }
 }
 
 pub fn ready() {
     if let Some((_, Some(mode))) = STARTING.take() {
-        if !control::ask(mode) {
+        if to_window(&mode) != SendResult::Accepted {
             crate::ui::notify("Could not show the requested window.", crate::ui::Kind::Error);
         }
     }
@@ -129,7 +134,7 @@ pub fn toggle_mode(mode: control::Mode) -> Result<(), String> {
     if fg.is_null() || fg != find() {
         BEFORE.store(fg as isize, Ordering::Relaxed);
     }
-    request(Some(control::Request::Toggle(mode)))
+    request(Some(ToWindow::Toggle(mode)))
 }
 
 /// The Start menu, or the search it turns into, covers every other window,
@@ -176,7 +181,7 @@ unsafe fn top_window() -> HWND {
 }
 
 pub fn settings(page: Option<control::Page>) -> Result<(), String> {
-    request(Some(control::Request::Settings(page)))
+    request(Some(ToWindow::Settings(page)))
 }
 
 /// In the tray: the window the bar was last opened over, if it's still there.

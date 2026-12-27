@@ -8,6 +8,7 @@
 //! runs: any process can send one. It runs there as a task (`crate::tasks`),
 //! off the UI thread, for as long as it takes.
 
+use crate::base::messages::{to_tray, ToTray};
 use crate::tasks::{self, Finished, Task};
 use windows_sys::Win32::Foundation::HWND;
 
@@ -15,8 +16,6 @@ use windows_sys::Win32::Foundation::HWND;
 pub const SOURCE: &str = "patterns";
 /// Item ids are `pattern:<id>:<text>`.
 const PREFIX: &str = "pattern:";
-/// WM_COPYDATA tag of a request from the search window: `<id>\t<text>`.
-pub const COPYDATA: usize = 0x4452_5054;
 
 pub struct Pattern {
     pub id: &'static str,
@@ -63,12 +62,12 @@ fn find(id: &str, text: &str) -> Option<(&'static Pattern, String)> {
 
 /// From the search window's process.
 pub fn ask_tray(p: &Pattern, text: &str) -> Result<(), String> {
-    if crate::actions::send_tray(COPYDATA, format!("{}\t{text}", p.id).as_bytes())? { Ok(()) } else { Err(format!("Drawer didn't take \"{}\".", p.title)) }
+    to_tray(&ToTray::Pattern { id: p.id.into(), text: text.into() }).or_refused(format!("Drawer didn't take \"{}\".", p.title))
 }
 
-/// In the tray, on WM_COPYDATA: starts what `bytes` asks for.
-pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
-    let Some((p, text)) = std::str::from_utf8(bytes).ok().and_then(|s| s.split_once('\t')).and_then(|(id, text)| find(id, text)) else { return false };
+/// In the tray: starts what's asked for, if the text is of the pattern's form.
+pub fn asked(tray: HWND, id: &str, text: &str) -> bool {
+    let Some((p, text)) = find(id, text) else { return false };
     tasks::start(tray, item_id(p, &text), p.title, move |task| (p.run)(&text, task));
     true
 }
@@ -93,6 +92,8 @@ mod tests {
         assert_eq!((again.id, &same), (p.id, &text)); // tidied once, it stays so
         assert_eq!(matching("youtube").count(), 0);
         assert!(by_item_id("pattern:youtube-video:calc.exe").is_none());
-        assert!(!asked(std::ptr::null_mut(), b"youtube-video\t--exec calc"));
+        for (id, text) in [("youtube-video", "--exec calc"), ("youtube-video", ""), ("nope", text.as_str())] {
+            assert!(!asked(std::ptr::null_mut(), id, text));
+        }
     }
 }

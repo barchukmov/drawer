@@ -42,6 +42,7 @@ mod zoom;
 
 use crate::platform::wide;
 use actions::How;
+use base::messages::{self, to_tray, Recorder, SendResult, ToTray};
 use bindings::Reg;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -53,21 +54,13 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: &str = "DrawerMsgWindow";
 /// The settings window's title, used to find and focus it.
 pub const SETTINGS_TITLE: &str = "Drawer Settings";
 /// Checks whether the cleanup model has been idle long enough to stop it.
 const TIMER_IDLE: usize = 1;
 const TIMER_UPDATE: usize = 0x5550;
-/// Starts a calibration; wParam 1 = silent (no dialogs, saves the result).
-pub const WM_CALIBRATE: u32 = WM_APP + 2;
-/// From the settings window: wParam 1 = pause the shortcuts (a shortcut box
-/// is recording), 0 = resume.
-pub const WM_PAUSE_HOTKEYS: u32 = WM_APP + 4;
-/// From the settings window: drawer.ini changed, load it.
-pub const WM_RELOAD_SETTINGS: u32 = WM_APP + 5;
-/// Runs the next action the search bar asked for (`ASKED`).
-const WM_RUN_ACTION: u32 = WM_APP + 6;
+/// From the tray itself: does the next thing it was asked for (`ASKED`).
+const WM_ASKED: u32 = WM_APP + 6;
 /// From a launch's thread: it failed (`jobs::show_failures`).
 pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
 /// From the tray itself: the clipboard window asked for something
@@ -76,12 +69,8 @@ pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
 /// From dictation's threads, and the tray itself: news, or a text to paste
 /// (`dictation::session`).
 pub const WM_DICTATION: u32 = WM_APP + 9;
-pub const WM_SPOTLIGHT_READY: u32 = WM_APP + 10;
 /// A task has something to say (`tasks`).
 pub const WM_TASK: u32 = WM_APP + 11;
-/// WM_PAUSE_HOTKEYS wParam from the search bar: paused while it records a
-/// shortcut. Resumed when it says so, or when the bar is no longer shown.
-pub const PAUSE_FOR_BAR: usize = 2;
 /// Recover global shortcuts if the recording window disappears.
 const TIMER_RECORDING: usize = 0x5551;
 /// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
@@ -100,8 +89,9 @@ thread_local! {
     static LAST_HE: Cell<isize> = const { Cell::new(0) };
     static LAST_EN: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-    /// Shortcuts are off while the settings window records one.
-    static PAUSED: Cell<usize> = const { Cell::new(0) };
+    /// Shortcuts are off while this window records one: until it says it's
+    /// done, or is no longer shown.
+    static PAUSED: Cell<Option<Recorder>> = const { Cell::new(None) };
     /// A hotkey pressed while a job was waiting for the user (the snip);
     /// it cancels the wait and runs once the job has finished.
     pub static PENDING_HOTKEY: Cell<(i32, isize)> = const { Cell::new((0, 0)) };
@@ -113,9 +103,24 @@ thread_local! {
     /// How each binding's hotkey (id = its place + 1) stands; empty while
     /// the shortcuts are paused.
     static REGISTERED: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) };
-    /// What the search bar asked for and the window it's for, oldest first;
-    /// each has a WM_RUN_ACTION on its way.
-    static ASKED: RefCell<VecDeque<(actions::Asked, HWND)>> = const { RefCell::new(VecDeque::new()) };
+    /// What was accepted and is still to do, oldest first; each has a
+    /// WM_ASKED on its way.
+    static ASKED: RefCell<VecDeque<Asked>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// How many actions may wait for their turn.
+const MAX_WAITING: usize = 64;
+
+/// Something another process asked for (`ToTray`), checked. The clipboard,
+/// dictation and tasks have queues of their own.
+enum Asked {
+    /// An action, for the window the search bar was over when it was picked.
+    Run(actions::Asked, HWND),
+    Calibrate { interactive: bool },
+    PauseHotkeys(Option<Recorder>),
+    ReloadSettings,
+    WindowReady,
+    OpenSettings,
 }
 
 fn register(hwnd: HWND, ix: usize, h: settings::Hotkey) -> bool {
@@ -134,30 +139,42 @@ fn program_of(h: HWND) -> String {
 /// (Re)registers every binding; a binding's hotkey id is its place in
 /// `Settings::bindings` plus one. Those off for the focused program wait
 /// until the focus leaves it (`follow_focus`).
+///
+/// The error is for the user only: it names shortcuts, and the log must not.
 pub fn register_hotkeys(hwnd: HWND) -> Result<(), String> {
     unregister_hotkeys(hwnd);
-    if PAUSED.get() != 0 {
+    if PAUSED.get().is_some() {
         return Ok(());
     }
     let s = settings::get();
     let exe = program_of(unsafe { GetForegroundWindow() });
-    let mut errors = Vec::new();
-    let mut state = Vec::new();
-    for (i, b) in s.bindings.iter().enumerate() {
-        let name = &b.item.title;
-        state.push(if settings::is_off(&s.shortcuts_off, &exe, &b.item.id) {
-            log!("{} for {name} is off in {exe}", settings::describe(b.hotkey));
+    let (state, taken) = register_all(&s, &exe, |i, h| register(hwnd, i, h));
+    log!("{}", standing(&state));
+    REGISTERED.set(state);
+    if taken.is_empty() { Ok(()) } else { Err(taken) }
+}
+
+/// How each binding stands after `register`, with `exe` focused, and what to
+/// tell the user about those that another app holds.
+fn register_all(s: &settings::Settings, exe: &str, register: impl Fn(usize, settings::Hotkey) -> bool) -> (Vec<Reg>, String) {
+    let mut taken = Vec::new();
+    let state = s.bindings.iter().enumerate().map(|(i, b)| {
+        if settings::is_off(&s.shortcuts_off, exe, &b.item.id) {
             Reg::Off
-        } else if register(hwnd, i, b.hotkey) {
-            log!("registered {} for {name}", settings::describe(b.hotkey));
+        } else if register(i, b.hotkey) {
             Reg::On
         } else {
-            errors.push(format!("{} ({name}) is already used by another app.", settings::describe(b.hotkey)));
+            taken.push(format!("{} ({}) is already used by another app.", settings::describe(b.hotkey), b.item.title));
             Reg::Refused
-        });
-    }
-    REGISTERED.set(state);
-    if errors.is_empty() { Ok(()) } else { Err(errors.join(" ")) }
+        }
+    });
+    (state.collect(), taken.join(" "))
+}
+
+/// The same for the log: only how many.
+fn standing(state: &[Reg]) -> String {
+    let n = |r: Reg| state.iter().filter(|s| **s == r).count();
+    format!("shortcuts: {} registered, {} off in this program, {} used by another app", n(Reg::On), n(Reg::Off), n(Reg::Refused))
 }
 
 pub fn unregister_hotkeys(hwnd: HWND) {
@@ -172,7 +189,7 @@ pub fn unregister_hotkeys(hwnd: HWND) {
 fn follow_focus(hwnd: HWND) {
     let fg = unsafe { GetForegroundWindow() };
     let s = settings::get();
-    if PAUSED.get() != 0 || fg.is_null() || s.shortcuts_off.is_empty() {
+    if PAUSED.get().is_some() || fg.is_null() || s.shortcuts_off.is_empty() {
         return; // null is in between two windows: the next one comes soon
     }
     let exe = program_of(fg);
@@ -190,7 +207,7 @@ fn follow_focus(hwnd: HWND) {
         };
         REGISTERED.with_borrow_mut(|state| state[i] = now);
         if now != was {
-            log!("{exe} focused: {} is {now:?}", settings::describe(b.hotkey));
+            log!("{exe} focused: shortcut {} is {now:?}", i + 1);
         }
     }
 }
@@ -221,14 +238,14 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
         // this press on.
         follow_focus(hwnd);
         if REGISTERED.with_borrow(|state| state.get((id - 1) as usize) == Some(&Reg::Off)) {
-            log!("{exe}: passing {} through", settings::describe(b.hotkey));
+            log!("{exe}: passing shortcut {id} through");
             keys::send_hotkey(b.hotkey.mods, b.hotkey.vk);
         }
         return;
     }
     let action = (b.item.source == actions::SOURCE).then(|| actions::by_item_id(&b.item.id));
     if let Some(None) = action {
-        log!("shortcut {}: no action {}", settings::describe(b.hotkey), b.item.id);
+        log!("shortcut {id}: there's no such action");
         return;
     }
     let action = action.flatten();
@@ -248,7 +265,7 @@ fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
         Some(a) => run_action(a, &actions::Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, false, None),
         None => {
             let item = b.item.clone();
-            jobs::launch(hwnd, format!("shortcut {}", settings::describe(b.hotkey)), move || spotlight::open(&item));
+            jobs::launch(hwnd, format!("shortcut {id}"), move || spotlight::open(&item));
         }
     }
 }
@@ -514,6 +531,123 @@ mod input_tests {
     }
 
     #[test]
+    fn the_log_says_how_many_shortcuts_not_which() {
+        let mut s = settings::Settings::default();
+        s.bindings.clear();
+        for (i, name) in ["Secret one", "Secret two", "Secret three"].into_iter().enumerate() {
+            let item = spotlight::bias::Saved { source: saved_texts::SOURCE.into(), id: saved_texts::item_id(name), title: name.into() };
+            s.bind(settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: VK_F9 as u32 + i as u32 }, item).unwrap();
+        }
+        s.shortcuts_off.push(settings::OffRule { exe: "game.exe".into(), item: saved_texts::item_id("Secret two") });
+        let (state, taken) = register_all(&s, "game.exe", |i, _| i != 2);
+        assert_eq!(state, [Reg::On, Reg::Off, Reg::Refused]);
+        assert!(taken.contains("(Secret three) is already used") && !taken.contains("Secret one"), "{taken}"); // for the user
+        assert_eq!(standing(&state), "shortcuts: 1 registered, 1 off in this program, 1 used by another app");
+    }
+
+    /// Reads the code: no line logged here is given what holds a name, a path,
+    /// a copied text or a key, or an error that may quote one.
+    #[test]
+    fn nothing_logged_here_names_anything() {
+        let source = include_str!("main.rs");
+        let logged: Vec<&str> = source.split(concat!("log", "!(")).skip(1).map(|l| &l[..l.find(");").unwrap()]).collect();
+        assert!(logged.len() > 15, "{}", logged.len());
+        for line in logged {
+            // Its errors are about our own files, and Settings sends the user
+            // to the log for them.
+            if line.starts_with("\"{flag}: ") {
+                continue;
+            }
+            for private in ["title", "{name}", "describe", "hotkey", "item", "{e}", "&e", "taken", "errors", "text}", "text)", "message", "args"] {
+                assert!(!line.contains(private), "{private} in log!({line})");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shortcuts_wait_for_the_window_that_records() {
+        let only = |shown: &'static str| move |title: &str| title == shown;
+        for (recorder, its, other) in [(Recorder::Settings, SETTINGS_TITLE, spotlight::TITLE), (Recorder::Search, spotlight::TITLE, SETTINGS_TITLE)] {
+            assert!(still_recording(Some(recorder), only(its)));
+            assert!(!still_recording(Some(recorder), only(other)));
+            assert!(!still_recording(Some(recorder), |_| false));
+        }
+        assert!(!still_recording(None, |_| true));
+    }
+
+    /// Without a window, what's posted goes to this thread, which ends.
+    #[test]
+    fn requests_are_checked_then_queued_in_order() {
+        let here = std::ptr::null_mut();
+        let run = |command: &str, picked: Option<&str>| ToTray::Run { command: command.into(), picked: picked.map(String::from) };
+        use messages::{ClipboardVerb, Conversion, DictationVerb};
+        for refused in [
+            run("nope", None),
+            run("", Some("zed")),
+            ToTray::Clipboard { what: ClipboardVerb::Copy, id: "../x".into() },
+            ToTray::Clipboard { what: ClipboardVerb::Clear, id: "1-1".into() },
+            ToTray::Clipboard { what: ClipboardVerb::CopySaved, id: "No such item".into() },
+            ToTray::Dictation { what: DictationVerb::Again, id: String::new() },
+            ToTray::Dictation { what: DictationVerb::Clear, id: "1-1".into() },
+            ToTray::Convert(Conversion::Files(vec![])),
+            ToTray::Convert(Conversion::Combine(vec!["a.pdf".into()])),
+            ToTray::Pattern { id: "youtube-video".into(), text: "calc.exe".into() },
+        ] {
+            assert!(!accept(here, refused.clone()), "{refused:?}");
+        }
+        assert!(ASKED.with_borrow(|q| q.is_empty()));
+
+        // As the search bar does it: the new settings, then the shortcuts.
+        for m in [ToTray::PauseHotkeys(Some(Recorder::Search)), ToTray::SettingsChanged { expect_capture: None }, ToTray::PauseHotkeys(None)] {
+            assert!(accept(here, m));
+        }
+        assert!(accept(here, ToTray::Calibrate { interactive: true }) && accept(here, ToTray::Calibrate { interactive: false }));
+        assert!(accept(here, ToTray::WindowReady) && accept(here, ToTray::OpenSettings));
+        let queued = ASKED.take();
+        assert!(matches!(
+            Vec::from(queued)[..],
+            [
+                Asked::PauseHotkeys(Some(Recorder::Search)),
+                Asked::ReloadSettings,
+                Asked::PauseHotkeys(None),
+                Asked::Calibrate { interactive: true },
+                Asked::Calibrate { interactive: false },
+                Asked::WindowReady,
+                Asked::OpenSettings,
+            ]
+        ));
+
+        // With the search it was found with, or without.
+        assert!(accept(here, run("zed", Some("ed"))) && accept(here, run("zed", None)));
+        let picked = |a: &Asked| match a {
+            Asked::Run(a, _) => (a.action.id, a.picked.clone()),
+            _ => panic!(),
+        };
+        assert_eq!(ASKED.with_borrow(|q| q.iter().map(picked).collect::<Vec<_>>()), [("zed", Some("ed".into())), ("zed", None)]);
+
+        // Only so many actions wait, but the shortcuts still come back.
+        while ASKED.with_borrow(|q| q.len()) < MAX_WAITING {
+            assert!(accept(here, run("ocr", None)));
+        }
+        assert!(!accept(here, run("ocr", None)));
+        assert!(accept(here, ToTray::PauseHotkeys(None)));
+    }
+
+    #[test]
+    fn capture_is_confirmed_only_by_what_was_loaded() {
+        for (loaded, expected, confirmed) in [
+            (Some(true), true, true),
+            (Some(false), false, true),
+            (Some(true), false, false),
+            (Some(false), true, false),
+            (None, true, false), // the file couldn't be read
+            (None, false, false),
+        ] {
+            assert_eq!(confirms(loaded, expected), confirmed, "{loaded:?} {expected}");
+        }
+    }
+
+    #[test]
     fn missing_target_stops_before_any_clipboard_or_keyboard_action() {
         let none = std::ptr::null_mut();
         let c = actions::Ctx { hwnd: none, target: none, vk: 0 };
@@ -609,34 +743,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COPYDATA => {
-            // From the search bar: run an action. Checked against the list,
-            // then run from our own queue so the bar isn't kept waiting.
-            // The clipboard window has requests of its own.
-            match actions::copydata(lp) {
-                Some((clipboard::COPYDATA, bytes)) => clipboard::asked(hwnd, bytes) as LRESULT,
-                Some((dictation::COPYDATA, bytes)) => dictation::asked(hwnd, bytes) as LRESULT,
-                Some((converting::COPYDATA, bytes)) => converting::asked(hwnd, bytes) as LRESULT,
-                Some((patterns::COPYDATA, bytes)) => patterns::asked(hwnd, bytes) as LRESULT,
-                Some((actions::COPYDATA_RUN, bytes)) => match actions::asked(bytes) {
-                    Some(asked) if ASKED.with_borrow(|q| q.len() < 64) && PostMessageW(hwnd, WM_RUN_ACTION, 0, 0) != 0 => {
-                        ASKED.with_borrow_mut(|q| q.push_back((asked, spotlight::opened_over())));
-                        1
-                    }
-                    _ => 0,
-                },
-                _ => 0,
+            messages::received(lp).is_some_and(|m| accept(hwnd, m)) as LRESULT
+        }
+        WM_ASKED => {
+            if let Some(asked) = ASKED.with_borrow_mut(|q| q.pop_front()) {
+                do_asked(hwnd, asked);
             }
-        }
-        WM_RUN_ACTION => {
-            let Some((asked, target)) = ASKED.with_borrow_mut(|q| q.pop_front()) else { return 0 };
-            // It's for the window the bar was over. A launch is told which;
-            // a job acts on the one in front, so that one goes there first.
-            let ctx = actions::Ctx { hwnd, target, vk: VK_RETURN as u32 };
-            run_action(asked.action, &ctx, true, asked.picked);
-            0
-        }
-        WM_SPOTLIGHT_READY => {
-            spotlight::ready();
             0
         }
         WM_CLIPBOARD_ASKED => {
@@ -645,12 +757,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let Some(request) = clipboard::next_request() else { return 0 };
             exclusive(hwnd, "clipboard", || {
+                let what = request.0;
                 let result = clipboard::run(hwnd, request);
                 ui::set_busy(None);
                 if let Err(e) = result {
-                    let e = cleanup::redact(&e, &settings::get());
-                    log!("clipboard: {e}");
-                    ui::notify(&e, ui::Kind::Error);
+                    log!("clipboard: {what:?} failed"); // `e` may name a file
+                    ui::notify(&cleanup::redact(&e, &settings::get()), ui::Kind::Error);
                 }
             });
             0
@@ -670,33 +782,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             jobs::show_failures();
             0
         }
-        WM_PAUSE_HOTKEYS => {
-            PAUSED.set(wp);
-            log!("shortcuts {}", if wp != 0 { "paused for recording" } else { "resumed" });
-            if wp != 0 {
-                SetTimer(hwnd, TIMER_RECORDING, 500, None);
-            } else {
-                KillTimer(hwnd, TIMER_RECORDING);
-            }
-            if let Err(e) = register_hotkeys(hwnd) {
-                log!("{e}");
-                ui::notify(&e, ui::Kind::Error);
-            }
-            0
-        }
-        WM_RELOAD_SETTINGS => {
-            if reload_settings(hwnd) { 1 + settings::get().clip_history as isize } else { 0 }
-        }
         WM_TIMER if wp == TIMER_RECORDING => {
-            let title = if PAUSED.get() == PAUSE_FOR_BAR { spotlight::TITLE } else { SETTINGS_TITLE };
-            let recording = spotlight::find_titled(title);
-            if recording.is_null() || IsWindowVisible(recording) == 0 {
+            if !still_recording(PAUSED.get(), |title| IsWindowVisible(spotlight::find_titled(title)) != 0) {
                 KillTimer(hwnd, TIMER_RECORDING);
-                if PAUSED.replace(0) != 0 {
+                if PAUSED.take().is_some() {
                     log!("shortcuts resumed (recording window closed)");
-                    if let Err(e) = register_hotkeys(hwnd) {
-                        log!("{e}");
-                    }
+                    let _ = register_hotkeys(hwnd);
                 }
             }
             0
@@ -717,16 +808,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let s = settings::get();
             cleanup::idle_check(&s);
             dictation::engine::idle_check(&s);
-            0
-        }
-        WM_CALIBRATE => {
-            if !BUSY.get() {
-                BUSY.set(true);
-                calibrate::run(hwnd, wp != 1);
-                BUSY.set(false);
-                dictation::session::job_ended(hwnd);
-                run_pending(hwnd);
-            }
             0
         }
         WM_RENDERFORMAT => {
@@ -761,6 +842,103 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// Another process asks for something: checks it, and does it from our own
+/// queue so the sender isn't kept waiting. Whether it will be done.
+fn accept(hwnd: HWND, message: ToTray) -> bool {
+    ask_self(hwnd, match message {
+        ToTray::Clipboard { what, id } => return clipboard::asked(hwnd, what, id),
+        ToTray::Dictation { what, id } => return dictation::asked(hwnd, what, id),
+        ToTray::Convert(what) => return converting::asked(hwnd, what),
+        ToTray::Pattern { id, text } => return patterns::asked(hwnd, &id, &text),
+        // Settings waits to hear that this process, which records the copies,
+        // follows the switch: so not from the queue.
+        ToTray::SettingsChanged { expect_capture: Some(expected) } => {
+            return confirms(reload_settings(hwnd).then(|| settings::get().clip_history), expected);
+        }
+        ToTray::Quit => return unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0,
+        ToTray::Run { command, picked } => match actions::asked(&command, picked) {
+            Some(asked) => Asked::Run(asked, spotlight::opened_over()),
+            None => return false,
+        },
+        ToTray::Calibrate { interactive } => Asked::Calibrate { interactive },
+        ToTray::PauseHotkeys(recorder) => Asked::PauseHotkeys(recorder),
+        ToTray::SettingsChanged { expect_capture: None } => Asked::ReloadSettings,
+        ToTray::WindowReady => Asked::WindowReady,
+        ToTray::OpenSettings => Asked::OpenSettings,
+    })
+}
+
+/// Whether copies are recorded as `expected`, going by the settings just
+/// loaded (None if they couldn't be).
+fn confirms(loaded: Option<bool>, expected: bool) -> bool {
+    loaded == Some(expected)
+}
+
+/// Queues it. False if too many actions wait already: the others are quick,
+/// and one of them may be what turns the shortcuts on again.
+fn ask_self(hwnd: HWND, asked: Asked) -> bool {
+    let is_run = |a: &Asked| matches!(a, Asked::Run(..));
+    if is_run(&asked) && ASKED.with_borrow(|q| q.iter().filter(|a| is_run(a)).count() >= MAX_WAITING) {
+        return false;
+    }
+    if unsafe { PostMessageW(hwnd, WM_ASKED, 0, 0) } == 0 {
+        return false;
+    }
+    ASKED.with_borrow_mut(|q| q.push_back(asked));
+    true
+}
+
+fn do_asked(hwnd: HWND, asked: Asked) {
+    match asked {
+        Asked::Run(asked, target) => {
+            // It's for the window the bar was over. A launch is told which;
+            // a job acts on the one in front, so that one goes there first.
+            let ctx = actions::Ctx { hwnd, target, vk: VK_RETURN as u32 };
+            run_action(asked.action, &ctx, true, asked.picked);
+        }
+        Asked::Calibrate { interactive } => {
+            if !BUSY.get() {
+                BUSY.set(true);
+                calibrate::run(hwnd, interactive);
+                BUSY.set(false);
+                dictation::session::job_ended(hwnd);
+                run_pending(hwnd);
+            }
+        }
+        Asked::PauseHotkeys(recorder) => pause_hotkeys(hwnd, recorder),
+        Asked::ReloadSettings => {
+            reload_settings(hwnd);
+        }
+        Asked::WindowReady => spotlight::ready(),
+        Asked::OpenSettings => ui::open_settings(),
+    }
+}
+
+/// Turns the shortcuts off while `recorder` records one, or on again.
+fn pause_hotkeys(hwnd: HWND, recorder: Option<Recorder>) {
+    PAUSED.set(recorder);
+    log!("shortcuts {}", if recorder.is_some() { "paused for recording" } else { "resumed" });
+    unsafe {
+        if recorder.is_some() {
+            SetTimer(hwnd, TIMER_RECORDING, 500, None);
+        } else {
+            KillTimer(hwnd, TIMER_RECORDING);
+        }
+    }
+    if let Err(e) = register_hotkeys(hwnd) {
+        ui::notify(&e, ui::Kind::Error);
+    }
+}
+
+/// Whether the window the shortcuts are paused for still shows. The other one
+/// may too: that doesn't count.
+fn still_recording(paused: Option<Recorder>, shown: impl Fn(&str) -> bool) -> bool {
+    paused.is_some_and(|recorder| shown(match recorder {
+        Recorder::Settings => SETTINGS_TITLE,
+        Recorder::Search => spotlight::TITLE,
+    }))
+}
+
 /// The settings, for the log: only how many there are of what has a name, as
 /// the names are the user's.
 fn counts(s: &settings::Settings) -> String {
@@ -772,7 +950,7 @@ pub fn reload_settings(hwnd: HWND) -> bool {
     let s = match settings::try_load() {
         Ok(s) => s,
         Err(e) => {
-            log!("settings reload failed: {e}");
+            log!("settings reload failed");
             ui::notify(&e, ui::Kind::Error);
             return false;
         }
@@ -781,24 +959,20 @@ pub fn reload_settings(hwnd: HWND) -> bool {
     spotlight::prepare_shortcuts(&s.bindings);
     settings::set(s);
     if let Err(e) = register_hotkeys(hwnd) {
-        log!("{e}");
         ui::notify(&e, ui::Kind::Error);
     }
     ui::add_tray(hwnd);
     true
 }
 
-/// From the settings window or the search bar: posts a message to the tray.
-pub fn tell_tray(msg: u32, wp: usize) {
-    let h = find_running();
-    if !h.is_null() {
-        unsafe { PostMessageW(h, msg, wp, 0) };
+/// From the command line: asks the Drawer that runs, if one does. Whether
+/// there was one.
+fn ask_running(message: ToTray) -> bool {
+    let answer = to_tray(&message);
+    if answer == SendResult::Refused {
+        log!("the running Drawer didn't take a request from the command line");
     }
-}
-
-pub fn find_running() -> HWND {
-    let class = wide(CLASS);
-    unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
+    answer != SendResult::NotRunning
 }
 
 fn main() {
@@ -824,33 +998,26 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--import-copyq") {
-        if let Err(e) = clipboard::ask(clipboard::Do::ImportCopyq, "") {
-            log!("--import-copyq: {e}");
+        if clipboard::ask(clipboard::Do::ImportCopyq, "").is_err() {
+            log!("--import-copyq: Drawer isn't running, or didn't take it");
             std::process::exit(1);
         }
         return;
     }
     if args.iter().any(|a| a == "--quit") {
-        let h = find_running();
-        if !h.is_null() {
-            unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
-        }
+        ask_running(ToTray::Quit);
         return;
     }
     if args.iter().any(|a| a == "--settings" || a == "--settings-ui") {
         // open the running instance's settings window, or start and open it
-        let h = find_running();
-        if !h.is_null() {
-            unsafe { PostMessageW(h, ui::WM_TRAY, 0, WM_LBUTTONDBLCLK as isize) };
+        if ask_running(ToTray::OpenSettings) {
             return;
         }
     }
     let calibrate = args.iter().any(|a| a == "--calibrate");
     if calibrate {
         // calibrate against whatever has focus, saving the result (for scripts)
-        let h = find_running();
-        if !h.is_null() {
-            unsafe { PostMessageW(h, WM_CALIBRATE, 1, 0) };
+        if ask_running(ToTray::Calibrate { interactive: false }) {
             return;
         }
     }
@@ -868,13 +1035,12 @@ fn main() {
     let background = args.iter().any(|a| a == "--background");
     let open_settings = args.iter().any(|a| a == "--settings" || a == "--settings-ui") || (!background && !calibrate);
     if args.iter().any(|a| a == update::AFTER_UPDATE) {
-        update::wait_for_old(|| !find_running().is_null());
+        update::wait_for_old(|| !messages::find_tray().is_null());
     }
-    let h = find_running();
-    if !h.is_null() {
+    if !messages::find_tray().is_null() {
         log!("already running");
         if open_settings {
-            unsafe { PostMessageW(h, ui::WM_TRAY, 0, WM_LBUTTONDBLCLK as isize) };
+            ask_running(ToTray::OpenSettings);
         }
         return;
     }
@@ -894,23 +1060,21 @@ fn main() {
         settings::set(s);
 
         let inst = GetModuleHandleW(std::ptr::null());
-        let class = wide(CLASS);
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = inst;
-        wc.lpszClassName = class.as_ptr();
+        wc.lpszClassName = messages::TRAY_CLASS;
         RegisterClassW(&wc);
         // A hidden top-level window (not message-only): it owns the clipboard,
         // receives the hotkeys, and anchors the tray menu.
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, messages::TRAY_CLASS, messages::TRAY_CLASS, WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         let tc = wide("TaskbarCreated");
         TASKBAR_CREATED.set(RegisterWindowMessageW(tc.as_ptr()));
         ui::add_tray(hwnd);
         SetTimer(hwnd, TIMER_IDLE, 60_000, None);
         SetTimer(hwnd, TIMER_UPDATE, update::INTERVAL_MS, None);
         update::remove_old();
-        if let Err(e) = register_hotkeys(hwnd) {
-            log!("{e}");
+        if register_hotkeys(hwnd).is_err() {
             ui::open_settings(); // let the user pick a free shortcut
         }
         TRAY.set(hwnd);
@@ -934,7 +1098,7 @@ fn main() {
             ui::open_settings();
         }
         if calibrate {
-            PostMessageW(hwnd, WM_CALIBRATE, 1, 0);
+            ask_self(hwnd, Asked::Calibrate { interactive: false });
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
