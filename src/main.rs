@@ -90,7 +90,7 @@ thread_local! {
     static LAST_EN: Cell<isize> = const { Cell::new(0) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Shortcuts are off while this window records one: until it says it's
-    /// done, or is no longer shown.
+    /// done, or is seen not to (`messages::is_recording`).
     static PAUSED: Cell<Option<Recorder>> = const { Cell::new(None) };
     /// A hotkey pressed while a job was waiting for the user (the snip);
     /// it cancels the wait and runs once the job has finished.
@@ -783,10 +783,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_TIMER if wp == TIMER_RECORDING => {
-            if !still_recording(PAUSED.get(), |title| IsWindowVisible(spotlight::find_titled(title)) != 0) {
+            if !still_recording(PAUSED.get(), |title| messages::is_recording(spotlight::find_titled(title))) {
                 KillTimer(hwnd, TIMER_RECORDING);
                 if PAUSED.take().is_some() {
-                    log!("shortcuts resumed (recording window closed)");
+                    log!("shortcuts resumed (their window doesn't record any more)");
                     let _ = register_hotkeys(hwnd);
                 }
             }
@@ -930,10 +930,10 @@ fn pause_hotkeys(hwnd: HWND, recorder: Option<Recorder>) {
     }
 }
 
-/// Whether the window the shortcuts are paused for still shows. The other one
-/// may too: that doesn't count.
-fn still_recording(paused: Option<Recorder>, shown: impl Fn(&str) -> bool) -> bool {
-    paused.is_some_and(|recorder| shown(match recorder {
+/// Whether the window the shortcuts are paused for still records one. The
+/// other one may too: that doesn't count.
+fn still_recording(paused: Option<Recorder>, records: impl Fn(&str) -> bool) -> bool {
+    paused.is_some_and(|recorder| records(match recorder {
         Recorder::Settings => SETTINGS_TITLE,
         Recorder::Search => spotlight::TITLE,
     }))

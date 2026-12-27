@@ -18,7 +18,7 @@ mod texts;
 mod title_bar;
 mod tools;
 
-use crate::base::messages::{to_tray, SendResult, ToTray};
+use crate::base::messages::{to_tray, SendResult, ToTray, NOT_APPLIED};
 use crate::settings::{self, Settings};
 use crate::spotlight::control::Page;
 use gpui_kit::component::{
@@ -54,8 +54,7 @@ fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, Strin
             let warning = if settings.clip_history != cfg(cx).clip_history || cx.global::<Current>().1.is_some() {
                 confirm_capture(settings.clip_history)
             } else {
-                to_tray(&ToTray::SettingsChanged { expect_capture: None });
-                None
+                to_tray(&ToTray::SettingsChanged { expect_capture: None }).or_warn(NOT_APPLIED)
             };
             cx.set_global(Current(settings, warning));
             Some(value)
