@@ -44,6 +44,8 @@ pub(crate) mod views;
 
 pub use shell::{run, session};
 
+use crate::platform::shell::LaunchOutcome;
+use crate::platform::wide;
 use sources::everything;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -53,10 +55,6 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 /// The search window's title; the tray finds the window by it.
 pub const TITLE: &str = "Drawer Spotlight";
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 /// The bar's window, if its process is running.
 pub fn find() -> HWND {
@@ -217,20 +215,21 @@ pub fn give_focus_back(before: HWND) -> bool {
 /// Opens an item a shortcut is bound to, through the source that found it,
 /// as Enter in the bar would. In the tray, on a launch thread: finding the
 /// item may read the app list or touch the disk, and the shell takes its time.
-pub fn open(saved: &bias::Saved) -> Result<(), String> {
+pub fn open(saved: &bias::Saved) -> LaunchOutcome {
     let cfg = crate::settings::get();
     let all = sources::all(&cfg);
     let Some(src) = all.iter().find(|s| s.name() == saved.source).cloned() else {
-        return Err(format!("{} can't be opened by a shortcut.", saved.title));
+        return LaunchOutcome::Failed(format!("{} can't be opened by a shortcut.", saved.title));
     };
-    let item = src.resolve(&saved.id).ok_or_else(|| {
-        if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
+    let Some(item) = src.resolve(&saved.id) else {
+        let error = if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
             crate::programs::EVERYTHING.find(&cfg).err()
         } else {
             None
         }
-        .unwrap_or_else(|| format!("{} is gone, so its shortcut does nothing.", saved.title))
-    })?;
+        .unwrap_or_else(|| format!("{} is gone, so its shortcut does nothing.", saved.title));
+        return LaunchOutcome::Failed(error);
+    };
     src.activate(&item, source::Activation::Open)
 }
 

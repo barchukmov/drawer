@@ -4,6 +4,7 @@
 //! flowing. Opening something waits for other programs (Explorer, a UAC
 //! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
+use crate::platform::shell::LaunchOutcome;
 use crate::actions::{Action, Ctx, How};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
@@ -48,7 +49,7 @@ pub fn run(action: &'static Action, ctx: &Ctx) {
         let c = *ctx;
         return launch(c.hwnd, action.id.into(), move || {
             let c = c; // all of it, so its Send counts
-            (action.run)(&c)
+            (action.run)(&c).into()
         });
     }
     let t = Instant::now();
@@ -57,29 +58,32 @@ pub fn run(action: &'static Action, ctx: &Ctx) {
         ui::set_busy(None); // else the busy icon is another job's
     }
     if let Err(e) = result {
-        ui::notify(&failed(action.id, t, &e), Kind::Error);
+        let e = cleanup::redact(&e, &settings::get());
+        log!("{} failed after {} ms: {e}", action.id, t.elapsed().as_millis());
+        ui::notify(&e, Kind::Error);
     }
 }
 
-/// Logs an error and returns it fit to show.
+/// A launch's error, fit to show. It may name a file, a link or a saved item,
+/// so the log gets only what failed and after how long.
 fn failed(what: &str, since: Instant, e: &str) -> String {
-    let e = cleanup::redact(e, &settings::get());
-    log!("{what} failed after {} ms: {e}", since.elapsed().as_millis());
-    e
+    log!("{what} failed after {} ms", since.elapsed().as_millis());
+    cleanup::redact(e, &settings::get())
 }
 
 /// Opens something on its own thread, so shortcuts and the search bar keep
 /// working meanwhile, however long it takes. `f` may use COM (Explorer, the
 /// shell); `pump_for` in it pumps that thread's own messages, as an STA must.
 /// An error comes back to the `tray` window as WM_LAUNCH_FAILED.
-pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> LaunchOutcome + Send + 'static) {
     let tray = tray as isize;
     let spawned = std::thread::Builder::new().name("launch".into()).spawn(move || {
         let t = Instant::now();
-        let _com = crate::spotlight::sources::apps::ComApartment::enter();
+        let _com = crate::platform::com::ComApartment::enter();
         match f() {
-            Ok(()) => pump_for(LINGER_MS),
-            Err(e) => {
+            LaunchOutcome::Opened => pump_for(LINGER_MS),
+            LaunchOutcome::Declined => {}
+            LaunchOutcome::Failed(e) => {
                 let e = failed(&what, t, &e);
                 FAILURES.lock().unwrap_or_else(|p| p.into_inner()).push(e);
                 unsafe { PostMessageW(tray as HWND, WM_LAUNCH_FAILED, 0, 0) };
@@ -95,16 +99,19 @@ pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> Result<(), String> +
 /// comes back through the receiver, for the window to act on. Never call the
 /// shell on a GPUI thread: starting a Store app pumps its messages, GPUI then
 /// runs a task inside the update that is waiting, and the process aborts.
-pub fn launch_then(what: String, f: impl FnOnce() -> Result<(), String> + Send + 'static) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+pub fn launch_then(what: String, f: impl FnOnce() -> LaunchOutcome + Send + 'static) -> futures::channel::oneshot::Receiver<LaunchOutcome> {
     let (tx, rx) = futures::channel::oneshot::channel();
     // If the thread can't start, `tx` is dropped and the receiver says so.
     let _ = std::thread::Builder::new().name("launch".into()).spawn(move || {
         let t = Instant::now();
-        let _com = crate::spotlight::sources::apps::ComApartment::enter();
-        let r = f().map_err(|e| failed(&what, t, &e));
-        let ok = r.is_ok();
-        let _ = tx.send(r);
-        if ok {
+        let _com = crate::platform::com::ComApartment::enter();
+        let outcome = match f() {
+            LaunchOutcome::Failed(e) => LaunchOutcome::Failed(failed(&what, t, &e)),
+            other => other,
+        };
+        let opened = outcome == LaunchOutcome::Opened;
+        let _ = tx.send(outcome);
+        if opened {
             pump_for(LINGER_MS);
         }
     });
@@ -112,8 +119,8 @@ pub fn launch_then(what: String, f: impl FnOnce() -> Result<(), String> + Send +
 }
 
 /// What a [`launch_then`] receiver gave, as one result.
-pub fn launched(r: Result<Result<(), String>, futures::channel::oneshot::Canceled>) -> Result<(), String> {
-    r.unwrap_or_else(|_| Err("Could not start a thread to open it.".into()))
+pub fn launched(r: Result<LaunchOutcome, futures::channel::oneshot::Canceled>) -> LaunchOutcome {
+    r.unwrap_or_else(|_| LaunchOutcome::Failed("Could not start a thread to open it.".into()))
 }
 
 /// On WM_LAUNCH_FAILED. Leaves the tray icon alone: it may be another job's.
@@ -292,7 +299,7 @@ mod tests {
                 let (mut apt, mut q) = (-1, 0);
                 unsafe { CoGetApartmentType(&mut apt, &mut q) };
                 let _ = tx.send((std::thread::current().id(), apt));
-                Err("failed".into())
+                LaunchOutcome::Failed("failed".into())
             });
         }
         for _ in 0..2 {

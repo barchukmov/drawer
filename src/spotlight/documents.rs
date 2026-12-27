@@ -352,7 +352,7 @@ mod tests {
     #[test]
     #[ignore]
     fn previews_real_documents() {
-        let _com = crate::spotlight::sources::apps::ComApartment::enter();
+        let _com = crate::platform::com::ComApartment::enter();
         for ext in ["pdf", "ai", "psd", "blend", "docx", "pptx", "xlsx"] {
             let files = crate::spotlight::sources::everything::newest(if ext == "psd" { "psd size:>3mb" } else { ext }, 8);
             let got: Vec<_> = files.iter().map(|p| {

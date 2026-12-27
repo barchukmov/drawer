@@ -13,6 +13,7 @@
 //! rewrite must never run elevated. The updater can't refresh it (that needs
 //! admin), so its part is kept small and versioned by `PROTOCOL`.
 
+use crate::platform::wide;
 use std::ffi::c_void;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
@@ -58,10 +59,6 @@ const TERMINAL_PUBLISHER: &str = "__8wekyb3d8bbwe";
 const TERMINAL_FAMILY: &str = "Microsoft.WindowsTerminal_8wekyb3d8bbwe";
 
 // ---------------------------------------------------------------- paths
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     unsafe {

@@ -9,6 +9,7 @@
 //! transparency (`draw`) and handed to Windows whole (`UpdateLayeredWindow`),
 //! which gives it smooth corners and a shadow.
 
+use crate::platform::wide;
 use crate::spotlight::control::Page;
 use crate::ui::Place;
 use gpui_kit::AssetSource as _;
@@ -102,10 +103,6 @@ thread_local! {
     static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// How loud it was, a bar for each moment, newest last.
     static LOUD: Cell<[f32; BARS]> = const { Cell::new([0.; BARS]) };
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 /// Whether Windows apps are in light mode (the Settings window follows the same switch).

@@ -1,6 +1,7 @@
 //! The user's saved items (`crate::saved_texts`), found by name. Picking one
 //! has the tray copy it.
 
+use crate::platform::shell::LaunchOutcome;
 use super::actions::{ActionHit, KIND};
 use crate::clipboard::store::{self, Kind};
 use crate::clipboard::window::title;
@@ -74,9 +75,9 @@ impl Source for Texts {
         Some(self.find(&query.text))
     }
 
-    fn activate(&self, item: &Item, _how: Activation) -> Result<(), String> {
-        let name = texts::name_of(&item.id).ok_or("not a saved item")?;
-        crate::clipboard::ask(crate::clipboard::Do::CopySaved, name)
+    fn activate(&self, item: &Item, _how: Activation) -> LaunchOutcome {
+        let Some(name) = texts::name_of(&item.id) else { return LaunchOutcome::Failed("not a saved item".into()) };
+        crate::clipboard::ask(crate::clipboard::Do::CopySaved, name).into()
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {

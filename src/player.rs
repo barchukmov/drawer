@@ -19,9 +19,7 @@ use windows_sys::Win32::Media::Audio::{
     waveOutClose, waveOutGetPosition, waveOutOpen, waveOutPause, waveOutPrepareHeader, waveOutReset, waveOutRestart, waveOutUnprepareHeader, waveOutWrite, CALLBACK_EVENT, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_DONE,
 };
 use windows_sys::Win32::Media::{MMTIME, MMTIME_0, TIME_SAMPLES};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
+use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
@@ -179,10 +177,8 @@ struct Shared {
 
 impl Shared {
     fn new(from: f64, length: f64) -> Shared {
-        let (event, job) = unsafe { (Handle(CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())), Handle(CreateJobObjectW(std::ptr::null(), std::ptr::null()))) };
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32) };
+        let event = Handle(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        let job = Handle(crate::platform::new_job());
         Shared { stop: AtomicBool::new(false), clock: Mutex::new(Clock { at: from, since: None, paused: false, end: if length > 0. { length.max(from) } else { f64::INFINITY } }), event, job }
     }
 

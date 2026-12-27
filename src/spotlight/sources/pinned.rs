@@ -3,6 +3,7 @@
 //! after the first time). The sources' own answers replace these copies
 //! when they come; the ranker drops the duplicate.
 
+use crate::platform::shell::LaunchOutcome;
 use crate::spotlight::bias;
 use crate::spotlight::item::{Item, Query};
 use crate::spotlight::source::{Activation, Source};
@@ -65,8 +66,8 @@ impl Source for Pinned {
         Ok(self.found(&query.text))
     }
 
-    fn activate(&self, _item: &Item, _how: Activation) -> Result<(), String> {
+    fn activate(&self, _item: &Item, _how: Activation) -> LaunchOutcome {
         // Items keep their own source's name, so this is never asked.
-        Err("Pinned items open through their own source.".into())
+        LaunchOutcome::Failed("Pinned items open through their own source.".into())
     }
 }

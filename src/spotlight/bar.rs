@@ -3,6 +3,7 @@
 //! file is previewed beside them (`preview`). It only wires the layers together: `engine`
 //! (sources + ranker) finds and orders, `views` draw, `chrome` frames.
 
+use crate::platform::shell::LaunchOutcome;
 use super::bias::{self, Bias};
 use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
 use super::control::Mode;
@@ -577,12 +578,10 @@ impl Bar {
         self.launching = true;
         let session = super::session();
         let (query, id) = (self.shown_for.clone(), item.id.clone());
-        let done = crate::jobs::launch_then(item.title.clone(), move || src.activate(&item, how));
+        let done = crate::jobs::launch_then("search result".into(), move || src.activate(&item, how));
         cx.spawn_in(window, async move |this, cx| {
             let r = crate::jobs::launched(done.await);
-            if r.is_ok() {
-                Self::record_pick(&query, &id);
-            }
+            record_open(&r, || Self::record_pick(&query, &id));
             if session.is_current() {
                 let _ = this.update(cx, |this, cx| this.launched(&query, r, cx));
             }
@@ -595,12 +594,12 @@ impl Bar {
         super::recent::remember(query);
     }
 
-    fn launched(&mut self, query: &str, r: Result<(), String>, cx: &mut Context<Self>) {
-        self.launching = false;
+    fn launched(&mut self, query: &str, outcome: LaunchOutcome, cx: &mut Context<Self>) {
+        let Some(result) = finish_launch(&mut self.launching, outcome) else { return };
         if self.query(cx) != query {
             return; // The user is already typing another search.
         }
-        match r {
+        match result {
             Ok(()) => {
                 (self.browsing, self.left) = (None, None);
                 super::hide();
@@ -1174,12 +1173,61 @@ impl Render for Bar {
     }
 }
 
+/// A successful pick belongs to the original query even if its session has ended.
+fn record_open(outcome: &LaunchOutcome, record_pick: impl FnOnce()) {
+    if *outcome == LaunchOutcome::Opened {
+        record_pick();
+    }
+}
+
+/// A declined prompt leaves the bar as it was, with no error to display.
+fn finish_launch(launching: &mut bool, outcome: LaunchOutcome) -> Option<Result<(), String>> {
+    *launching = false;
+    match outcome {
+        LaunchOutcome::Opened => Some(Ok(())),
+        LaunchOutcome::Declined => None,
+        LaunchOutcome::Failed(e) => Some(Err(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::{dragged, flip, height, name, saved, Bias, Command, FileHit, Item, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[test]
+    fn declined_launch_clears_busy_without_a_pick_recent_search_or_notice() {
+        use super::{finish_launch, record_open, LaunchOutcome};
+        let done = crate::jobs::launch_then("test".into(), || LaunchOutcome::Declined);
+        let outcome = crate::jobs::launched(futures::executor::block_on(done));
+        let (mut history, mut recent) = (0, 0);
+        record_open(&outcome, || {
+            history += 1;
+            recent += 1;
+        });
+        let mut launching = true;
+        assert_eq!(finish_launch(&mut launching, outcome), None);
+        assert!(!launching);
+        assert_eq!((history, recent), (0, 0));
+    }
+
+    #[test]
+    fn only_opened_items_count_as_picks_and_only_failures_show_errors() {
+        use super::{finish_launch, record_open, LaunchOutcome};
+        let mut picks = 0;
+        let mut launching = true;
+        record_open(&LaunchOutcome::Opened, || picks += 1);
+        assert_eq!(finish_launch(&mut launching, LaunchOutcome::Opened), Some(Ok(())));
+        assert!(!launching);
+        launching = true;
+        let failure = LaunchOutcome::Failed("failed".into());
+        record_open(&failure, || picks += 1);
+        assert_eq!(finish_launch(&mut launching, failure), Some(Err("failed".into())));
+        assert!(!launching);
+        assert_eq!(picks, 1);
+    }
 
     #[test]
     fn files_and_folders_drag_and_the_rest_does_not() {

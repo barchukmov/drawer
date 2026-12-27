@@ -56,7 +56,7 @@ impl Task {
 
     #[cfg(test)]
     pub fn alone() -> Task {
-        Task { id: u64::MAX - 1, tray: 0, stop: Arc::new(Stop { asked: AtomicBool::new(false), job: cleanup::new_job() as isize }) }
+        Task { id: u64::MAX - 1, tray: 0, stop: Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize }) }
     }
 
     /// Takes a program the task started: Cancel ends it.
@@ -95,7 +95,7 @@ pub fn cancel(id: u64) {
 /// Runs `f`, unless a task with the same `key` runs already. On the UI thread.
 pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, String> + Send + 'static) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: cleanup::new_job() as isize });
+    let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
     let id = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     {
         let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn cancel_ends_its_programs() {
         let ping = || std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: cleanup::new_job() as isize });
+        let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
         let task = Task { id: u64::MAX, tray: 0, stop: stop.clone() };
         RUNNING.lock().unwrap().push((task.id, "test".into(), stop));
         let t = Instant::now();

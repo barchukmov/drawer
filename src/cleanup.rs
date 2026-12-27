@@ -12,7 +12,7 @@ use serde_json::json;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Threading::*;
 
 /// Prompt for Gemini / Claude (from the AHK prototype).
@@ -135,22 +135,9 @@ pub fn own_model() -> Option<std::path::PathBuf> {
 pub fn job() -> HANDLE {
     let mut j = JOB.lock().unwrap();
     if *j == 0 {
-        *j = new_job() as isize;
+        *j = crate::platform::new_job() as isize;
     }
     *j as HANDLE
-}
-
-/// A job object: closed, or gone with Drawer, it ends the programs in it.
-pub fn new_job() -> HANDLE {
-    unsafe {
-        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if !h.is_null() {
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32);
-        }
-        h
-    }
 }
 
 fn alive(process: isize) -> bool {
@@ -170,8 +157,8 @@ pub fn start_server(cfg: &Settings) -> Result<(), String> {
     stop_server(); // a dead or stuck one of ours
     let cmd = format!("\"{}\" -m \"{model}\" --host 127.0.0.1 --port {} -c 8192 --no-webui", exe.display(), cfg.fluid_port);
     let dir = exe.parent().map(|d| d.as_os_str().to_owned()).unwrap_or_default();
-    let mut wcmd: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
-    let wdir: Vec<u16> = dir.to_string_lossy().encode_utf16().chain([0]).collect();
+    let mut wcmd = crate::platform::wide(&cmd);
+    let wdir = crate::platform::wide(&dir);
     let (process, pid) = unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;

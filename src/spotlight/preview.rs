@@ -72,7 +72,7 @@ pub async fn load(path: PathBuf, svg: SvgRenderer) -> Option<Content> {
     let reader = READER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         let run = move || {
-            let _com = super::sources::apps::ComApartment::enter();
+            let _com = crate::platform::com::ComApartment::enter();
             while let Ok(job) = rx.recv() {
                 let (path, svg, done) = rx.try_iter().last().unwrap_or(job);
                 let _ = done.send(read(&path, svg));
@@ -89,7 +89,7 @@ pub async fn load(path: PathBuf, svg: SvgRenderer) -> Option<Content> {
 fn read(path: &Path, svg: SvgRenderer) -> Option<Content> {
     if extension(path).is_some_and(|e| is_media(&e)) {
         start_of(path, 1)?;
-        let png = super::sources::apps::thumbnail_png(&path.to_string_lossy(), PICTURE_PX).or_else(|| documents::frame(path, PICTURE_PX));
+        let png = crate::platform::images::thumbnail_png(&path.to_string_lossy(), PICTURE_PX).or_else(|| documents::frame(path, PICTURE_PX));
         return Some(Content::Media(png.and_then(|b| Image::from_bytes(ImageFormat::Png, b).to_image_data(svg).ok())));
     }
     if let Some(ext) = extension(path).filter(|e| documents::is_document(e)) {
@@ -100,14 +100,14 @@ fn read(path: &Path, svg: SvgRenderer) -> Option<Content> {
             Some(Found::Jpeg(b)) => picture(ImageFormat::Jpeg, b),
             Some(Found::Text(t)) => text_of(t.as_bytes()).map(|t| Content::Text(t.into())),
             // Its program may have given Windows a way.
-            None => picture(ImageFormat::Png, super::sources::apps::thumbnail_png(&path.to_string_lossy(), PICTURE_PX)?),
+            None => picture(ImageFormat::Png, crate::platform::images::thumbnail_png(&path.to_string_lossy(), PICTURE_PX)?),
         };
     }
     if super::views::is_image(path) {
         let image = if extension(path).as_deref() == Some("svg") {
             Image::from_bytes(ImageFormat::Svg, start_of(path, SVG_BYTES)?)
         } else {
-            Image::from_bytes(ImageFormat::Png, super::sources::apps::thumbnail_png(&path.to_string_lossy(), PICTURE_PX)?)
+            Image::from_bytes(ImageFormat::Png, crate::platform::images::thumbnail_png(&path.to_string_lossy(), PICTURE_PX)?)
         };
         return image.to_image_data(svg).ok().map(Content::Picture);
     }

@@ -6,7 +6,7 @@
 //! enough to change the room.
 
 use crate::http;
-use crate::spotlight::sources::apps::shell_execute;
+use crate::platform::shell::{self, LaunchOutcome};
 
 /// Redirects to the room's link on zoom.us.
 const ROOM: &str = "https://meet.barchuk.mov";
@@ -18,7 +18,10 @@ pub fn open_room() -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e) => {
             crate::log!("Zoom room: {e}; opening it in the browser");
-            shell_execute("open", ROOM, None)
+            match shell::open(ROOM) {
+                LaunchOutcome::Failed(e) => Err(e),
+                _ => Ok(()),
+            }
         }
     }
 }
@@ -30,7 +33,10 @@ fn in_app() -> Result<(), String> {
     }
     let link = http::redirect(ROOM, (5_000, 5_000))?;
     let app = app_link(&link).ok_or("the redirect isn't to a Zoom meeting")?;
-    shell_execute("open", &app, None).map_err(|_| "the Zoom app didn't start".into())
+    match shell::open(&app) {
+        LaunchOutcome::Failed(_) => Err("the Zoom app didn't start".into()),
+        _ => Ok(()),
+    }
 }
 
 /// Whether something handles `zoommtg:` links; without this Windows would
@@ -38,7 +44,7 @@ fn in_app() -> Result<(), String> {
 fn installed() -> bool {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
-    let key: Vec<u16> = "zoommtg\\shell\\open\\command\0".encode_utf16().collect();
+    let key = crate::platform::wide(r"zoommtg\shell\open\command");
     unsafe { RegGetValueW(HKEY_CLASSES_ROOT, key.as_ptr(), null(), RRF_RT_REG_SZ, null_mut(), null_mut(), null_mut()) == 0 }
 }
 

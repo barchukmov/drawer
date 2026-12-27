@@ -297,7 +297,7 @@ pub fn selection(hwnd: HWND, pid: u32, expected: u32) -> Result<(String, bool, u
 }
 
 pub fn register(name: &str) -> u32 {
-    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let w = crate::platform::wide(name);
     unsafe { RegisterClipboardFormatW(w.as_ptr()) }
 }
 

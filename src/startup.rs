@@ -2,6 +2,7 @@
 //! one the installer writes. It alone says whether it's on, so Settings, the
 //! installer and Task Manager can't disagree.
 
+use crate::platform::wide;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::*;
@@ -10,10 +11,6 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Where Task Manager notes the entries turned off there.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const NAME: &str = "drawer";
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 /// Quiet: no Settings window (`main`).
 fn command(exe: &Path) -> String {

@@ -148,8 +148,8 @@ fn load(value: &str, cx: &App) {
 
 /// The icon as PNG bytes, on a thread of its own COM apartment.
 fn read_png(name: &str) -> Option<Vec<u8>> {
-    let _com = crate::spotlight::sources::apps::ComApartment::enter();
-    crate::spotlight::sources::apps::icon_png(name, PX)
+    let _com = crate::platform::com::ComApartment::enter();
+    crate::platform::images::icon_png(name, PX)
 }
 
 /// Thumbnails of image files, by path and time, so a changed file is read
@@ -206,13 +206,13 @@ fn thumb_reader() -> &'static mpsc::Sender<ThumbJob> {
     READER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<ThumbJob>();
         let run = move || {
-            let _com = crate::spotlight::sources::apps::ComApartment::enter();
+            let _com = crate::platform::com::ComApartment::enter();
             let mut waiting = Vec::new();
             loop {
                 // Newest first: those are the rows on screen now.
                 waiting.extend(rx.try_iter());
                 let Some((path, done)) = waiting.pop().or_else(|| rx.recv().ok()) else { return };
-                let _ = done.send(crate::spotlight::sources::apps::thumbnail_png(&path.to_string_lossy(), THUMB_PX));
+                let _ = done.send(crate::platform::images::thumbnail_png(&path.to_string_lossy(), THUMB_PX));
             }
         };
         let _ = std::thread::Builder::new().name("thumbnails".into()).spawn(run);

@@ -3,6 +3,7 @@
 //! Callers are on an STA thread with COM already initialized (`jobs::launch`),
 //! several at once when the user opens several things.
 
+use crate::platform::{shell::{self, LaunchOutcome}, wide};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -17,19 +18,15 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, SHGetKnownFolderPath, SHGetPathFromIDListW, ShellExecuteW,
+    FOLDERID_Desktop, SHGetKnownFolderPath, SHGetPathFromIDListW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW,
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, ASFW_ANY,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow, ASFW_ANY,
     SW_RESTORE,
 };
 
 // ---------------------------------------------------------------- helpers
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 unsafe fn from_wide_ptr(p: *const u16) -> String {
     if p.is_null() {
@@ -571,9 +568,7 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
         // Through the shell, as Explorer and AutoHotkey's Run do: wt.exe is an
         // app alias, and a profile set to run as administrator makes it re-launch
         // itself elevated, which works reliably from ShellExecute.
-        let (file, args) = (wide("wt.exe"), wide(&format!("-d \"{dir}\"")));
-        let r = unsafe { ShellExecuteW(null_mut(), null(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
-        if r as isize <= 32 {
+        if let LaunchOutcome::Failed(_) = shell::start_program("wt.exe", &format!("-d \"{dir}\"")) {
             return Err("Windows Terminal (wt.exe) not found".into());
         }
     }
@@ -603,11 +598,9 @@ pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> Result<(), String> {
     }
     // A trailing backslash would escape the closing quote.
     let args: Vec<String> = targets.iter().map(|t| format!("\"{}\"", if t.ends_with('\\') { format!("{t}.") } else { t.clone() })).collect();
-    let (file, args) = (wide(exe), wide(&args.join(" ")));
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let r = unsafe { ShellExecuteW(null_mut(), null(), file.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
-    if r as isize <= 32 {
-        return Err(format!("Could not start Zed (error {})", r as isize));
+    if let LaunchOutcome::Failed(e) = shell::start_program(exe, &args.join(" ")) {
+        return Err(format!("Zed: {e}"));
     }
     Ok(())
 }

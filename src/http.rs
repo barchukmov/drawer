@@ -1,13 +1,10 @@
 //! Minimal blocking HTTP(S) client on WinHTTP. Call it from a worker thread
 //! (see `crate::background`), never from the UI thread directly.
 
+use crate::platform::wide;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 struct Handle(*mut c_void);
 impl Drop for Handle {
