@@ -4,6 +4,9 @@
 pub mod commands;
 #[allow(dead_code)]
 pub mod content;
+// Until the lists move onto it.
+#[allow(dead_code)]
+pub mod cursor;
 #[allow(dead_code)]
 pub mod delivery;
 pub mod formats;
