@@ -1,11 +1,15 @@
 #![allow(dead_code)]
 #[path = "../src/base/mod.rs"]
 mod base;
+#[path = "../src/collections/mod.rs"]
+mod collections;
 // Only what the store needs of it: the rest of core stands on more.
 #[path = "../src/core"]
 mod core {
     pub mod content;
 }
+#[path = "../src/clipboard/hash.rs"]
+mod hash;
 #[path = "../src/spotlight/history.rs"]
 mod history;
 #[path = "../src/log.rs"]
@@ -16,7 +20,8 @@ mod picture;
 mod store;
 
 use std::{fs, path::PathBuf};
-use store::{Copied, Store};
+use collections::Policy as _;
+use store::{Copied, Copies, Store};
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {
@@ -28,16 +33,18 @@ fn fixture(name: &str) -> (Fixture, Store, PathBuf) {
     let dir = std::env::temp_dir().join(format!("drawer-audit-{name}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let guard = Fixture(dir.clone());
-    let mut s = Store::open(dir.clone()).unwrap();
-    s.add(
+    let mut s = Store::open(dir.clone(), Copies).unwrap();
+    s.copied(
         Copied::Text {
             text: "x".repeat(20000),
             html: None,
             rtf: None,
         },
         "fixture".into(),
-        5,
+        Some(5),
     )
+    .outcome
+    .whole()
     .unwrap();
     let payload = store::file(&dir, &store::read(&dir).unwrap()[0].id, "txt");
     assert!(payload.exists());
@@ -49,8 +56,8 @@ fn fixture(name: &str) -> (Fixture, Store, PathBuf) {
 fn damaged_index_preserves_payload() {
     let (dir, s, payload) = fixture("damage");
     drop(s);
-    fs::write(store::list_path(&dir.0), "{").unwrap();
-    let _ = Store::open(dir.0.clone());
+    fs::write(dir.0.join(Copies::LIST), "{").unwrap();
+    let _ = Store::open(dir.0.clone(), Copies);
     assert!(payload.exists());
 }
 
@@ -62,9 +69,9 @@ fn failed_clear_preserves_payload() {
     let _lock = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
-        .open(store::list_path(&dir.0))
+        .open(dir.0.join(Copies::LIST))
         .unwrap();
-    assert!(s.clear().is_err());
+    assert!(s.clear().outcome.whole().is_err());
     assert_eq!(store::read(&dir.0).unwrap().len(), 1);
     assert!(payload.exists());
 }
@@ -80,11 +87,11 @@ fn failed_write_does_not_publish_old_temp() {
     let _lock = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
-        .open(store::list_path(&dir.0))
+        .open(dir.0.join(Copies::LIST))
         .unwrap();
-    let result = s.clear();
+    let result = s.clear().outcome.whole();
     assert_ne!(
-        fs::read_to_string(store::list_path(&dir.0)).unwrap(),
+        fs::read_to_string(dir.0.join(Copies::LIST)).unwrap(),
         "stale"
     );
     assert!(result.is_err());

@@ -31,8 +31,8 @@ thread_local! {
 
 pub fn start() {
     let spawned = std::thread::Builder::new().name("clipboard".into()).spawn(|| unsafe {
-        if super::open_store().is_err() {
-            crate::log!("could not open clipboard history");
+        if let Err(why) = super::open_store() {
+            crate::log!("not watching the clipboard: {why:?}");
             return;
         }
         let class = crate::platform::wide("DrawerClipboardWatch");
@@ -78,14 +78,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let from = if fresh { FROM.take() } else { source_exe() };
-            let s = crate::settings::get();
-            if s.clip_history {
+            if crate::settings::get().clip_history {
                 if let Some(copied) = read(hwnd) {
-                    if super::submit(true, move |st| st.add(copied, app_name(&from), s.clipboard_limit()))
-                        .and_then(|rx| rx.recv().map_err(|_| "Clipboard history stopped.".to_owned())?)
-                        .is_err()
-                    {
-                        crate::log!("could not save clipboard entry");
+                    if let Err(why) = super::record(copied, app_name(&from)) {
+                        crate::log!("could not save clipboard entry: {why:?}");
                     }
                 }
             }

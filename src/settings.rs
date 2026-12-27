@@ -323,10 +323,10 @@ impl Settings {
         self.known("dictation_keep").then_some(self.dictation_keep as usize)
     }
 
-    /// How many copies the clipboard history keeps, besides the pinned: all of
-    /// them while that isn't known.
-    pub fn clipboard_limit(&self) -> usize {
-        if self.known("clipboard_keep") { (self.clip_keep as usize).max(1) } else { usize::MAX }
+    /// How many copies the clipboard history keeps, besides the pinned; None
+    /// if that isn't known.
+    pub fn clipboard_limit(&self) -> Option<usize> {
+        self.known("clipboard_keep").then_some(self.clip_keep as usize)
     }
 
     /// The shortcut of an item, by id.
@@ -925,7 +925,7 @@ mod tests {
         type Change = fn(&mut Settings);
         let cases: [(&str, &str, Limit, Change); 2] = [
             ("dictation_keep", "  dictation_keep = 1,000\t", |s| s.dictation_limit().unwrap_or(usize::MAX), |s| s.dictation_keep = 700),
-            ("clipboard_keep", "clipboard_keep=5000000000", |s| s.clipboard_limit(), |s| s.clip_keep = 700),
+            ("clipboard_keep", "clipboard_keep=5000000000", |s| s.clipboard_limit().unwrap_or(usize::MAX), |s| s.clip_keep = 700),
         ];
         for (key, line, limit, change) in cases {
             fs::write(&path, format!("copy_ms=500\r\n{line}\r\n")).unwrap();

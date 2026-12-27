@@ -107,7 +107,7 @@ fn problem(e: CleanError) -> Problem {
 mod tests {
     use super::*;
     use crate::clip;
-    use crate::clipboard::store::{self, Copied, Store};
+    use crate::clipboard::store::{self, Copied, Copies, Store};
     use crate::core::content::{Content, Origin};
     use crate::settings::Settings;
     use std::path::PathBuf;
@@ -187,7 +187,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drawer-test-steps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _gone = Temp(dir.clone());
-        let mut store = Store::open(dir.clone()).unwrap();
+        let mut store = Store::open(dir.clone(), Copies).unwrap();
         let cancel = Cancel::default();
         let step = find("test-shout").unwrap();
         for long in ["", &"ש".repeat(16 << 10)] {
@@ -196,7 +196,7 @@ mod tests {
                 (format!("done{long}\r\nend"), Ok(format!("DONE{long}\r\nEND"))),
                 (format!("start{long} fail"), Err("It didn't work")),
             ] {
-                store.add(Copied::Text { text: text.clone(), html: Some(b"<b>".to_vec()), rtf: None }, "Zed".into(), 100).unwrap();
+                store.copied(Copied::Text { text: text.clone(), html: Some(b"<b>".to_vec()), rtf: None }, "Zed".into(), Some(100)).outcome.whole().unwrap();
                 let id = store::read(&dir).unwrap()[0].id.clone();
                 let entry = store.get(&id).unwrap().clone();
                 let result = step.on(&entry.content, &context(&cancel, None));

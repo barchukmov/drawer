@@ -8,6 +8,7 @@
 //! `clipboard\saved`, written once by whoever saves it.
 
 use crate::clipboard::store::{self, Copied, Entry};
+use crate::collections::Record as _;
 use crate::core::content::{Body, Content, Origin};
 use crate::settings::{Secret, Settings};
 use crate::spotlight::bias::{Bias, Saved};

@@ -463,6 +463,11 @@ impl<P: Policy> Tx<'_, P> {
     }
 }
 
+/// For an entry kept in a folder without a list, its files as in one with it.
+pub fn loose_id<P: Policy>(dir: &Path) -> String {
+    new_id::<P>(dir, &Rows::default())
+}
+
 fn new_id<P: Policy>(dir: &Path, rows: &Rows<P::Record>) -> String {
     loop {
         let id = some_id();

@@ -15,8 +15,8 @@
 //!
 //! # The rules
 //!
-//! From `clipboard::store` and `dictation::store`, which don't use this yet.
-//! Kept here for every collection:
+//! From `clipboard::store`, which is built on this, and `dictation::store`, which
+//! isn't yet. Kept here for every collection:
 //!
 //! 1. **One damaged row stops everything.** Not JSON, not what the entry type
 //!    writes, an id that isn't ours or is there twice, a blank line: the list
@@ -60,7 +60,7 @@
 //!
 //! Nothing here logs what's in an entry, nor its id: only counts and outcomes.
 
-#![allow(dead_code)] // the stores move onto it one at a time
+#![allow(dead_code)] // dictation's part waits for it to move here
 
 mod change;
 mod collection;
@@ -76,7 +76,7 @@ mod tests;
 #[allow(unused_imports)]
 pub use self::{
     change::{Change, Names, Outcome, Refusal},
-    collection::{read, Collection, Policy, Removal, Tx},
+    collection::{loose_id, read, Collection, Policy, Removal, Tx},
     record::{is_id, Record},
     request::{About, Handles, Request},
     worker::{Reply, Worker},

@@ -138,7 +138,8 @@ impl Clipboard {
         self.loaded(store::read(&store::dir()), cx);
     }
 
-    /// Called only when the tray commits a change.
+    /// The list may be another one than what's shown: the tray changed it, or
+    /// found it changed.
     pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
         self._read = Some(cx.spawn(async move |this, cx| {
             let list = cx.background_executor().spawn(async { store::read(&store::dir()) }).await;
@@ -146,7 +147,7 @@ impl Clipboard {
         }));
     }
 
-    fn loaded(&mut self, list: std::io::Result<Vec<Entry>>, cx: &mut Context<Self>) {
+    fn loaded(&mut self, list: Result<Vec<Entry>, String>, cx: &mut Context<Self>) {
         match list {
             Ok(all) => {
                 let was = self.at();
@@ -158,7 +159,7 @@ impl Clipboard {
                 self.error = None;
                 self.place(was, cx);
             }
-            Err(e) => self.fail("reading the history", format!("Could not read clipboard history: {e}"), cx),
+            Err(e) => self.fail("reading the history", e, cx),
         }
     }
 

@@ -102,6 +102,7 @@ const LAYERS: &[(&str, Layer)] = &[
 
     ("saved_texts", Collections),
     ("clipboard::store", Collections),
+    ("clipboard::hash", Collections),
     ("dictation::store", Collections),
 
     ("calibrate", Features),
@@ -175,9 +176,9 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("bindings", "spotlight::sources::everything", 1),
     ("clip", "log", 3),
     ("clipboard", "jobs", 1),
-    ("clipboard", "main", 4),
+    ("clipboard", "main", 3),
     ("clipboard", "spotlight", 2),
-    ("clipboard", "ui", 4),
+    ("clipboard", "ui", 5),
     ("clipboard::capture", "clipboard", 2),
     ("clipboard::capture", "clipboard::store", 1),
     ("clipboard::capture", "log", 5),

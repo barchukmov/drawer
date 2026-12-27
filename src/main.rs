@@ -523,6 +523,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_CLIPBOARD_ASKED => {
+            clipboard::show_problems();
             if BUSY.get() {
                 return 0;
             }
