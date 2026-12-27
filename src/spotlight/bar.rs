@@ -3,7 +3,7 @@
 //! file is previewed beside them (`preview`). It only wires the layers together: `engine`
 //! (sources + ranker) finds and orders, `views` draw, `chrome` frames.
 
-use super::bias;
+use super::bias::{self, Bias};
 use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
 use super::control::Mode;
 use super::engine;
@@ -60,6 +60,37 @@ fn folder_of(item: &Item) -> Option<String> {
     dir.map(|d| d.display().to_string())
 }
 
+fn saved(item: &Item) -> bias::Saved {
+    bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() }
+}
+
+/// Pins it, pushes it down or favors its folder, or undoes that: the opposite
+/// of what the user saw (`shown`), which the file (`b`) may not say.
+fn flip(b: &mut Bias, action: Command, item: &Item, shown: &Bias) {
+    match action {
+        Command::Pin => b.set_pinned(saved(item), shown.pin_index(&item.id).is_none()),
+        Command::Bury => b.set_buried(saved(item), !shown.is_buried(&item.id)),
+        Command::FavoriteFolder => {
+            if let Some(f) = folder_of(item) {
+                b.set_favorite_folder(&f, !shown.is_favorite_folder(&f));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Enter in the nickname box. Empty, it removes the item's nicknames, but only
+/// if the box opened with one (`had`): else they came since, unseen.
+fn name(b: &mut Bias, item: &Item, typed: &str, had: bool) -> Result<(), String> {
+    if !typed.trim().is_empty() {
+        return b.set_nick(typed, saved(item));
+    }
+    if had {
+        b.nicks.retain(|n| n.item.id != item.id);
+    }
+    Ok(())
+}
+
 /// The files a result is dragged out as; none if it isn't any.
 fn dragged(item: &Item) -> Vec<std::path::PathBuf> {
     match item.data::<FileHit>() {
@@ -78,6 +109,17 @@ struct Menu {
     at: Point<Pixels>,
     /// The entry the arrow keys are on.
     on: Option<usize>,
+    /// The bias its entries are named after.
+    shown: Arc<Bias>,
+}
+
+/// A nickname being typed.
+struct Naming {
+    item: Item,
+    /// The query to go back to.
+    query: String,
+    /// The box opened with a nickname in it.
+    had: bool,
 }
 
 pub(crate) struct Bar {
@@ -115,8 +157,9 @@ pub(crate) struct Bar {
     looking: Option<preview::Key>,
     _look: Option<Task<()>>,
     menu: Option<Menu>,
-    /// Typing a nickname for this item; the query to go back to.
-    naming: Option<(Item, String)>,
+    naming: Option<Naming>,
+    /// The bias the rows were last drawn with.
+    shown: Arc<Bias>,
     /// Recording a shortcut for this item. The keys go to `focus`
     /// (the window), not the query box.
     recording: Option<Item>,
@@ -190,6 +233,7 @@ impl Bar {
             _look: None,
             menu: None,
             naming: None,
+            shown: bias::current(),
             recording: None,
             focus: cx.focus_handle(),
             bindings: Vec::new(),
@@ -230,7 +274,7 @@ impl Bar {
         self.notice = None;
         self.enter = None;
         self.finish_recording(None, false, window, cx);
-        if let Some((_, query)) = self.naming.take() {
+        if let Some(Naming { query, .. }) = self.naming.take() {
             self.input.update(cx, |s, cx| s.set_value(query, window, cx));
         }
     }
@@ -562,9 +606,8 @@ impl Bar {
                 super::hide();
             }
             Err(e) => {
-                crate::log!("spotlight: {e}");
-                self.errors = vec![e];
-                cx.notify();
+                crate::log!("spotlight: could not open a result");
+                self.show_error(e, cx);
             }
         }
     }
@@ -580,20 +623,19 @@ impl Bar {
         cx.notify();
     }
 
-    fn bias_action(&mut self, ix: usize, action: Command, window: &mut Window, cx: &mut Context<Self>) {
+    /// `shown`: the bias as the user saw it when choosing this.
+    fn bias_action(&mut self, ix: usize, action: Command, shown: &Bias, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.items.get(ix).cloned() else { return };
         self.selected = ix;
         self.moved = true;
         self.hovered = None;
         self.look(false, cx);
-        let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
         let done = match action {
-            Command::Pin => bias::update(|b| b.toggle_pin(saved)),
-            Command::Bury => bias::update(|b| b.toggle_buried(saved)),
-            Command::FavoriteFolder => match folder_of(&item) {
-                Some(f) => bias::update(|b| b.toggle_favorite_folder(&f)),
-                None => Err(format!("{} isn't in a folder.", item.title)),
-            },
+            Command::FavoriteFolder if folder_of(&item).is_none() => {
+                crate::log!("spotlight: no folder to favor");
+                return self.show_error(format!("{} isn't in a folder.", item.title), cx);
+            }
+            Command::Pin | Command::Bury | Command::FavoriteFolder => bias::update(|b| flip(b, action, &item, shown)),
             Command::ResetRank => super::history::reset(&item.id),
             Command::Convert => {
                 if let Some(h) = item.data::<FileHit>() {
@@ -608,14 +650,20 @@ impl Bar {
                         let name = crate::saved_texts::name_of(&item.id).unwrap_or_default();
                         match crate::clipboard::ask(crate::clipboard::Do::CopySaved, name) {
                             Ok(()) => super::hide(),
-                            Err(e) => self.show_error(e, cx),
+                            Err(e) => {
+                                crate::log!("spotlight: could not copy a saved item");
+                                self.show_error(e, cx);
+                            }
                         }
                     }
                     Some(url) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(url));
                         super::hide();
                     }
-                    None => self.show_error(format!("{} has no URL.", item.title), cx),
+                    None => {
+                        crate::log!("spotlight: no URL to copy");
+                        self.show_error(format!("{} has no URL.", item.title), cx);
+                    }
                 }
                 return;
             }
@@ -625,14 +673,16 @@ impl Bar {
             }
             Command::Nickname => {
                 // The query box takes the nickname; Enter saves, Esc cancels.
-                // From the file: left empty, the box removes the nicknames,
-                // so it can't be empty just because they couldn't be read.
+                // From the file: the box can't be empty just because the
+                // nicknames couldn't be read.
                 let current = match bias::load() {
                     Ok(b) => b.nicks_of(&item.id).next().unwrap_or_default().to_string(),
-                    Err(e) => return self.show_error(e, cx),
+                    Err(e) => {
+                        crate::log!("search bias: {e}");
+                        return self.show_error(e, cx);
+                    }
                 };
-                let query = self.query(cx);
-                self.naming = Some((item, query));
+                self.naming = Some(Naming { item, query: self.query(cx), had: !current.is_empty() });
                 self.input.update(cx, |s, cx| {
                     s.set_value(current, window, cx);
                     s.focus(window, cx);
@@ -647,9 +697,14 @@ impl Bar {
         match done {
             Ok(()) => {
                 self.errors.clear();
+                // The same keys again undo it, even before it's drawn.
+                self.shown = bias::current();
                 self.rerank(cx);
             }
-            Err(e) => self.show_error(e, cx),
+            Err(e) => {
+                crate::log!("spotlight: {e}"); // from the files, which name no item
+                self.show_error(e, cx);
+            }
         }
     }
 
@@ -659,6 +714,7 @@ impl Bar {
         // Only items the tray can find again by id can be opened by a shortcut.
         let sources = super::sources::all(&crate::settings::load());
         if !sources.iter().find(|s| s.name() == item.source).is_some_and(|s| s.resolve(&item.id).is_some()) {
+            crate::log!("spotlight: not an item a shortcut can open");
             return self.show_error(format!("{} can't have a shortcut.", item.title), cx);
         }
         self.recording = Some(item);
@@ -676,11 +732,12 @@ impl Bar {
         if change {
             if let Some(h) = hotkey {
                 if let Err(e) = bindings::check_free(h) {
+                    crate::log!("spotlight: {e}");
                     self.recording = Some(item); // try another combination
                     return self.show_error(e, cx);
                 }
             }
-            let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
+            let saved = saved(&item);
             match crate::settings::edit(|s| match hotkey {
                 Some(h) => s.bind(h, saved),
                 None => {
@@ -707,34 +764,29 @@ impl Bar {
         cx.notify();
     }
 
+    /// Not logged here: it may name the item, which the log must not.
     fn show_error(&mut self, e: String, cx: &mut Context<Self>) {
-        crate::log!("spotlight: {e}");
         self.errors = vec![e];
         cx.notify();
     }
 
     /// Ends nickname typing: saves it (if `save`) and brings the query back.
     fn finish_naming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((item, query)) = self.naming.take() else { return };
+        let Some(Naming { item, query, had }) = self.naming.take() else { return };
         let mut result = Ok(());
         if save {
-            let nick = self.query(cx);
-            let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
+            let typed = self.query(cx);
             let mut named = Ok(());
-            let saving = bias::update(|b| {
-                if nick.trim().is_empty() {
-                    // An empty name removes the item's nicknames.
-                    b.nicks.retain(|n| n.item.id != saved.id);
-                } else {
-                    named = b.set_nick(&nick, saved);
-                }
-            });
+            let saving = bias::update(|b| named = name(b, &item, &typed, had));
             result = saving.and(named);
         }
         self.input.update(cx, |s, cx| s.set_value(query, window, cx));
         match result {
             Ok(()) => self.rerank(cx),
-            Err(e) => self.show_error(e, cx),
+            Err(e) => {
+                crate::log!("search bias: {e}");
+                self.show_error(e, cx);
+            }
         }
     }
 
@@ -745,7 +797,7 @@ impl Bar {
             Command::Reveal => self.enter(Activation::Reveal, window, cx),
             Command::Admin => self.enter(Activation::Admin, window, cx),
             _ if self.items.is_empty() => {}
-            _ => self.bias_action(self.selected, command, window, cx),
+            _ => self.bias_action(self.selected, command, &self.shown.clone(), window, cx),
         }
     }
 
@@ -758,7 +810,10 @@ impl Bar {
                 Recorded::Cancel => self.finish_recording(None, false, window, cx),
                 Recorded::Clear => self.finish_recording(None, true, window, cx),
                 Recorded::Set(h) => self.finish_recording(Some(h), true, window, cx),
-                Recorded::Refused(why) => self.show_error(why.into(), cx),
+                Recorded::Refused(why) => {
+                    crate::log!("spotlight: {why}");
+                    self.show_error(why.into(), cx);
+                }
             }
             return;
         }
@@ -841,8 +896,7 @@ impl Bar {
 
     /// What can be said about an item, but for pinning, which has a button of
     /// its own: the row's menu.
-    fn menu_entries(item: &Item) -> Vec<(Command, &'static str, &'static str)> {
-        let b = bias::current();
+    fn menu_entries(item: &Item, b: &Bias) -> Vec<(Command, &'static str, &'static str)> {
         let mut all = Vec::new();
         if item.data::<FileHit>().is_some_and(|h| !h.is_dir && super::convert::takes(&h.path)) {
             all.push((Command::Convert, "refresh-cw", "Convert"));
@@ -867,7 +921,8 @@ impl Bar {
     fn open_menu(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.select(ix, cx);
         let Some(item) = self.items.get(ix) else { return };
-        self.menu = Some(Menu { id: item.id.clone(), entries: Self::menu_entries(item), at, on: None });
+        let shown = bias::current();
+        self.menu = Some(Menu { id: item.id.clone(), entries: Self::menu_entries(item, &shown), at, on: None, shown });
         cx.notify();
     }
 
@@ -883,7 +938,7 @@ impl Bar {
         cx.notify();
         let ix = self.items.iter().position(|i| i.id == menu.id);
         if let (Some(ix), Some(entry)) = (ix, menu.entries.get(n)) {
-            self.bias_action(ix, entry.0, window, cx);
+            self.bias_action(ix, entry.0, &menu.shown, window, cx);
         }
     }
 
@@ -942,7 +997,7 @@ impl Bar {
     /// with the rest. The buttons show on the selected row and on the one
     /// under the mouse; elsewhere only the pin of a pinned item. Hidden ones
     /// keep their space, so a row's title doesn't shift.
-    fn bias_controls(&self, ix: usize, item: &Item, b: &bias::Bias, selected: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn bias_controls(&self, ix: usize, item: &Item, b: &Bias, selected: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
         let pinned = b.pin_index(&item.id).is_some();
@@ -964,7 +1019,7 @@ impl Bar {
             .flex_shrink_0()
             .children(bound.map(|h| div().px_1p5().rounded(px(4.)).bg(cx.theme().secondary).text_xs().text_color(muted).child(describe(h))))
             .child(button("pin", "pin", pinned, if pinned { "Unpin" } else { "Pin to the top" }, Some(Command::Pin)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.bias_action(ix, Command::Pin, window, cx);
+                this.bias_action(ix, Command::Pin, &this.shown.clone(), window, cx);
                 cx.stop_propagation();
             })))
             .child(button("more", "ellipsis", false, "More", None).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -973,7 +1028,7 @@ impl Bar {
             })))
     }
 
-    fn render_row(&self, ix: usize, item: &Item, b: &bias::Bias, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_row(&self, ix: usize, item: &Item, b: &Bias, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let selected = ix == self.selected;
         let controls = self.bias_controls(ix, item, b, selected, cx);
         let content = self.views.get(item.kind).row(item, cx);
@@ -1007,6 +1062,7 @@ impl Bar {
                 let Some(item) = this.items.get(ix).cloned() else { return };
                 let this = cx.weak_entity();
                 crate::drag::press(ev.position, move || dragged(&item), move |e, cx| {
+                    crate::log!("spotlight: could not drag a result");
                     let _ = this.update(cx, |this, cx| this.show_error(e, cx));
                 });
             }))
@@ -1089,6 +1145,7 @@ impl Bar {
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let b = bias::current();
+        self.shown = b.clone();
         let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, &b, cx).into_any_element()).collect();
         let empty = self.no_results().then(|| chrome::message("search", "No results", cx));
         let list = (self.panel || self.rows() > 0).then(|| div().id("results").size_full().py(px(LIST_PAD)).overflow_y_scroll().track_scroll(&self.scroll).children(empty).children(rows));
@@ -1098,7 +1155,7 @@ impl Render for Bar {
         let chip = |text: String, bg: Hsla| div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(bg).text_sm().child(text).into_any_element();
         let (icon, extras) = match (&self.recording, &self.naming) {
             (Some(item), _) => ("keyboard", vec![chip(format!("Shortcut for {}", item.title), theme.primary.opacity(0.18))]),
-            (None, Some((item, _))) => ("tag", vec![chip(format!("Nickname for {}", item.title), theme.secondary)]),
+            (None, Some(Naming { item, .. })) => ("tag", vec![chip(format!("Nickname for {}", item.title), theme.secondary)]),
             _ => ("search", vec![]),
         };
         chrome::frame(cx)
@@ -1120,7 +1177,7 @@ impl Render for Bar {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{dragged, height, FileHit, Item, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::{dragged, flip, height, name, saved, Bias, Command, FileHit, Item, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1131,6 +1188,44 @@ mod tests {
         assert_eq!(dragged(&item(Arc::new(hit(r"C:\a\b.txt", false)))), [PathBuf::from(r"C:\a\b.txt")]);
         assert_eq!(dragged(&item(Arc::new(hit(r"C:\a", true)))), [PathBuf::from(r"C:\a")]);
         assert!(dragged(&item(Arc::new(()))).is_empty());
+    }
+
+    fn file(path: &str) -> Item {
+        Item::new("everything", "file", path.into(), "x".into(), String::new(), 0, Arc::new(FileHit { path: path.into(), is_dir: false, size: None, modified: None }))
+    }
+
+    /// The button says "Pin to the top", so it never unpins; the same for the
+    /// others, and the other way around.
+    #[test]
+    fn an_action_does_what_its_label_said() {
+        let item = file(r"C:\a\b.txt");
+        let blank = Bias::default(); // as after a failed read
+        for action in [Command::Pin, Command::Bury, Command::FavoriteFolder] {
+            let mut done = Bias::default();
+            done.set_pinned(saved(&file(r"C:\other")), true);
+            let undone = done.clone();
+            flip(&mut done, action, &item, &blank);
+            assert_ne!(done, undone, "{action:?}");
+            let mut b = done.clone();
+            flip(&mut b, action, &item, &blank); // it's so already
+            assert_eq!(b, done, "{action:?}");
+            flip(&mut b, action, &item, &done);
+            assert_eq!(b, undone, "{action:?}");
+            flip(&mut b, action, &item, &done); // undone already
+            assert_eq!(b, undone, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_nickname_removes_only_those_that_were_seen() {
+        let (item, other) = (file(r"C:\a"), file(r"C:\b"));
+        let mut b = Bias::default();
+        name(&mut b, &item, "one", false).unwrap();
+        name(&mut b, &other, "two", false).unwrap();
+        name(&mut b, &item, " ", false).unwrap();
+        assert_eq!(b.nicks.len(), 2);
+        name(&mut b, &item, " ", true).unwrap();
+        assert!(b.nicks_of(&item.id).next().is_none() && b.nicks_of(&other.id).eq(["two"]));
     }
 
     #[test]

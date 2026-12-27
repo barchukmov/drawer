@@ -56,6 +56,14 @@ fn change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias)) {
     });
 }
 
+/// What's wrong with the bias list's file, if anything, for where what's in it
+/// is shown (`what`: the panel's search finds it by that).
+pub(super) fn problem_row(what: &'static str) -> Option<SettingItem> {
+    let e = SharedString::from(bias::problem()?);
+    let row = SettingItem::render(move |_, _, cx| div().w_full().text_sm().text_color(cx.theme().danger).child(e.clone()));
+    Some(row.id(SharedString::from(format!("bias-problem-{what}"))).keywords([what]))
+}
+
 /// The button under a list. `what` is the list's title: the panel's search
 /// finds the button by it too.
 fn add_row(what: &'static str, label: &'static str, name: &'static str, add: fn(&mut Window, &mut App)) -> SettingItem {
@@ -89,11 +97,7 @@ fn pinned_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Pinned";
     SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.pinned, ("pin-off", "Unpin"), Some(Bias::move_pin), |b| &mut b.pinned)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
-            change(w, cx, |b| {
-                if b.pin_index(&item.id).is_none() {
-                    b.toggle_pin(item);
-                }
-            })
+            change(w, cx, |b| b.set_pinned(item, true))
         });
     }))
 }
@@ -102,11 +106,7 @@ fn buried_items_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Pushed-down items";
     SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.buried_items, ("x", "Bring back"), None, |b| &mut b.buried_items)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
-            change(w, cx, |b| {
-                if !b.is_buried(&item.id) {
-                    b.toggle_buried(item);
-                }
-            })
+            change(w, cx, |b| b.set_buried(item, true))
         });
     }))
 }
@@ -340,11 +340,7 @@ fn favorites_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Favorite folders";
     SettingGroup::new().title(TITLE).items(folder_rows(TITLE, &b.favorite_folders, |b| &mut b.favorite_folders)).item(add_row(TITLE, "Add folder…", "folder-plus", |window, cx| {
         pick_path(true, window, cx, |p, w, cx| {
-            change(w, cx, |b| {
-                if !b.is_favorite_folder(&p) {
-                    b.toggle_favorite_folder(&p);
-                }
-            })
+            change(w, cx, |b| b.set_favorite_folder(&p, true))
         });
     }))
 }
@@ -382,18 +378,19 @@ fn buried_folders_group(b: &Bias) -> SettingGroup {
 
 pub fn page(cx: &App) -> SettingPage {
     let b = bias::current();
+    // Always a group, if an empty one, which doesn't show: the others keep
+    // their places, and with them what's being typed.
+    let problem = SettingGroup::new().items(problem_row("Pins and nicknames"));
+    // With nothing to show of the file, only what's wrong: not empty lists.
+    let unknown = bias::problem().is_some() && b.is_unset();
+    let lists = [pinned_group(&b), nicknames_group(&b, cx), favorites_group(&b), buried_folders_group(&b), buried_items_group(&b)];
     let ranks = add_row("Ranking", "Show ranking…", "list-ordered", super::ranking::show);
     let clear = add_row("Recent searches", "Clear recent searches", "rotate-ccw", |window, cx| {
         if let Err(e) = crate::spotlight::recent::clear() {
             window.push_notification(Notification::error(e), cx);
         }
     });
-    SettingPage::new("Search").icon(icon("search")).groups([
-        pinned_group(&b),
-        nicknames_group(&b, cx),
-        favorites_group(&b),
-        buried_folders_group(&b),
-        buried_items_group(&b),
+    SettingPage::new("Search").icon(icon("search")).group(problem).groups(lists.map(|g| if unknown { SettingGroup::new() } else { g })).groups([
         SettingGroup::new().title("Ranking").item(ranks),
         SettingGroup::new().title("Recent searches").item(clear),
         SettingGroup::new().title("Everything").item(program_field(&crate::programs::EVERYTHING)),

@@ -47,6 +47,9 @@ pub const NICK_TITLE: f32 = 4_000.;
 /// folder of that name anywhere; paths (and %VARS%) match that folder.
 pub const DEFAULT_BURIED: &[&str] = &["node_modules", ".git", "target", "$recycle.bin", "%TEMP%", "AppData", r"Windows\WinSxS", r".cargo\registry"];
 
+/// The file's first line.
+const HEADING: &str = "# drawer search bias: pin / nick / bury / favorite-folder / buried-folder, tab-separated";
+
 /// An item, as the bias list remembers it: enough to find it again and to
 /// name it in settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -201,16 +204,24 @@ impl Bias {
 
     // -------------------------------------------------------- changes ----
 
-    pub fn toggle_pin(&mut self, item: Saved) {
-        match self.pin_index(&item.id) {
-            Some(i) => {
-                self.pinned.remove(i);
-            }
-            None => {
-                self.buried_items.retain(|s| s.id != item.id);
-                self.pinned.push(item);
-            }
+    // Each says what the user wants, not "the other way around": what they saw
+    // may not be what the file says. If it's so already, nothing changes.
+
+    /// Pins it, below the other pins, or unpins it.
+    pub fn set_pinned(&mut self, item: Saved, on: bool) {
+        if !on {
+            self.pinned.retain(|s| s.id != item.id);
+        } else if self.pin_index(&item.id).is_none() {
+            self.buried_items.retain(|s| s.id != item.id);
+            self.pinned.push(item);
         }
+    }
+
+    /// For the test in `saved_texts`.
+    #[cfg(test)]
+    pub fn toggle_pin(&mut self, item: Saved) {
+        let on = self.pin_index(&item.id).is_none();
+        self.set_pinned(item, on);
     }
 
     /// Moves a pin from one place to another.
@@ -221,10 +232,10 @@ impl Bias {
         }
     }
 
-    pub fn toggle_buried(&mut self, item: Saved) {
-        if self.is_buried(&item.id) {
+    pub fn set_buried(&mut self, item: Saved, on: bool) {
+        if !on {
             self.buried_items.retain(|s| s.id != item.id);
-        } else {
+        } else if !self.is_buried(&item.id) {
             self.pinned.retain(|s| s.id != item.id);
             self.buried_items.push(item);
         }
@@ -265,15 +276,12 @@ impl Bias {
         self.nicks.retain(|n| n.nick.to_lowercase() != nick);
     }
 
-    pub fn toggle_favorite_folder(&mut self, folder: &str) {
-        let f = folder.trim().trim_end_matches('\\').to_string();
-        if f.is_empty() {
-            return;
-        }
-        if let Some(i) = self.favorite_folders.iter().position(|x| x.eq_ignore_ascii_case(&f)) {
-            self.favorite_folders.remove(i);
-        } else {
-            self.favorite_folders.push(f);
+    pub fn set_favorite_folder(&mut self, folder: &str, on: bool) {
+        let f = folder.trim().trim_end_matches('\\');
+        if !on {
+            self.favorite_folders.retain(|x| !x.eq_ignore_ascii_case(f));
+        } else if !f.is_empty() && !self.is_favorite_folder(f) {
+            self.favorite_folders.push(f.to_string());
         }
     }
 
@@ -289,20 +297,29 @@ impl Bias {
         }
     }
 
+    /// Nothing in it is the user's own.
+    pub fn is_unset(&self) -> bool {
+        *self == Bias::default() || *self == Bias::defaults()
+    }
+
     // ----------------------------------------------------------- file ----
 
-    /// What can be read of the list, for showing it. An edit needs all of it
-    /// (`load_at`), as saving drops the rest.
+    #[cfg(test)]
     fn parse(text: &str) -> Bias {
         Bias::parse_lines(text).0
     }
 
-    /// The list, and the number of the first line that isn't one of ours: it
-    /// is damaged, and wouldn't survive a save.
+    /// What can be read of the list, and the number of the first line that
+    /// isn't one of ours: it is damaged, and wouldn't survive a save.
+    ///
+    /// A last line without its line end is taken as whole, as an editor may
+    /// leave it so. The risk: every version ends the file with one, so it may
+    /// also be cut there, and then a shortened title or path, or the loss of
+    /// the lines after it, goes unnoticed. Accepted, as saves replace the file
+    /// in one step and a cut one can only come from an older version.
     fn parse_lines(text: &str) -> (Bias, Option<usize>) {
         let mut b = Bias::default();
-        // Even an empty list has its heading, so this was cut short.
-        let mut damaged = text.trim().is_empty().then_some(1);
+        let mut damaged = None;
         for (i, line) in text.strip_prefix('\u{feff}').unwrap_or(text).lines().enumerate() {
             let f: Vec<&str> = line.split('\t').collect();
             let saved = |at: usize| -> Option<Saved> {
@@ -332,6 +349,8 @@ impl Bias {
                     b.buried_folders.extend(f.get(1).map(|s| s.to_string()));
                     f.len() == 2
                 }
+                // The start of our heading: a file cut short there.
+                _ if i == 0 && line.starts_with('#') => line == HEADING || !HEADING.starts_with(line),
                 _ => line.trim().is_empty() || line.starts_with('#'),
             };
             // A write that lost power can leave zeros.
@@ -343,9 +362,9 @@ impl Bias {
     }
 
     fn to_text(&self) -> String {
-        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let clean = |s: &str| s.replace(['\t', '\n', '\r', '\0'], " ");
         let saved = |s: &Saved| format!("{}\t{}\t{}", clean(&s.source), clean(&s.id), clean(&s.title));
-        let mut out = String::from("# drawer search bias: pin / nick / bury / favorite-folder / buried-folder, tab-separated\n");
+        let mut out = format!("{HEADING}\n");
         for s in &self.pinned {
             out += &format!("pin\t{}\n", saved(s));
         }
@@ -464,10 +483,22 @@ fn file() -> PathBuf {
 /// that it's never taken for an empty list.
 fn read_at(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
+        // Even an empty list has its heading, so this was cut short.
+        Ok(text) if text.trim().is_empty() => Err(damaged("drawer-bias.tsv next to drawer.exe is empty")),
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("Could not read the pins and nicknames: {e}")),
+        Err(e) if e.kind() == ErrorKind::InvalidData => Err(damaged("drawer-bias.tsv next to drawer.exe is damaged")),
+        Err(e) => Err(format!("Could not read the pins in drawer-bias.tsv next to drawer.exe: {e}")),
     }
+}
+
+/// Short enough for the bar's bottom line.
+fn damaged(what: &str) -> String {
+    format!("{what}. Repair it, or delete the file to reset your pins.")
+}
+
+fn damaged_line(line: usize) -> String {
+    damaged(&format!("In drawer-bias.tsv next to drawer.exe, line {line} is damaged"))
 }
 
 /// The whole list, or an error.
@@ -475,15 +506,19 @@ fn load_at(path: &Path) -> Result<Bias, String> {
     let Some(text) = read_at(path)? else { return Ok(Bias::defaults()) };
     match Bias::parse_lines(&text) {
         (b, None) => Ok(b),
-        (_, Some(line)) => Err(format!("The pins and nicknames can't be changed: line {line} of drawer-bias.tsv is damaged.")),
+        (_, Some(line)) => Err(damaged_line(line)),
     }
 }
 
-/// The list as it can be shown, and whether the file could be read. If not,
-/// the last one that could be stays.
+/// The list as it can be shown, and whether that's all of it. Of a damaged
+/// file it's what can be read; if it can't be read, the last one stays.
 fn show_at(path: &Path, last: Option<Arc<Bias>>) -> (Arc<Bias>, Result<(), String>) {
     match read_at(path) {
-        Ok(text) => (Arc::new(text.map_or_else(Bias::defaults, |t| Bias::parse(&t))), Ok(())),
+        Ok(None) => (Arc::new(Bias::defaults()), Ok(())),
+        Ok(Some(text)) => {
+            let (b, bad) = Bias::parse_lines(&text);
+            (Arc::new(b), bad.map_or(Ok(()), |line| Err(damaged_line(line))))
+        }
         Err(e) => (last.unwrap_or_else(|| Arc::new(Bias::defaults())), Err(e)),
     }
 }
@@ -496,8 +531,9 @@ struct Cache {
     bias: Arc<Bias>,
     stamp: Option<SystemTime>,
     checked: Instant,
-    /// The file couldn't be read, so this may not be what it says.
-    failed: bool,
+    /// Why this may not be all the file says: it couldn't be read, or is
+    /// damaged.
+    problem: Option<String>,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -508,25 +544,32 @@ const RECHECK: Duration = Duration::from_millis(500);
 /// every half second). For showing and ranking: what an edit depends on comes
 /// from `load`.
 pub fn current() -> Arc<Bias> {
-    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    let path = file();
-    if let Some(c) = g.as_mut() {
-        if c.checked.elapsed() < RECHECK {
-            return c.bias.clone();
+    refresh(&mut CACHE.lock().unwrap_or_else(|p| p.into_inner()), &file()).bias.clone()
+}
+
+/// What's wrong with the file, if `current` isn't all of it. Edits are
+/// refused then.
+pub fn problem() -> Option<String> {
+    refresh(&mut CACHE.lock().unwrap_or_else(|p| p.into_inner()), &file()).problem.clone()
+}
+
+/// After a failed read, it's read again at every look, changed or not.
+fn refresh<'a>(cache: &'a mut Option<Cache>, path: &Path) -> &'a Cache {
+    let now = match cache.take() {
+        Some(c) if c.checked.elapsed() < RECHECK => c,
+        Some(c) if c.problem.is_none() && modified(path) == c.stamp => Cache { checked: Instant::now(), ..c },
+        old => {
+            let stamp = modified(path);
+            let (last, known) = old.map_or((None, None), |c| (Some(c.bias), c.problem));
+            let (bias, read) = show_at(path, last);
+            let problem = read.err();
+            if let (Some(e), None) = (&problem, known) {
+                crate::log!("search bias: {e}");
+            }
+            Cache { bias, stamp, checked: Instant::now(), problem }
         }
-        c.checked = Instant::now();
-        if !c.failed && modified(&path) == c.stamp {
-            return c.bias.clone();
-        }
-    }
-    let stamp = modified(&path);
-    let (last, failed_before) = g.take().map_or((None, false), |c| (Some(c.bias), c.failed));
-    let (bias, read) = show_at(&path, last);
-    if let (Err(e), false) = (&read, failed_before) {
-        crate::log!("search bias: {e}");
-    }
-    *g = Some(Cache { bias: bias.clone(), stamp, checked: Instant::now(), failed: read.is_err() });
-    bias
+    };
+    cache.insert(now)
 }
 
 /// The bias as the file has it now, or why it can't be read.
@@ -539,7 +582,7 @@ pub fn load() -> Result<Bias, String> {
 pub fn update(f: impl FnOnce(&mut Bias)) -> Result<(), String> {
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let (b, stamp) = edit_at(&file(), f)?;
-    *g = Some(Cache { bias: Arc::new(b), stamp, checked: Instant::now(), failed: false });
+    *g = Some(Cache { bias: Arc::new(b), stamp, checked: Instant::now(), problem: None });
     Ok(())
 }
 
@@ -601,13 +644,13 @@ mod tests {
         assert_eq!(b.folder_boost(r"C:\code\TARGET\debug\a.exe"), BURIED_FOLDER);
         assert_eq!(b.folder_boost(r"C:\Windows\WinSxS\foo.dll"), BURIED_FOLDER);
         assert_eq!(b.folder_boost("shell:AppsFolder\\x"), 0.);
-        b.toggle_favorite_folder(r"C:\code\app\");
+        b.set_favorite_folder(r"C:\code\app\", true);
         assert_eq!(b.folder_boost(r"C:\code\app\src\main.rs"), FAVORITE_FOLDER);
         assert_eq!(b.folder_boost(r"C:\code\app"), FAVORITE_FOLDER); // the folder itself
         assert_eq!(b.folder_boost(r"C:\code\apple\x"), 0.); // not a prefix of a name
         // the deeper rule wins
         assert_eq!(b.folder_boost(r"C:\code\app\node_modules\x"), BURIED_FOLDER);
-        b.toggle_favorite_folder(r"C:\Users\me\AppData\Roaming\Blender");
+        b.set_favorite_folder(r"C:\Users\me\AppData\Roaming\Blender", true);
         assert_eq!(b.folder_boost(r"C:\Users\me\AppData\Roaming\Blender\x.py"), FAVORITE_FOLDER);
         b.add_buried_folder(r"C:\code\app\old");
         assert_eq!(b.folder_boost(r"C:\code\app\old\x"), BURIED_FOLDER);
@@ -626,8 +669,8 @@ mod tests {
     #[test]
     fn pins_hold_while_query_matches() {
         let mut b = Bias::default();
-        b.toggle_pin(saved("ae", "Adobe After Effects 2025"));
-        b.toggle_pin(saved("ai", "Adobe Illustrator"));
+        b.set_pinned(saved("ae", "Adobe After Effects 2025"), true);
+        b.set_pinned(saved("ai", "Adobe Illustrator"), true);
         assert!(b.score("a", "ae", "Adobe After Effects 2025") > PINNED - 1.);
         assert!(b.score("after e", "ae", "Adobe After Effects 2025") > PINNED - 1.);
         assert!(b.score("a", "ae", "Adobe After Effects 2025") > b.score("a", "ai", "Adobe Illustrator"));
@@ -675,7 +718,7 @@ mod tests {
         b.set_nick("blx", saved("prefix", "Zed")).unwrap(); // starts with "bl"
         b.set_nick("my tool", saved("titled", "Blender 2.79")).unwrap();
         b.set_nick("other", saved("titled2", "Blender Foundation")).unwrap();
-        b.toggle_pin(saved("pin", "Blender Pin"));
+        b.set_pinned(saved("pin", "Blender Pin"), true);
         let t = |id: &str, title: &str| total(&b, "bl", id, title, false);
         let (exact, pin, prefix) = (t("exact", "Blender"), t("pin", "Blender Pin"), t("prefix", "Zed"));
         let (titled, titled2, plain) = (t("titled", "Blender 2.79"), t("titled2", "Blender Foundation"), total(&b, "bl", "plain", "Blender", true));
@@ -762,20 +805,56 @@ mod tests {
     #[test]
     fn pin_and_bury_exclude_each_other() {
         let mut b = Bias::default();
-        b.toggle_pin(saved("x", "x"));
-        b.toggle_buried(saved("x", "x"));
+        b.set_pinned(saved("x", "x"), true);
+        b.set_buried(saved("x", "x"), true);
         assert!(b.pinned.is_empty() && b.is_buried("x"));
-        b.toggle_pin(saved("x", "x"));
+        b.set_pinned(saved("x", "x"), true);
         assert!(!b.is_buried("x") && b.pin_index("x") == Some(0));
+    }
+
+    /// What the user saw is undone or done, whatever the file says by now.
+    #[test]
+    fn what_is_so_already_stays() {
+        let mut b = Bias::default();
+        for id in ["a", "b"] {
+            b.set_pinned(saved(id, id), true);
+            b.set_buried(saved(&format!("down-{id}"), id), true);
+            b.set_favorite_folder(&format!(r"C:\{id}\"), true);
+        }
+        let before = b.clone();
+        b.set_pinned(saved("a", "a"), true); // it keeps its place, too
+        b.set_buried(saved("down-a", "a"), true);
+        b.set_favorite_folder(r"c:\A", true);
+        b.set_pinned(saved("x", "x"), false);
+        b.set_buried(saved("x", "x"), false);
+        b.set_favorite_folder(r"C:\x", false);
+        b.set_favorite_folder(" ", true);
+        assert_eq!(b, before);
+        b.set_pinned(saved("a", "a"), false);
+        b.set_buried(saved("down-a", "a"), false);
+        b.set_favorite_folder(r"c:\A\", false);
+        assert_eq!((b.pinned, b.buried_items, b.favorite_folders), (vec![saved("b", "b")], vec![saved("down-b", "b")], vec![r"C:\b".to_string()]));
+    }
+
+    #[test]
+    fn nothing_typed_can_damage_the_file() {
+        let mut b = Bias::default();
+        b.set_pinned(saved("a\0b", "one\0two\tthree\r\nfour"), true);
+        b.set_nick("n\0", saved("c", "\0")).unwrap();
+        b.set_nick_icon("n\0", Some("i\0".into()));
+        b.set_favorite_folder("f\0", true);
+        b.add_buried_folder("g\0");
+        let (again, bad) = Bias::parse_lines(&b.to_text());
+        assert_eq!((bad, again.pinned, again.nicks.len()), (None, vec![saved("a b", "one two three  four")], 1));
     }
 
     #[test]
     fn round_trip() {
         let mut b = Bias::defaults();
-        b.toggle_pin(saved(r"shell:AppsFolder\Adobe.AE", "After Effects"));
+        b.set_pinned(saved(r"shell:AppsFolder\Adobe.AE", "After Effects"), true);
         b.set_nick("b3.1", saved(r"C:\b\l.exe", "l.exe")).unwrap();
-        b.toggle_buried(saved(r"C:\junk.txt", "junk.txt"));
-        b.toggle_favorite_folder(r"C:\Users\me\Projects");
+        b.set_buried(saved(r"C:\junk.txt", "junk.txt"), true);
+        b.set_favorite_folder(r"C:\Users\me\Projects", true);
         assert_eq!(Bias::parse(&b.to_text()), b);
         // an emptied list stays empty (no defaults coming back)
         let empty = Bias::default();
@@ -801,9 +880,9 @@ mod tests {
         /// With a pin, a nickname and a pushed-down item. Returns the bytes.
         fn filled(&self) -> Vec<u8> {
             edit_at(&self.path(), |b| {
-                b.toggle_pin(saved("ae", "After Effects"));
+                b.set_pinned(saved("ae", "After Effects"), true);
                 b.set_nick("b3.1", saved("bl", "Blender")).unwrap();
-                b.toggle_buried(saved("junk", "junk.txt"));
+                b.set_buried(saved("junk", "junk.txt"), true);
             })
             .unwrap();
             fs::read(self.path()).unwrap()
@@ -833,9 +912,9 @@ mod tests {
     fn a_missing_file_gets_the_defaults() {
         let dir = Fixture::new("missing");
         assert_eq!(load_at(&dir.path()), Ok(Bias::defaults()));
-        edit_at(&dir.path(), |b| b.toggle_pin(saved("x", "X"))).unwrap();
+        edit_at(&dir.path(), |b| b.set_pinned(saved("x", "X"), true)).unwrap();
         let mut want = Bias::defaults();
-        want.toggle_pin(saved("x", "X"));
+        want.set_pinned(saved("x", "X"), true);
         assert_eq!(load_at(&dir.path()), Ok(want));
         assert!(!dir.path().with_extension("tmp").exists());
     }
@@ -854,7 +933,7 @@ mod tests {
         drop(held);
         dir.assert_kept(&before);
         // it works again once it can be read
-        let (b, _) = edit_at(&dir.path(), |b| b.toggle_pin(saved("x", "X"))).unwrap();
+        let (b, _) = edit_at(&dir.path(), |b| b.set_pinned(saved("x", "X"), true)).unwrap();
         assert_eq!((b.pinned.len(), b.nicks.len(), b.buried_items.len()), (2, 1, 1));
 
         let other = Fixture::new("directory");
@@ -878,10 +957,24 @@ mod tests {
             // what can be read is still shown
             assert!(show_at(&dir.path(), None).0.nicks_of("bl").eq(["b3.1"]));
         }
-        for bad in [&b""[..], b"\r\n", b"\0\0\0\0", b"pin\ta\t\xff\tx\n"] {
+        // cut in the heading, too
+        for bad in [&b""[..], b"\r\n", b"\0\0\0\0", b"pin\ta\t\xff\tx\n", b"#", b"# drawer sea", b"\xef\xbb\xbf# drawer sea", HEADING[..HEADING.len() - 1].as_bytes()] {
             fs::write(dir.path(), bad).unwrap();
-            assert!(edit_at(&dir.path(), |_| ()).is_err(), "{bad:?}");
+            let e = edit_at(&dir.path(), |_| ()).unwrap_err();
             dir.assert_kept(bad);
+            // it says which file, and what to do
+            assert!(["drawer-bias.tsv next to drawer.exe", "Repair", "delete"].iter().all(|s| e.contains(s)), "{bad:?}: {e}");
+            // and there's something to say where the list is shown
+            let (shown, read) = show_at(&dir.path(), None);
+            assert_eq!(read, Err(e));
+            assert!(shown.is_unset());
+        }
+    }
+
+    #[test]
+    fn a_whole_heading_is_not_a_cut_one() {
+        for good in [HEADING.to_string(), format!("{HEADING}\r\n"), "# drawer, by hand\n".into(), format!("{HEADING}\n# drawer\n")] {
+            assert_eq!(Bias::parse_lines(&good), (Bias::default(), None), "{good:?}");
         }
     }
 
@@ -953,9 +1046,9 @@ mod tests {
             for i in 0..EACH {
                 let id = format!("{who}-{i}");
                 edit_at(path, |b| match i % 3 {
-                    0 => b.toggle_pin(saved(&id, &id)),
+                    0 => b.set_pinned(saved(&id, &id), true),
                     1 => b.set_nick(&id, saved(&id, &id)).unwrap(),
-                    _ => b.toggle_buried(saved(&id, &id)),
+                    _ => b.set_buried(saved(&id, &id), true),
                 })
                 .unwrap();
             }
@@ -1012,5 +1105,61 @@ mod tests {
         drop(held);
         fs::remove_file(dir.path()).unwrap();
         assert_eq!(*show_at(&dir.path(), Some(first)).0, Bias::defaults());
+    }
+
+    /// As `current` does, half a second after the last look.
+    fn look(cache: &mut Option<Cache>, path: &Path) -> (Arc<Bias>, bool) {
+        if let Some(c) = cache {
+            c.checked = Instant::now().checked_sub(RECHECK).unwrap();
+        }
+        let c = refresh(cache, path);
+        (c.bias.clone(), c.problem.is_some())
+    }
+
+    #[test]
+    fn the_last_good_list_stays_until_the_next() {
+        let dir = Fixture::new("recovery");
+        dir.filled();
+        let mut cache = None;
+        let (good, bad) = look(&mut cache, &dir.path());
+        assert!(!bad && good.pin_index("ae").is_some());
+        // It changes, and can't be read, however often it's tried.
+        edit_at(&dir.path(), |b| b.set_pinned(saved("x", "X"), true)).unwrap();
+        let held = hold(&dir.path(), 2 | 4);
+        for _ in 0..3 {
+            assert_eq!(look(&mut cache, &dir.path()), (good.clone(), true));
+        }
+        // Then it can, though it hasn't changed since the failed read.
+        drop(held);
+        assert_eq!(refresh(&mut cache, &dir.path()).bias, good); // not looked at yet
+        let (now, bad) = look(&mut cache, &dir.path());
+        assert!(!bad && now.pin_index("x") == Some(1));
+        // An emptied file isn't an empty list.
+        fs::write(dir.path(), "").unwrap();
+        assert_eq!(look(&mut cache, &dir.path()), (now, true));
+    }
+
+    /// The bar's first read fails, so it shows the item as not pinned, not
+    /// pushed down and in no favorite folder. All three are so in the file.
+    #[test]
+    fn an_edit_from_a_failed_read_undoes_nothing() {
+        let dir = Fixture::new("intent");
+        edit_at(&dir.path(), |b| {
+            b.set_pinned(saved("x", "X"), true);
+            b.set_pinned(saved("y", "Y"), true);
+            b.set_buried(saved("z", "Z"), true);
+            b.set_favorite_folder(r"C:\f", true);
+        })
+        .unwrap();
+        let before = fs::read(dir.path()).unwrap();
+        let held = hold(&dir.path(), 2 | 4);
+        let (seen, _) = look(&mut None, &dir.path());
+        drop(held);
+        edit_at(&dir.path(), |b| b.set_pinned(saved("x", "X"), seen.pin_index("x").is_none())).unwrap();
+        dir.assert_kept(&before);
+        edit_at(&dir.path(), |b| b.set_buried(saved("z", "Z"), !seen.is_buried("z"))).unwrap();
+        dir.assert_kept(&before);
+        edit_at(&dir.path(), |b| b.set_favorite_folder(r"C:\f", !seen.is_favorite_folder(r"C:\f"))).unwrap();
+        dir.assert_kept(&before);
     }
 }
