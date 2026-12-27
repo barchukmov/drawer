@@ -5,12 +5,12 @@ use super::fields::button_row;
 use super::rows::{chips, tool};
 use super::{cfg, picker, reveal, update};
 use crate::actions;
+use crate::base::messages::{self, to_tray, ToTray};
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::icons::icon;
 use crate::settings::{self, Hotkey, OffRule};
 use crate::spotlight::bias::Saved;
 use crate::spotlight::keys;
-use crate::tell_tray;
 use gpui_kit::component::{
     button::Button,
     h_flex,
@@ -59,7 +59,7 @@ fn record(item: Saved, window: &mut Window, cx: &mut App) {
     let r = cx.global_mut::<Recorder>();
     let focus = r.focus.clone();
     if r.item.replace(item).is_none() {
-        tell_tray(crate::WM_PAUSE_HOTKEYS, 1);
+        to_tray(&ToTray::PauseHotkeys(Some(messages::Recorder::Settings)));
     }
     window.focus(&focus, cx);
     window.refresh();
@@ -71,7 +71,7 @@ pub fn stop(window: &mut Window, cx: &mut App) {
         return;
     }
     let focus = r.focus.clone();
-    tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
+    to_tray(&ToTray::PauseHotkeys(None));
     if focus.is_focused(window) {
         window.blur(cx);
     }
@@ -81,7 +81,7 @@ pub fn stop(window: &mut Window, cx: &mut App) {
 /// The window is gone, maybe mid-recording.
 pub fn window_closed(cx: &mut App) {
     if cx.remove_global::<Recorder>().item.is_some() {
-        tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
+        to_tray(&ToTray::PauseHotkeys(None));
     }
 }
 

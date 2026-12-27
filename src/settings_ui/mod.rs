@@ -18,9 +18,9 @@ mod texts;
 mod title_bar;
 mod tools;
 
+use crate::base::messages::{to_tray, SendResult, ToTray};
 use crate::settings::{self, Settings};
 use crate::spotlight::control::Page;
-use crate::tell_tray;
 use gpui_kit::component::{
     setting::{SelectIndex, Settings as SettingsPanel, SettingsState},
     v_flex, ActiveTheme as _, Theme,
@@ -34,19 +34,17 @@ fn cfg(cx: &App) -> &Settings {
     &cx.global::<Current>().0
 }
 
-// A privacy switch needs acknowledgment from the capturing process. Other
-// changes (including every keystroke in a text field) can reload asynchronously.
+/// A privacy switch needs the capturing process to say that it follows it: the
+/// tray accepts this only once what it loaded says `enabled` too. Other changes
+/// (including every keystroke in a text field) can reload asynchronously.
 fn confirm_capture(enabled: bool) -> Option<String> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let tray = crate::find_running();
-    let mut reply = 0;
-    let sent = !tray.is_null() && unsafe {
-        SendMessageTimeoutW(tray, crate::WM_RELOAD_SETTINGS, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut reply)
-    } != 0;
-    if sent && reply == 1 + enabled as usize {
-        None
-    } else {
-        Some("Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into())
+    unconfirmed(to_tray(&ToTray::SettingsChanged { expect_capture: Some(enabled) }))
+}
+
+fn unconfirmed(answer: SendResult) -> Option<String> {
+    match answer {
+        SendResult::Accepted => None,
+        SendResult::Refused | SendResult::NotRunning => Some("Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into()),
     }
 }
 
@@ -56,7 +54,7 @@ fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, Strin
             let warning = if settings.clip_history != cfg(cx).clip_history || cx.global::<Current>().1.is_some() {
                 confirm_capture(settings.clip_history)
             } else {
-                tell_tray(crate::WM_RELOAD_SETTINGS, 0);
+                to_tray(&ToTray::SettingsChanged { expect_capture: None });
                 None
             };
             cx.set_global(Current(settings, warning));
@@ -190,6 +188,17 @@ mod tests {
     /// ranking. What that saves is next to the test's exe, and removed again.
     /// SHOTS is where to.
     /// Run: cargo test draws_programs -- --ignored
+    /// The tray refuses if what it loaded says otherwise or couldn't be read,
+    /// and a wait that runs out is a refusal too.
+    #[test]
+    fn only_the_trays_word_confirms_the_capture_switch() {
+        use crate::base::messages::SendResult;
+        assert_eq!(super::unconfirmed(SendResult::Accepted), None);
+        for answer in [SendResult::Refused, SendResult::NotRunning] {
+            assert!(super::unconfirmed(answer).is_some_and(|w| w.contains("could not be confirmed")), "{answer:?}");
+        }
+    }
+
     #[test]
     #[ignore = "opens a window"]
     fn draws_programs() {

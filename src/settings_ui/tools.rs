@@ -2,6 +2,7 @@
 
 use super::fields::{button_row, number_field, program_field, secret_field, text_field};
 use super::{cfg, update};
+use crate::base::messages::{to_tray, ToTray};
 use crate::icons::icon;
 use crate::programs;
 use crate::settings::{Engine, Secret};
@@ -16,12 +17,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-/// Posts a message to the tray's window, then closes this one.
-fn post_and_close(msg: u32, window: &mut Window) {
-    let h = crate::find_running();
-    if !h.is_null() {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h, msg, 0, 0) };
-    }
+/// Asks the tray, then closes this window, also if the tray is gone.
+fn ask_and_close(message: &ToTray, window: &mut Window) {
+    to_tray(message);
     window.remove_window();
 }
 
@@ -78,7 +76,7 @@ pub fn language() -> SettingPage {
         number_field("Wait after paste if read early (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
         // The tray runs it against the app that gets focus next.
         SettingItem::render(|_, _, _| {
-            button_row(Button::new("calibrate").outline().label("Calibrate timings…").on_click(|_, window, _| post_and_close(crate::WM_CALIBRATE, window)))
+            button_row(Button::new("calibrate").outline().label("Calibrate timings…").on_click(|_, window, _| ask_and_close(&ToTray::Calibrate { interactive: true }, window)))
         })
         .keywords(["Calibrate timings"]),
     ])])
@@ -198,8 +196,7 @@ pub fn programs() -> SettingPage {
 
 /// The tray icon has no menu (a click opens this window), so quitting lives here.
 pub fn drawer() -> SettingPage {
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
-    let quit = SettingItem::render(|_, _, _| button_row(Button::new("quit").outline().label("Quit Drawer").on_click(|_, window, _| post_and_close(WM_CLOSE, window))));
+    let quit = SettingItem::render(|_, _, _| button_row(Button::new("quit").outline().label("Quit Drawer").on_click(|_, window, _| ask_and_close(&ToTray::Quit, window))));
     let start = SettingItem::new(
         "Start with Windows",
         SettingField::render(|_, _, _| {
