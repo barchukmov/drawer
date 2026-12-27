@@ -229,7 +229,9 @@ an earlier clipboard snapshot. Clipboard checks are always on.
 If history cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
 Back up the folder before repairing a damaged `history.jsonl`. Unreferenced attachments
 can remain after an interrupted write. The dictation history works the same way: a damaged
-`dictation\history.jsonl` is left alone, with its recordings, until you repair or move it.
+`dictation\history.jsonl` is left alone, with its recordings, until you repair or move it. If it
+goes missing while Drawer runs, nothing more is kept until you put it back or restart Drawer, which
+then lists the recordings again, without their texts.
 
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
 Esc, a right click, or pressing another Drawer shortcut cancels (and runs that one). Drawer reads the
