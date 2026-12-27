@@ -9,6 +9,7 @@
 //! The message-only window's procedure runs inside GPUI's message loop, not
 //! in an update, so it only passes the request on through a channel.
 
+use crate::platform::wide;
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -78,10 +79,6 @@ const WM_CLIPBOARD_CHANGED: u32 = WM_APP + 2;
 const WM_DICTATIONS_CHANGED: u32 = WM_APP + 3;
 
 static ASKED: Mutex<Option<UnboundedSender<Request>>> = Mutex::new(None);
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 fn find() -> HWND {
     let class = wide(CLASS);

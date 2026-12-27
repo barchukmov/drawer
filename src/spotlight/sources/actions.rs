@@ -2,6 +2,7 @@
 //! Picking one hands it to the tray, which runs it on the window the bar
 //! was opened over.
 
+use crate::platform::shell::LaunchOutcome;
 use crate::actions::{self, Action};
 use crate::spotlight::fuzzy::fuzzy;
 use crate::spotlight::item::{Item, Query};
@@ -40,9 +41,9 @@ impl Source for Actions {
         Some(find(&query.text)) // a dozen titles: instant
     }
 
-    fn activate(&self, item: &Item, _how: Activation) -> Result<(), String> {
-        let a = actions::by_item_id(&item.id).ok_or("not an action")?;
-        actions::ask_tray(a)
+    fn activate(&self, item: &Item, _how: Activation) -> LaunchOutcome {
+        let Some(a) = actions::by_item_id(&item.id) else { return LaunchOutcome::Failed("not an action".into()) };
+        actions::ask_tray(a).into()
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {

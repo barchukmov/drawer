@@ -1,6 +1,7 @@
 //! The search window's Clipboard mode: what was copied, newest first under
 //! the pinned, with the selected one shown beside the list.
 
+use crate::platform::shell::LaunchOutcome;
 use super::store::{self, Entry, Kind, Look};
 use super::{ask, Do};
 use crate::bindings;
@@ -324,8 +325,9 @@ impl Clipboard {
                         return;
                     }
                     match result {
-                        Ok(()) => hide(),
-                        Err(e) => {
+                        LaunchOutcome::Opened => hide(),
+                        LaunchOutcome::Declined => {}
+                        LaunchOutcome::Failed(e) => {
                             let _ = this.update(cx, |this, cx| this.fail(e, cx));
                         }
                     }
@@ -345,7 +347,7 @@ impl Clipboard {
     }
 
     fn fail(&mut self, e: String, cx: &mut Context<Self>) {
-        crate::log!("clipboard window: {e}");
+        crate::log!("clipboard window: operation failed");
         self.error = Some(e);
         cx.notify();
     }
@@ -545,17 +547,17 @@ fn is_code(e: &Entry) -> bool {
 }
 
 /// What opens a link, or the folder the files are in. None for anything else.
-fn opener(e: &Entry) -> Option<impl FnOnce() -> Result<(), String> + Send + 'static> {
+fn opener(e: &Entry) -> Option<impl FnOnce() -> LaunchOutcome + Send + 'static> {
     let link = (e.look() == Look::Link).then(|| e.text.trim().to_string());
     let first = e.files.first().cloned();
     if link.is_none() && first.is_none() {
         return None;
     }
     Some(move || match (link, first) {
-        (Some(url), _) => crate::spotlight::sources::apps::shell_execute("open", &url, None),
-        (None, Some(f)) if !std::path::Path::new(&f).exists() => Err(format!("{f} is gone.")),
-        (None, Some(f)) => crate::spotlight::sources::everything::reveal(std::path::Path::new(&f)),
-        (None, None) => Ok(()),
+        (Some(url), _) => crate::platform::shell::open(&url),
+        (None, Some(f)) if !std::path::Path::new(&f).exists() => LaunchOutcome::Failed(format!("{f} is gone.")),
+        (None, Some(f)) => crate::platform::shell::reveal(std::path::Path::new(&f)),
+        (None, None) => unreachable!(),
     })
 }
 

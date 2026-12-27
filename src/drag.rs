@@ -205,7 +205,7 @@ fn prepare(files: Vec<PathBuf>) -> oneshot::Receiver<Result<Vec<Pidl>, String>> 
     let (tx, rx) = oneshot::channel();
     // If the thread can't start, `tx` is dropped and the receiver says so.
     let _ = std::thread::Builder::new().name("drag".into()).spawn(move || {
-        let _com = spotlight::sources::apps::ComApartment::enter();
+        let _com = crate::platform::com::ComApartment::enter();
         let _ = tx.send(there(&files));
     });
     rx
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn the_shell_s_data_has_the_files_still_there() {
-        let _com = crate::spotlight::sources::apps::ComApartment::enter();
+        let _com = crate::platform::com::ComApartment::enter();
         let dir = std::env::temp_dir().join(format!("drawer-drag-test-{}", std::process::id()));
         let sub = dir.join("a folder שלום");
         std::fs::create_dir_all(&sub).unwrap();

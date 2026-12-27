@@ -150,7 +150,7 @@ mod tests {
     use super::*;
 
     fn load(id: &str) -> Layout {
-        let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
+        let w = crate::platform::wide(id);
         let hkl = unsafe { LoadKeyboardLayoutW(w.as_ptr(), KLF_NOTELLSHELL) };
         assert!(!hkl.is_null());
         Layout::load(hkl)

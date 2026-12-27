@@ -21,6 +21,7 @@ mod media;
 mod ocr;
 mod patterns;
 mod pdf;
+mod platform;
 mod player;
 mod programs;
 mod saved_texts;
@@ -37,6 +38,7 @@ mod update;
 mod youtube;
 mod zoom;
 
+use crate::platform::wide;
 use actions::How;
 use bindings::Reg;
 use std::cell::{Cell, RefCell};
@@ -332,10 +334,6 @@ fn receive<T>(rx: std::sync::mpsc::Receiver<T>) -> Option<T> {
         Err(_) => true,
     });
     out
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 /// Waits while still servicing messages (WM_RENDERFORMAT arrives as a sent

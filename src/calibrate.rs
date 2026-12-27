@@ -12,6 +12,7 @@
 //! passing after several clean trials in a row, and the final pair (plus a
 //! margin) must survive a longer confirmation run, growing until it does.
 
+use crate::platform::wide;
 use crate::settings::{self, Settings};
 use crate::{clip, keys, log, process_name, pump_for};
 use std::time::Instant;
@@ -37,10 +38,6 @@ struct Ctx {
     trials: u32,
     /// Slowest Ctrl+C seen, for the copy timeout.
     copy_max_ms: u64,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {

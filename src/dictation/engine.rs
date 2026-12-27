@@ -14,6 +14,7 @@
 //! An answer is a status byte, a length (u32) and that much UTF-8: the text,
 //! or what went wrong. The first answer says whether the model loaded.
 
+use crate::platform::wide;
 use super::wav;
 use crate::programs;
 use crate::settings::Settings;
@@ -339,11 +340,6 @@ struct Dll {
 }
 
 const VERSIONS: std::ops::RangeInclusive<i32> = 3..=5;
-
-fn wide(p: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    p.as_os_str().encode_wide().chain([0]).collect()
-}
 
 /// The model's path for a C library that may take it for the PC's own code
 /// page: its short name if it isn't plain ASCII.

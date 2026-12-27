@@ -1,5 +1,6 @@
 //! Sourcing: where results come from.
 
+use crate::platform::shell::LaunchOutcome;
 use super::item::{Item, Query};
 use std::sync::atomic::AtomicBool;
 
@@ -36,7 +37,7 @@ pub trait Source: Send + Sync {
         true
     }
     /// Opens one of this source's items.
-    fn activate(&self, item: &Item, how: Activation) -> Result<(), String>;
+    fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome;
     /// One of this source's items again, by its id, without a search: for
     /// pinned and nicknamed items, shown the moment the query matches them.
     /// Must be quick. None if it's gone.

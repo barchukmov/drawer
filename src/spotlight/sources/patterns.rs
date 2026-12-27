@@ -1,6 +1,7 @@
 //! What can be done with the text itself (`crate::patterns`): a YouTube link
 //! can be downloaded, say. Picking one hands it to the tray.
 
+use crate::platform::shell::LaunchOutcome;
 use super::actions::{ActionHit, KIND};
 use crate::patterns::{self, Pattern};
 use crate::spotlight::item::{Item, Query};
@@ -32,9 +33,9 @@ impl Source for Patterns {
         Some(patterns::matching(&query.text).map(item).collect())
     }
 
-    fn activate(&self, item: &Item, _how: Activation) -> Result<(), String> {
-        let (p, text) = patterns::by_item_id(&item.id).ok_or("not a pattern")?;
-        patterns::ask_tray(p, &text)
+    fn activate(&self, item: &Item, _how: Activation) -> LaunchOutcome {
+        let Some((p, text)) = patterns::by_item_id(&item.id) else { return LaunchOutcome::Failed("not a pattern".into()) };
+        patterns::ask_tray(p, &text).into()
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {

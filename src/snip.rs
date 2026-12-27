@@ -11,6 +11,7 @@
 //!
 //! Esc, a right click, or a click without dragging cancels.
 
+use crate::platform::wide;
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, TryRecvError};
 use std::time::Instant;
@@ -166,10 +167,6 @@ thread_local! {
     static SHOWN: Cell<Option<[i32; 4]>> = const { Cell::new(None) };
     /// Set when the user is done: Some chosen, None cancelled.
     static DONE: Cell<Option<Option<Picked>>> = const { Cell::new(None) };
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 unsafe fn capture() -> Option<Shot> {
@@ -555,7 +552,7 @@ unsafe fn crop(src: HDC, r: RECT) -> Result<Vec<u8>, String> {
     BitBlt(dc, 0, 0, w, h, src, r.left, r.top, SRCCOPY);
     SelectObject(dc, old);
     DeleteDC(dc);
-    let png = crate::ocr::hbitmap_to_png(bmp);
+    let png = crate::platform::png::hbitmap_to_png(bmp);
     DeleteObject(bmp);
     png
 }

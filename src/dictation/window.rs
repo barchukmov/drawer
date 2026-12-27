@@ -126,7 +126,6 @@ fn sound() -> &'static mpsc::Sender<Order> {
 
 /// Starts `file` and returns while it plays; none stops what's playing.
 fn play_now(file: Option<PathBuf>) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
     let Some(file) = file else {
         unsafe { PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0) };
@@ -136,7 +135,7 @@ fn play_now(file: Option<PathBuf>) -> Result<(), String> {
     if !file.is_file() {
         return Err("The recording is gone.".into());
     }
-    let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let name = crate::platform::wide(&file);
     if unsafe { PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT) } == 0 {
         return Err("The recording couldn't be played.".into());
     }

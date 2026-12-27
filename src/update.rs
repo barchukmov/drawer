@@ -8,6 +8,7 @@
 //! works whatever it runs as; and it starts the new copy *not* elevated, even
 //! from an elevated drawer, since an elevated one can't talk to Everything.
 
+use crate::platform::wide;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -200,8 +201,4 @@ pub fn spawn_unelevated(exe: &Path, args: &[&str]) -> Result<(), String> {
         CloseHandle(explorer);
         result.map_err(|e| if e.is_empty() { "can't prepare the new process".into() } else { e })
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }

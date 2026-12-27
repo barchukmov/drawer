@@ -1,11 +1,11 @@
 //! Makes another kind of file of an image, video or sound, with ffmpeg.
 
+use crate::platform::wide_path;
 use crate::media::{self, Info, Video};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
-use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -283,7 +283,7 @@ fn publish(from: &Path, source: &Path, ext: &str) -> Result<PathBuf, String> {
             n += 1;
             continue;
         }
-        if unsafe { MoveFileExW(wide(from).as_ptr(), wide(&to).as_ptr(), 0) } != 0 {
+        if unsafe { MoveFileExW(wide_path(from).as_ptr(), wide_path(&to).as_ptr(), 0) } != 0 {
             return Ok(to);
         }
         let e = std::io::Error::last_os_error();
@@ -297,13 +297,6 @@ fn publish(from: &Path, source: &Path, ext: &str) -> Result<PathBuf, String> {
             _ => return Err(format!("Could not name the new file: {e}")),
         }
     }
-}
-
-fn wide(p: &Path) -> Vec<u16> {
-    // Only so do long paths work.
-    let long = p.as_os_str().len() > 240 && !p.as_os_str().to_string_lossy().starts_with(r"\\");
-    let head: &str = if long { r"\\?\" } else { "" };
-    head.encode_utf16().chain(p.as_os_str().encode_wide()).chain([0]).collect()
 }
 
 /// The files used on the way, gone when this is.

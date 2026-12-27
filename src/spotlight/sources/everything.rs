@@ -4,6 +4,8 @@
 //! date, folder-or-file, run count and which part of the name matched, so
 //! nothing has to touch the disk.
 
+use crate::platform::shell::{self, LaunchOutcome};
+use crate::platform::wide;
 use crate::spotlight::item::{Item, Query};
 use crate::spotlight::source::{Activation, Source};
 use std::cell::RefCell;
@@ -96,10 +98,6 @@ impl Everything {
     pub fn new(exe: &str) -> Self {
         Everything { exe: exe.trim().trim_matches('"').into() }
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 fn ipc_window() -> HWND {
@@ -663,23 +661,23 @@ impl Source for Everything {
         false
     }
 
-    fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
+    fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
         if let Some(Fix::Start(exe)) = item.data::<Fix>() {
             if !exe.is_file() {
-                crate::programs::EVERYTHING.locate()?; // says what's wrong
+                if let Err(e) = crate::programs::EVERYTHING.locate() {
+                    return LaunchOutcome::Failed(e);
+                }
             }
-            return shell(None, exe, Some("-startup"));
+            return shell::open_file(None, exe, Some("-startup"));
         }
-        let hit = item.data::<FileHit>().ok_or("not a file")?;
+        let Some(hit) = item.data::<FileHit>() else { return LaunchOutcome::Failed("not a file".into()) };
         let done = match how {
-            Activation::Open if is_everything(&hit.path, &self.exe.to_string_lossy()) && focus_window() => Ok(()),
-            Activation::Open => shell(None, &hit.path, None),
-            Activation::Admin => shell(Some("runas"), &hit.path, None),
-            Activation::Reveal => reveal(&hit.path),
+            Activation::Open if is_everything(&hit.path, &self.exe.to_string_lossy()) && focus_window() => LaunchOutcome::Opened,
+            Activation::Open => shell::open_file(None, &hit.path, None),
+            Activation::Admin => shell::open_file(Some("runas"), &hit.path, None),
+            Activation::Reveal => shell::reveal(&hit.path),
         };
-        if done.is_ok() && how != Activation::Reveal {
-            inc_run_count(&hit.path);
-        }
+        count_open(&done, how, || inc_run_count(&hit.path));
         done
     }
 
@@ -705,7 +703,7 @@ fn inc_run_count(path: &Path) {
     if everything.is_null() {
         return;
     }
-    let mut name = wide(&path.display().to_string());
+    let mut name = wide(path);
     let cds = COPYDATASTRUCT { dwData: COPYDATA_INC_RUN_COUNTW, cbData: (name.len() * 2) as u32, lpData: name.as_mut_ptr().cast() };
     let mut r = 0usize;
     unsafe { SendMessageTimeoutW(everything, WM_COPYDATA, 0, &cds as *const _ as LPARAM, SMTO_NORMAL, 500, &mut r) };
@@ -715,46 +713,34 @@ fn inc_run_count(path: &Path) {
 #[cfg(test)]
 fn run_count(path: &Path) -> usize {
     const COPYDATA_GET_RUN_COUNTW: usize = 20;
-    let mut name = wide(&path.display().to_string());
+    let mut name = wide(path);
     let cds = COPYDATASTRUCT { dwData: COPYDATA_GET_RUN_COUNTW, cbData: (name.len() * 2) as u32, lpData: name.as_mut_ptr().cast() };
     let mut r = 0usize;
     unsafe { SendMessageTimeoutW(ipc_window(), WM_COPYDATA, 0, &cds as *const _ as LPARAM, SMTO_NORMAL, 500, &mut r) };
     r
 }
 
-/// Shows a file in its folder.
-pub(crate) fn reveal(path: &Path) -> Result<(), String> {
-    shell(None, Path::new("explorer.exe"), Some(&format!("/select,\"{}\"", path.display())))
-}
-
-/// Opens a file or folder the way double-clicking it in Explorer would
-/// (`verb` "runas" = as administrator).
-fn shell(verb: Option<&str>, file: &Path, args: Option<&str>) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    let f = wide(&file.display().to_string());
-    let dir = wide(&file.parent().map(|d| d.display().to_string()).unwrap_or_default());
-    let v = verb.map(wide);
-    let a = args.map(wide);
-    let r = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            v.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-            f.as_ptr(),
-            a.as_ref().map_or(std::ptr::null(), |a| a.as_ptr()),
-            dir.as_ptr(),
-            SW_SHOWNORMAL,
-        )
-    };
-    match r as isize {
-        n if n > 32 => Ok(()),
-        5 if verb == Some("runas") => Ok(()), // the user said no to UAC
-        n => Err(format!("Could not open {} (error {n})", file.display())),
+fn count_open(outcome: &LaunchOutcome, how: Activation, increment: impl FnOnce()) {
+    if *outcome == LaunchOutcome::Opened && how != Activation::Reveal {
+        increment();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_opened_files_increment_everything_run_count() {
+        let mut runs = 0;
+        count_open(&LaunchOutcome::Declined, Activation::Admin, || runs += 1);
+        count_open(&LaunchOutcome::Failed("failed".into()), Activation::Open, || runs += 1);
+        count_open(&LaunchOutcome::Opened, Activation::Reveal, || runs += 1);
+        assert_eq!(runs, 0);
+        count_open(&LaunchOutcome::Opened, Activation::Open, || runs += 1);
+        count_open(&LaunchOutcome::Opened, Activation::Admin, || runs += 1);
+        assert_eq!(runs, 2);
+    }
 
     #[test]
     fn highlight_marks() {

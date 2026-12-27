@@ -331,8 +331,8 @@ pub fn open_place(place: Place) {
     match place {
         Place::Cancel(id) => crate::tasks::cancel(id),
         Place::Drawer(page) => show_settings(Some(page)),
-        Place::File(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || crate::spotlight::sources::everything::reveal(&path)),
-        Place::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || crate::spotlight::sources::apps::shell_execute("open", address, None)),
+        Place::File(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || crate::platform::shell::reveal(&path)),
+        Place::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || crate::platform::shell::open(address)),
     }
 }
 

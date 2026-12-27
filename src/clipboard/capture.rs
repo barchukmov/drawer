@@ -35,7 +35,7 @@ pub fn start() {
             crate::log!("{e}");
             return;
         }
-        let class: Vec<u16> = "DrawerClipboardWatch\0".encode_utf16().collect();
+        let class = crate::platform::wide("DrawerClipboardWatch");
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = GetModuleHandleW(std::ptr::null());
@@ -135,7 +135,7 @@ fn app_name(exe: &str) -> String {
 }
 
 fn description(exe: &str) -> Option<String> {
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    use crate::platform::wide;
     let path = wide(exe);
     unsafe {
         let n = GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut());
