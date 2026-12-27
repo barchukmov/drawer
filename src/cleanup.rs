@@ -9,8 +9,7 @@
 use crate::http;
 use crate::settings::{Engine, Settings};
 use serde_json::{Value, json};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::JobObjects::*;
@@ -256,11 +255,45 @@ fn takes_effort(model: &str) -> bool {
     !WITHOUT.iter().any(|m| model.starts_with(m))
 }
 
-/// A reply that ended in a way we don't take for a finished answer. `reason`
-/// is one of the service's constants; anything else in there isn't repeated.
-fn odd_end(who: &str, reason: &Value) -> CleanError {
-    let constant = |r: &&str| r.len() <= 40 && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    CleanError::EngineFailed(format!("{who} didn't finish ({})", reason.as_str().filter(constant).unwrap_or("no reason given")))
+/// The ways each engine says a reply can end. Only these are ever named in an
+/// error: anything else in their place could be text from the reply.
+const CLAUDE_ENDS: &[&str] = &["end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "model_context_window_exceeded"];
+const GEMINI_ENDS: &[&str] = &[
+    "FINISH_REASON_UNSPECIFIED",
+    "STOP",
+    "MAX_TOKENS",
+    "SAFETY",
+    "RECITATION",
+    "LANGUAGE",
+    "OTHER",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "MALFORMED_FUNCTION_CALL",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_OTHER",
+    "NO_IMAGE",
+    "IMAGE_RECITATION",
+    "UNEXPECTED_TOOL_CALL",
+    "TOO_MANY_TOOL_CALLS",
+    "MISSING_THOUGHT_SIGNATURE",
+    "MALFORMED_RESPONSE",
+    "ESCALATION",
+    "PUP_LIMITED_DISABLED",
+    "CONTINUATION",
+];
+const LOCAL_ENDS: &[&str] = &["eos", "word", "limit", "none"];
+
+/// A reply that ended in a way we don't take for a finished answer. The words
+/// are all ours: `reason` only picks one of `known`.
+fn odd_end(who: &str, reason: &Value, known: &[&'static str]) -> CleanError {
+    let why = match known.iter().find(|k| reason == **k) {
+        Some(k) => k,
+        None if reason.is_null() => "no reason given",
+        None => "unexpected stop reason",
+    };
+    CleanError::EngineFailed(format!("{who} didn't finish ({why})"))
 }
 
 fn claude_answer(j: &Value) -> Result<String, CleanError> {
@@ -268,7 +301,7 @@ fn claude_answer(j: &Value) -> Result<String, CleanError> {
         Some("end_turn") => {}
         Some("max_tokens" | "model_context_window_exceeded") => return Err(CleanError::TooLong),
         Some("refusal") => return Err(CleanError::Refused),
-        _ => return Err(odd_end("Claude", &j["stop_reason"])),
+        _ => return Err(odd_end("Claude", &j["stop_reason"], CLAUDE_ENDS)),
     }
     let blocks = j["content"].as_array().ok_or_else(|| CleanError::EngineFailed("Claude returned no text".into()))?;
     Ok(blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect())
@@ -283,7 +316,7 @@ fn gemini_answer(j: &Value) -> Result<String, CleanError> {
         Some("STOP") => {}
         Some("MAX_TOKENS" | "CONTINUATION") => return Err(CleanError::TooLong),
         Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII") => return Err(CleanError::Refused),
-        _ => return Err(odd_end("Gemini", &first["finishReason"])),
+        _ => return Err(odd_end("Gemini", &first["finishReason"], GEMINI_ENDS)),
     }
     // No parts at all is an empty answer.
     let parts = first["content"]["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -297,31 +330,61 @@ struct Server {
     pid: u32,
 }
 
-static SERVER: Mutex<Option<Server>> = Mutex::new(None);
-static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
-/// Requests the server is working on: it isn't idle, however long they take.
-static IN_USE: AtomicUsize = AtomicUsize::new(0);
+/// Our llama-server and what it is doing, under one lock: whether it is idle
+/// and stopping it have to be one step, or a request could start in between.
+struct Local {
+    server: Option<Server>,
+    last_use: Option<Instant>,
+    /// Requests it is working on: it isn't idle, however long they take.
+    in_use: usize,
+}
+
+static LOCAL: Mutex<Local> = Mutex::new(Local::NEW);
 /// One start at a time: a second would take the first for a stuck one.
 static STARTING: Mutex<()> = Mutex::new(());
 /// Job object that kills llama-server if drawer dies without cleaning up.
 static JOB: Mutex<isize> = Mutex::new(0);
 
-fn touch() {
-    *LAST_USE.lock().unwrap() = Some(Instant::now());
+fn lock(local: &Mutex<Local>) -> MutexGuard<'_, Local> {
+    local.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-struct InUse;
-impl InUse {
-    fn new() -> InUse {
-        touch();
-        IN_USE.fetch_add(1, Ordering::SeqCst);
-        InUse
+fn touch() {
+    lock(&LOCAL).last_use = Some(Instant::now());
+}
+
+impl Local {
+    const NEW: Local = Local { server: None, last_use: None, in_use: 0 };
+
+    /// Ends the server with `stop` if nothing has used it for `limit`. The
+    /// caller holds the lock all through, so no request can start meanwhile.
+    fn stop_if_idle(&mut self, limit: Duration, stop: impl FnOnce(Server)) {
+        let idle = self.last_use.map(|t| t.elapsed()).unwrap_or_default();
+        if self.in_use > 0 || idle < limit {
+            return;
+        }
+        if let Some(server) = self.server.take() {
+            crate::log!("llama-server idle for {} min", idle.as_secs() / 60);
+            stop(server);
+        }
     }
 }
-impl Drop for InUse {
+
+/// A request being made: the server isn't idle until it's dropped.
+struct InUse<'a>(&'a Mutex<Local>);
+impl InUse<'_> {
+    fn new(local: &Mutex<Local>) -> InUse<'_> {
+        let mut l = lock(local);
+        l.in_use += 1;
+        l.last_use = Some(Instant::now());
+        InUse(local)
+    }
+}
+impl Drop for InUse<'_> {
     fn drop(&mut self) {
-        touch();
-        IN_USE.fetch_sub(1, Ordering::SeqCst);
+        let mut l = lock(self.0);
+        l.in_use -= 1;
+        l.last_use = Some(Instant::now());
     }
 }
 
@@ -329,7 +392,10 @@ fn base_url(cfg: &Settings) -> String {
     format!("http://127.0.0.1:{}", cfg.fluid_port)
 }
 
+/// Whether the server answers. Callers ask right before they use it, so this
+/// counts as use: it won't be stopped as idle between the two.
 pub fn healthy(cfg: &Settings) -> bool {
+    touch();
     http::request("GET", &format!("{}/health", base_url(cfg)), &[], None, (500, 1500)).is_ok_and(|r| r.status == 200)
 }
 
@@ -379,7 +445,6 @@ fn alive(process: isize) -> bool {
 /// waits up to 60 s for the model to load.
 pub fn start_server(cfg: &Settings) -> Result<(), String> {
     let _one = STARTING.lock().unwrap_or_else(|p| p.into_inner());
-    touch();
     if healthy(cfg) {
         return Ok(());
     }
@@ -401,14 +466,13 @@ pub fn start_server(cfg: &Settings) -> Result<(), String> {
         CloseHandle(pi.hThread);
         (pi.hProcess as isize, pi.dwProcessId)
     };
-    *SERVER.lock().unwrap() = Some(Server { process, pid });
+    lock(&LOCAL).server = Some(Server { process, pid });
     crate::log!("llama-server starting (pid {pid}): {cmd}");
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(300));
         if healthy(cfg) {
             crate::log!("llama-server ready after {} ms", t.elapsed().as_millis());
-            touch();
             return Ok(());
         }
         if !alive(process) {
@@ -426,7 +490,7 @@ pub fn clean_local(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
         return Ok(Change::Unchanged);
     }
     let (body, timeout) = local_request(text)?;
-    let _busy = InUse::new();
+    let _busy = InUse::new(&LOCAL);
     let j = http::post_json(&format!("{}/completion", base_url(cfg)), &[], &body, timeout).map_err(|e| CleanError::EngineFailed(format!("Local model failed: {e}")))?;
     settle(text, &local_answer(&j, text)?)
 }
@@ -437,13 +501,37 @@ pub fn local(text: &str, cfg: &Settings) -> Result<String, String> {
 }
 
 /// ChatML's control tokens all start with `<|`, and the server reads them out
-/// of the prompt wherever they are. A word joiner in there makes them text.
+/// of the prompt wherever they are. A mark in between makes them text.
 const CONTROL: &str = "<|";
-const HARMLESS: &str = "<\u{2060}|";
 const END: &str = "<|im_end|>";
 
+/// The mark for `text`: an invisible character that isn't in it, so that each
+/// one in the answer is ours. The private-use ones are for a text that has all
+/// of the others. None if it has those too, and is far too long anyway.
+fn mark(text: &str) -> Option<char> {
+    let invisible = ['\u{2060}', '\u{2063}', '\u{2062}', '\u{2064}'];
+    invisible.into_iter().chain('\u{E000}'..='\u{F8FF}').find(|c| !text.contains(*c))
+}
+
+/// `answer` without `mark`, wherever the model left it. Whitespace the model
+/// put next to one inside a `<|` goes too.
+fn unmark(answer: &str, mark: char) -> String {
+    let mut out = String::with_capacity(answer.len());
+    for part in answer.split(mark) {
+        let left = out.trim_end().len();
+        if out[..left].ends_with('<') && part.trim_start().starts_with('|') {
+            out.truncate(left);
+            out.push_str(part.trim_start());
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 fn local_request(text: &str) -> Result<(Value, i32), CleanError> {
-    let text = to_lf(text.trim()).replace(CONTROL, HARMLESS);
+    let mark = mark(text).ok_or(CleanError::TooLong)?;
+    let text = to_lf(text.trim()).replace(CONTROL, &format!("<{mark}|"));
     let prompt = format!("<|im_start|>system\n{FLUID_PROMPT}{END}\n<|im_start|>user\n{text}{END}\n<|im_start|>assistant\n");
     let (limit, timeout) = local_limit(&prompt, &text)?;
     Ok((json!({"prompt": prompt, "n_predict": limit, "temperature": 0, "stop": [END], "cache_prompt": true}), timeout))
@@ -458,38 +546,37 @@ fn local_answer(j: &Value, text: &str) -> Result<String, CleanError> {
         // With the stop word in the text itself, the model may only have been
         // repeating it, with more to come.
         Some("word") if !text.contains(END) => {}
-        _ => return Err(odd_end("The local model", &j["stop_type"])),
+        _ => return Err(odd_end("The local model", &j["stop_type"], LOCAL_ENDS)),
     }
     let answer = j["content"].as_str().ok_or_else(|| CleanError::EngineFailed("Local model returned no text".into()))?;
-    Ok(answer.replace(HARMLESS, CONTROL))
+    Ok(match mark(text) {
+        Some(mark) if text.contains(CONTROL) => unmark(answer, mark),
+        _ => answer.to_string(), // nothing was marked
+    })
 }
 
 /// Stops our llama-server, if we started one.
 pub fn stop_server() {
-    if let Some(s) = SERVER.lock().unwrap().take() {
-        unsafe {
-            if alive(s.process) {
-                TerminateProcess(s.process as HANDLE, 0);
-                crate::log!("llama-server stopped (pid {})", s.pid);
-            }
-            CloseHandle(s.process as HANDLE);
-        }
+    let mut local = lock(&LOCAL);
+    if let Some(server) = local.server.take() {
+        end(server);
     }
 }
 
-pub fn running() -> bool {
-    SERVER.lock().unwrap().is_some()
+fn end(s: Server) {
+    unsafe {
+        if alive(s.process) {
+            TerminateProcess(s.process as HANDLE, 0);
+            crate::log!("llama-server stopped (pid {})", s.pid);
+        }
+        CloseHandle(s.process as HANDLE);
+    }
 }
 
 /// Frees the model's memory after `fluid_idle_min` minutes without use.
 pub fn idle_check(cfg: &Settings) {
-    if cfg.fluid_idle_min == 0 || !running() || IN_USE.load(Ordering::SeqCst) > 0 {
-        return;
-    }
-    let idle = LAST_USE.lock().unwrap().map(|t| t.elapsed()).unwrap_or_default();
-    if idle >= Duration::from_secs(cfg.fluid_idle_min as u64 * 60) {
-        crate::log!("llama-server idle for {} min", idle.as_secs() / 60);
-        stop_server();
+    if cfg.fluid_idle_min > 0 {
+        lock(&LOCAL).stop_if_idle(Duration::from_secs(cfg.fluid_idle_min as u64 * 60), end);
     }
 }
 
@@ -555,12 +642,10 @@ mod tests {
         assert_eq!(reply(json!("max_tokens")), Err(CleanError::TooLong));
         assert_eq!(reply(json!("model_context_window_exceeded")), Err(CleanError::TooLong));
         assert_eq!(reply(json!("refusal")), Err(CleanError::Refused));
-        for other in ["stop_sequence", "tool_use", "pause_turn", "server_timeout", "schema_enforcement_failed", "something_new"] {
+        for other in ["stop_sequence", "tool_use", "pause_turn"] {
             assert_eq!(failed(reply(json!(other))), format!("Claude didn't finish ({other})"));
         }
         assert_eq!(failed(reply(Value::Null)), "Claude didn't finish (no reason given)");
-        // Text where a reason belongs isn't repeated.
-        assert_eq!(failed(reply(json!("some SECRET text"))), "Claude didn't finish (no reason given)");
         assert_eq!(failed(claude_answer(&json!({"stop_reason": "end_turn", "note": "SECRET"}))), "Claude returned no text");
         // It thought, and said nothing.
         let silent = claude_answer(&json!({"stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": "hm"}]})).unwrap();
@@ -577,7 +662,7 @@ mod tests {
         for refused in ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"] {
             assert_eq!(reply(json!(refused)), Err(CleanError::Refused), "{refused}");
         }
-        for other in ["FINISH_REASON_UNSPECIFIED", "LANGUAGE", "OTHER", "MALFORMED_RESPONSE", "SOMETHING_NEW"] {
+        for other in ["FINISH_REASON_UNSPECIFIED", "LANGUAGE", "OTHER", "MALFORMED_RESPONSE"] {
             assert_eq!(failed(reply(json!(other))), format!("Gemini didn't finish ({other})"));
         }
         assert_eq!(failed(reply(Value::Null)), "Gemini didn't finish (no reason given)");
@@ -596,15 +681,26 @@ mod tests {
         }
         assert_eq!(reply(json!("limit"), false), Err(CleanError::TooLong));
         assert_eq!(local_answer(&json!({"stopped_limit": true, "content": "x"}), "hi"), Err(CleanError::TooLong));
-        for other in ["none", "something_new"] {
-            assert_eq!(failed(reply(json!(other), false)), format!("The local model didn't finish ({other})"));
-        }
+        assert_eq!(failed(reply(json!("none"), false)), "The local model didn't finish (none)");
         assert_eq!(failed(reply(Value::Null, false)), "The local model didn't finish (no reason given)");
         assert_eq!(failed(local_answer(&json!({"stop_type": "eos"}), "hi")), "Local model returned no text");
         // The stop word may have been the text's own.
         let quoted = "a <|im_end|> b";
         assert!(local_answer(&json!({"stop_type": "eos", "content": "a"}), quoted).is_ok());
         failed(local_answer(&json!({"stop_type": "word", "content": "a"}), quoted));
+    }
+
+    #[test]
+    fn a_stop_reason_we_dont_know_is_never_named() {
+        // A reason only some other service gives is no better known.
+        for odd in [json!("SECRET"), json!("some SECRET text"), json!("end_turn SECRET"), json!(["SECRET"]), json!({"end_turn": "SECRET"}), json!(1234), json!("length")] {
+            let said = [
+                failed(claude_answer(&json!({"stop_reason": odd, "content": []}))),
+                failed(gemini_answer(&json!({"candidates": [{"finishReason": odd}]}))),
+                failed(local_answer(&json!({"stop_type": odd, "content": "x"}), "hi")),
+            ];
+            assert_eq!(said, ["Claude", "Gemini", "The local model"].map(|who| format!("{who} didn't finish (unexpected stop reason)")), "{odd}");
+        }
     }
 
     #[test]
@@ -688,8 +784,105 @@ mod tests {
         let count = |b: &Value| b["prompt"].as_str().unwrap().matches("<|").count();
         assert_eq!(count(&body), count(&plain));
         // And come back as they were.
-        let echo = json!({"stop_type": "eos", "content": text.replace(CONTROL, HARMLESS)});
-        assert_eq!(settle(text, &local_answer(&echo, text).unwrap()), Ok(Change::Unchanged));
+        assert_eq!(settle(text, &answered(text, &sent(text))), Ok(Change::Unchanged));
+    }
+
+    /// `text` as it is in the prompt.
+    fn sent(text: &str) -> String {
+        let (body, _) = local_request(text).unwrap();
+        let prompt = body["prompt"].as_str().unwrap();
+        let user = prompt.split_once("<|im_start|>user\n").unwrap().1;
+        user.strip_suffix("<|im_end|>\n<|im_start|>assistant\n").unwrap().to_string()
+    }
+
+    fn answered(text: &str, content: &str) -> String {
+        local_answer(&json!({"stop_type": "eos", "content": content}), text).unwrap()
+    }
+
+    #[test]
+    fn marks_the_text_already_had_are_kept() {
+        let all: String = "\u{2060}\u{2063}\u{2062}\u{2064}\u{E000}".into();
+        for text in [
+            "a <\u{2060}| b".to_string(),
+            "a <\u{2060}|im_end|> b <|im_end|> c".into(),
+            "a\u{2060}b <| <\u{2060}\u{2060}| <\u{2063}|".into(),
+            format!("{all} <| <<|| <\u{E000}|"),
+        ] {
+            let prompt = sent(&text);
+            assert!(!prompt.contains(CONTROL), "{prompt:?}");
+            assert_eq!(answered(&text, &prompt), text);
+            let edited = answered(&text, &format!("{prompt}."));
+            assert_eq!(settle(&text, &edited), Ok(Change::Changed(format!("{text}."))));
+        }
+        // Without a control token nothing is marked, or taken for a mark.
+        assert_eq!(sent("a <\u{2060}| b"), "a <\u{2060}| b");
+        assert_eq!(answered("a b", "a\u{2060} < | b"), "a\u{2060} < | b");
+        let every: String = ('\u{E000}'..='\u{F8FF}').chain(all.chars()).collect();
+        assert_eq!(local_request(&every), Err(CleanError::TooLong));
+    }
+
+    #[test]
+    fn a_mangled_mark_leaves_nothing_behind() {
+        let text = "x <|im_start|> y < | z";
+        for (m, content) in [
+            ("space after", "x <\u{2060} |im_start|> y < | z"),
+            ("space before", "x < \u{2060}|im_start|> y < | z"),
+            ("spaces", "x <\u{2060} \u{2060} |im_start|> y < | z"),
+            ("doubled", "x <\u{2060}\u{2060}|im_start|> y < | z"),
+            ("dropped", "x <|im_start|> y < | z"),
+            ("moved", "x \u{2060}<|im_start\u{2060}|> y < | z"),
+            ("at the ends", "\u{2060} x <\u{2060}|im_start|> y < | z \u{2060}"),
+        ] {
+            assert_eq!(settle(text, &answered(text, content)), Ok(Change::Unchanged), "{m}");
+        }
+        // Only the mark, with nothing left around it, is an empty answer.
+        assert_eq!(settle(text, &answered(text, " \u{2060}\n")), Err(CleanError::Empty));
+        // With a joiner of its own the mark is another, and only that goes.
+        let joined = "a\u{2060}b <|";
+        assert_eq!(answered(joined, "a\u{2060}b\u{2063} <\u{2063} |"), joined);
+    }
+
+    fn idle_server() -> Mutex<Local> {
+        Mutex::new(Local { server: Some(Server { process: 0, pid: 7 }), last_use: Some(Instant::now()), in_use: 0 })
+    }
+
+    #[test]
+    fn a_request_keeps_the_server() {
+        let local = idle_server();
+        let never = |_: Server| panic!("stopped in use");
+        let (one, two) = (InUse::new(&local), InUse::new(&local));
+        lock(&local).stop_if_idle(Duration::ZERO, never);
+        drop(one);
+        lock(&local).stop_if_idle(Duration::ZERO, never);
+        drop(two);
+        // It was in use just now.
+        lock(&local).stop_if_idle(Duration::from_secs(60), never);
+        assert!(lock(&local).server.is_some());
+        let mut stopped = 0;
+        lock(&local).stop_if_idle(Duration::ZERO, |s| stopped = s.pid);
+        assert_eq!(stopped, 7);
+        assert!(lock(&local).server.is_none());
+    }
+
+    #[test]
+    fn no_request_starts_while_an_idle_server_is_stopped() {
+        let local = idle_server();
+        let (started, starts) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            lock(&local).stop_if_idle(Duration::ZERO, |_| {
+                // Found idle, not stopped yet: here comes a request.
+                scope.spawn(|| {
+                    started.send(None).unwrap();
+                    let _busy = InUse::new(&local);
+                    started.send(Some(lock(&local).server.is_some())).unwrap();
+                });
+                assert_eq!(starts.recv(), Ok(None));
+                assert!(starts.recv_timeout(Duration::from_millis(200)).is_err(), "it started during the stop");
+            });
+            // It only gets to start with the server known to be gone.
+            assert_eq!(starts.recv(), Ok(Some(false)));
+        });
+        assert_eq!(lock(&local).in_use, 0);
     }
 
     /// Settings with a stand-in for llama-server, and what that was asked.
