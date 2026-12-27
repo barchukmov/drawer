@@ -43,7 +43,9 @@ impl Source for Actions {
 
     fn activate(&self, item: &Item, _how: Activation) -> LaunchOutcome {
         let Some(a) = actions::by_item_id(&item.id) else { return LaunchOutcome::Failed("not an action".into()) };
-        actions::ask_tray(a).into()
+        // Opened: the tray took it. For a launch that's not enough to count
+        // the pick, so the bar asks for those itself, with the search.
+        actions::ask_tray(a, None).into()
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {

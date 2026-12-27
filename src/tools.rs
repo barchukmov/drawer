@@ -553,13 +553,15 @@ fn activate_new_window(class: &str, before: &[HWND], launched_from: HWND, secs: 
 
 /// Windows Terminal in the folder the window `fg` shows, else in the user's
 /// own. `pump(ms)` waits while dispatching messages.
-pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
+pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> LaunchOutcome {
     const TERMINAL: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 
     let mut dir = here(fg, false).pop().or_else(|| env("USERPROFILE")).unwrap_or_else(|| r"C:\".into());
     let seen = windows_of_class(TERMINAL, false);
     // Elevated without a UAC prompt, when that's set up in Settings.
-    if !crate::elevate::launch(&crate::elevate::Launch::Terminal { dir: dir.clone() }, pump) {
+    let started = if crate::elevate::launch(&crate::elevate::Launch::Terminal { dir: dir.clone() }, pump) {
+        LaunchOutcome::Opened
+    } else {
         unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         // A trailing backslash would escape the closing quote.
         if dir.ends_with('\\') {
@@ -568,17 +570,25 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
         // Through the shell, as Explorer and AutoHotkey's Run do: wt.exe is an
         // app alias, and a profile set to run as administrator makes it re-launch
         // itself elevated, which works reliably from ShellExecute.
-        if let LaunchOutcome::Failed(_) = shell::start_program("wt.exe", &format!("-d \"{dir}\"")) {
-            return Err("Windows Terminal (wt.exe) not found".into());
+        match shell::start_program("wt.exe", &format!("-d \"{dir}\"")) {
+            LaunchOutcome::Failed(_) => LaunchOutcome::Failed("Windows Terminal (wt.exe) not found".into()),
+            other => other,
         }
-    }
+    };
 
     // With an elevated profile, a first window opens and closes at once and
     // the real one follows after the UAC prompt, so wait for a window that stays.
-    if activate_new_window(TERMINAL, &seen, fg, 30, pump) {
-        Ok(())
-    } else {
-        Err("Windows Terminal window did not appear".into())
+    with_window(started, || activate_new_window(TERMINAL, &seen, fg, 30, pump))
+}
+
+/// Only a terminal that was started gets a window to wait for (`appeared`):
+/// after a no, the next one to come would be another launch's.
+fn with_window(started: LaunchOutcome, appeared: impl FnOnce() -> bool) -> LaunchOutcome {
+    match started {
+        LaunchOutcome::Opened if appeared() => LaunchOutcome::Opened,
+        LaunchOutcome::Opened => LaunchOutcome::Failed("Windows Terminal window did not appear".into()),
+        LaunchOutcome::Declined => LaunchOutcome::Declined,
+        LaunchOutcome::Failed(e) => LaunchOutcome::Failed(e),
     }
 }
 
@@ -586,7 +596,7 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
 /// folders, else the folder itself (the desktop's, on the desktop). With
 /// nothing to open, Zed just comes up. Through the shell, like the terminal:
 /// Zed may be set to run as administrator, which needs ShellExecute.
-pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> Result<(), String> {
+pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> LaunchOutcome {
     let targets = here(fg, true);
     // Elevated without a UAC prompt, when that's set up in Settings. The
     // helper can't hand us the foreground, so bring its window up ourselves;
@@ -594,15 +604,15 @@ pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> Result<(), String> {
     let seen = windows_of_class("Zed::Window", false);
     if crate::elevate::launch(&crate::elevate::Launch::Zed { exe: exe.to_string(), paths: targets.clone() }, pump) {
         activate_new_window("Zed::Window", &seen, fg, 10, pump);
-        return Ok(());
+        return LaunchOutcome::Opened;
     }
     // A trailing backslash would escape the closing quote.
     let args: Vec<String> = targets.iter().map(|t| format!("\"{}\"", if t.ends_with('\\') { format!("{t}.") } else { t.clone() })).collect();
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    if let LaunchOutcome::Failed(e) = shell::start_program(exe, &args.join(" ")) {
-        return Err(format!("Zed: {e}"));
+    match shell::start_program(exe, &args.join(" ")) {
+        LaunchOutcome::Failed(e) => LaunchOutcome::Failed(format!("Zed: {e}")),
+        other => other,
     }
-    Ok(())
 }
 
 /// Returns number of 7-Zip jobs started.
@@ -643,6 +653,16 @@ mod tests {
         }
         assert!(!may_take_front(Front::Other, true)); // the user went there
         assert!(may_take_front(Front::Other, false)); // Windows did
+    }
+
+    #[test]
+    fn only_a_started_terminal_is_waited_for() {
+        use LaunchOutcome::*;
+        let never = || panic!("waited for a window");
+        assert_eq!(with_window(Declined, never), Declined);
+        assert_eq!(with_window(Failed("not found".into()), never), Failed("not found".into()));
+        assert_eq!(with_window(Opened, || true), Opened);
+        assert_eq!(with_window(Opened, || false), Failed("Windows Terminal window did not appear".into()));
     }
 
     #[test]

@@ -63,7 +63,7 @@ fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, Strin
             Some(value)
         }
         Err(e) => {
-            crate::log!("settings change failed: {e}");
+            crate::log!("settings change failed"); // `e` may name a saved item
             cx.global_mut::<Current>().1 = Some(format!("Change not saved. {e}"));
             None
         }

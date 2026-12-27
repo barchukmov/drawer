@@ -5,8 +5,9 @@
 //! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
 use crate::platform::shell::LaunchOutcome;
-use crate::actions::{Action, Ctx, How};
+use crate::actions::{self, Action, Ctx, How, Run};
 use crate::settings::{self, Settings};
+use crate::spotlight::{history, recent};
 use crate::ui::{self, Kind};
 use crate::{background, cleanup, clip, log, ocr, programs, pump_for, tools};
 use crate::{PENDING_HOTKEY, WM_LAUNCH_FAILED};
@@ -43,29 +44,49 @@ pub fn cancel_wait() {
     CANCEL_WAIT.set(true);
 }
 
-/// Runs an action; a failure becomes a toast.
-pub fn run(action: &'static Action, ctx: &Ctx) {
-    if action.how == How::Launch {
-        let c = *ctx;
-        return launch(c.hwnd, action.id.into(), move || {
-            let c = c; // all of it, so its Send counts
-            (action.run)(&c).into()
-        });
-    }
+/// Runs an action; a failure becomes a toast. `picked`: the search a launch
+/// was picked from in the bar, counted once it has opened.
+pub fn run(action: &'static Action, ctx: &Ctx, picked: Option<String>) {
+    let job = match action.run {
+        Run::Job(job) => job,
+        Run::Launch(open) => {
+            let c = *ctx;
+            return launch(c.hwnd, action.id.into(), move || {
+                let c = c; // all of it, so its Send counts
+                let outcome = open(&c);
+                if let Some(query) = picked {
+                    record_open(&outcome, || record_pick(&query, &actions::item_id(action)));
+                }
+                outcome
+            });
+        }
+    };
     let t = Instant::now();
-    let result = (action.run)(ctx);
+    let result = job(ctx);
     if matches!(action.how, How::Exclusive | How::Selection) {
         ui::set_busy(None); // else the busy icon is another job's
     }
     if let Err(e) = result {
-        let e = cleanup::redact(&e, &settings::get());
-        log!("{} failed after {} ms: {e}", action.id, t.elapsed().as_millis());
-        ui::notify(&e, Kind::Error);
+        ui::notify(&failed(action.id, t, &e), Kind::Error);
     }
 }
 
-/// A launch's error, fit to show. It may name a file, a link or a saved item,
-/// so the log gets only what failed and after how long.
+/// Counts a pick, only if it opened something: declined or failed, it's none.
+pub fn record_open(outcome: &LaunchOutcome, record: impl FnOnce()) {
+    if *outcome == LaunchOutcome::Opened {
+        record();
+    }
+}
+
+/// An item picked for this search: it ranks higher, and the search is one of
+/// the recent ones. Either process may write those files, in turn.
+pub fn record_pick(query: &str, id: &str) {
+    history::record(query, id);
+    recent::remember(query);
+}
+
+/// An action's or a launch's error, fit to show. It may name a file, a link or
+/// a saved item, so the log gets only what failed and after how long.
 fn failed(what: &str, since: Instant, e: &str) -> String {
     log!("{what} failed after {} ms", since.elapsed().as_millis());
     cleanup::redact(e, &settings::get())
@@ -157,19 +178,23 @@ pub fn screenshot(c: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-pub fn terminal(c: &Ctx) -> Result<(), String> {
+pub fn terminal(c: &Ctx) -> LaunchOutcome {
     tools::open_terminal(c.target, &pump_for)
 }
 
-pub fn zed(c: &Ctx) -> Result<(), String> {
-    tools::open_zed(c.target, &programs::ZED.find(&settings::get())?.to_string_lossy(), &pump_for)
+pub fn zed(c: &Ctx) -> LaunchOutcome {
+    match programs::ZED.find(&settings::get()) {
+        Ok(exe) => tools::open_zed(c.target, &exe.to_string_lossy(), &pump_for),
+        Err(e) => LaunchOutcome::Failed(e),
+    }
 }
 
-pub fn seven_zip(c: &Ctx) -> Result<(), String> {
-    tools::zip_or_extract(c.target, &programs::SEVEN_ZIP.find(&settings::get())?.to_string_lossy()).map(|n| log!("7-Zip: {n} job(s) started"))
+pub fn seven_zip(c: &Ctx) -> LaunchOutcome {
+    let exe = programs::SEVEN_ZIP.find(&settings::get());
+    exe.and_then(|exe| tools::zip_or_extract(c.target, &exe.to_string_lossy())).map(|n| log!("7-Zip: {n} job(s) started")).into()
 }
 
-pub fn zoom_room(_: &Ctx) -> Result<(), String> {
+pub fn zoom_room(_: &Ctx) -> LaunchOutcome {
     crate::zoom::open_room()
 }
 
@@ -298,6 +323,29 @@ mod tests {
         let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
         assert!(log.contains(&format!("{what} failed after ")));
         assert!(!log.contains("Secret plans"));
+    }
+
+    /// The same for a job, whose error may name a program's path.
+    #[test]
+    fn a_failed_job_s_text_is_not_logged() {
+        crate::log::init();
+        let what = format!("test job {}", std::process::id());
+        let error = format!(r"Cleanup model not found: C:\Hidden folder {}\a.gguf.", std::process::id());
+        assert_eq!(failed(&what, Instant::now(), &error), error);
+        let log = std::env::current_exe().unwrap().with_file_name("drawer.log");
+        let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+        assert!(log.contains(&format!("{what} failed after ")));
+        assert!(!log.contains("Hidden folder"));
+    }
+
+    #[test]
+    fn only_what_opened_is_a_pick() {
+        let picks = |outcome| {
+            let mut n = 0;
+            record_open(&outcome, || n += 1);
+            n
+        };
+        assert_eq!([LaunchOutcome::Opened, LaunchOutcome::Declined, LaunchOutcome::Failed("no".into())].map(picks), [1, 0, 0]);
     }
 
     #[test]

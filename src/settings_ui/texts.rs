@@ -35,7 +35,7 @@ fn failed(e: String, window: &mut Window, cx: &mut App) {
 /// Where the pins and nicknames are: the file, or a test's.
 trait List {
     fn load(&self) -> Result<Bias, String>;
-    fn update(&self, f: &dyn Fn(&mut Bias)) -> Result<(), String>;
+    fn update(&self, f: &mut dyn FnMut(&mut Bias)) -> Result<(), String>;
 }
 
 struct InFile;
@@ -45,49 +45,51 @@ impl List for InFile {
         bias::load()
     }
 
-    fn update(&self, f: &dyn Fn(&mut Bias)) -> Result<(), String> {
+    fn update(&self, f: &mut dyn FnMut(&mut Bias)) -> Result<(), String> {
         bias::update(f)
     }
 }
 
-/// Renames (old name, new name) and removals (no new one) that the pins and
-/// nicknames have yet to follow, oldest first. They know a saved item by its
-/// name, so one step missed and they'd be nobody's: after a failed save, the
-/// next try starts from the name they were left at.
-#[derive(Default)]
-struct Behind(Vec<(String, Option<String>)>);
+/// Has `change` rename the saved item `old` to `to`, or remove it (None), and
+/// its pins and nicknames with it. They know it by its name: left behind,
+/// they'd be nobody's, or the next item's of that name. So they go first, and
+/// if they can't be read or saved, that's an error and nothing changes. `change`
+/// says whether the settings were saved; if not, the pins go back.
+fn change_item(list: &impl List, old: &str, to: Option<&str>, change: impl FnOnce() -> bool) -> Result<(), String> {
+    if !texts::is_in(&list.load()?, old) {
+        change();
+        return Ok(());
+    }
+    let mut was = None;
+    list.update(&mut |b| {
+        let before = b.clone();
+        texts::follow(b, old, to);
+        was = Some((before, b.clone()));
+    })?;
+    let Some((before, after)) = was.filter(|_| !change()) else { return Ok(()) };
+    list.update(&mut |b| put_back(b, &before, &after, old, to)).map_err(|e| format!("Its pins and nicknames could not be put back. {e}"))
+}
 
-impl Behind {
-    fn catch_up(&mut self, list: &impl List) -> Result<(), String> {
-        if self.0.is_empty() {
-            return Ok(());
-        }
-        let b = list.load()?;
-        if self.0.iter().any(|(old, _)| texts::is_in(&b, old)) {
-            list.update(&|b| self.0.iter().for_each(|(old, to)| texts::follow(b, old, to.as_deref())))?;
-        }
-        self.0.clear();
-        Ok(())
+/// Undoes what [`change_item`] did to the list, and nothing else that was done
+/// to it since.
+fn put_back(b: &mut Bias, before: &Bias, after: &Bias, old: &str, to: Option<&str>) {
+    if b == after {
+        *b = before.clone();
+    } else if let Some(name) = to {
+        texts::follow(b, name, Some(old));
+    } else {
+        let id = texts::item_id(old);
+        b.pinned.extend(before.pinned.iter().filter(|s| s.id == id).cloned());
+        b.buried_items.extend(before.buried_items.iter().filter(|s| s.id == id).cloned());
+        b.nicks.extend(before.nicks.iter().filter(|n| n.item.id == id).cloned());
     }
 }
 
-/// Has `change` rename or remove the saved item `old`, and its pins and
-/// nicknames follow. `change` returns the new name, if there is one, or None
-/// if it failed. If they can't be read, they couldn't follow: that's an error,
-/// and nothing changes. If only saving them fails, that's in the Ok, and they
-/// follow later.
-fn change_item(behind: &RefCell<Behind>, list: &impl List, old: &str, change: impl FnOnce() -> Option<Option<String>>) -> Result<Result<(), String>, String> {
-    list.load()?;
-    let Some(to) = change() else { return Ok(Ok(())) };
-    let mut behind = behind.borrow_mut();
-    behind.0.push((old.into(), to));
-    Ok(behind.catch_up(list))
-}
-
-/// The bias's own error: it names no item, so it can be logged.
-fn bias_failed(e: String, window: &mut Window, cx: &mut App) {
-    crate::log!("search bias: {e}");
-    failed(e, window, cx);
+/// The item stays as it was, as its pins and nicknames couldn't follow.
+/// `what`: not done.
+fn refused(what: &str, e: String, window: &mut Window, cx: &mut App) {
+    crate::log!("a saved item was not {what}: its pins could not be saved");
+    failed(format!("Not {what}. {e}"), window, cx);
 }
 
 /// Which row is which. A row keeps its key when its text is renamed, and
@@ -144,7 +146,6 @@ impl Keys {
 
 thread_local! {
     static KEYS: RefCell<Keys> = RefCell::default();
-    static BEHIND: RefCell<Behind> = RefCell::default();
     /// The empty row's name box.
     static DRAFT: RefCell<Option<WeakEntity<InputState>>> = const { RefCell::new(None) };
 }
@@ -167,7 +168,7 @@ struct Boxes {
 impl Boxes {
     /// Saves what's typed as it's typed. A name that can't be (yet) is left
     /// for `left_name`.
-    fn changed(&self, window: &mut Window, cx: &mut App) {
+    fn changed(&self, cx: &mut App) {
         let (typed, value) = (self.name.read(cx).value().to_string(), self.text.read(cx).value().replace("\r\n", "\n").trim().to_string());
         let saved = self.saved.borrow().clone();
         let list = &cfg(cx).saved_texts;
@@ -199,26 +200,21 @@ impl Boxes {
             });
             texts::discard(was.flatten());
         }
-        if checked.is_ok_and(|n| n != old) {
+        if let Some(name) = checked.ok().filter(|n| *n != old) {
             // Refused: `left_name` says so, once and not at every letter.
-            let _ = self.rename(&old, &typed, window, cx);
+            let _ = self.rename(&old, &name, cx);
         }
     }
 
-    /// An error if it can't be now, as its pins and nicknames can't be read.
-    fn rename(&self, old: &str, typed: &str, window: &mut Window, cx: &mut App) -> Result<(), String> {
-        let followed = BEHIND.with(|behind| {
-            change_item(behind, &InFile, old, || {
-                let name = commit(cx, |s| texts::rename(s, old, typed))?;
-                keys(|k| k.renamed(old, &name));
-                *self.saved.borrow_mut() = Some(name.clone());
-                Some(Some(name))
-            })
-        })?;
-        if let Err(e) = followed {
-            bias_failed(e, window, cx);
-        }
-        Ok(())
+    /// `name` is a checked one. An error if the old name stays because the pins
+    /// and nicknames couldn't follow.
+    fn rename(&self, old: &str, name: &str, cx: &mut App) -> Result<(), String> {
+        change_item(&InFile, old, Some(name), || {
+            let Some(name) = commit(cx, |s| texts::rename(s, old, name)) else { return false };
+            keys(|k| k.renamed(old, &name));
+            *self.saved.borrow_mut() = Some(name);
+            true
+        })
     }
 
     /// The empty row is this one's now.
@@ -290,10 +286,6 @@ impl Boxes {
 
     /// Done with the name: one that can't be is said, and goes back.
     fn left_name(&self, window: &mut Window, cx: &mut App) {
-        // The last letter's rename may have left the pins behind.
-        if let Err(e) = BEHIND.with(|b| b.borrow_mut().catch_up(&InFile)) {
-            bias_failed(e, window, cx);
-        }
         let typed = self.name.read(cx).value().to_string();
         let saved = self.saved.borrow().clone();
         if saved.as_ref().is_some_and(|s| *s == typed || !cfg(cx).saved_texts.iter().any(|t| t.name == *s)) || (saved.is_none() && typed.trim().is_empty()) {
@@ -301,10 +293,10 @@ impl Boxes {
         }
         match (texts::check_name(&cfg(cx).saved_texts, &typed, saved.as_deref()), &saved) {
             (Err(e), _) => failed(e, window, cx),
-            // It was refused while typing; the pins may be readable by now.
+            // It was refused while typing; the pins may follow by now.
             (Ok(name), Some(old)) if name != *old => {
-                if let Err(e) = self.rename(old, &typed, window, cx) {
-                    bias_failed(e, window, cx);
+                if let Err(e) = self.rename(old, &name, cx) {
+                    refused("renamed", e, window, cx);
                 }
             }
             _ => {}
@@ -344,13 +336,13 @@ fn boxes(key: u64, t: Option<&SavedText>, window: &mut Window, cx: &mut App) -> 
         let (on_name, on_text) = (b.clone(), b.clone());
         let subs = [
             window.subscribe(&b.name, cx, move |input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => on_name.changed(window, cx),
+                InputEvent::Change => on_name.changed(cx),
                 InputEvent::Focus => *on_name.before.borrow_mut() = input.read(cx).value().to_string(),
                 InputEvent::Blur => on_name.left_name(window, cx),
                 InputEvent::PressEnter { .. } => on_name.text.update(cx, |s, cx| s.focus(window, cx)),
             }),
             window.subscribe(&b.text, cx, move |_, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => on_text.changed(window, cx),
+                InputEvent::Change => on_text.changed(cx),
                 // On to the next one, or back for the name this one needs.
                 InputEvent::PressEnter { shift: false, .. } => {
                     let next = on_text.saved.borrow().is_some().then(|| DRAFT.with_borrow(|d| d.as_ref().and_then(|d| d.upgrade()))).flatten();
@@ -385,8 +377,12 @@ fn drawn(b: &Boxes, whole: Option<&Entry>, cx: &App) -> [Div; 2] {
         .flex_shrink_0()
         .on_action(move |_: &Escape, window, cx| {
             let before = esc.before.borrow().clone();
+            let named = !before.trim().is_empty();
             esc.name.update(cx, |s, cx| s.set_value(before, window, cx));
-            esc.changed(window, cx);
+            esc.changed(cx);
+            if named {
+                esc.left_name(window, cx); // says so if it can't go back
+            }
             // It was the empty row's: a saved text can't go back to no name.
             if let Some(saved) = esc.saved.borrow().clone() {
                 esc.name.update(cx, |s, cx| s.set_value(saved, window, cx));
@@ -478,16 +474,14 @@ fn text_row(i: usize, t: &SavedText, bias: &Bias) -> SettingItem {
         });
         let gone = t.name.clone();
         let remove = tool("remove", "x", "Remove").on_click(move |_, window, cx| {
-            let removed = BEHIND.with(|behind| {
-                change_item(behind, &InFile, &gone, || {
-                    let copy = commit(cx, |s| Ok(texts::remove(s, &gone)))?;
-                    texts::discard(copy);
-                    keys(|k| k.removed(&gone));
-                    Some(None)
-                })
+            let removed = change_item(&InFile, &gone, None, || {
+                let Some(copy) = commit(cx, |s| Ok(texts::remove(s, &gone))) else { return false };
+                texts::discard(copy);
+                keys(|k| k.removed(&gone));
+                true
             });
-            if let Err(e) = removed.and_then(|followed| followed) {
-                bias_failed(e, window, cx);
+            if let Err(e) = removed {
+                refused("removed", e, window, cx);
             }
         });
         let line = h_flex().w_full().gap_2().items_start().children(drawn(&b, t.whole(), cx)).child(h_flex().h(LINE).gap_2().child(more).child(remove));
@@ -547,7 +541,7 @@ pub(super) fn press_add_nick(name: &str, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{change_item, Behind, Keys, List};
+    use super::{change_item, Keys, List};
     use crate::saved_texts::{self as texts, SavedText};
     use crate::settings::Settings;
     use crate::spotlight::bias::{Bias, Saved};
@@ -567,7 +561,7 @@ mod tests {
             if self.unreadable.get() { Err("unreadable".into()) } else { Ok(self.bias.borrow().clone()) }
         }
 
-        fn update(&self, f: &dyn Fn(&mut Bias)) -> Result<(), String> {
+        fn update(&self, f: &mut dyn FnMut(&mut Bias)) -> Result<(), String> {
             if self.unreadable.get() || self.unsaved.get() {
                 return Err("not saved".into());
             }
@@ -581,7 +575,8 @@ mod tests {
     struct World {
         settings: Settings,
         list: Flaky,
-        behind: RefCell<Behind>,
+        /// Called where the settings are saved, which then fails.
+        read_only: Option<fn(&Flaky)>,
     }
 
     impl World {
@@ -590,17 +585,28 @@ mod tests {
             let list = Flaky::default();
             list.bias.borrow_mut().set_pinned(item("m"), true);
             list.bias.borrow_mut().set_nick("n", item("m")).unwrap();
-            World { settings: Settings { saved_texts, ..Settings::default() }, list, behind: RefCell::default() }
+            World { settings: Settings { saved_texts, ..Settings::default() }, list, read_only: None }
         }
 
-        fn rename(&mut self, old: &str, to: &str) -> Result<Result<(), String>, String> {
-            change_item(&self.behind, &self.list, old, || texts::rename(&mut self.settings, old, to).ok().map(Some))
+        fn rename(&mut self, old: &str, to: &str) -> Result<(), String> {
+            self.change(old, Some(to), |s| texts::rename(s, old, to).is_ok())
         }
 
-        fn remove(&mut self, name: &str) -> Result<Result<(), String>, String> {
-            change_item(&self.behind, &self.list, name, || {
-                texts::remove(&mut self.settings, name);
-                Some(None)
+        fn remove(&mut self, name: &str) -> Result<(), String> {
+            self.change(name, None, |s| {
+                texts::remove(s, name);
+                true
+            })
+        }
+
+        fn change(&mut self, old: &str, to: Option<&str>, f: impl FnOnce(&mut Settings) -> bool) -> Result<(), String> {
+            let (settings, list, read_only) = (&mut self.settings, &self.list, self.read_only);
+            change_item(list, old, to, || match read_only {
+                Some(meanwhile) => {
+                    meanwhile(list);
+                    false
+                }
+                None => f(settings),
             })
         }
 
@@ -621,53 +627,58 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_renamed_or_removed_while_the_pins_cannot_be_read() {
-        let mut w = World::new();
-        w.list.unreadable.set(true);
-        assert!(w.rename("m", "ma").is_err() && w.remove("m").is_err());
-        assert_eq!((w.names(), w.pinned().as_deref()), (vec!["m", "other"], Some("m")));
-        assert!(w.behind.borrow().0.is_empty());
-        // The next letter starts from the name it still has.
-        w.list.unreadable.set(false);
-        assert_eq!(w.rename("m", "mai"), Ok(Ok(())));
-        assert_eq!((w.names(), w.pinned().as_deref()), (vec!["mai", "other"], Some("mai")));
+    fn nothing_is_renamed_or_removed_while_the_pins_cannot_follow() {
+        let breaks: [fn(&Flaky) -> &Cell<bool>; 2] = [|l| &l.unreadable, |l| &l.unsaved];
+        for broken in breaks {
+            let mut w = World::new();
+            broken(&w.list).set(true);
+            assert!(w.rename("m", "ma").is_err() && w.remove("m").is_err());
+            assert_eq!((w.names(), w.pinned().as_deref()), (vec!["m", "other"], Some("m")));
+            // The next letter starts from the name it still has.
+            broken(&w.list).set(false);
+            assert_eq!(w.rename("m", "mai"), Ok(()));
+            assert_eq!((w.names(), w.pinned().as_deref()), (vec!["mai", "other"], Some("mai")));
+            // A new item of the old name gets nothing.
+            assert_eq!(w.rename("other", "m"), Ok(()));
+            assert_eq!(w.pinned().as_deref(), Some("mai"));
+            assert_eq!(w.remove("mai"), Ok(()));
+            assert_eq!((w.names(), w.pinned()), (vec!["m"], None));
+        }
     }
 
     #[test]
-    fn pins_left_behind_follow_at_the_next_try() {
+    fn the_pins_go_back_if_the_settings_are_not_saved() {
         let mut w = World::new();
-        w.list.unsaved.set(true);
-        assert!(w.rename("m", "ma").unwrap().is_err() && w.rename("ma", "mai").unwrap().is_err());
-        assert_eq!((w.names(), w.pinned().as_deref()), (vec!["mai", "other"], Some("m")));
-        w.list.unsaved.set(false);
-        assert_eq!(w.rename("mai", "mail"), Ok(Ok(())));
-        assert_eq!(w.pinned().as_deref(), Some("mail"));
+        let before = w.list.bias.borrow().clone();
+        w.read_only = Some(|_| {});
+        assert_eq!((w.rename("m", "ma"), w.remove("m")), (Ok(()), Ok(())));
+        assert_eq!((w.names(), &*w.list.bias.borrow()), (vec!["m", "other"], &before));
 
-        // Without another letter: when the box is left. Another item took the
-        // name meanwhile, and doesn't get the pin.
-        w.list.unsaved.set(true);
-        assert!(w.rename("mail", "post").unwrap().is_err() && w.rename("other", "mail").unwrap().is_err());
-        assert!(w.behind.borrow_mut().catch_up(&w.list).is_err());
-        w.list.unsaved.set(false);
-        assert_eq!(w.behind.borrow_mut().catch_up(&w.list), Ok(()));
-        assert_eq!(w.pinned().as_deref(), Some("post"));
-        assert!(w.behind.borrow().0.is_empty());
+        // With what the search bar did meanwhile.
+        w.read_only = Some(|l| l.bias.borrow_mut().set_pinned(item("new"), true));
+        let mut both = before.clone();
+        both.set_pinned(item("new"), true);
+        assert_eq!(w.rename("m", "ma"), Ok(()));
+        assert_eq!(*w.list.bias.borrow(), both);
+        w.read_only = Some(|l| l.bias.borrow_mut().set_pinned(item("new"), false));
+        assert_eq!(w.remove("m"), Ok(()));
+        assert_eq!(*w.list.bias.borrow(), before);
 
-        // Removed under a name the pins never had.
-        w.list.unsaved.set(true);
-        assert!(w.rename("post", "gone").unwrap().is_err());
-        w.list.unsaved.set(false);
-        assert_eq!(w.remove("gone"), Ok(Ok(())));
-        assert_eq!((w.names(), w.pinned()), (vec!["mail"], None));
+        // If they can't, the user hears of it.
+        w.read_only = Some(|l| l.unsaved.set(true));
+        assert!(w.rename("m", "ma").is_err());
+        assert_eq!(w.names(), ["m", "other"]);
     }
 
     #[test]
-    fn a_failed_or_unpinned_rename_leaves_the_pins_alone() {
+    fn an_unpinned_one_needs_no_save() {
         let mut w = World::new();
-        assert_eq!(w.rename("m", "other"), Ok(Ok(()))); // taken, so not renamed
-        assert_eq!(w.rename("other", "else"), Ok(Ok(())));
+        w.list.unsaved.set(true);
+        assert_eq!(w.rename("other", "else"), Ok(()));
         assert_eq!((w.names(), w.pinned().as_deref(), w.list.saves.get()), (vec!["m", "else"], Some("m"), 0));
-        assert!(w.behind.borrow().0.is_empty());
+        w.list.unsaved.set(false);
+        assert_eq!(w.rename("m", "else"), Ok(())); // taken meanwhile, so not renamed
+        assert_eq!((w.names(), w.pinned().as_deref()), (vec!["m", "else"], Some("m")));
     }
 
     #[test]

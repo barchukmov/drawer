@@ -11,7 +11,9 @@ use super::engine;
 use super::preview::{self, Content, Preview};
 use super::watch::Watch;
 use super::sources::everything::FileHit;
+use crate::actions::{Action, How};
 use crate::bindings::{self, Binding, Recorded, Where};
+use crate::jobs::{record_open, record_pick};
 use crate::settings::{describe, Hotkey};
 use super::item::Item;
 use super::keys::{self, Command};
@@ -80,15 +82,13 @@ fn flip(b: &mut Bias, action: Command, item: &Item, shown: &Bias) {
     }
 }
 
-/// Enter in the nickname box. Empty, it removes the item's nicknames, but only
-/// if the box opened with one (`had`): else they came since, unseen.
-fn name(b: &mut Bias, item: &Item, typed: &str, had: bool) -> Result<(), String> {
+/// Enter in the nickname box. Empty, it removes the nicknames the item had when
+/// the box opened (`seen`), not any that came since.
+fn name(b: &mut Bias, item: &Item, typed: &str, seen: &[String]) -> Result<(), String> {
     if !typed.trim().is_empty() {
         return b.set_nick(typed, saved(item));
     }
-    if had {
-        b.nicks.retain(|n| n.item.id != item.id);
-    }
+    b.nicks.retain(|n| n.item.id != item.id || !seen.contains(&n.nick));
     Ok(())
 }
 
@@ -119,8 +119,8 @@ struct Naming {
     item: Item,
     /// The query to go back to.
     query: String,
-    /// The box opened with a nickname in it.
-    had: bool,
+    /// The item's nicknames when the box opened, the first of them in it.
+    seen: Vec<String>,
 }
 
 pub(crate) struct Bar {
@@ -563,14 +563,15 @@ impl Bar {
         }
         let Some(item) = self.items.get(self.selected).cloned() else { return };
         // The histories are this window's other modes: no need to ask the tray.
-        let mode = crate::actions::by_item_id(&item.id).filter(|_| item.source == crate::actions::SOURCE).and_then(|a| match a.id {
+        let action = crate::actions::by_item_id(&item.id).filter(|_| item.source == crate::actions::SOURCE);
+        let mode = action.and_then(|a| match a.id {
             "clipboard" => Some(Mode::Clipboard),
             "dictations" => Some(Mode::Dictation),
             "convert" => Some(Mode::Convert),
             _ => None,
         });
         if let Some(mode) = mode {
-            Self::record_pick(&self.shown_for, &item.id);
+            record_pick(&self.shown_for, &item.id);
             return super::shell::switch_to(mode, window, cx);
         }
         let sources = super::sources::all(&crate::settings::load());
@@ -578,20 +579,22 @@ impl Bar {
         self.launching = true;
         let session = super::session();
         let (query, id) = (self.shown_for.clone(), item.id.clone());
-        let done = crate::jobs::launch_then("search result".into(), move || src.activate(&item, how));
+        let (launch, typed) = (tray_launch(action), query.clone());
+        let done = crate::jobs::launch_then("search result".into(), move || match launch {
+            Some(a) => crate::actions::ask_tray(a, Some(&typed)).into(),
+            None => src.activate(&item, how),
+        });
         cx.spawn_in(window, async move |this, cx| {
             let r = crate::jobs::launched(done.await);
-            record_open(&r, || Self::record_pick(&query, &id));
+            if launch.is_none() {
+                // Also if the session has ended: it's still this query's.
+                record_open(&r, || record_pick(&query, &id));
+            }
             if session.is_current() {
                 let _ = this.update(cx, |this, cx| this.launched(&query, r, cx));
             }
         })
         .detach();
-    }
-
-    fn record_pick(query: &str, id: &str) {
-        super::history::record(query, id);
-        super::recent::remember(query);
     }
 
     fn launched(&mut self, query: &str, outcome: LaunchOutcome, cx: &mut Context<Self>) {
@@ -674,14 +677,15 @@ impl Bar {
                 // The query box takes the nickname; Enter saves, Esc cancels.
                 // From the file: the box can't be empty just because the
                 // nicknames couldn't be read.
-                let current = match bias::load() {
-                    Ok(b) => b.nicks_of(&item.id).next().unwrap_or_default().to_string(),
+                let seen: Vec<String> = match bias::load() {
+                    Ok(b) => b.nicks_of(&item.id).map(String::from).collect(),
                     Err(e) => {
-                        crate::log!("search bias: {e}");
+                        crate::log!("spotlight: could not read the nicknames");
                         return self.show_error(e, cx);
                     }
                 };
-                self.naming = Some(Naming { item, query: self.query(cx), had: !current.is_empty() });
+                let current = seen.first().cloned().unwrap_or_default();
+                self.naming = Some(Naming { item, query: self.query(cx), seen });
                 self.input.update(cx, |s, cx| {
                     s.set_value(current, window, cx);
                     s.focus(window, cx);
@@ -701,7 +705,7 @@ impl Bar {
                 self.rerank(cx);
             }
             Err(e) => {
-                crate::log!("spotlight: {e}"); // from the files, which name no item
+                crate::log!("spotlight: {action:?} failed");
                 self.show_error(e, cx);
             }
         }
@@ -731,7 +735,7 @@ impl Bar {
         if change {
             if let Some(h) = hotkey {
                 if let Err(e) = bindings::check_free(h) {
-                    crate::log!("spotlight: {e}");
+                    crate::log!("spotlight: that shortcut is another app's");
                     self.recording = Some(item); // try another combination
                     return self.show_error(e, cx);
                 }
@@ -771,19 +775,19 @@ impl Bar {
 
     /// Ends nickname typing: saves it (if `save`) and brings the query back.
     fn finish_naming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Naming { item, query, had }) = self.naming.take() else { return };
+        let Some(Naming { item, query, seen }) = self.naming.take() else { return };
         let mut result = Ok(());
         if save {
             let typed = self.query(cx);
             let mut named = Ok(());
-            let saving = bias::update(|b| named = name(b, &item, &typed, had));
+            let saving = bias::update(|b| named = name(b, &item, &typed, &seen));
             result = saving.and(named);
         }
         self.input.update(cx, |s, cx| s.set_value(query, window, cx));
         match result {
             Ok(()) => self.rerank(cx),
             Err(e) => {
-                crate::log!("search bias: {e}");
+                crate::log!("spotlight: could not save a nickname");
                 self.show_error(e, cx);
             }
         }
@@ -1173,11 +1177,11 @@ impl Render for Bar {
     }
 }
 
-/// A successful pick belongs to the original query even if its session has ended.
-fn record_open(outcome: &LaunchOutcome, record_pick: impl FnOnce()) {
-    if *outcome == LaunchOutcome::Opened {
-        record_pick();
-    }
+/// The action, if the tray launches something for it. All the bar hears is
+/// that the tray took it, maybe before a UAC prompt is even up, so the tray
+/// counts the pick.
+fn tray_launch(action: Option<&'static Action>) -> Option<&'static Action> {
+    action.filter(|a| a.how == How::Launch)
 }
 
 /// A declined prompt leaves the bar as it was, with no error to display.
@@ -1229,6 +1233,20 @@ mod tests {
         assert_eq!(picks, 1);
     }
 
+    /// "The tray took it" isn't "it opened".
+    #[test]
+    fn the_tray_counts_the_launches_it_does() {
+        use super::tray_launch;
+        use crate::actions::find;
+        for id in ["terminal", "7zip", "zed", "zoom-room"] {
+            assert_eq!(tray_launch(find(id)).map(|a| a.id), Some(id));
+        }
+        for id in ["layout-swap", "ocr", "dictate", "settings"] {
+            assert!(tray_launch(find(id)).is_none(), "{id}");
+        }
+        assert!(tray_launch(None).is_none()); // an app, a file
+    }
+
     #[test]
     fn files_and_folders_drag_and_the_rest_does_not() {
         let hit = |path: &str, is_dir| FileHit { path: path.into(), is_dir, size: None, modified: None };
@@ -1268,12 +1286,16 @@ mod tests {
     fn an_empty_nickname_removes_only_those_that_were_seen() {
         let (item, other) = (file(r"C:\a"), file(r"C:\b"));
         let mut b = Bias::default();
-        name(&mut b, &item, "one", false).unwrap();
-        name(&mut b, &other, "two", false).unwrap();
-        name(&mut b, &item, " ", false).unwrap();
+        name(&mut b, &item, "one", &[]).unwrap();
+        name(&mut b, &other, "two", &[]).unwrap();
+        name(&mut b, &item, " ", &[]).unwrap();
         assert_eq!(b.nicks.len(), 2);
-        name(&mut b, &item, " ", true).unwrap();
-        assert!(b.nicks_of(&item.id).next().is_none() && b.nicks_of(&other.id).eq(["two"]));
+        // While the box was open with "one" and "two", Settings gave "two" to
+        // the other item and added "three".
+        let seen = ["one".to_string(), "two".to_string()];
+        name(&mut b, &item, "three", &seen).unwrap();
+        name(&mut b, &item, " ", &seen).unwrap();
+        assert!(b.nicks_of(&item.id).eq(["three"]) && b.nicks_of(&other.id).eq(["two"]));
     }
 
     #[test]
