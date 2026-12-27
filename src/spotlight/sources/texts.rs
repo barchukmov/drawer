@@ -2,7 +2,10 @@
 //! has the tray copy it.
 
 use crate::platform::shell::LaunchOutcome;
-use super::actions::{only_opens, ActionHit, KIND};
+use super::actions::{only_open, only_opens, ActionHit, KIND};
+use crate::clipboard::{ask, Do};
+use crate::core::commands::{Act, After, Offer};
+use crate::core::registry::Registry;
 use crate::core::content::{Body, Icon};
 use crate::saved_texts::{self as texts, SavedText};
 use crate::spotlight::fuzzy::fuzzy;
@@ -18,7 +21,7 @@ const MIN_MATCH: f32 = 45.;
 /// Of the text, below the name.
 const SHOWN: usize = 200;
 
-pub struct Texts(pub Vec<SavedText>);
+pub struct Texts<'a>(pub Vec<SavedText>, pub &'a Registry);
 
 fn item(t: &SavedText) -> Item {
     let (what, icon) = match t.whole() {
@@ -29,7 +32,9 @@ fn item(t: &SavedText) -> Item {
             Body::Text(_) => "file-text",
         }),
     };
-    let mut it = Item::new(texts::SOURCE, KIND, texts::item_id(&t.name), t.name.clone(), format!("Copy {what}"), 0, Arc::new(ActionHit { icon: icon.into(), text: None }));
+    // For Copy URL: whether it has one is asked for each row, and at each key.
+    let link = t.content().link().map(String::from);
+    let mut it = Item::new(texts::SOURCE, KIND, texts::item_id(&t.name), t.name.clone(), format!("Copy {what}"), 0, Arc::new(ActionHit { icon: icon.into(), text: link }));
     it.boost = BOOST;
     // What it looks like, until a nickname says otherwise.
     it.nick_icon = t.whole().and_then(|e| match e.content.icon() {
@@ -39,7 +44,7 @@ fn item(t: &SavedText) -> Item {
     it
 }
 
-impl Texts {
+impl Texts<'_> {
     fn find(&self, query: &str) -> Vec<Item> {
         let mut found: Vec<(f32, Item)> = self
             .0
@@ -60,7 +65,7 @@ impl Texts {
     }
 }
 
-impl Source for Texts {
+impl Source for Texts<'_> {
     fn name(&self) -> &'static str {
         texts::SOURCE
     }
@@ -78,7 +83,16 @@ impl Source for Texts {
             return LaunchOutcome::Failed(e);
         }
         let Some(name) = texts::name_of(&item.id) else { return LaunchOutcome::Failed("not a saved item".into()) };
-        crate::clipboard::ask(crate::clipboard::Do::CopySaved, name).into()
+        ask(Do::CopySaved, name).into()
+    }
+
+    /// The tray looks it up again, and keeps it out of the clipboard history.
+    fn offers(&self, item: &Item, _query: &str) -> Vec<Offer> {
+        let Some(name) = texts::name_of(&item.id).map(String::from) else { return Vec::new() };
+        only_open(self.1, Act::Work(Arc::new(move || {
+            ask(Do::CopySaved, &name)?;
+            Ok(After::Opened)
+        })))
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
@@ -96,7 +110,8 @@ mod tests {
     #[test]
     fn a_name_typed_brings_its_text_first() {
         let t = SavedText::plain;
-        let texts = Texts(vec![t("work mail", "me@example.com"), t("notes", "https://example.com/?key=1"), t("notes old", "")]);
+        let commands = Registry::default();
+        let texts = Texts(vec![t("work mail", "me@example.com"), t("notes", "https://example.com/?key=1"), t("notes old", "")], &commands);
         let file = Item::new("everything", "file", r"C:\notes".into(), "notes".into(), String::new(), 0, Arc::new(()));
         let mut app = Item::new("apps", "app", "Notes".into(), "Notes".into(), String::new(), 0, Arc::new(()));
         app.boost = 15.;

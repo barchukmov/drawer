@@ -15,7 +15,10 @@ use crate::platform::{com::{Com, ComApartment}, images, wide};
 use crate::spotlight::rank::app_priority;
 use crate::spotlight::fuzzy::fuzzy;
 use crate::spotlight::item::{Item, Query};
-use crate::spotlight::source::{Activation, Source};
+use crate::core::commands::{after_launch, Act, Offer};
+use crate::core::registry::Registry;
+use crate::spotlight::source::{elevates, opens, Activation, Source};
+use crate::spotlight::sources::actions::only_opens;
 use gpui_kit::{Image, ImageFormat};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -122,15 +125,51 @@ fn icon(parsing: &str) -> Option<Arc<Image>> {
     ICONS.lock().unwrap().as_ref()?.get(parsing).cloned()
 }
 
-pub struct Apps;
+pub struct Apps<'a>(pub &'a Registry);
 
-impl Apps {
-    pub fn new() -> Self {
-        Apps
+/// How it can be opened. A Store app always asks Windows itself whether it may
+/// run as administrator, and what isn't a program or a file (a Steam game, a web
+/// page) can't.
+fn ways(hit: &AppHit) -> Vec<Activation> {
+    let file = hit.target.as_deref().filter(|t| is_file_path(t));
+    // Without a target, its own name may be the program's path.
+    let program = if hit.target.is_some() { file } else { Some(hit.parsing.as_str()) };
+    let mut ways = vec![Activation::Open];
+    if file.is_some() || hit.package_dir.is_some() {
+        ways.push(Activation::Reveal);
+    }
+    if !hit.store && program.is_some_and(elevates) {
+        ways.push(Activation::Admin);
+    }
+    ways
+}
+
+fn launch(hit: &AppHit, title: &str, how: Activation) -> LaunchOutcome {
+    if !ways(hit).contains(&how) {
+        if let Err(e) = only_opens(how) {
+            return LaunchOutcome::Failed(e);
+        }
+    }
+    let launch = format!("{APPS_FOLDER}{}", hit.parsing);
+    match how {
+        Activation::Open => shell::open(&launch),
+        Activation::Admin => match hit.target.as_deref().filter(|t| is_file_path(t) && t.to_ascii_lowercase().ends_with(".exe")) {
+            Some(exe) => shell::run_as_admin(exe, std::path::Path::new(exe).parent()),
+            None => shell::run_as_admin(&launch, None),
+        },
+        Activation::Reveal => {
+            if let Some(t) = hit.target.as_deref().filter(|t| is_file_path(t)) {
+                return shell::reveal(std::path::Path::new(t));
+            }
+            if let Some(d) = &hit.package_dir {
+                return shell::open(d);
+            }
+            LaunchOutcome::Failed(format!("{title} has no file to show."))
+        }
     }
 }
 
-impl Source for Apps {
+impl Source for Apps<'_> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -183,24 +222,15 @@ impl Source for Apps {
 
     fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
         let Some(hit) = item.data::<AppHit>() else { return LaunchOutcome::Failed("not an app".into()) };
-        let launch = format!("{APPS_FOLDER}{}", hit.parsing);
-        match how {
-            Activation::Open => shell::open(&launch),
-            Activation::Admin if hit.store => shell::open(&launch),
-            Activation::Admin => match hit.target.as_deref().filter(|t| is_file_path(t) && t.to_ascii_lowercase().ends_with(".exe")) {
-                Some(exe) => shell::run_as_admin(exe, std::path::Path::new(exe).parent()),
-                None => shell::run_as_admin(&launch, None),
-            },
-            Activation::Reveal => {
-                if let Some(t) = hit.target.as_deref().filter(|t| is_file_path(t)) {
-                    return shell::reveal(std::path::Path::new(t));
-                }
-                if let Some(d) = &hit.package_dir {
-                    return shell::open(d);
-                }
-                LaunchOutcome::Failed(format!("{} has no file to show.", item.title))
-            }
-        }
+        launch(hit, &item.title, how)
+    }
+
+    fn offers(&self, item: &Item, _query: &str) -> Vec<Offer> {
+        let Some(hit) = item.data::<AppHit>() else { return Vec::new() };
+        opens(self.0, &ways(hit), |how| {
+            let item = item.clone();
+            Act::Work(Arc::new(move || after_launch(item.data::<AppHit>().map_or(LaunchOutcome::Declined, |hit| launch(hit, &item.title, how)))))
+        })
     }
 }
 
@@ -412,7 +442,7 @@ mod tests {
         let (again, todo) = read_apps();
         println!("re-read: {} apps, {} icons to load, in {:?}", again.len(), todo.len(), t.elapsed());
 
-        let src = Apps::new();
+        let src = Apps(crate::core::registry::shared());
         for q in ["note", "term", "chrome", "code"] {
             let items = src.search(&Query { text: q.into(), limit: 5 }, &AtomicBool::new(false)).unwrap();
             println!("{q:?}:");

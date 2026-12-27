@@ -255,7 +255,7 @@ impl Convert {
         if given.is_some() || self.left.is_none_or(|t| t.elapsed() > KEPT) {
             self.reset(window, cx);
         }
-        if let Some(item) = given.and_then(|f| everything::Everything::new("").resolve(&f.to_string_lossy())) {
+        if let Some(item) = given.and_then(|f| everything::Everything::new("", crate::core::registry::shared()).resolve(&f.to_string_lossy())) {
             self.ticked = vec![item.clone()];
             self.items = vec![item];
         }

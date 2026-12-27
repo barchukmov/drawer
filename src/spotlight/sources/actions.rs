@@ -29,7 +29,8 @@ pub const OPEN: &str = "search:open";
 pub struct ActionHit {
     /// A Lucide icon, which may not be bundled (`icons::bundled`).
     pub icon: String,
-    /// What a command for texts was found by, tidied.
+    /// What a command for texts was found by, tidied; of a saved item, the link
+    /// if it is one, which may hold a key.
     pub text: Option<String>,
 }
 
@@ -57,6 +58,12 @@ pub fn mode_of(id: &str) -> Option<Mode> {
         "action:convert" => Some(Mode::Convert),
         _ => None,
     }
+}
+
+/// What the bar does once the tray took one. "The tray took it" isn't "it
+/// opened": of a launch, a UAC prompt may not even be up yet.
+fn after(how: How) -> After {
+    if how == How::Launch { After::Hide } else { After::Opened }
 }
 
 pub struct Actions<'a>(pub &'a Registry);
@@ -94,10 +101,10 @@ impl Source for Actions<'_> {
         if let Some(mode) = mode_of(&item.id) {
             return only_open(self.0, Act::Switch(mode));
         }
-        // Of a launch only the tray hears whether it opened, so it counts it.
-        let launch = a.how == How::Launch;
-        let query = launch.then(|| query.to_string());
-        let after = if launch { After::Hide } else { After::Opened };
+        // Of a launch only the tray hears whether it opened, so it counts it,
+        // for this search.
+        let after = after(a.how);
+        let query = (after == After::Hide).then(|| query.to_string());
         only_open(self.0, Act::Work(Arc::new(move || {
             actions::ask_tray(&a.meta, query.as_deref())?;
             Ok(after)
@@ -196,6 +203,14 @@ pub mod tests {
         r.register(late).unwrap();
         assert_eq!(find(&r, "water")[0].id, "action:late");
         assert_eq!(Actions(&r).resolve("action:late").unwrap().data::<ActionHit>().unwrap().icon, "no-such-icon");
+    }
+
+    #[test]
+    fn the_tray_counts_the_launches_it_does() {
+        let r = commands();
+        let of = |id: &str| after(r.find(&format!("action:{id}")).unwrap().global().unwrap().how);
+        assert_eq!(["terminal", "7zip", "zed", "zoom-room"].map(of), [After::Hide; 4]);
+        assert_eq!(["layout-swap", "ocr", "dictate", "settings"].map(of), [After::Opened; 4]);
     }
 
     /// What there is to do with one is what Enter does; the other keys say so.

@@ -7,7 +7,10 @@
 use crate::platform::shell::{self, LaunchOutcome};
 use crate::platform::wide;
 use crate::spotlight::item::{Item, Query};
-use crate::spotlight::source::{Activation, Source};
+use crate::core::commands::{after_launch, Act, Offer};
+use crate::core::registry::Registry;
+use crate::spotlight::source::{elevates, opens, Activation, Source};
+use crate::spotlight::sources::actions::only_opens;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -89,15 +92,52 @@ fn focus_window() -> bool {
     open.is_some()
 }
 
-pub struct Everything {
+pub struct Everything<'a> {
     exe: PathBuf,
+    commands: &'a Registry,
 }
 
-impl Everything {
+impl<'a> Everything<'a> {
     /// `exe` is Everything.exe, to start it when it isn't running.
-    pub fn new(exe: &str) -> Self {
-        Everything { exe: exe.trim().trim_matches('"').into() }
+    pub fn new(exe: &str, commands: &'a Registry) -> Self {
+        Everything { exe: exe.trim().trim_matches('"').into(), commands }
     }
+}
+
+/// How it can be opened. None: it isn't one of ours.
+fn ways(item: &Item) -> Vec<Activation> {
+    match item.data::<FileHit>() {
+        Some(hit) if !hit.is_dir && elevates(&hit.path.to_string_lossy()) => vec![Activation::Open, Activation::Reveal, Activation::Admin],
+        Some(_) => vec![Activation::Open, Activation::Reveal],
+        None if item.data::<Fix>().is_some() => vec![Activation::Open],
+        None => Vec::new(),
+    }
+}
+
+/// `exe`: Everything's.
+fn launch(exe: &Path, item: &Item, how: Activation) -> LaunchOutcome {
+    if !ways(item).contains(&how) {
+        if let Err(e) = only_opens(how) {
+            return LaunchOutcome::Failed(e);
+        }
+    }
+    if let Some(Fix::Start(exe)) = item.data::<Fix>() {
+        if !exe.is_file() {
+            if let Err(e) = crate::programs::EVERYTHING.locate() {
+                return LaunchOutcome::Failed(e.to_string());
+            }
+        }
+        return shell::open_file(None, exe, Some("-startup"));
+    }
+    let Some(hit) = item.data::<FileHit>() else { return LaunchOutcome::Failed("not a file".into()) };
+    let done = match how {
+        Activation::Open if is_everything(&hit.path, &exe.to_string_lossy()) && focus_window() => LaunchOutcome::Opened,
+        Activation::Open => shell::open_file(None, &hit.path, None),
+        Activation::Admin => shell::open_file(Some("runas"), &hit.path, None),
+        Activation::Reveal => shell::reveal(&hit.path),
+    };
+    count_open(&done, how, || inc_run_count(&hit.path));
+    done
 }
 
 fn ipc_window() -> HWND {
@@ -569,7 +609,7 @@ fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
     Ok((items, total))
 }
 
-impl Source for Everything {
+impl Source for Everything<'_> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -611,9 +651,7 @@ impl Source for Everything {
         let bytes = match ask(&search, flags, sort, CANDIDATES.max(query.limit as u32 * 6))? {
             Asked::Reply(b) => b,
             Asked::NotRunning => {
-                let mut fix = Item::new(NAME, "plain", "everything:start".into(), "Everything isn't running".into(), "Open this to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(self.exe.clone())));
-                fix.boost = 500.; // above everything else
-                return Ok(vec![fix]);
+                return Ok(vec![start(&self.exe)]);
             }
         };
         let (items, total) = read(&bytes)?;
@@ -662,23 +700,14 @@ impl Source for Everything {
     }
 
     fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
-        if let Some(Fix::Start(exe)) = item.data::<Fix>() {
-            if !exe.is_file() {
-                if let Err(e) = crate::programs::EVERYTHING.locate() {
-                    return LaunchOutcome::Failed(e.to_string());
-                }
-            }
-            return shell::open_file(None, exe, Some("-startup"));
-        }
-        let Some(hit) = item.data::<FileHit>() else { return LaunchOutcome::Failed("not a file".into()) };
-        let done = match how {
-            Activation::Open if is_everything(&hit.path, &self.exe.to_string_lossy()) && focus_window() => LaunchOutcome::Opened,
-            Activation::Open => shell::open_file(None, &hit.path, None),
-            Activation::Admin => shell::open_file(Some("runas"), &hit.path, None),
-            Activation::Reveal => shell::reveal(&hit.path),
-        };
-        count_open(&done, how, || inc_run_count(&hit.path));
-        done
+        launch(&self.exe, item, how)
+    }
+
+    fn offers(&self, item: &Item, _query: &str) -> Vec<Offer> {
+        opens(self.commands, &ways(item), |how| {
+            let (exe, item) = (self.exe.clone(), item.clone());
+            Act::Work(Arc::new(move || after_launch(launch(&exe, &item, how))))
+        })
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
@@ -695,6 +724,15 @@ impl Source for Everything {
         item.data = Arc::new(FileHit { size: (!is_dir).then(|| meta.len()), modified: meta.modified().ok(), is_dir, path });
         Some(item)
     }
+}
+
+/// The row there is while Everything isn't running.
+pub const START: &str = "everything:start";
+
+pub(crate) fn start(exe: &Path) -> Item {
+    let mut fix = Item::new(NAME, "plain", START.into(), "Everything isn't running".into(), "Open this to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(exe.into())));
+    fix.boost = 500.; // above everything else
+    fix
 }
 
 /// Tells Everything a file was opened, so it ranks higher next time.
@@ -792,10 +830,10 @@ mod tests {
         // Saved with a path that's gone: the one in Settings is opened.
         let me = std::env::current_exe().unwrap();
         let gone = r"C:\gone\Everything.exe";
-        let found = Everything::new(&me.display().to_string()).resolve(gone).unwrap();
+        let found = Everything::new(&me.display().to_string(), crate::core::registry::shared()).resolve(gone).unwrap();
         assert_eq!(found.id, gone);
         assert_eq!(found.data::<FileHit>().unwrap().path, me);
-        assert!(Everything::new(r"C:\gone\too.exe").resolve(gone).is_none());
+        assert!(Everything::new(r"C:\gone\too.exe", crate::core::registry::shared()).resolve(gone).is_none());
     }
 
     #[test]
@@ -819,7 +857,7 @@ mod tests {
     #[test]
     #[ignore]
     fn everything_typing() {
-        let src = Arc::new(Everything::new(r"C:\Program Files\Everything\Everything.exe"));
+        let src = Arc::new(Everything::new(r"C:\Program Files\Everything\Everything.exe", crate::core::registry::shared()));
         let (debounce, settle) = (Duration::from_millis(30), Duration::from_millis(200));
         let mut finals = vec![];
         for gap in [90u64, 160] {
@@ -1047,7 +1085,7 @@ mod tests {
     #[test]
     #[ignore]
     fn everything_accents_order() {
-        let src = Everything::new(r"C:\Program Files\Everything\Everything.exe");
+        let src = Everything::new(r"C:\Program Files\Everything\Everything.exe", crate::core::registry::shared());
         let cancel = AtomicBool::new(false);
         let f = std::env::temp_dir().join("drawer-caf\u{e9}-accent-test.txt");
         std::fs::write(&f, "x").unwrap();
@@ -1073,7 +1111,7 @@ mod tests {
     #[test]
     #[ignore]
     fn everything_live() {
-        let src = Everything::new(r"C:\Program Files\Everything\Everything.exe");
+        let src = Everything::new(r"C:\Program Files\Everything\Everything.exe", crate::core::registry::shared());
         let cancel = AtomicBool::new(false);
         for q in ["notepad.exe", "notepad.exe", "notepad.exe", "drawer", "invoice", r"C:\Windows\", "@^cargo\\.toml$"] {
             let t = Instant::now();
