@@ -118,7 +118,8 @@ fn files(jobs: &[Job], task: &Task) -> Result<Finished, String> {
         match done {
             Ok(file) => made.push(file),
             Err(e) => {
-                crate::log!("converting: {e}");
+                // Not why: that can name the user's files.
+                crate::log!("converting: a file failed");
                 failed.push(format!("{}: {}", name(&job.file), e.replace('\n', ". ")));
             }
         }

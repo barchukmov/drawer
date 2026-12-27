@@ -171,7 +171,7 @@ fn parse(text: &str, now: u64) -> Result<Launch, String> {
 /// whether it is a folder. `;` is refused because Windows Terminal splits
 /// its command line on it.
 fn check_path(p: &str) -> Result<bool, String> {
-    let bad = || Err(format!("not an allowed path: {p:?}"));
+    let bad = || Err("not an allowed path".into());
     if p.is_empty() || p.len() > 1024 || p.chars().any(|c| c.is_control() || c == '"' || c == ';') {
         return bad();
     }
@@ -184,7 +184,7 @@ fn check_path(p: &str) -> Result<bool, String> {
     }
     match std::fs::metadata(p) {
         Ok(m) => Ok(m.is_dir()),
-        Err(_) => Err(format!("no such file or folder: {p}")),
+        Err(_) => Err("no such file or folder".into()),
     }
 }
 
@@ -468,11 +468,11 @@ fn run(l: &Launch) -> Result<(), String> {
     match l {
         Launch::Terminal { dir } => {
             if !check_path(dir)? {
-                return Err(format!("not a folder: {dir}"));
+                return Err("not a folder".into());
             }
             let exe = terminal_exe().ok_or("Windows Terminal isn't installed")?;
             let exe = exe.display().to_string();
-            log!("elevated launch: Windows Terminal in {dir}");
+            log!("elevated launch: Windows Terminal");
             spawn_checked(&exe, &format!("{} -d {}", quote(&exe), quote(dir)), dir)
         }
         Launch::Zed { exe, paths } => {
