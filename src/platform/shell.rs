@@ -3,11 +3,11 @@
 use super::wide;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_CANCELLED};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_CANCELLED, ERROR_SUCCESS};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchOutcome {
     Opened,
     Declined,
@@ -30,8 +30,10 @@ fn outcome(verb: Option<&str>, file: &Path, code: isize, error: u32) -> LaunchOu
         // The user said no to a prompt. A program that always asks for admin
         // prompts on a plain open too.
         _ if error == ERROR_CANCELLED => LaunchOutcome::Declined,
-        // ShellExecuteW reports access denied when the user refuses runas.
-        5 if verb == Some("runas") => LaunchOutcome::Declined,
+        // With no error to say more, access denied is how ShellExecuteW reports
+        // that the user refused runas. With one, something else refused (a
+        // policy, the file's permissions), and the user must hear of it.
+        5 if verb == Some("runas") && error == ERROR_SUCCESS => LaunchOutcome::Declined,
         _ => LaunchOutcome::Failed(format!("Could not open {} (error {code}).", file.display())),
     }
 }
@@ -78,12 +80,45 @@ pub fn open_file(verb: Option<&str>, file: &Path, args: Option<&str>) -> LaunchO
 
 /// Shows a file in its folder.
 pub fn reveal(path: &Path) -> LaunchOutcome {
-    open_file(None, Path::new("explorer.exe"), Some(&format!("/select,\"{}\"", path.display())))
+    revealed(open_file(None, Path::new("explorer.exe"), Some(&format!("/select,\"{}\"", path.display()))), path)
+}
+
+/// A failure is about the file the user asked for, not about Explorer.
+fn revealed(outcome: LaunchOutcome, path: &Path) -> LaunchOutcome {
+    match outcome {
+        LaunchOutcome::Failed(_) => LaunchOutcome::Failed(format!("Could not show {} in its folder.", path.display())),
+        other => other,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_NO_ASSOCIATION};
+
+    /// Blocked by a policy or by its permissions, or nothing opens it: not the
+    /// user's choice, so never silent.
+    #[test]
+    fn a_real_refusal_is_a_failure() {
+        let file = Path::new(r"C:\a folder\file.txt");
+        for verb in [None, Some("open"), Some("runas")] {
+            for error in [ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY] {
+                assert_eq!(outcome(verb, file, 5, error), LaunchOutcome::Failed(r"Could not open C:\a folder\file.txt (error 5).".into()));
+            }
+            // SE_ERR_NOASSOC
+            assert!(matches!(outcome(verb, file, 31, ERROR_NO_ASSOCIATION), LaunchOutcome::Failed(_)));
+        }
+    }
+
+    #[test]
+    fn a_failed_reveal_names_the_file() {
+        let file = Path::new(r"C:\a folder\file.txt");
+        let explorer = outcome(None, Path::new("explorer.exe"), 2, 2);
+        assert_eq!(revealed(explorer, file), LaunchOutcome::Failed(r"Could not show C:\a folder\file.txt in its folder.".into()));
+        for other in [LaunchOutcome::Opened, LaunchOutcome::Declined] {
+            assert_eq!(revealed(other.clone(), file), other);
+        }
+    }
 
     #[test]
     fn only_declining_elevation_is_silent() {
