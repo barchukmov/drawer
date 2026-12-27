@@ -104,6 +104,8 @@ enum Event {
 enum Job {
     New { mic: Mic, target: isize, app: String, vk: u32 },
     Again(String),
+    /// Esc: the recording is only kept.
+    Cancelled { mic: Mic, app: String },
 }
 
 thread_local! {
@@ -216,14 +218,19 @@ fn let_go(hwnd: HWND) {
     }
 }
 
+/// The program of a window, without ".exe".
+fn app_of(window: HWND) -> String {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    let app = if pid == 0 { String::new() } else { crate::process_name(pid) };
+    app.strip_suffix(".exe").or(app.strip_suffix(".EXE")).unwrap_or(&app).to_string()
+}
+
 /// Stops recording and hands it to the worker; the text is for `target`.
 fn finish(hwnd: HWND, live: Live, target: HWND) {
     let_go(hwnd);
     live.mic.stop();
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(target, &mut pid) };
-    let app = if pid == 0 { String::new() } else { crate::process_name(pid) };
-    let app = app.strip_suffix(".exe").or(app.strip_suffix(".EXE")).unwrap_or(&app).to_string();
+    let app = app_of(target);
     log!("dictation: stopped after {} ms, for {app}", live.since.elapsed().as_millis());
     if IN_WORK.get() == 0 {
         STEP.set("Transcribing…");
@@ -248,9 +255,13 @@ pub fn on_escape(hwnd: HWND, id: i32) -> bool {
     }
     if let Some(live) = LIVE.take() {
         let_go(hwnd);
-        live.mic.stop(); // and nobody asks for what it heard
+        live.mic.stop();
         log!("dictation: cancelled");
-        ui::notify("Dictation cancelled", Kind::Info);
+        let app = app_of(unsafe { GetForegroundWindow() });
+        if let Err(e) = give(Job::Cancelled { mic: live.mic, app }) {
+            log!("dictation: {e}");
+        }
+        ui::notify("Dictation cancelled", Kind::Hint);
         settle(hwnd);
         wake(hwnd);
     }
@@ -285,13 +296,16 @@ pub fn on_timer(hwnd: HWND, id: usize) {
 /// What there is to say while recording or working.
 fn status() -> Option<String> {
     if LIVE.with_borrow(Option::is_some) {
-        let stop = shortcut().map_or("Dictate again".into(), settings::describe);
-        return Some(format!("Listening… {stop} to stop, Esc to cancel"));
+        return Some("Listening…".into());
     }
     (IN_WORK.get() > 0).then(|| STEP.get().to_string())
 }
 
 fn show_status() {
+    if let Some(since) = LIVE.with_borrow(|l| l.as_ref().map(|l| l.since)) {
+        let stop = shortcut().map_or("Dictate again".into(), settings::describe);
+        return ui::listening(&format!("Listening\n{stop} to finish, Esc to cancel"), since);
+    }
     if let Some(s) = status() {
         ui::progress(&s);
     }
@@ -368,7 +382,7 @@ pub fn deliver(hwnd: HWND) {
     while let Some(out) = OUT.with_borrow_mut(VecDeque::pop_front) {
         let (text, kind) = match out {
             Out::Copy(text) if clip::set_text(hwnd, &text) => continue,
-            Out::Copy(_) => ("Could not put the text on the clipboard".into(), Kind::Error),
+            Out::Copy(_) => ("Failed to copy to clipboard".into(), Kind::Error),
             Out::Paste(heard) => paste(hwnd, heard),
         };
         ui::notify(&text, kind);
@@ -389,7 +403,7 @@ fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
     // What's held would mix with Ctrl+V.
     let released = !there() || crate::pump_until(3000, || !keys::any_held(h.vk));
     if !clip::set_text(hwnd, &h.text) {
-        return ("Could not put the text on the clipboard. It's in the dictation history.".into(), Kind::Error);
+        return ("Failed to copy to clipboard\nCan be found in dictations".into(), Kind::Error);
     }
     crate::pump_for(30); // programs that watch the clipboard take note first
     let in_time = released && there();
@@ -397,15 +411,15 @@ fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
     let pasted = in_time && crate::paste_to(h.target as HWND).inspect_err(|e| log!("dictation: {e}")).is_ok();
     log!("dictation: {} characters {}", h.text.chars().count(), if pasted { "pasted" } else { "copied" });
     let done = match (pasted, released) {
-        (true, _) => "✓ Dictated".to_string(),
-        (false, true) if in_time => "Could not paste there, so the text was copied instead".into(),
-        (false, true) => "The window changed, so the text was copied instead of pasted".into(),
-        (false, false) => "A key was held down, so the text was copied instead of pasted".into(),
+        (true, _) => format!("Dictated\n{}", h.text.split_whitespace().take(60).collect::<Vec<_>>().join(" ")),
+        (false, true) if in_time => "Copied\nThe program didn't take it".into(),
+        (false, true) => "Copied\nThe window changed meanwhile".into(),
+        (false, false) => "Copied\nA key was held down".into(),
     };
     match h.note {
         Some(note) if pasted => (note, Kind::Error),
-        Some(note) => (format!("Copied, not pasted. {note}"), Kind::Error),
-        None => (done, Kind::Info),
+        Some(note) => (format!("Copied\n{}", note.replace('\n', ", ")), Kind::Error),
+        None => (done, if pasted { Kind::Info } else { Kind::Hint }),
     }
 }
 
@@ -420,6 +434,7 @@ fn give(job: Job) -> Result<(), String> {
                 match job {
                     Job::New { mic, target, app, vk } => post(Event::Finished(new(mic, target, app, vk))),
                     Job::Again(id) => again(&id),
+                    Job::Cancelled { mic, app } => cancelled(mic, app),
                 }
                 PENDING.fetch_sub(1, Ordering::SeqCst);
             }
@@ -429,7 +444,11 @@ fn give(job: Job) -> Result<(), String> {
     }
     PENDING.fetch_add(1, Ordering::SeqCst);
     let sent = jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok());
-    if sent { Ok(()) } else { Err("Could not start transcribing.".into()) }
+    if !sent {
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+        return Err("Could not start transcribing.".into());
+    }
+    Ok(())
 }
 
 /// On the store's thread: transcribes an entry's recording again, for the
@@ -456,12 +475,12 @@ fn save(id: Option<&str>, f: impl FnOnce(&mut super::store::Entry) + Send + 'sta
 }
 
 /// Writes the recording, then the list. Without them there's still the text.
-fn keep(samples: &[i16], app: String, keep: usize) -> Option<String> {
+fn keep(samples: &[i16], app: String, keep: usize, state: State) -> Option<String> {
     let ms = wav::ms(samples);
     let kept = with(false, |s| Ok((s.new_id(), s.dir().to_path_buf()))).and_then(|(id, dir)| {
         wav::write(&super::store::recording(&dir, &id), samples).map_err(|e| format!("Could not save the recording: {e}"))?;
         let new = id.clone();
-        with(true, move |s| s.add(new, app, ms, keep))?;
+        with(true, move |s| s.add(new, app, ms, keep, state))?;
         Ok(id)
     });
     kept.inspect_err(|e| log!("dictation: {e}")).ok()
@@ -473,7 +492,7 @@ fn unheard(samples: &[i16]) -> Option<&'static str> {
         return Some("Too short to be a dictation");
     }
     if samples.iter().all(|&s| s == samples[0]) {
-        return Some("The microphone gave no sound. Check that it isn't muted, and that Windows Settings → Privacy & security → Microphone lets desktop apps use it.");
+        return Some("No sound detected. See Windows Settings → Microphone.");
     }
     wav::silent(samples).then_some("Nothing was heard")
 }
@@ -484,26 +503,36 @@ fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (String, 
     let (samples, end) = mic.finish().map_err(error)?;
     if let Some(why) = unheard(&samples) {
         log!("dictation: {} ms, not used: {why}", wav::ms(&samples));
-        return Err((why.into(), Kind::Info));
+        return Err((why.into(), Kind::Hint));
     }
-    let id = keep(&samples, app, cfg.dictation_keep as usize);
+    let id = keep(&samples, app, cfg.dictation_keep as usize, State::Working);
     let id = id.as_deref();
     let raw = match hear(&samples, &cfg) {
         Ok(raw) => raw,
         Err(e) => {
             let why = e.clone();
             save(id, move |x| x.state = State::Failed(why));
-            return Err(error(if id.is_some() { format!("{e} The recording is kept.") } else { e }));
+            return Err(error(if id.is_some() { format!("{}. The recording is kept.", e.trim_end_matches('.')) } else { e }));
         }
     };
     let (text, failed) = refine(id, raw, &cfg, |step| post(Event::Step(step)));
     let note = match (failed, end) {
         (Some(e), _) => Some(format!("Not cleaned up: {e}")),
-        (None, mic::End::Gone) => Some("The microphone stopped, so this is only what it heard until then.".into()),
-        (None, mic::End::TooLong) => Some("Stopped at 10 minutes, the longest a dictation can be.".into()),
+        (None, mic::End::Gone) => Some("Microphone stopped\nStopped transcribing".into()),
+        (None, mic::End::TooLong) => Some("Stopped at 10 minutes\nThe longest a dictation can be".into()),
         (None, mic::End::Stopped) => None,
     };
     Ok(Heard { text, target, vk, note })
+}
+
+/// A recording given up with Esc, kept to be transcribed later if wanted.
+fn cancelled(mic: Mic, app: String) {
+    let Ok((samples, _)) = mic.finish().inspect_err(|e| log!("dictation: {e}")) else { return };
+    if let Some(why) = unheard(&samples) {
+        log!("dictation: {} ms, not kept: {why}", wav::ms(&samples));
+        return;
+    }
+    keep(&samples, app, settings::get().dictation_keep as usize, State::Cancelled);
 }
 
 fn hear(samples: &[i16], cfg: &Settings) -> Result<String, String> {
@@ -594,7 +623,7 @@ mod tests {
     fn nothing_heard_is_not_transcribed() {
         assert_eq!(unheard(&[]), Some("Too short to be a dictation"));
         assert_eq!(unheard(&tone(400, 5000.)), Some("Too short to be a dictation"));
-        assert!(unheard(&vec![0; 32_000]).unwrap().contains("muted"));
+        assert!(unheard(&vec![0; 32_000]).unwrap().contains("No sound"));
         assert_eq!(unheard(&tone(2000, 15.)), Some("Nothing was heard"));
         assert_eq!(unheard(&tone(600, 500.)), None);
     }

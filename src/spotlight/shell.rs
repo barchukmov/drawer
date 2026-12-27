@@ -1,5 +1,5 @@
-//! The search window: one window, three modes. Search finds apps, files and
-//! actions; Clipboard is the clipboard history; Dictation what was dictated. Each mode is its own pane
+//! The search window: one window, four modes. Search finds apps, files and
+//! actions; Clipboard is the clipboard history; Dictation what was dictated; Convert makes other files of files. Each mode is its own pane
 //! (`bar::Bar`, `clipboard::window::Clipboard`) drawn with the same parts
 //! (`chrome`); the shell holds the one that shows, gives it the keys and
 //! tells it when the window opens and closes.
@@ -10,6 +10,7 @@
 use super::bar::{self, Bar};
 use super::chrome::{HEIGHT, WIDTH};
 use super::control::{self, Mode};
+use super::convert::{self, Convert};
 use crate::clipboard::window::Clipboard;
 use crate::dictation::window::Dictation;
 use futures::StreamExt as _;
@@ -56,18 +57,36 @@ pub struct Shell {
     search: Entity<Bar>,
     clip: Entity<Clipboard>,
     dictation: Entity<Dictation>,
+    convert: Entity<Convert>,
+    /// The change of size under way.
+    fitting: Option<((f32, f32), Task<()>)>,
     _subs: Vec<Subscription>,
 }
 
-/// The shell and its window, for the mode tabs and the tray's requests.
+/// The shell and its window, for the panes and the tray's requests.
 struct Current(WeakEntity<Shell>, AnyWindowHandle);
 impl Global for Current {}
 
-/// From a mode tab or a pane: shows `mode`. Deferred, so it can be called
+/// From a pane: shows `mode`. Deferred, so it can be called
 /// from inside a pane's update.
 pub fn switch_to(mode: Mode, window: &mut Window, cx: &mut App) {
     let Some(shell) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) else { return };
     window.defer(cx, move |window, cx| shell.update(cx, |s, cx| s.switch(mode, window, cx)));
+}
+
+/// The window is done with (files were dragged out of it): as if it was
+/// clicked away from. Not from inside an update of it.
+pub fn leave(cx: &mut App) {
+    let Some((shell, handle)) = cx.try_global::<Current>().and_then(|c| Some((c.0.upgrade()?, c.1))) else { return };
+    let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.left(window, cx)));
+}
+
+/// From Search: shows Convert with this file ticked.
+pub fn convert_file(file: std::path::PathBuf, window: &mut Window, cx: &mut App) {
+    if let Some(shell) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) {
+        shell.read(cx).convert.clone().update(cx, |c, _| c.give(file));
+        switch_to(Mode::Convert, window, cx);
+    }
 }
 
 impl Shell {
@@ -76,11 +95,12 @@ impl Shell {
         let search = cx.new(|cx| Bar::new(window, cx));
         let clip = cx.new(|cx| Clipboard::new(window, cx));
         let dictation = cx.new(|cx| Dictation::new(window, cx));
+        let convert = cx.new(|cx| Convert::new(window, cx));
         let id = window.window_handle().window_id();
         let shell = cx.weak_entity();
         let subs = vec![
             // Results came or went: the window's height follows.
-            cx.observe(&search, |_, _, cx| Self::fit(cx)),
+            cx.observe(&search, |this, _, cx| this.fit(cx)),
             // Before the key bindings of gpui-kit's widgets, which would take
             // some of ours (Tab moves the focus). Not in an update of the
             // shell: a pane may switch the mode.
@@ -88,25 +108,27 @@ impl Shell {
                 if window.window_handle().window_id() != id {
                     return;
                 }
+                if crate::drag::busy() {
+                    return cx.stop_propagation(); // Esc ends the drag, not this
+                }
                 let Some(shell) = shell.upgrade() else { return };
                 let s = shell.read(cx);
-                let (mode, search, clip, dictation) = (s.mode, s.search.clone(), s.clip.clone(), s.dictation.clone());
+                let (mode, search, clip, dictation, convert) = (s.mode, s.search.clone(), s.clip.clone(), s.dictation.clone(), s.convert.clone());
                 match mode {
                     Mode::Search => search.update(cx, |b, cx| b.on_key(&ev.keystroke, window, cx)),
                     Mode::Clipboard => clip.update(cx, |c, cx| c.on_key(&ev.keystroke, window, cx)),
                     Mode::Dictation => dictation.update(cx, |d, cx| d.on_key(&ev.keystroke, window, cx)),
+                    Mode::Convert => convert.update(cx, |c, cx| c.on_key(&ev.keystroke, window, cx)),
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                if crate::drag::busy() {
+                    // Dragging over a taskbar button, say. It stays as it is
+                    // until the drag ends (`leave`).
+                } else if window.is_window_active() {
                     this.opened(window, cx);
                 } else {
-                    next_session();
-                    // Clicked away or opened something: get out of the way.
-                    this.search.update(cx, |b, cx| b.closed(window, cx));
-                    this.clip.update(cx, |c, _| c.closed());
-                    this.dictation.update(cx, |d, _| d.closed());
-                    super::hide();
+                    this.left(window, cx); // clicked away or opened something
                 }
             }),
         ];
@@ -114,7 +136,19 @@ impl Shell {
         // Windows can apply it to the first Settings window instead.
         super::hide();
         crate::tell_tray(crate::WM_SPOTLIGHT_READY, 0);
-        Shell { mode, search, clip, dictation, _subs: subs }
+        Shell { mode, search, clip, dictation, convert, fitting: None, _subs: subs }
+    }
+
+    /// Gets out of the way.
+    fn left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        next_session();
+        self.search.update(cx, |b, cx| b.closed(window, cx));
+        self.clip.update(cx, |c, _| c.closed());
+        self.dictation.update(cx, |d, _| d.closed());
+        if self.mode == Mode::Convert {
+            self.convert.update(cx, |c, cx| c.closed(cx));
+        }
+        super::hide();
     }
 
     fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -123,6 +157,7 @@ impl Shell {
             Mode::Search => self.search.update(cx, |b, cx| b.opened(window, cx)),
             Mode::Clipboard => self.clip.update(cx, |c, cx| c.opened(window, cx)),
             Mode::Dictation => self.dictation.update(cx, |d, cx| d.opened(window, cx)),
+            Mode::Convert => self.convert.update(cx, |c, cx| c.opened(window, cx)),
         }
     }
 
@@ -135,32 +170,42 @@ impl Shell {
             Mode::Search => self.search.update(cx, |b, cx| b.closed(window, cx)),
             Mode::Clipboard => self.clip.update(cx, |c, _| c.closed()),
             Mode::Dictation => self.dictation.update(cx, |d, _| d.closed()),
+            Mode::Convert => self.convert.update(cx, |c, cx| c.closed(cx)),
         }
         self.mode = mode;
         if window.is_window_active() {
             self.opened(window, cx); // else when the window activates
         }
-        Self::fit(cx);
+        self.fit(cx);
         cx.notify();
     }
 
     /// The window's size in this mode, for what it shows now.
     fn wanted(&self, cx: &App) -> (f32, f32) {
         match self.mode {
-            Mode::Search => (bar::WIDTH, self.search.read(cx).height()),
+            Mode::Search => self.search.read(cx).size(),
             Mode::Clipboard | Mode::Dictation => (WIDTH, HEIGHT),
+            Mode::Convert => (WIDTH, convert::HEIGHT),
         }
     }
 
-    /// Sizes the window to what it shows. From a task, outside any update:
-    /// SetWindowPos sends WM_SIZE at once, and GPUI takes the app to handle
-    /// it, which an update already has.
-    fn fit(cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Ok(size) = this.update(cx, |this, cx| this.wanted(cx)) else { return };
-            super::resize(super::find(), size);
-        })
-        .detach();
+    /// Sizes the window to what it shows, over a few frames. From a task,
+    /// outside any update: SetWindowPos sends WM_SIZE at once, and GPUI takes
+    /// the app to handle it, which an update already has.
+    fn fit(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.wanted(cx);
+        if self.fitting.as_ref().is_some_and(|(to, _)| *to == wanted) {
+            return; // on its way there
+        }
+        let task = cx.spawn(async move |this, cx| {
+            super::glide(wanted, cx.background_executor().clone()).await;
+            let _ = this.update(cx, |this, _| {
+                if let Some((_, task)) = this.fitting.take() {
+                    task.detach(); // this one, at its end
+                }
+            });
+        });
+        self.fitting = Some((wanted, task));
     }
 
     /// The tray's shortcut for `mode`: hides the window if it shows that
@@ -174,6 +219,9 @@ impl Shell {
             return false;
         }
         self.switch(mode, window, cx);
+        if !shown {
+            self.fitting = None; // it shows at its size
+        }
         !shown
     }
 }
@@ -184,7 +232,9 @@ impl Render for Shell {
             Mode::Search => self.search.clone().into_any_element(),
             Mode::Clipboard => self.clip.clone().into_any_element(),
             Mode::Dictation => self.dictation.clone().into_any_element(),
+            Mode::Convert => self.convert.clone().into_any_element(),
         })
+        .child(crate::drag::watcher())
     }
 }
 
@@ -208,9 +258,11 @@ pub fn run(show: Option<Mode>) {
             }
         }).detach();
         let mut asked = control::listen();
+        super::watch_focus();
         let (w, h) = match mode {
             Mode::Search => (bar::WIDTH, bar::height(0, false)),
             Mode::Clipboard | Mode::Dictation => (WIDTH, HEIGHT),
+            Mode::Convert => (WIDTH, convert::HEIGHT),
         };
         let start = size(px(w), px(h));
         let options = WindowOptions {
@@ -246,7 +298,7 @@ pub fn run(show: Option<Mode>) {
                     if found {
                         let size = cx.update(|cx| cx.try_global::<Current>().and_then(|c| c.0.upgrade()).map(|s| s.read(cx).wanted(cx)));
                         if let Some(size) = size {
-                            super::show(super::find(), size);
+                            super::appear(size, cx.background_executor().clone()).await;
                             break;
                         }
                     }
@@ -257,7 +309,7 @@ pub fn run(show: Option<Mode>) {
             while let Some(request) = asked.next().await {
                 let Some((shell, handle)) = cx.update(|cx| cx.try_global::<Current>().and_then(|c| Some((c.0.upgrade()?, c.1)))) else { continue };
                 match request {
-                    control::Request::Settings => cx.update(crate::settings_ui::open).await,
+                    control::Request::Settings(page) => cx.update(|cx| crate::settings_ui::open(page, cx)).await,
                     control::Request::ClipboardChanged => {
                         let _ = handle.update(cx, |_, window, cx| {
                             if window.is_window_active() && shell.read(cx).mode == Mode::Clipboard {
@@ -277,7 +329,7 @@ pub fn run(show: Option<Mode>) {
                     control::Request::Toggle(mode) => {
                         let show = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.asked(mode, window, cx).then(|| s.wanted(cx))));
                         if let Ok(Some(size)) = show {
-                            super::show(super::find(), size);
+                            super::appear(size, cx.background_executor().clone()).await;
                         }
                     }
                 }

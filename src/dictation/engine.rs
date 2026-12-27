@@ -15,6 +15,7 @@
 //! or what went wrong. The first answer says whether the model loaded.
 
 use super::wav;
+use crate::programs;
 use crate::settings::Settings;
 use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
@@ -71,33 +72,30 @@ fn model_in(dir: &Path) -> Option<PathBuf> {
     list(dir).into_iter().find(|p| gguf(p) && is_speech_model(p))
 }
 
-fn configured(path: &str) -> Option<PathBuf> {
-    let p = path.trim().trim_matches('"');
-    (!p.is_empty()).then(|| p.into())
+fn beside(name: &str) -> PathBuf {
+    std::env::current_exe().map(|e| e.with_file_name(name)).unwrap_or_default()
 }
 
-/// The DLL and the model: the configured ones, else those next to
-/// drawer.exe (`parakeet\`, `models\`), else FluidVoice's.
+fn env(name: &str) -> PathBuf {
+    std::env::var_os(name).unwrap_or_default().into()
+}
+
+/// The DLL when none is chosen: the one next to drawer.exe (`parakeet\`),
+/// else FluidVoice's.
+pub fn own_dll() -> Option<PathBuf> {
+    let ours = beside("parakeet").join("parakeet.dll");
+    if ours.is_file() { Some(ours) } else { newest_dll(&env("LOCALAPPDATA").join(r"FluidVoice\Runtimes\parakeet-cpp")) }
+}
+
+/// The same for the model (`models\`).
+pub fn own_model() -> Option<PathBuf> {
+    let theirs = env("APPDATA").join(r"com.altic.fluidvoice.windows\models");
+    model_in(&beside("models")).or_else(|| model_in(&theirs.join("fluid-speech-mini"))).or_else(|| list(&theirs).iter().find_map(|d| model_in(d)))
+}
+
+/// The DLL and the model.
 pub fn paths(cfg: &Settings) -> Result<(PathBuf, PathBuf), String> {
-    let beside = |name: &str| std::env::current_exe().map(|e| e.with_file_name(name)).unwrap_or_default();
-    let env = |name: &str| PathBuf::from(std::env::var_os(name).unwrap_or_default());
-    let dll = configured(&cfg.speech_dll).or_else(|| {
-        let ours = beside("parakeet").join("parakeet.dll");
-        if ours.is_file() { Some(ours) } else { newest_dll(&env("LOCALAPPDATA").join(r"FluidVoice\Runtimes\parakeet-cpp")) }
-    });
-    let dll = dll.ok_or("No speech engine found. Install FluidVoice, or choose a parakeet.dll in Settings → Dictation.")?;
-    if !dll.is_file() {
-        return Err(format!("Speech engine not found: {}. Choose it in Settings → Dictation.", dll.display()));
-    }
-    let model = configured(&cfg.speech_model).or_else(|| {
-        let theirs = env("APPDATA").join(r"com.altic.fluidvoice.windows\models");
-        model_in(&beside("models")).or_else(|| model_in(&theirs.join("fluid-speech-mini"))).or_else(|| list(&theirs).iter().find_map(|d| model_in(d)))
-    });
-    let model = model.ok_or("No speech model found. Get one in FluidVoice, or choose its .gguf file in Settings → Dictation.")?;
-    if !model.is_file() {
-        return Err(format!("Speech model not found: {}. Choose it in Settings → Dictation.", model.display()));
-    }
-    Ok((dll, model))
+    Ok((programs::SPEECH_ENGINE.find(cfg)?, programs::SPEECH_MODEL.find(cfg)?))
 }
 
 // --------------------------------------------------------- messages ----
@@ -372,7 +370,7 @@ impl Dll {
             let f = |name: &std::ffi::CStr| GetProcAddress(h, name.as_ptr().cast()).ok_or_else(|| format!("{} isn't a speech engine Drawer can use (no {}).", dll.display(), name.to_string_lossy()));
             let version = std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(f(c"parakeet_capi_abi_version")?)();
             if !VERSIONS.contains(&version) {
-                return Err(format!("Drawer can't use this version of the speech engine ({version}). Choose another parakeet.dll in Settings → Dictation."));
+                return Err(format!("Drawer can't use this version of the speech engine ({version}). Choose another parakeet.dll. See Settings → Programs."));
             }
             let load = std::mem::transmute::<_, unsafe extern "C" fn(*const core::ffi::c_char) -> Ctx>(f(c"parakeet_capi_load")?);
             let mut d = Dll {
@@ -498,7 +496,7 @@ mod tests {
         assert_eq!(model_in(&m), Some(m.join("b.gguf")));
         let mut s = Settings::default();
         s.speech_dll = m.join("gone.dll").display().to_string();
-        assert!(paths(&s).unwrap_err().contains("Settings → Dictation"));
+        assert!(paths(&s).unwrap_err().contains("Settings → Programs"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

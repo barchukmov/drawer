@@ -1,13 +1,15 @@
 //! The pages of Drawer's tools, one each.
 
-use super::fields::{button_row, number_field, path_field, path_field_or, secret_field, text_field};
+use super::fields::{button_row, number_field, program_field, secret_field, text_field};
 use super::{cfg, update};
 use crate::icons::icon;
+use crate::programs;
 use crate::settings::{Engine, Secret};
 use gpui_kit::component::{
     button::Button,
     h_flex,
     notification::Notification,
+    switch::Switch,
     setting::{SettingField, SettingGroup, SettingItem, SettingPage},
     WindowExt as _,
 };
@@ -23,7 +25,7 @@ fn post_and_close(msg: u32, window: &mut Window) {
     window.remove_window();
 }
 
-pub fn clipboard() -> SettingPage {
+pub fn clipboard(cx: &App) -> SettingPage {
     let clear = SettingItem::render(|_, _, _| {
         button_row(Button::new("clear-clipboard").outline().label("Clear history…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
@@ -36,7 +38,7 @@ pub fn clipboard() -> SettingPage {
             });
         }))
     });
-    SettingPage::new("Clipboard").icon(icon("clipboard-list")).groups([SettingGroup::new().items([
+    SettingPage::new("Clipboard").icon(icon("clipboard-list")).groups([super::texts::group(cx), SettingGroup::new().title("History").items([
         SettingItem::new("Remember what's copied", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, |s| s.clip_history = v))),
         number_field("Copies to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
         clear.keywords(["Clear history"]),
@@ -63,8 +65,8 @@ pub fn dictation() -> SettingPage {
             clear.keywords(["Clear dictations"]),
         ]),
         SettingGroup::new().title("Speech engine").items([
-            path_field_or("parakeet.dll", "Found automatically", |s| s.speech_dll.clone(), |s, v| s.speech_dll = v),
-            path_field_or("Speech model (.gguf)", "Found automatically", |s| s.speech_model.clone(), |s, v| s.speech_model = v),
+            program_field(&programs::SPEECH_ENGINE),
+            program_field(&programs::SPEECH_MODEL),
         ]),
     ])
 }
@@ -94,8 +96,8 @@ pub fn cleanup() -> SettingPage {
             ),
         )]),
         SettingGroup::new().title("Local model").items([
-            path_field("llama-server.exe", |s| s.llama_server.clone(), |s, v| s.llama_server = v),
-            path_field("Model (.gguf)", |s| s.fluid_model.clone(), |s, v| s.fluid_model = v),
+            program_field(&programs::LLAMA_SERVER),
+            program_field(&programs::CLEANUP_MODEL),
             number_field("Unload after (minutes, 0 = never)", 1440., |s| s.fluid_idle_min as u64, |s, v| s.fluid_idle_min = v as u32),
         ]),
         SettingGroup::new().title("Cloud").items([
@@ -161,7 +163,7 @@ fn confirm_admin_setup(window: &mut Window, cx: &mut App) {
 pub fn open_here() -> SettingPage {
     use crate::elevate::Status;
     SettingPage::new("Open program here").icon(icon("square-terminal")).groups([SettingGroup::new().items([
-        path_field("Zed.exe", |s| s.zed_exe.clone(), |s, v| s.zed_exe = v),
+        program_field(&programs::ZED),
         // Its buttons say whether it's set up.
         SettingItem::new(
             "Open as administrator without a prompt",
@@ -180,13 +182,30 @@ pub fn open_here() -> SettingPage {
 }
 
 pub fn zip() -> SettingPage {
-    let path = path_field("7zG.exe", |s| s.seven_zip.clone(), |s, v| s.seven_zip = v).keywords(["7-Zip", "7zip"]);
-    SettingPage::new("Zip and unzip").icon(icon("file-archive")).groups([SettingGroup::new().item(path)])
+    SettingPage::new("Zip and unzip").icon(icon("file-archive")).groups([SettingGroup::new().item(program_field(&programs::SEVEN_ZIP))])
+}
+
+/// Every program Drawer uses, also those on their tool's page.
+pub fn programs() -> SettingPage {
+    let group = |(title, programs): &(&'static str, &'static [&'static programs::Program])| SettingGroup::new().title(*title).items(programs.iter().map(|p| program_field(p)));
+    SettingPage::new("Programs").icon(icon("app-window")).groups(programs::ALL.iter().map(group))
 }
 
 /// The tray icon has no menu (a click opens this window), so quitting lives here.
 pub fn drawer() -> SettingPage {
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
     let quit = SettingItem::render(|_, _, _| button_row(Button::new("quit").outline().label("Quit Drawer").on_click(|_, window, _| post_and_close(WM_CLOSE, window))));
-    SettingPage::new("Drawer").icon(icon("settings")).groups([SettingGroup::new().item(quit.keywords(["Quit Drawer", "exit"]))])
+    let start = SettingItem::new(
+        "Start with Windows",
+        SettingField::render(|_, _, _| {
+            Switch::new("startup").accessibility_label("Start with Windows").checked(crate::startup::enabled()).on_click(|on, window, cx| {
+                if let Err(e) = crate::startup::set(*on) {
+                    crate::log!("start with Windows: {e}");
+                    window.push_notification(Notification::error(e), cx);
+                }
+                window.refresh();
+            })
+        }),
+    );
+    SettingPage::new("Drawer").icon(icon("settings")).groups([SettingGroup::new().item(start.keywords(["startup", "sign in", "autostart", "boot"])).item(quit.keywords(["Quit Drawer", "exit"]))])
 }

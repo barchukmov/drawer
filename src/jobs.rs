@@ -7,7 +7,7 @@
 use crate::actions::{Action, Ctx, How};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
-use crate::{background, cleanup, clip, log, ocr, pump_for, tools};
+use crate::{background, cleanup, clip, log, ocr, programs, pump_for, tools};
 use crate::{PENDING_HOTKEY, WM_LAUNCH_FAILED};
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -143,10 +143,10 @@ pub fn screenshot(c: &Ctx) -> Result<(), String> {
     let Some(shot) = snip("Drag a region, or Ctrl+click a window…")? else { return Ok(()) };
     let formats = [(clip::register("PNG"), shot.png()?), (CF_DIB, shot.dib())];
     if !clip::copy(c.hwnd, &formats) {
-        return Err("Could not put the picture on the clipboard".into());
+        return Err("Failed to copy to clipboard".into());
     }
     log!("captured {} × {}", shot.w, shot.h);
-    ui::notify(&format!("✓ Captured {} × {}, copied", shot.w, shot.h), Kind::Info);
+    ui::notify("Captured\nCopied", Kind::Info);
     Ok(())
 }
 
@@ -155,11 +155,15 @@ pub fn terminal(c: &Ctx) -> Result<(), String> {
 }
 
 pub fn zed(c: &Ctx) -> Result<(), String> {
-    tools::open_zed(c.target, &settings::get().zed_exe, &pump_for)
+    tools::open_zed(c.target, &programs::ZED.find(&settings::get())?.to_string_lossy(), &pump_for)
 }
 
 pub fn seven_zip(c: &Ctx) -> Result<(), String> {
-    tools::zip_or_extract(c.target, &settings::get().seven_zip).map(|n| log!("7-Zip: {n} job(s) started"))
+    tools::zip_or_extract(c.target, &programs::SEVEN_ZIP.find(&settings::get())?.to_string_lossy()).map(|n| log!("7-Zip: {n} job(s) started"))
+}
+
+pub fn zoom_room(_: &Ctx) -> Result<(), String> {
+    crate::zoom::open_room()
 }
 
 pub fn search_bar(_: &Ctx) -> Result<(), String> {
@@ -167,7 +171,7 @@ pub fn search_bar(_: &Ctx) -> Result<(), String> {
 }
 
 pub fn open_settings(_: &Ctx) -> Result<(), String> {
-    crate::spotlight::settings()
+    crate::spotlight::settings(None)
 }
 
 /// Cleans `text` with the configured engine, loading the local model first if needed.
@@ -190,7 +194,7 @@ fn clean_text(text: &str, cfg: &Settings) -> Result<String, String> {
     };
     log!("cleanup ({}) {} -> {} chars in {} ms", if cloud { "cloud" } else { "local" }, text.chars().count(), out.chars().count(), t.elapsed().as_millis());
     if out.is_empty() {
-        return Err("Cleanup returned nothing; text left unchanged".into());
+        return Err("Cleanup returned nothing. Text left unchanged.".into());
     }
     Ok(out)
 }
@@ -199,18 +203,20 @@ fn clean_text(text: &str, cfg: &Settings) -> Result<String, String> {
 fn clean_selection(c: &Ctx, cfg: &Settings) -> Result<(), String> {
     crate::wait_for_target(c)?;
     let Some((text, _)) = crate::copy_selection(c)?.filter(|(t, line)| !line && !t.trim().is_empty()) else {
-        ui::notify("Select some text to clean up first", Kind::Info);
+        ui::notify("Nothing is selected", Kind::Hint);
         return Ok(());
     };
     crate::require_target(c.target)?;
     let cleaned = clean_text(&text, cfg)?;
     if cleaned == text {
-        ui::notify("✓ Already clean, nothing changed", Kind::Info);
+        ui::notify("Already clean\nNothing was changed", Kind::Info);
         return Ok(());
     }
     let lcid = if cleanup::has_hebrew(&cleaned) { 0x040D } else { 0x0409 };
     crate::paste_text(c.hwnd, c.target, &cleaned, lcid, cfg)?;
-    ui::notify("Cleaned text sent for pasting", Kind::Info);
+    // Pasting borrowed the clipboard and gave it back: now it's a copy, too.
+    let copied = clip::set_text(c.hwnd, &cleaned);
+    ui::notify(if copied { "Cleaned up\nCopied to clipboard" } else { "Cleaned up\nFailed to copy to clipboard" }, Kind::Info);
     Ok(())
 }
 
@@ -231,7 +237,7 @@ fn snip(busy: &str) -> Result<Option<crate::snip::Snip>, String> {
 
 fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
     if !cfg.vision_key.is_set() {
-        return Err("Set a Google Cloud Vision API key in Settings first".into());
+        return Err("Set a Google Cloud Vision API key. See Settings → OCR.".into());
     }
     let Some(shot) = snip("Select a region…")? else { return Ok(()) };
     ocr_png(hwnd, shot.png()?, clean, cfg)
@@ -243,7 +249,7 @@ pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<
     let c = cfg.clone();
     let text = background(move || ocr::vision(&png, &c))?;
     if text.is_empty() {
-        ui::notify("No text found in the image", Kind::Info);
+        ui::notify("No text found in image", Kind::Hint);
         return Ok(());
     }
     log!("OCR: {} chars", text.chars().count());
@@ -252,9 +258,9 @@ pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<
             Ok(t) => t,
             Err(e) => {
                 return if clip::set_text(hwnd, &text) {
-                    Err(format!("{e}. The raw OCR text was copied."))
+                    Err(format!("{}. The raw text was copied.", e.trim_end_matches('.')))
                 } else {
-                    Err(format!("{e}. Could not copy the raw OCR text."))
+                    Err(format!("{}. Failed to copy the raw text.", e.trim_end_matches('.')))
                 };
             }
         }
@@ -262,10 +268,9 @@ pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<
         text
     };
     if !clip::set_text(hwnd, &text) {
-        return Err("Could not put the text on the clipboard".into());
+        return Err("Failed to copy to clipboard".into());
     }
-    let n = text.chars().count();
-    ui::notify(&if clean { format!("✓ Read, cleaned and copied ({n} characters)") } else { format!("✓ Text copied ({n} characters)") }, Kind::Info);
+    ui::notify(if clean { "Text copied\nCleaned up" } else { "Text copied" }, Kind::Info);
     Ok(())
 }
 

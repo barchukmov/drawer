@@ -105,6 +105,40 @@ pub fn picks(query: &str, id: &str) -> (u32, u32) {
     with(|c| (*c.by_query.get(&q).unwrap_or(&0), *c.by_item.get(id).unwrap_or(&0)))
 }
 
+/// One item the user picked: how often, and what was typed for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picked {
+    pub id: String,
+    pub times: u32,
+    /// Most used first.
+    pub queries: Vec<String>,
+}
+
+/// Everything picked, most picked first.
+pub fn all() -> Vec<Picked> {
+    with(ranked)
+}
+
+fn ranked(c: &Counts) -> Vec<Picked> {
+    let mut queries: HashMap<&str, Vec<(u32, &str)>> = HashMap::new();
+    for (k, n) in &c.by_query {
+        if let Some((q, id)) = k.split_once('\t') {
+            queries.entry(id).or_default().push((*n, q));
+        }
+    }
+    let mut out: Vec<Picked> = c
+        .by_item
+        .iter()
+        .map(|(id, n)| {
+            let mut typed = queries.remove(id.as_str()).unwrap_or_default();
+            typed.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+            Picked { id: id.clone(), times: *n, queries: typed.into_iter().map(|(_, q)| q.to_string()).collect() }
+        })
+        .collect();
+    out.sort_by(|a, b| b.times.cmp(&a.times).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
 /// Records a pick and saves.
 pub fn record(query: &str, id: &str) {
     if id.contains(['\t', '\n']) {
@@ -159,4 +193,16 @@ fn serialize(c: &mut Counts) -> String {
         out += &format!("{n}\t{qid}\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn most_picked_first() {
+        let c = parse("2\t\ta\n5\t\tb\n1\tbee\tb\n4\tb\tb\n2\t\tC:\\x y\n9\tgone\tz\n");
+        let p = |id: &str, times, queries: &[&str]| Picked { id: id.into(), times, queries: queries.iter().map(|q| q.to_string()).collect() };
+        assert_eq!(ranked(&c), [p("b", 5, &["b", "bee"]), p("C:\\x y", 2, &[]), p("a", 2, &[])]);
+    }
 }

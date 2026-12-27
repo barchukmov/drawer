@@ -18,13 +18,13 @@ const BOOST: f32 = 15.;
 /// Weaker matches (scattered letters) are noise for a dozen short titles.
 const MIN_MATCH: f32 = 45.;
 
-/// What the view needs.
-pub struct ActionHit(pub &'static Action);
+/// What the view needs: the icon.
+pub struct ActionHit(pub &'static str);
 
 pub struct Actions;
 
 fn item(a: &'static Action) -> Item {
-    Item::new(actions::SOURCE, KIND, actions::item_id(a), a.title.into(), a.subtitle.into(), 0, Arc::new(ActionHit(a)))
+    Item::new(actions::SOURCE, KIND, actions::item_id(a), a.title.into(), a.subtitle.into(), 0, Arc::new(ActionHit(a.icon)))
 }
 
 impl Source for Actions {
@@ -100,6 +100,7 @@ mod tests {
         assert_eq!(titles("zed")[0], "Open Zed here");
         assert_eq!(titles("drawer set")[0], "Open Drawer settings");
         assert_eq!(titles("ocr").len(), 2); // by keyword, both OCR actions
+        assert_eq!(titles("zoom")[0], "Open my Zoom room");
         assert_eq!(titles("7zip")[0], "Zip or unzip");
         assert!(titles("hebrew").contains(&"Swap keyboard language".to_string()));
         assert!(titles("").is_empty());

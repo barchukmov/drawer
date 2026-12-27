@@ -9,10 +9,23 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{h_flex, ActiveTheme as _};
 use gpui_kit::*;
 
-/// The same logo as the tray and exe icon (assets/logo.png, made from
-/// `ui::logo_pixels` by the `write_logo_assets` test).
-static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/logo.png").to_vec())));
+const LOGO: Pixels = px(16.);
+
+/// The same logo as the tray and exe icon, drawn at the screen's pixels: a
+/// larger one scaled down has ragged edges.
+fn logo(window: &Window) -> std::sync::Arc<Image> {
+    static DRAWN: std::sync::Mutex<Option<(i32, std::sync::Arc<Image>)>> = std::sync::Mutex::new(None);
+    let size = (f32::from(LOGO) * window.scale_factor()).round() as i32;
+    let mut drawn = DRAWN.lock().unwrap_or_else(|p| p.into_inner());
+    match &*drawn {
+        Some((s, image)) if *s == size => image.clone(),
+        _ => {
+            let image = std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, crate::ui::logo_png(size)));
+            *drawn = Some((size, image.clone()));
+            image
+        }
+    }
+}
 
 /// Zed's Windows title bar height.
 const TITLE_BAR_HEIGHT: Pixels = px(32.);
@@ -91,7 +104,7 @@ pub fn title_bar(window: &Window, cx: &App) -> impl IntoElement {
                 .pl_3()
                 .gap_2()
                 .items_center()
-                .child(img(LOGO.clone()).size(px(16.)))
+                .child(img(logo(window)).size(LOGO))
                 .child(div().text_xs().font_semibold().child("Drawer"))
                 .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Settings")),
         )

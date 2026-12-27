@@ -10,6 +10,7 @@
 
 pub mod engine;
 mod mic;
+pub use mic::loudness;
 pub mod session;
 pub mod store;
 mod wav;

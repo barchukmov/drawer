@@ -84,7 +84,7 @@ pub fn cloud(text: &str, cfg: &Settings) -> Result<String, String> {
         let blocks = j["content"].as_array().ok_or_else(|| format!("Claude returned no text: {}", http::short(&j.to_string())))?;
         blocks.iter().filter_map(|b| b["text"].as_str()).collect::<String>()
     } else {
-        return Err("No cloud cleanup key: set a Gemini or Anthropic API key in Settings".into());
+        return Err("No cloud cleanup key. Set a Gemini or Anthropic one. See Settings → Text refinement.".into());
     };
     Ok(out.trim().to_string())
 }
@@ -115,55 +115,42 @@ pub fn healthy(cfg: &Settings) -> bool {
     http::request("GET", &format!("{}/health", base_url(cfg)), &[], None, (500, 1500)).is_ok_and(|r| r.status == 200)
 }
 
-/// The llama-server.exe to run: the configured one, else `llama\llama-server.exe`
-/// next to drawer.exe, else one on PATH (winget's `ggml.llamacpp` puts a link
-/// in `%LOCALAPPDATA%\Microsoft\WinGet\Links`).
-pub fn server_exe(cfg: &Settings) -> Option<std::path::PathBuf> {
-    if !cfg.llama_server.trim().is_empty() {
-        return Some(cfg.llama_server.trim().trim_matches('"').into());
-    }
-    let p = std::env::current_exe().ok()?.with_file_name("llama").join("llama-server.exe");
-    if p.exists() {
-        return Some(p);
-    }
-    crate::tools::find_tool("llama-server.exe")
-}
-
-/// The GGUF model to serve: the configured one when it exists, else the first
+/// The GGUF model to serve when none is chosen: FluidVoice's, else the first
 /// `.gguf` in a `models` folder next to drawer.exe (where the installer puts one).
-pub fn model_path(cfg: &Settings) -> String {
-    let configured = cfg.fluid_model.trim().trim_matches('"').to_string();
-    if std::path::Path::new(&configured).is_file() {
-        return configured;
+pub fn own_model() -> Option<std::path::PathBuf> {
+    let theirs = std::path::PathBuf::from(crate::settings::default_model_path());
+    if theirs.is_file() {
+        return Some(theirs);
     }
-    let dir = std::env::current_exe().ok().map(|e| e.with_file_name("models"));
-    let mut found: Vec<_> = dir
-        .and_then(|d| std::fs::read_dir(d).ok())
-        .into_iter()
-        .flatten()
+    let dir = std::env::current_exe().ok()?.with_file_name("models");
+    std::fs::read_dir(dir)
+        .ok()?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && !crate::dictation::engine::is_speech_model(p))
-        .collect();
-    found.sort();
-    found.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or(configured)
+        .min()
 }
 
 /// Processes in it end with drawer, however that ends.
 pub fn job() -> HANDLE {
     let mut j = JOB.lock().unwrap();
     if *j == 0 {
-        unsafe {
-            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if !h.is_null() {
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32);
-            }
-            *j = h as isize;
-        }
+        *j = new_job() as isize;
     }
     *j as HANDLE
+}
+
+/// A job object: closed, or gone with Drawer, it ends the programs in it.
+pub fn new_job() -> HANDLE {
+    unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !h.is_null() {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32);
+        }
+        h
+    }
 }
 
 fn alive(process: isize) -> bool {
@@ -178,15 +165,8 @@ pub fn start_server(cfg: &Settings) -> Result<(), String> {
     if healthy(cfg) {
         return Ok(());
     }
-    let exe = server_exe(cfg).ok_or("Set the llama-server.exe path in Settings (Cleanup section)")?;
-    if !exe.is_file() {
-        return Err(format!("llama-server not found: {}", exe.display()));
-    }
-    let model = model_path(cfg);
-    let model = model.as_str();
-    if !std::path::Path::new(model).is_file() {
-        return Err(format!("Cleanup model not found: {model}"));
-    }
+    let exe = crate::programs::LLAMA_SERVER.find(cfg)?;
+    let model = crate::programs::CLEANUP_MODEL.find(cfg)?.display().to_string();
     stop_server(); // a dead or stuck one of ours
     let cmd = format!("\"{}\" -m \"{model}\" --host 127.0.0.1 --port {} -c 8192 --no-webui", exe.display(), cfg.fluid_port);
     let dir = exe.parent().map(|d| d.as_os_str().to_owned()).unwrap_or_default();
@@ -227,7 +207,7 @@ pub fn local(text: &str, cfg: &Settings) -> Result<String, String> {
     touch();
     let prompt = format!("<|im_start|>system\n{FLUID_PROMPT}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n");
     let body = json!({"prompt": prompt, "n_predict": 2048, "temperature": 0, "stop": ["<|im_end|>"], "cache_prompt": true});
-    let j = http::post_json(&format!("{}/completion", base_url(cfg)), &[], &body, 120_000).map_err(|e| format!("Local model: {e}"))?;
+    let j = http::post_json(&format!("{}/completion", base_url(cfg)), &[], &body, 120_000).map_err(|e| format!("Local model failed: {e}"))?;
     touch();
     if j["stop_type"] == "limit" || j["stopped_limit"] == true || j["truncated"] == true {
         return Err("The text is too long for the local cleanup model".into());

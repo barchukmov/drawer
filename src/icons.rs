@@ -30,16 +30,23 @@ gpui_kit::assets::icon_assets!(
         FolderHeart,
         Pin,
         RotateCcw,
+        ListOrdered,
         Tag,
         // clipboard history
+        Bookmark,
         ClipboardList,
         Link,
         // dictation and screen capture
         Mic,
         Play,
+        Pause,
         RefreshCw,
 
         Camera,
+        // Zoom room
+        Video,
+        // patterns
+        Download,
         // settings
         Ban,
         FolderPlus,
@@ -232,6 +239,7 @@ mod tests {
             include_str!("settings_ui/rows.rs"),
             include_str!("settings_ui/search.rs"),
             include_str!("settings_ui/shortcuts.rs"),
+            include_str!("settings_ui/texts.rs"),
             include_str!("settings_ui/title_bar.rs"),
             include_str!("settings_ui/tools.rs"),
             include_str!("spotlight/bar.rs"),
@@ -243,7 +251,7 @@ mod tests {
             include_str!("spotlight/views/action.rs"),
         ];
         // Literals that happen to be icon names but aren't used as icons.
-        let not_icons = ["clipboard", "cloud", "expand", "grip", "image", "space", "terminal"];
+        let not_icons = ["clipboard", "cloud", "expand", "files", "grip", "image", "lock", "mail", "space", "terminal"];
         let mut missing = Vec::new();
         for src in sources {
             for lit in src.split('"').skip(1).step_by(2) {

@@ -42,6 +42,10 @@ pub enum Command {
     FavoriteFolder,
     /// Forget how often it was picked.
     ResetRank,
+    /// Its web address, to the clipboard.
+    CopyUrl,
+    /// To the Convert mode. Only in the menu: it has no keys.
+    Convert,
     // in the clipboard history
     CopyAgain,
     /// Text without its formatting; an image's text; files as their paths.
@@ -52,6 +56,8 @@ pub enum Command {
     ReadImage,
     PinCopy,
     Remove,
+    /// Under a name, among the saved items.
+    SaveCopy,
     /// All, text, links, …
     NextType,
     // in the dictations
@@ -87,7 +93,7 @@ const fn dict(command: Command, id: &'static str, title: &'static str, mods: u32
     Key { command, source: DICTATION, id, title, default: Hotkey { mods, vk: vk as u32 } }
 }
 
-pub static ALL: [Key; 21] = [
+pub static ALL: [Key; 23] = [
     key(Command::Open, "search:open", "Open", 0, VK_RETURN),
     key(Command::Reveal, "search:reveal", "Show in folder", MOD_CONTROL, VK_RETURN),
     key(Command::Admin, "search:admin", "Open as administrator", MOD_CONTROL | MOD_SHIFT, VK_RETURN),
@@ -97,12 +103,14 @@ pub static ALL: [Key; 21] = [
     key(Command::Bury, "search:push-down", "Push down", MOD_CONTROL, VK_B),
     key(Command::FavoriteFolder, "search:favorite-folder", "Favorite folder", MOD_CONTROL, VK_F),
     key(Command::ResetRank, "search:reset-rank", "Reset rank", MOD_CONTROL, VK_R),
+    key(Command::CopyUrl, "search:copy-url", "Copy URL", MOD_CONTROL | MOD_SHIFT, VK_C),
     clip(Command::CopyAgain, "clipboard:copy", "Copy", 0, VK_RETURN),
     clip(Command::CopyPlain, "clipboard:copy-plain", "Copy as plain text", MOD_SHIFT, VK_RETURN),
     clip(Command::OpenCopy, "clipboard:open", "Open link or folder", MOD_CONTROL, VK_RETURN),
     clip(Command::ReadImage, "clipboard:read-image", "Copy text from image", MOD_CONTROL, VK_T),
     clip(Command::PinCopy, "clipboard:pin", "Pin", MOD_CONTROL, VK_P),
     clip(Command::Remove, "clipboard:remove", "Remove", 0, VK_DELETE),
+    clip(Command::SaveCopy, "clipboard:save", "Save", MOD_CONTROL, VK_S),
     clip(Command::NextType, "clipboard:next-type", "Next type", 0, VK_TAB),
     dict(Command::CopyDictation, "dictation:copy", "Copy", 0, VK_RETURN),
     dict(Command::CopyRaw, "dictation:copy-raw", "Copy the raw text", MOD_SHIFT, VK_RETURN),
@@ -186,6 +194,7 @@ mod tests {
         assert_eq!(command(&list, Hotkey { mods: 0, vk: VK_RETURN as u32 }), Some(Command::Open));
         assert_eq!(command(&list, Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_RETURN as u32 }), Some(Command::Admin));
         assert_eq!(command(&list, Hotkey { mods: MOD_SHIFT, vk: VK_RETURN as u32 }), None);
+        assert_eq!(command(&list, Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_C as u32 }), Some(Command::CopyUrl));
         let f7 = Hotkey { mods: 0, vk: VK_F7 as u32 };
         bindings::assign(&mut list, f7, ALL[3].saved());
         assert_eq!(command(&list, f7), Some(Command::Pin));

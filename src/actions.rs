@@ -73,7 +73,7 @@ const fn hk(mods: u32, vk: u32) -> Hotkey {
 const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
 const CTRL_SHIFT: u32 = MOD_CONTROL | MOD_SHIFT;
 
-pub static ALL: [Action; 14] = [
+pub static ALL: [Action; 16] = [
     Action {
         id: "layout-swap",
         title: "Swap keyboard language",
@@ -196,6 +196,28 @@ pub static ALL: [Action; 14] = [
         run: crate::jobs::zed,
     },
     Action {
+        id: "zoom-room",
+        title: "Open my Zoom room",
+        subtitle: "Start the Zoom app in my private room",
+        keywords: "zoom meeting private personal room video call meet",
+        icon: "video",
+        how: How::Launch,
+        legacy: None,
+        in_bar: true,
+        run: crate::jobs::zoom_room,
+    },
+    Action {
+        id: "convert",
+        title: "Convert files",
+        subtitle: "Videos, images and sound to other formats and sizes; combine and separate PDFs",
+        keywords: "convert transcode compress resize crop trim video image audio sound mp4 mp3 webm webp gif prores wav png jpg pdf combine merge separate split",
+        icon: "refresh-cw",
+        how: How::Instant,
+        legacy: None,
+        in_bar: true,
+        run: |_| crate::spotlight::toggle_mode(crate::spotlight::control::Mode::Convert),
+    },
+    Action {
         id: "search-bar",
         title: "Search bar",
         subtitle: "Show or hide the search bar",
@@ -277,13 +299,13 @@ pub fn send_tray(tag: usize, bytes: &[u8]) -> Result<bool, String> {
     }
 }
 
-/// In the tray: a WM_COPYDATA's tag and (short) content.
+/// In the tray: a WM_COPYDATA's tag and content. The longest are lists of files.
 ///
 /// # Safety
 /// `lp` must be the LPARAM of a WM_COPYDATA message being handled.
 pub unsafe fn copydata<'a>(lp: isize) -> Option<(usize, &'a [u8])> {
     let cds = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
-    if cds.lpData.is_null() || cds.cbData > 64 {
+    if cds.lpData.is_null() || cds.cbData > 1 << 20 {
         return None;
     }
     Some((cds.dwData, std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)))
@@ -326,7 +348,7 @@ mod tests {
     #[test]
     fn only_launches_run_on_their_own_thread() {
         let launches: Vec<&str> = ALL.iter().filter(|a| a.how == How::Launch).map(|a| a.id).collect();
-        assert_eq!(launches, ["terminal", "7zip", "zed"]);
+        assert_eq!(launches, ["terminal", "7zip", "zed", "zoom-room"]);
         // These show a window of ours; a cleanup must not hold them up.
         for id in ["search-bar", "clipboard", "settings"] {
             assert_eq!(find(id).unwrap().how, How::Instant);

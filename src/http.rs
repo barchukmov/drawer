@@ -40,10 +40,22 @@ fn describe_error(code: u32) -> String {
 pub struct Response {
     pub status: u32,
     pub body: String,
+    /// Where a redirect that wasn't followed points; empty otherwise.
+    location: String,
 }
 
 /// Timeouts in ms: (connect, receive). Body is sent as-is (UTF-8 JSON).
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, timeouts: (i32, i32)) -> Result<Response, String> {
+    send(method, url, headers, body, timeouts, true)
+}
+
+/// Where `url` redirects to, without going there.
+pub fn redirect(url: &str, timeouts: (i32, i32)) -> Result<String, String> {
+    let r = send("GET", url, &[], None, timeouts, false)?;
+    if r.location.is_empty() { Err(format!("{url} doesn't redirect (HTTP {})", r.status)) } else { Ok(r.location) }
+}
+
+fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, timeouts: (i32, i32), follow: bool) -> Result<Response, String> {
     unsafe {
         let wurl = wide(url);
         let mut uc: URL_COMPONENTS = std::mem::zeroed();
@@ -68,6 +80,12 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
             WinHttpOpenRequest(conn.0, verb.as_ptr(), path.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if secure { WINHTTP_FLAG_SECURE } else { 0 }),
             "open request",
         )?;
+        if !follow {
+            let off = WINHTTP_DISABLE_REDIRECTS;
+            if WinHttpSetOption(req.0, WINHTTP_OPTION_DISABLE_FEATURE, &off as *const u32 as *const c_void, 4) == 0 {
+                return Err(format!("turning redirects off failed ({})", describe_error(GetLastError())));
+            }
+        }
         let mut hdr = String::new();
         if body.is_some() {
             hdr.push_str("Content-Type: application/json; charset=utf-8\r\n");
@@ -86,6 +104,14 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
         let mut status = 0u32;
         let mut len = 4u32;
         WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut status as *mut u32 as *mut c_void, &mut len, std::ptr::null_mut());
+        let mut location = String::new();
+        if !follow {
+            let mut b = [0u16; 2048];
+            let mut n = std::mem::size_of_val(&b) as u32; // in bytes; comes back without the final 0
+            if WinHttpQueryHeaders(req.0, WINHTTP_QUERY_LOCATION, std::ptr::null(), b.as_mut_ptr().cast(), &mut n, std::ptr::null_mut()) != 0 {
+                location = String::from_utf16_lossy(&b[..n as usize / 2]);
+            }
+        }
         let mut out = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -98,7 +124,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
             }
             out.extend_from_slice(&buf[..n as usize]);
         }
-        Ok(Response { status, body: String::from_utf8_lossy(&out).into_owned() })
+        Ok(Response { status, body: String::from_utf8_lossy(&out).into_owned(), location })
     }
 }
 

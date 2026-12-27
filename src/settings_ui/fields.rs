@@ -2,13 +2,20 @@
 
 use super::{cfg, update};
 use crate::settings::{Secret, Settings};
+use crate::programs::Program;
 use gpui_kit::component::{
     button::Button,
     h_flex,
+    notification::Notification,
     input::{Input, InputEvent, InputState},
     setting::{NumberFieldOptions, SettingField, SettingItem},
+    ActiveTheme as _, WindowExt as _,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 type Get<T> = fn(&Settings) -> T;
 type Set<T> = fn(&mut Settings, T);
@@ -36,7 +43,7 @@ pub fn number_field(title: &'static str, max: f64, get: Get<u64>, set: Set<u64>)
 }
 
 /// An input bound to a setting, kept under `key` so typing isn't reset.
-fn bound_input(key: String, value: String, empty: &'static str, masked: bool, set: Set<String>, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+pub(super) fn bound_input(key: String, value: String, empty: &'static str, masked: bool, set: impl Fn(&mut Settings, String) + 'static, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx).masked(masked).placeholder(empty).default_value(value));
         let sub = cx.subscribe(&input, move |_, input, ev: &InputEvent, cx| {
@@ -61,29 +68,104 @@ pub fn secret_field(title: &'static str, get: fn(&Settings) -> &Secret, set: Set
     )
 }
 
-/// A file path with a Browse button (native open dialog).
-pub fn path_field(title: &'static str, get: Get<String>, set: Set<String>) -> SettingItem {
-    path_field_or(title, "", get, set)
+/// What was last found for a program in the list, kept while its row shows.
+struct Seen {
+    set: String,
+    path: Option<Result<PathBuf, String>>,
+    at: Instant,
+    looking: bool,
 }
 
-/// The same; `empty` as in [`text_field`].
-pub fn path_field_or(title: &'static str, empty: &'static str, get: Get<String>, set: Set<String>) -> SettingItem {
+#[derive(Default)]
+struct Finds(HashMap<&'static str, Seen>);
+impl Global for Finds {}
+
+/// Where the program is, looked up in the background: at first, when its
+/// path changes, and again now and then as it may be installed meanwhile.
+/// None while that's not known yet.
+fn found(p: &'static Program, cx: &mut App) -> Option<Result<PathBuf, String>> {
+    let set = (p.get)(cfg(cx)).clone();
+    let seen = cx.default_global::<Finds>().0.entry(p.name).or_insert_with(|| Seen { set: set.clone(), path: None, at: Instant::now(), looking: false });
+    if seen.set != set {
+        *seen = Seen { set, path: None, at: Instant::now(), looking: false };
+    }
+    let path = seen.path.clone();
+    if !seen.looking && (path.is_none() || seen.at.elapsed() > Duration::from_secs(3)) {
+        seen.looking = true;
+        let set = seen.set.clone();
+        let settings = cfg(cx).clone();
+        let look = cx.background_executor().spawn(async move { p.find(&settings) });
+        cx.spawn(async move |cx| {
+            let now = look.await;
+            cx.update(|cx| {
+                let Some(seen) = cx.default_global::<Finds>().0.get_mut(p.name).filter(|s| s.set == set) else { return };
+                let changed = seen.path.as_ref() != Some(&now);
+                *seen = Seen { set, path: Some(now), at: Instant::now(), looking: false };
+                if changed {
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+    }
+    path
+}
+
+/// The row to choose a program's path, the same wherever it's asked for: its
+/// path, or the one Drawer found by itself while the box is empty.
+pub fn program_field(p: &'static Program) -> SettingItem {
+    let title = p.title();
+    let label = title.clone();
     SettingItem::new(
         title,
         SettingField::render(move |_, window, cx| {
-            let input = bound_input(format!("path-{title}"), get(cfg(cx)), empty, false, set, window, cx);
+            let set = (p.get)(cfg(cx)).clone();
+            let at = found(p, cx);
+            let input = bound_input(format!("program-{}", p.name), set.clone(), "", false, p.set, window, cx);
+            let auto: SharedString = match &at {
+                Some(Ok(path)) => path.display().to_string().into(),
+                Some(Err(_)) => "Not installed".into(),
+                None => "".into(),
+            };
+            // The row may be on two pages, and the other one changed it.
+            let stale = input.read(cx).value().trim() != set && !input.focus_handle(cx).is_focused(window);
+            let shown = window.use_keyed_state(SharedString::from(format!("found-{}", p.name)), cx, |_, _| SharedString::default());
+            let other = shown.read(cx) != &auto;
+            if stale || (set.is_empty() && other) {
+                input.update(cx, |st, cx| {
+                    if stale {
+                        st.set_value(set.clone(), window, cx);
+                    }
+                    if set.is_empty() && other {
+                        st.set_placeholder(auto.clone(), window, cx);
+                    }
+                });
+                if set.is_empty() {
+                    shown.update(cx, |s, _| *s = auto);
+                }
+            }
+            let missing = !set.is_empty() && matches!(at, Some(Err(_)));
             let target = input.clone();
             let browse = Button::new("browse").outline().label("Browse…").on_click(move |_, window, cx| {
                 let target = target.clone();
-                pick_path(false, window, cx, move |p, window, cx| {
+                pick_path(false, window, cx, move |path, window, cx| {
+                    if !std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case(p.ext)) {
+                        window.push_notification(Notification::error(format!("{} is a .{} file.", p.name, p.ext)), cx);
+                        return;
+                    }
                     // set_value doesn't emit Change, so store it ourselves
-                    target.update(cx, |st, cx| st.set_value(p.clone(), window, cx));
-                    update(cx, |s| set(s, p));
+                    target.update(cx, |st, cx| st.set_value(path.clone(), window, cx));
+                    update(cx, |s| (p.set)(s, path));
                 });
             });
-            h_flex().gap_2().child(Input::new(&input).aria_label(title).w_80()).child(browse)
+            h_flex()
+                .gap_2()
+                .when(missing, |d| d.child(div().text_sm().text_color(cx.theme().danger).child("Not found")))
+                .child(Input::new(&input).aria_label(label.clone()).w_80())
+                .child(browse)
         }),
     )
+    .keywords([p.name, p.file, "path", "program"])
 }
 
 /// The native dialog for a file or a folder; `done` gets the chosen one.

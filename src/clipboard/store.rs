@@ -15,7 +15,7 @@ const INLINE: usize = 16 << 10;
 /// The images together take no more than this; the oldest go first.
 const MAX_IMAGE_BYTES: u64 = 1 << 30;
 /// Every file an entry can have is `<id>.` and one of these.
-const FILES: [&str; 6] = ["txt", "html", "rtf", "png", "view.png", "icon.png"];
+pub(super) const FILES: [&str; 6] = ["txt", "html", "rtf", "png", "view.png", "icon.png"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -70,15 +70,10 @@ impl Entry {
         if self.kind != Kind::Text || self.long {
             return Look::Plain;
         }
-        let t = self.text.trim();
-        let link = t.starts_with("https://") || t.starts_with("http://");
-        if link && !t.contains(char::is_whitespace) {
-            return Look::Link;
-        }
-        color(t).map_or(Look::Plain, Look::Color)
+        look(&self.text)
     }
 
-    fn to_line(&self) -> String {
+    pub fn to_json(&self) -> Value {
         let kind = match self.kind {
             Kind::Text => "text",
             Kind::Files => "files",
@@ -88,11 +83,13 @@ impl Entry {
             "id": self.id, "kind": kind, "time": self.time, "app": self.app, "pinned": self.pinned, "text": self.text, "long": self.long,
             "chars": self.chars, "files": self.files, "w": self.size.0, "h": self.size.1, "bytes": self.bytes, "hash": self.hash,
         })
-        .to_string()
     }
 
     fn from_line(line: &str) -> Option<Entry> {
-        let v: Value = serde_json::from_str(line).ok()?;
+        Entry::from_json(&serde_json::from_str(line).ok()?)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Entry> {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
         let id = s("id");
@@ -119,6 +116,15 @@ impl Entry {
             hash: n("hash"),
         })
     }
+}
+
+pub fn look(text: &str) -> Look {
+    let t = text.trim();
+    let link = t.starts_with("https://") || t.starts_with("http://");
+    if link && !t.contains(char::is_whitespace) {
+        return Look::Link;
+    }
+    color(t).map_or(Look::Plain, Look::Color)
 }
 
 /// `#RGB` or `#RRGGBB` as 0xRRGGBB.
@@ -196,6 +202,51 @@ pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {
     dir.join(format!("{id}.{what}"))
 }
 
+// Entries kept outside the history (`crate::saved_texts`), in a folder
+// without a list.
+
+fn loose(dir: PathBuf) -> Result<Store, String> {
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    Ok(Store { dir, entries: Vec::new(), ids: 0 })
+}
+
+/// A new entry with its files in `dir`.
+pub fn write_to(new: Copied, dir: PathBuf) -> Result<Entry, String> {
+    let hash = new.hash();
+    loose(dir)?.make(new, String::new(), now().as_secs(), hash)
+}
+
+/// A copy of an entry, its files copied from one folder to the other.
+pub fn copy_to(e: &Entry, from: &Path, dir: PathBuf) -> Result<Entry, String> {
+    let mut s = loose(dir)?;
+    let new = Entry { id: s.new_id(), pinned: false, ..e.clone() };
+    for what in FILES {
+        match std::fs::copy(file(from, &e.id, what), file(&s.dir, &new.id, what)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                s.delete_files(&new);
+                return Err(format!("Could not save it: {err}"));
+            }
+            _ => {}
+        }
+    }
+    let needs = match e.kind {
+        Kind::Image => Some("png"),
+        Kind::Text if e.long => Some("txt"),
+        _ => None,
+    };
+    if needs.is_some_and(|what| !file(&s.dir, &new.id, what).exists()) {
+        s.delete_files(&new);
+        return Err("That copy is gone.".into());
+    }
+    Ok(new)
+}
+
+pub fn delete_from(e: &Entry, dir: &Path) {
+    for what in FILES {
+        let _ = std::fs::remove_file(file(dir, &e.id, what));
+    }
+}
+
 impl Store {
     /// Fails if there's a list that can't be read, rather than start an
     /// empty one over it.
@@ -221,7 +272,7 @@ impl Store {
         let tmp = self.dir.join("history.tmp");
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         for e in &self.entries {
-            writeln!(out, "{}", e.to_line())?;
+            writeln!(out, "{}", e.to_json())?;
         }
         out.flush()?;
         out.get_ref().sync_all()?;
@@ -264,9 +315,7 @@ impl Store {
     }
 
     fn delete_files(&self, e: &Entry) {
-        for what in FILES {
-            let _ = std::fs::remove_file(file(&self.dir, &e.id, what));
-        }
+        delete_from(e, &self.dir);
     }
 
     /// Puts what was copied first. Copied before: the same entry moves up,
@@ -445,8 +494,34 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub fn entry(text: &str) -> Entry {
+        let line = json!({ "id": "1-1", "kind": "text", "text": text, "chars": text.chars().count() }).to_string();
+        Entry::from_line(&line).unwrap()
+    }
+
+    pub fn picture_of(png: &[u8]) -> Copied {
+        Copied::Image { png: png.into(), picture: Picture::from_png(png).unwrap() }
+    }
+
+    #[test]
+    fn kept_on_their_own() {
+        let root = std::env::temp_dir().join(format!("drawer-kept-{}", std::process::id()));
+        let _gone = Temp(root.clone());
+        let (a, b) = (root.join("a"), root.join("b"));
+        let long = "é".repeat(INLINE);
+        let e = write_to(Copied::Text { text: long.clone(), html: Some(b"<b>".to_vec()), rtf: None }, a.clone()).unwrap();
+        let copy = copy_to(&e, &a, b.clone()).unwrap();
+        delete_from(&e, &a);
+        assert_eq!(std::fs::read_dir(&a).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(file(&b, &copy.id, "txt")).unwrap(), long);
+        assert!(copy.long && file(&b, &copy.id, "html").exists());
+        // its text is gone, so there's nothing to keep, and nothing is left
+        assert!(copy_to(&e, &a, root.join("c")).is_err());
+        assert_eq!(std::fs::read_dir(root.join("c")).unwrap().count(), 0);
+    }
 
     struct Temp(PathBuf);
     impl Drop for Temp {

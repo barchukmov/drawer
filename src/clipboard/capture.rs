@@ -173,7 +173,7 @@ fn is_private() -> bool {
 
 /// The clipboard's content in the form that says most: files, then text
 /// (a spreadsheet offers a picture of its cells too), then an image.
-fn read(hwnd: HWND) -> Option<Copied> {
+pub fn read(hwnd: HWND) -> Option<Copied> {
     let open = clip::open_waiting(hwnd)?;
     if is_private() {
         return None;

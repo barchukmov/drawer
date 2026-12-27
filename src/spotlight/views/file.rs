@@ -10,13 +10,19 @@ use std::time::SystemTime;
 
 pub struct File;
 
+const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "heic", "psd", "tif", "tiff"];
+
+pub fn is_image(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| IMAGES.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+
 fn icon_name(hit: &FileHit) -> &'static str {
     if hit.is_dir {
         return if hit.path.parent().is_none() { "hard-drive" } else { "folder" };
     }
     let ext = hit.path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "heic" | "psd" | "tif" | "tiff" => "file-image",
+        e if IMAGES.contains(&e) => "file-image",
         "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "aep" | "prproj" => "file-video-camera",
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => "file-music",
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" => "file-archive",

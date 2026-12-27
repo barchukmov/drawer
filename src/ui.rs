@@ -9,7 +9,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 const TRAY_ID: u32 = 1;
-pub const BLUE: (u32, u32, u32) = (0x25, 0x63, 0xEB);
+/// The tile, and the tile while something is running.
+pub const NAVY: (u32, u32, u32) = (0x0D, 0x1A, 0x2E);
 const ORANGE: (u32, u32, u32) = (0xEA, 0x58, 0x0C);
 
 thread_local! {
@@ -25,18 +26,27 @@ thread_local! {
 /// colour) and rasterized at whatever size is needed.
 const LOGO_SVG: &str = include_str!("../assets/logo.svg");
 
-/// drawer's logo, a white "D" on a rounded tile, as top-down 0xAARRGGBB
-/// pixels with straight (not premultiplied) alpha. The same drawing is the
-/// tray icon, the exe/taskbar icon (assets/drawer.ico, made by the
-/// `write_logo_assets` test) and the toast's.
-pub fn logo_pixels(size: i32, (bg_r, bg_g, bg_b): (u32, u32, u32)) -> Vec<u32> {
-    let svg = LOGO_SVG.replace("#TILE", &format!("#{bg_r:02X}{bg_g:02X}{bg_b:02X}"));
-    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).expect("assets/logo.svg parses");
+/// Up to this size the light along the tile's rim is thinner than a pixel,
+/// and shows only as pale corners: the logo is drawn without it.
+const RIMLESS: u32 = 40;
+
+fn logo_pixmap(size: i32, (r, g, b): (u32, u32, u32)) -> resvg::tiny_skia::Pixmap {
     let n = size.max(1) as u32;
+    let lines = LOGO_SVG.lines().filter(|l| n > RIMLESS || !l.contains("id=\"rim-line\""));
+    let svg = lines.collect::<Vec<_>>().join("\n").replace("#TILE", &format!("#{r:02X}{g:02X}{b:02X}"));
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).expect("assets/logo.svg parses");
     let mut pixmap = resvg::tiny_skia::Pixmap::new(n, n).expect("icon size");
     let k = n as f32 / tree.size().width();
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
     pixmap
+}
+
+/// drawer's logo, two white drawers on a rounded tile, as top-down 0xAARRGGBB
+/// pixels with straight (not premultiplied) alpha. The same drawing is the
+/// tray icon, the exe/taskbar icon (assets/drawer.ico, made by the
+/// `write_logo_assets` test) and the toast's.
+pub fn logo_pixels(size: i32, tile: (u32, u32, u32)) -> Vec<u32> {
+    logo_pixmap(size, tile)
         .pixels()
         .iter()
         .map(|p| {
@@ -46,15 +56,10 @@ pub fn logo_pixels(size: i32, (bg_r, bg_g, bg_b): (u32, u32, u32)) -> Vec<u32> {
         .collect()
 }
 
-/// The logo as a PNG (for assets/logo.png and the 256 px icon entry).
-#[cfg(test)]
-fn logo_png(size: i32) -> Vec<u8> {
-    let svg = LOGO_SVG.replace("#TILE", "#2563EB");
-    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(size as u32, size as u32).unwrap();
-    let k = size as f32 / tree.size().width();
-    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
-    pixmap.encode_png().unwrap()
+/// The logo as a PNG (for the settings window, assets/logo.png and the 256 px
+/// icon entry).
+pub fn logo_png(size: i32) -> Vec<u8> {
+    logo_pixmap(size, NAVY).encode_png().expect("a PNG")
 }
 
 /// The logo as an icon handle (alpha-blended edges).
@@ -81,13 +86,26 @@ pub fn make_icon(size: i32, bg: (u32, u32, u32)) -> HICON {
 
 #[cfg(test)]
 mod logo_tests {
+    #[test]
+    fn small_logos_have_no_pale_corners() {
+        let luma = |p: u32| (p >> 16 & 255).max(p >> 8 & 255).max(p & 255);
+        for n in [16usize, 20, 24, 32, 40] {
+            let px = super::logo_pixels(n as i32, super::NAVY);
+            // The top left corner, down to where the tile is whole.
+            let pale = (0..n / 5).flat_map(|y| (0..n / 5).map(move |x| (x, y))).filter(|(x, y)| px[y * n + x] >> 24 > 0 && luma(px[y * n + x]) > 100).count();
+            assert_eq!(pale, 0, "{n} px");
+        }
+        // At a size where it shows, the rim is there.
+        assert!(luma(super::logo_pixels(256, super::NAVY)[256 / 2]) > 100);
+    }
+
     /// Dumps the tray icon at common sizes, for looking at.
     /// Run: cargo test dump_tray_icons -- --ignored
     #[test]
     #[ignore]
     fn dump_tray_icons() {
         for s in [16, 20, 24, 32] {
-            let px = super::logo_pixels(s, super::BLUE);
+            let px = super::logo_pixels(s, super::NAVY);
             let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
             std::fs::write(std::env::temp_dir().join(format!("drawer-tray-{s}.bgra")), bytes).unwrap();
         }
@@ -103,7 +121,7 @@ mod logo_tests {
             if p.extension().is_none_or(|x| x != "svg") {
                 continue;
             }
-            let svg = std::fs::read_to_string(&p).unwrap().replace("#TILE", "#2563EB");
+            let svg = std::fs::read_to_string(&p).unwrap().replace("#TILE", "#0D1A2E");
             let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
             for size in [16u32, 20, 24, 32, 128] {
                 let mut pm = resvg::tiny_skia::Pixmap::new(size, size).unwrap();
@@ -131,7 +149,7 @@ mod logo_tests {
             let img = if s >= 256 {
                 super::logo_png(s) // PNG-compressed
             } else {
-                let px = super::logo_pixels(s, super::BLUE);
+                let px = super::logo_pixels(s, super::NAVY);
                 let mut img = Vec::new();
                 img.extend(40u32.to_le_bytes());
                 img.extend((s as i32).to_le_bytes());
@@ -175,7 +193,7 @@ mod logo_tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         let mut out = String::new();
         for s in [16, 20, 24, 32] {
-            let px = super::logo_pixels(s, super::BLUE);
+            let px = super::logo_pixels(s, super::NAVY);
             let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
             std::fs::write(dir.join(format!("logo-new-{s}.bgra")), bytes).unwrap();
             out.push_str(&format!("{s} "));
@@ -197,7 +215,7 @@ pub fn add_tray(hwnd: HWND) {
     MAIN_WND.set(hwnd);
     if ICON.get().is_null() {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        ICON.set(make_icon(size, BLUE));
+        ICON.set(make_icon(size, NAVY));
         BUSY_ICON.set(make_icon(size, ORANGE));
     }
     let s = settings::get();
@@ -241,14 +259,17 @@ pub fn set_busy(text: Option<&str>) {
 #[derive(Clone, Copy)]
 pub enum Kind {
     Info,
+    /// Nothing went wrong, but nothing was done, or not as asked.
+    Hint,
     Error,
 }
 
 /// A result or error, as drawer's on-screen toast (Windows notifications
-/// are easy to miss or muted).
+/// are easy to miss or muted). A line break ends its title.
 pub fn notify(text: &str, kind: Kind) {
     crate::toast::show(text, match kind {
         Kind::Info => crate::toast::Kind::Done,
+        Kind::Hint => crate::toast::Kind::Hint,
         Kind::Error => crate::toast::Kind::Error,
     });
 }
@@ -257,6 +278,12 @@ pub fn notify(text: &str, kind: Kind) {
 pub fn progress(text: &str) {
     set_busy(Some(text));
     crate::toast::show(text, crate::toast::Kind::Progress);
+}
+
+/// The microphone is on: as `progress`, with what it hears.
+pub fn listening(text: &str, since: std::time::Instant) {
+    set_busy(Some("Listening…"));
+    crate::toast::listening(text, since);
 }
 
 pub fn remove_tray(hwnd: HWND) {
@@ -277,8 +304,44 @@ pub fn on_tray(_hwnd: HWND, lp: LPARAM) {
     }
 }
 
+/// Where a toast's button leads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    Drawer(crate::spotlight::control::Page),
+    /// A page of Windows Settings, by its address.
+    Windows(&'static str),
+    /// A file, in its folder.
+    File(std::path::PathBuf),
+    /// Stops a task (`crate::tasks`).
+    Cancel(u64),
+}
+
+impl Place {
+    /// What the button says.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Place::File(_) => "Show in folder",
+            Place::Cancel(_) => "Cancel",
+            _ => "Open settings",
+        }
+    }
+}
+
+pub fn open_place(place: Place) {
+    match place {
+        Place::Cancel(id) => crate::tasks::cancel(id),
+        Place::Drawer(page) => show_settings(Some(page)),
+        Place::File(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || crate::spotlight::sources::everything::reveal(&path)),
+        Place::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || crate::spotlight::sources::apps::shell_execute("open", address, None)),
+    }
+}
+
 pub fn open_settings() {
-    if let Err(e) = crate::spotlight::settings() {
+    show_settings(None);
+}
+
+fn show_settings(page: Option<crate::spotlight::control::Page>) {
+    if let Err(e) = crate::spotlight::settings(page) {
         notify(&e, Kind::Error);
     }
 }

@@ -206,15 +206,11 @@ impl Source for Apps {
     }
 }
 
-/// An app's row, without match marks or boost.
+/// An app's row, without match marks or boost: only its name. Where it is, or
+/// what Windows calls it, says nothing to anyone.
 fn app_item(app: &Entry) -> Item {
     let hit = AppHit { parsing: app.parsing.clone(), target: app.target.clone(), package_dir: app.package_dir.clone(), store: app.store(), icon: icon(&app.parsing) };
-    let subtitle = match (&app.target, hit.store) {
-        (Some(t), _) => t.clone(),
-        (None, true) => String::new(), // no path to show; the icon says it's an app
-        (None, false) => app.parsing.clone(),
-    };
-    Item::new(NAME, KIND, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), subtitle, 0, Arc::new(hit))
+    Item::new(NAME, KIND, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), String::new(), 0, Arc::new(hit))
 }
 
 fn is_file_path(s: &str) -> bool {

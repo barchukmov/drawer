@@ -24,11 +24,16 @@ mod bar;
 pub(crate) mod bias;
 pub(crate) mod chrome;
 pub(crate) mod control;
+pub mod convert;
+mod documents;
+mod watch;
 pub(crate) mod engine;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
 pub(crate) mod item;
 pub(crate) mod keys;
+mod links;
+pub(crate) mod preview;
 pub(crate) mod rank;
 pub(crate) mod recent;
 pub(crate) mod shell;
@@ -121,7 +126,7 @@ pub fn toggle() -> Result<(), String> {
 /// In the tray: asks the search window to show `mode`, or to hide if it
 /// shows that already. Starts its process showing `mode` if it isn't running.
 pub fn toggle_mode(mode: control::Mode) -> Result<(), String> {
-    let fg = unsafe { GetForegroundWindow() };
+    let fg = leave_start(unsafe { GetForegroundWindow() });
     // From one mode to the other, they're still for the window below.
     if fg.is_null() || fg != find() {
         BEFORE.store(fg as isize, Ordering::Relaxed);
@@ -129,8 +134,51 @@ pub fn toggle_mode(mode: control::Mode) -> Result<(), String> {
     request(Some(control::Request::Toggle(mode)))
 }
 
-pub fn settings() -> Result<(), String> {
-    request(Some(control::Request::Settings))
+/// The Start menu, or the search it turns into, covers every other window,
+/// ours too, and takes the keys. Closes it if it's in front, by going back to
+/// the window under it. Returns the window that's in front then.
+fn leave_start(fg: HWND) -> HWND {
+    if !matches!(crate::program_of(fg).as_str(), "StartMenuExperienceHost.exe" | "SearchHost.exe" | "SearchApp.exe") {
+        return fg;
+    }
+    let under = unsafe { top_window() };
+    let taskbar = wide("Shell_TrayWnd");
+    unsafe { SetForegroundWindow(if under.is_null() { FindWindowW(taskbar.as_ptr(), std::ptr::null()) } else { under }) };
+    let gone = crate::pump_until(600, || unsafe { GetForegroundWindow() != fg && !on_screen(fg) });
+    crate::log!("search window: the Start menu was open; {}", if gone { "closed it" } else { "it didn't close" });
+    under
+}
+
+/// Visible, and not cloaked (how Windows hides Start, and Store apps).
+unsafe fn on_screen(h: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    unsafe {
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED as _, &mut cloaked as *mut u32 as *mut _, 4);
+        IsWindowVisible(h) != 0 && cloaked == 0
+    }
+}
+
+/// The highest ordinary window: not minimized, nor one that floats over all.
+unsafe fn top_window() -> HWND {
+    unsafe extern "system" fn each(h: HWND, found: LPARAM) -> BOOL {
+        unsafe {
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let floats = ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) != 0;
+            if floats || IsIconic(h) != 0 || GetWindowTextLengthW(h) == 0 || !on_screen(h) {
+                return 1;
+            }
+            *(found as *mut HWND) = h;
+            0
+        }
+    }
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe { EnumWindows(Some(each), &mut found as *mut HWND as LPARAM) };
+    found
+}
+
+pub fn settings(page: Option<control::Page>) -> Result<(), String> {
+    request(Some(control::Request::Settings(page)))
 }
 
 /// In the tray: the window the bar was last opened over, if it's still there.
@@ -177,10 +225,11 @@ pub fn open(saved: &bias::Saved) -> Result<(), String> {
     };
     let item = src.resolve(&saved.id).ok_or_else(|| {
         if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
-            everything::not_installed(&cfg.everything_exe)
+            crate::programs::EVERYTHING.find(&cfg).err()
         } else {
-            format!("{} is gone, so its shortcut does nothing.", saved.title)
+            None
         }
+        .unwrap_or_else(|| format!("{} is gone, so its shortcut does nothing.", saved.title))
     })?;
     src.activate(&item, source::Activation::Open)
 }
@@ -255,20 +304,53 @@ unsafe fn frame_of(h: HWND) -> (i32, i32) {
     }
 }
 
-/// Gives the window a logical `size`, its top edge where it is and centred
-/// on its monitor, in one move. Sends WM_SIZE: not from inside a GPUI update.
-pub fn resize(h: HWND, size: (f32, f32)) {
+/// How long a change of size takes: 5 frames at 60 Hz.
+const GLIDE: f32 = 5. / 60.;
+
+/// A rectangle (left, top, width, height) `t` of the way from `a` to `b`,
+/// quick at first.
+fn between(a: [i32; 4], b: [i32; 4], t: f32) -> [i32; 4] {
+    let t = 1. - (1. - t).powi(3);
+    std::array::from_fn(|i| a[i] + ((b[i] - a[i]) as f32 * t).round() as i32)
+}
+
+/// Gives the window a logical `size` over a few frames, its top edge where it
+/// is and centred; at once if it's hidden. Dropping the future
+/// stops it. SetWindowPos sends WM_SIZE: not from inside a GPUI update.
+pub async fn glide(size: (f32, f32), ex: gpui_kit::BackgroundExecutor) {
+    let h = find();
     if h.is_null() {
         return;
     }
-    unsafe {
-        let (w, height) = pixels(size, GetDpiForWindow(h), frame_of(h));
+    let place = |[x, y, w, height]: [i32; 4]| unsafe { SetWindowPos(h, std::ptr::null_mut(), x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE) };
+    let (from, to) = unsafe {
         let r = window_rect(h);
-        if (r.right - r.left, r.bottom - r.top) == (w, height) {
+        let (dpi, frame) = (GetDpiForWindow(h), frame_of(h));
+        let (w, height) = pixels(size, dpi, frame);
+        let work = work_area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+        ([r.left, r.top, r.right - r.left, r.bottom - r.top], [centred(work, w), r.top.min(work.bottom - height).max(work.top), w, height])
+    };
+    if from == to {
+        return;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if unsafe { IsWindowVisible(h) } == 0 {
+            place(to);
             return;
         }
-        let x = centred(work_area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)), w);
-        SetWindowPos(h, std::ptr::null_mut(), x, r.top, w, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        // Once per frame of the screen.
+        ex.spawn(async {
+            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        })
+        .await;
+        let t = (start.elapsed().as_secs_f32() / GLIDE).min(1.);
+        place(between(from, to, t));
+        if t >= 1. {
+            return;
+        }
     }
 }
 
@@ -293,9 +375,62 @@ pub fn show(h: HWND, size: (f32, f32)) {
             SetWindowPos(h, std::ptr::null_mut(), centred(work, window_rect(h).right - window_rect(h).left), y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let (w, height) = pixels(size, dpi, frame_of(h));
-        SetWindowPos(h, HWND_TOPMOST, centred(work, w), y, w, height, SWP_SHOWWINDOW);
+        let x = centred(work, w);
+        let y = y.min(work.bottom - height).max(work.top); // a tall one on a low screen
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, height, SWP_SHOWWINDOW);
         BringWindowToTop(h);
         SetForegroundWindow(h);
+    }
+}
+
+// Set while the window is being brought to the front (`appear`).
+thread_local! {
+    static APPEARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Shows the window as `show`, and makes sure it has the focus. Windows can
+/// refuse that; then the window doesn't stay.
+pub async fn appear(size: (f32, f32), ex: gpui_kit::BackgroundExecutor) {
+    let h = find();
+    if h.is_null() {
+        return;
+    }
+    APPEARING.set(true);
+    show(h, size);
+    for _ in 0..15 {
+        if unsafe { GetForegroundWindow() == h || IsWindowVisible(h) == 0 } {
+            break;
+        }
+        ex.timer(std::time::Duration::from_millis(20)).await;
+        unsafe { SetForegroundWindow(h) };
+    }
+    APPEARING.set(false);
+    if hide_unless_focused(h) {
+        crate::log!("search window: Windows didn't give it the focus, so it's hidden");
+    }
+}
+
+/// Hides the window if it's showing while another has the focus.
+fn hide_unless_focused(h: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    // None in front: in between two windows. The next one comes soon.
+    let stray = !h.is_null() && !fg.is_null() && fg != h && unsafe { IsWindowVisible(h) } != 0;
+    if stray {
+        hide_window(h);
+    }
+    stray
+}
+
+/// In the search process, on the GPUI thread: hears of every change of focus
+/// in Windows. GPUI only tells when our window had it and lost it.
+pub fn watch_focus() {
+    unsafe extern "system" fn moved(_: HANDLE, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+        if !APPEARING.get() && !crate::drag::busy() {
+            hide_unless_focused(find());
+        }
+    }
+    if unsafe { crate::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), moved, 0, 0, 0) }.is_null() {
+        crate::log!("search window: can't follow the focus");
     }
 }
 
@@ -313,6 +448,14 @@ pub fn hide_window(h: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glides_from_one_size_to_the_other() {
+        let (a, b) = ([620, 200, 680, 58], [570, 200, 780, 520]);
+        assert_eq!((between(a, b, 0.), between(a, b, 1.)), (a, b));
+        let steps: Vec<i32> = (0..=5).map(|i| between(a, b, i as f32 / 5.)[2]).collect();
+        assert!(steps.is_sorted() && steps[1] - steps[0] > steps[5] - steps[4], "{steps:?}");
+    }
 
     #[test]
     fn sizes_and_centres_by_the_monitor_s_scale() {

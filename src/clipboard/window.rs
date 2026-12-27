@@ -6,7 +6,6 @@ use super::{ask, Do};
 use crate::bindings;
 use crate::icons::{icon, nick_icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
-use crate::spotlight::control::Mode;
 use crate::spotlight::keys::{self, Command};
 use crate::spotlight::views::{ago, key_hint, size_text};
 use gpui_kit::component::{
@@ -72,7 +71,7 @@ fn matching(all: &[Entry], filter: Filter, query: &str) -> Vec<usize> {
 }
 
 /// An entry's name in the list.
-fn title(e: &Entry) -> String {
+pub fn title(e: &Entry) -> String {
     match e.kind {
         Kind::Text => e.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect(),
         Kind::Image => format!("Image {} × {}", e.size.0, e.size.1),
@@ -90,6 +89,15 @@ fn file_name(path: &str) -> &str {
     path.trim_end_matches('\\').rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or(path)
 }
 
+/// The files an entry is dragged out as; none for text.
+fn dragged(e: &Entry, dir: &std::path::Path) -> Vec<PathBuf> {
+    match e.kind {
+        Kind::Files => e.files.iter().map(PathBuf::from).collect(),
+        Kind::Image => vec![store::file(dir, &e.id, "png")],
+        Kind::Text => Vec::new(),
+    }
+}
+
 pub(crate) struct Clipboard {
     input: Entity<InputState>,
     all: Rc<Vec<Entry>>,
@@ -99,6 +107,9 @@ pub(crate) struct Clipboard {
     selected: Option<String>,
     scroll: UniformListScrollHandle,
     error: Option<String>,
+    /// The copy being saved, and the query from before: the query box takes
+    /// its name.
+    naming: Option<(Entry, String)>,
     /// Only the latest read may publish, and only while this pane is visible.
     _read: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -108,7 +119,7 @@ impl Clipboard {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search the clipboard"));
         let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::Change = ev {
+            if let (InputEvent::Change, None) = (ev, &this.naming) {
                 this.selected = None;
                 this.arrange(cx);
             }
@@ -121,6 +132,7 @@ impl Clipboard {
             selected: None,
             scroll: UniformListScrollHandle::new(),
             error: None,
+            naming: None,
             _read: None,
             _subs: subs,
         }
@@ -129,11 +141,13 @@ impl Clipboard {
     /// The window closed, or switched to the other mode.
     pub(crate) fn closed(&mut self) {
         self._read = None;
+        self.naming = None;
     }
 
     /// Starts over each time: everything, with the newest copy selected.
     pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::spotlight::read_shortcuts();
+        self.naming = None;
         self.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -177,7 +191,10 @@ impl Clipboard {
     /// Lists what matches. If the selection is gone (removed, filtered out),
     /// selects the one now at its place `was`.
     fn place(&mut self, was: Option<usize>, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value().to_string();
+        let query = match &self.naming {
+            Some((_, query)) => query.clone(),
+            None => self.input.read(cx).value().to_string(),
+        };
         self.shown = matching(&self.all, self.filter, &query);
         let there = self.selected.as_ref().is_some_and(|id| self.shown.iter().any(|&i| &self.all[i].id == id));
         if !there {
@@ -219,12 +236,76 @@ impl Clipboard {
         self.arrange(cx);
     }
 
+    /// The query box takes a name for the copy; Enter saves, Esc cancels.
+    fn start_naming(&mut self, e: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let base = match e.kind {
+            Kind::Image => "Image".to_string(),
+            Kind::Files => title(&e),
+            Kind::Text => String::new(),
+        };
+        let name = if base.is_empty() { base } else { crate::saved_texts::free_name(&crate::settings::load().saved_texts, &base) };
+        let query = match self.naming.take() {
+            Some((_, query)) => query,
+            None => self.input.read(cx).value().to_string(),
+        };
+        self.naming = Some((e, query));
+        self.error = None;
+        self.input.update(cx, |s, cx| {
+            s.set_value(name, window, cx);
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn stop_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, query)) = self.naming.take() {
+            self.input.update(cx, |s, cx| s.set_value(query, window, cx));
+            self.arrange(cx);
+        }
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::saved_texts::{self as texts, SavedText};
+        let Some((e, _)) = self.naming.clone() else { return };
+        let typed = self.input.read(cx).value().to_string();
+        if let Err(e) = texts::check_name(&crate::settings::load().saved_texts, &typed, None) {
+            return self.fail(e, cx);
+        }
+        self.stop_naming(window, cx);
+        let saved = cx.background_spawn(async move {
+            let (text, copy) = texts::keep(&e)?;
+            let spare = copy.clone();
+            crate::settings::edit(|s| {
+                let name = texts::check_name(&s.saved_texts, &typed, None)?;
+                s.saved_texts.push(SavedText { name, text, copy });
+                Ok(())
+            })
+            .inspect_err(|_| texts::discard(spare))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = saved.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok((settings, ())) => {
+                    crate::tell_tray(crate::WM_RELOAD_SETTINGS, 0);
+                    crate::settings_ui::changed(settings, cx);
+                    cx.notify();
+                }
+                Err(e) => this.fail(e, cx),
+            });
+        })
+        .detach();
+    }
+
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if command == Command::NextType {
             let at = FILTERS.iter().position(|f| f.0 == self.filter).unwrap_or(0);
             return self.set_filter(FILTERS[(at + 1) % FILTERS.len()].0, cx);
         }
         let Some(e) = self.current().cloned() else { return };
+        if command == Command::SaveCopy {
+            return self.start_naming(e, window, cx);
+        }
         // Nothing is pasted: a copy, then out of the way.
         let (what, hides) = match command {
             Command::CopyAgain => (Do::Copy, true),
@@ -271,6 +352,16 @@ impl Clipboard {
 
     pub(crate) fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ks.modifiers;
+        if self.naming.is_some() {
+            match ks.key.as_str() {
+                "enter" => self.save(window, cx),
+                "escape" => self.stop_naming(window, cx),
+                "tab" => {}
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         let typed = !self.input.read(cx).value().is_empty();
         // In a query, Delete alone edits it.
         let edits = typed && ks.key == "delete" && !m.modified();
@@ -301,6 +392,18 @@ impl Clipboard {
         cx.stop_propagation();
     }
 
+    /// The mouse went down on this entry, maybe to drag its files.
+    fn press(e: &Entry, cx: &mut Context<Self>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        let (files, this) = (Rc::new(dragged(e, &store::dir())), cx.weak_entity());
+        move |ev, window, _| {
+            window.prevent_default(); // the query box keeps the focus
+            let (files, this) = (files.clone(), this.clone());
+            crate::drag::press(ev.position, move || files.to_vec(), move |e, cx| {
+                let _ = this.update(cx, |this, cx| this.fail(e, cx));
+            });
+        }
+    }
+
     fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = self.shown.get(ix).and_then(|&i| self.all.get(i)) else { return div().into_any_element() };
         let theme = cx.theme();
@@ -309,7 +412,7 @@ impl Clipboard {
         let below = [e.app.clone(), e.when().map(ago).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         chrome::row(selected, cx)
             .id(ix)
-            .child(lead(e, cx))
+            .child(lead(e, &store::dir(), cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -318,6 +421,7 @@ impl Clipboard {
                     .child(div().text_xs().truncate().text_color(muted).child(below)),
             )
             .when(e.pinned, |d| d.child(icon("pin").size(px(14.)).text_color(muted)))
+            .on_mouse_down(MouseButton::Left, Self::press(e, cx))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.select(ix, cx);
                 if ev.click_count() >= 2 {
@@ -330,7 +434,7 @@ impl Clipboard {
     }
 
     fn preview(&self, e: &Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let body = div().id(SharedString::from(e.id.clone())).flex_1().min_h_0().p_3().text_sm();
+        let body = div().id(SharedString::from(e.id.clone())).flex_1().min_h_0().p_3().text_sm().on_mouse_down(MouseButton::Left, Self::press(e, cx));
         let body = match e.kind {
             Kind::Image => body.flex().items_center().justify_center().child(img(store::file(&store::dir(), &e.id, "view.png")).max_w_full().max_h_full().object_fit(ObjectFit::ScaleDown)),
             Kind::Files => body.overflow_y_scroll().child(v_flex().gap_2().children(e.files.iter().take(200).map(|f| {
@@ -366,6 +470,7 @@ impl Clipboard {
             tools = tools.child(tool("external-link", "Open link", Command::OpenCopy, false, cx));
         }
         tools = tools
+            .child(tool("bookmark", "Save", Command::SaveCopy, false, cx))
             .child(tool("pin", if e.pinned { "Unpin" } else { "Pin" }, Command::PinCopy, e.pinned, cx))
             .child(tool("x", "Remove", Command::Remove, false, cx));
         v_flex().size_full().min_w_0().child(body).child(
@@ -403,14 +508,14 @@ fn tool(name: &'static str, what: &'static str, command: Command, on: bool, cx: 
 }
 
 /// Before a row's title: the image itself, the files' icon, a colour, or an
-/// icon for the kind of text.
-fn lead(e: &Entry, cx: &App) -> AnyElement {
+/// icon for the kind of text. `dir` has the entry's files.
+pub fn lead(e: &Entry, dir: &std::path::Path, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let frame = div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.)).overflow_hidden();
     let sign = |name: &str| icon(name).size(px(16.)).text_color(theme.muted_foreground);
     match e.kind {
         Kind::Image => {
-            let picture: PathBuf = store::file(&store::dir(), &e.id, "icon.png");
+            let picture: PathBuf = store::file(dir, &e.id, "icon.png");
             frame.bg(theme.muted).child(img(picture).size_full().rounded(px(5.)).object_fit(ObjectFit::Cover)).into_any_element()
         }
         Kind::Files => match e.files.first() {
@@ -491,13 +596,24 @@ impl Render for Clipboard {
                 }))
         });
         let hints = [(Command::CopyAgain, "Copy"), (Command::CopyPlain, "Copy as plain text"), (Command::PinCopy, "Pin"), (Command::Remove, "Remove")];
-        let hints: Vec<_> = hints.into_iter().filter_map(|(c, what)| key_hint(c, what, cx)).collect();
+        let hints: Vec<_> = match &self.naming {
+            Some(_) => vec![h_flex().child("Enter saves · Esc cancels")],
+            None => hints.into_iter().filter_map(|(c, what)| key_hint(c, what, cx)).collect(),
+        };
+        let theme = cx.theme();
+        let (sign, extras) = match &self.naming {
+            Some((e, _)) => {
+                let what = div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.secondary).text_sm().child(format!("Name for {}", title(e)));
+                ("bookmark", vec![what.into_any_element()])
+            }
+            None => ("clipboard-list", vec![]),
+        };
         let list = match empty {
             Some(text) => chrome::message("clipboard-list", text, cx).into_any_element(),
             None => div().size_full().py(px(LIST_PAD)).child(list).into_any_element(),
         };
         chrome::frame(cx)
-            .child(chrome::header("clipboard-list", &self.input, Mode::Clipboard, vec![], cx))
+            .child(chrome::header(sign, &self.input, extras, cx))
             .child(chrome::line(cx))
             .child(h_flex().flex_shrink_0().gap_1().px_3().py_2().children(filters))
             .child(chrome::line(cx))
@@ -510,7 +626,7 @@ impl Render for Clipboard {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{file_name, is_code, matching, title, Entry, Filter};
+    use super::{dragged, file_name, is_code, matching, title, Entry, Filter};
     use crate::clipboard::store;
 
     fn entries() -> Vec<Entry> {
@@ -533,6 +649,14 @@ mod tests {
         assert_eq!(matching(&all, Filter::Text, ""), [0]);
         assert_eq!(matching(&all, Filter::Links, ""), [3]);
         assert_eq!(matching(&all, Filter::Pinned, "hello"), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn files_and_images_drag() {
+        let dir = std::path::Path::new(r"C:\clips");
+        let got: Vec<Vec<String>> = entries().iter().map(|e| dragged(e, dir).iter().map(|p| p.display().to_string()).collect()).collect();
+        let none: Vec<String> = vec![];
+        assert_eq!(got, [none.clone(), vec![r"C:\clips\2.png".into()], vec![r"D:\Renders\a.mov".into(), r"D:\Renders\b.mov".into()], none]);
     }
 
     #[test]

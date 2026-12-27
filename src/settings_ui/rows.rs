@@ -106,8 +106,9 @@ pub fn tool(id: &'static str, name: &str, tip: &'static str) -> Button {
     Button::new(id).ghost().small().icon(icon(name)).tooltip(tip)
 }
 
-/// Small labels with a remove button each, for the programs of a shortcut.
-pub fn chips(names: Vec<String>, tip: &'static str, remove: impl Fn(&str, &mut App) + Clone + 'static, cx: &App) -> Option<Div> {
+/// Small labels with a remove button each, for the programs of a shortcut or
+/// the nicknames of a text.
+pub fn chips(names: Vec<String>, tip: &'static str, remove: impl Fn(&str, &mut Window, &mut App) + Clone + 'static, cx: &App) -> Option<Div> {
     let bg = cx.theme().secondary;
     let chip = |name: String| {
         let remove = remove.clone();
@@ -120,7 +121,7 @@ pub fn chips(names: Vec<String>, tip: &'static str, remove: impl Fn(&str, &mut A
             .bg(bg)
             .text_xs()
             .child(name.clone())
-            .child(Button::new("remove").ghost().xsmall().icon(icon("x")).tooltip(tip).on_click(move |_, _, cx| remove(&name, cx)))
+            .child(Button::new("remove").ghost().xsmall().icon(icon("x")).tooltip(tip).on_click(move |_, window, cx| remove(&name, window, cx)))
     };
     (!names.is_empty()).then(|| h_flex().flex_wrap().gap_1().children(names.into_iter().map(chip)))
 }

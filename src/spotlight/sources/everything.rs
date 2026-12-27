@@ -57,6 +57,13 @@ pub struct FileHit {
     pub modified: Option<SystemTime>,
 }
 
+/// Below a file's name: its folder. Not for what's in the Start menu, which
+/// is an app to whoever looks for it.
+fn folder_line(path: &Path) -> String {
+    let folder = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    if folder.to_lowercase().contains(r"\microsoft\windows\start menu") { String::new() } else { folder }
+}
+
 /// A row that isn't a file: something to do about Everything itself.
 enum Fix {
     Start(PathBuf),
@@ -67,10 +74,6 @@ enum Fix {
 pub fn is_everything(path: &Path, configured: &str) -> bool {
     let named = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Everything.exe") || n.eq_ignore_ascii_case("Everything64.exe"));
     named || path.as_os_str().eq_ignore_ascii_case(configured.trim().trim_matches('"'))
-}
-
-pub fn not_installed(exe: &str) -> String {
-    format!("Everything isn't installed at {exe}. Get it from voidtools.com, or set its path in Settings → Search.")
 }
 
 /// Brings up a search window Everything already has. False without one: it
@@ -531,6 +534,22 @@ fn turn(cancel: &AtomicBool) -> Option<std::sync::MutexGuard<'static, ()>> {
     }
 }
 
+/// The newest files with this extension (for tests).
+#[cfg(test)]
+pub(crate) fn newest(ext: &str, n: u32) -> Vec<PathBuf> {
+    let Ok(Asked::Reply(b)) = ask(&format!("ext:{ext} size:>1kb !\"$Recycle.Bin\""), 0, SORT_DATE_MODIFIED_DESCENDING, n) else { return Vec::new() };
+    read(&b).map(|(items, _)| items.into_iter().map(|i| i.id.into()).collect()).unwrap_or_default()
+}
+
+/// The newest files that match, for a list of its own. Waits its turn.
+pub(crate) fn list(search: &str, max: u32) -> Result<Vec<Item>, String> {
+    let Some(_turn) = turn(&AtomicBool::new(false)) else { return Ok(Vec::new()) };
+    match ask(search, 0, SORT_DATE_MODIFIED_DESCENDING, max)? {
+        Asked::Reply(b) => Ok(read(&b)?.0),
+        Asked::NotRunning => Err("Everything isn't running, so files can't be found".into()),
+    }
+}
+
 /// The items in a reply, and how many matched in all.
 fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
     let (raws, total) = parse(&bytes).ok_or("Everything's reply couldn't be read.")?;
@@ -538,7 +557,7 @@ fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
     for (rank, raw) in raws.into_iter().enumerate() {
         let path = PathBuf::from(&raw.path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| raw.path.clone());
-        let subtitle = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let subtitle = folder_line(&path);
         let mut item = Item::new(NAME, KIND, raw.path.clone(), title, subtitle, rank, Arc::new(()));
         if let Some((plain, marks)) = raw.highlighted_name.as_deref().map(highlights) {
             if plain == item.title {
@@ -647,7 +666,7 @@ impl Source for Everything {
     fn activate(&self, item: &Item, how: Activation) -> Result<(), String> {
         if let Some(Fix::Start(exe)) = item.data::<Fix>() {
             if !exe.is_file() {
-                return Err(not_installed(&exe.display().to_string()));
+                crate::programs::EVERYTHING.locate()?; // says what's wrong
             }
             return shell(None, exe, Some("-startup"));
         }
@@ -671,7 +690,7 @@ impl Source for Everything {
         }
         let meta = std::fs::metadata(&path).ok()?;
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| id.to_string());
-        let subtitle = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let subtitle = folder_line(&path);
         let mut item = Item::new(NAME, KIND, id.to_string(), title, subtitle, 0, Arc::new(()));
         item.boost = boost(id, 0);
         let is_dir = meta.is_dir();
@@ -1092,5 +1111,3 @@ mod tests {
         assert_eq!(after, before + 1);
     }
 }
-
-

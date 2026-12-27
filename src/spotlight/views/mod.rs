@@ -12,7 +12,7 @@ pub fn standard() -> Views {
 }
 
 pub(crate) use crate::icons::icon;
-pub(crate) use file::{ago, key_hint, size_text};
+pub(crate) use file::{ago, is_image, key_hint, size_text};
 
 /// Title over a muted subtitle, both cut with "…" when too long. The
 /// item's matched parts of the title are drawn bold in the accent colour.

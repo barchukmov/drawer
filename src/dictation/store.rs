@@ -20,6 +20,8 @@ pub enum State {
     Done,
     /// Why there's no text, or why it isn't cleaned up. The recording is kept.
     Failed(String),
+    /// Stopped with Esc: not transcribed, but the recording is kept.
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -67,6 +69,7 @@ impl Entry {
             State::Working => ("working", ""),
             State::Done => ("done", ""),
             State::Failed(e) => ("failed", e.as_str()),
+            State::Cancelled => ("cancelled", ""),
         };
         json!({"id": self.id, "time": self.time, "app": self.app, "ms": self.ms, "raw": self.raw, "text": self.text, "state": state, "error": why}).to_string()
     }
@@ -79,6 +82,7 @@ impl Entry {
             "working" => State::Working,
             "done" => State::Done,
             "failed" => State::Failed(s("error")),
+            "cancelled" => State::Cancelled,
             _ => return None,
         };
         let id = s("id");
@@ -203,9 +207,9 @@ impl Store {
     }
 
     /// A new one comes first; then the oldest past `keep` go.
-    pub fn add(&mut self, id: String, app: String, ms: u64, keep: usize) -> Result<(), String> {
+    pub fn add(&mut self, id: String, app: String, ms: u64, keep: usize, state: State) -> Result<(), String> {
         let before = self.entries.clone();
-        self.entries.insert(0, Entry { id, time: now().as_secs(), app, ms, state: State::Working, ..Default::default() });
+        self.entries.insert(0, Entry { id, time: now().as_secs(), app, ms, state, ..Default::default() });
         let mut n = 0;
         self.drop_where(before, |_| {
             n += 1;
@@ -303,7 +307,7 @@ mod tests {
     fn add(s: &mut Store, keep: usize) -> String {
         let id = s.new_id();
         wav::write(&recording(s.dir(), &id), &[1, 2, 3]).unwrap();
-        s.add(id.clone(), "Zed".into(), 1500, keep).unwrap();
+        s.add(id.clone(), "Zed".into(), 1500, keep, State::Working).unwrap();
         id
     }
 
@@ -325,6 +329,18 @@ mod tests {
         assert_eq!(ids(&s), [b.as_str(), a.as_str()]);
         assert_eq!(Store::open(s.dir().into()).unwrap().entries, s.entries);
         s.update("0-0", |_| panic!()).unwrap(); // gone meanwhile
+    }
+
+    #[test]
+    fn a_cancelled_one_stays_cancelled() {
+        let (_t, mut s) = temp("cancelled");
+        let id = s.new_id();
+        wav::write(&recording(s.dir(), &id), &[1, 2, 3]).unwrap();
+        s.add(id.clone(), "Zed".into(), 1500, 10, State::Cancelled).unwrap();
+        assert_eq!(read(s.dir()).unwrap(), s.entries);
+        let back = Store::open(s.dir().into()).unwrap();
+        assert_eq!(back.get(&id).map(|e| &e.state), Some(&State::Cancelled));
+        assert!(recording(s.dir(), &id).exists());
     }
 
     #[test]
@@ -389,7 +405,7 @@ mod tests {
         assert!(s.remove(&a).is_err() && s.clear().is_err());
         assert!(s.update(&a, |e| e.text = "new".into()).is_err());
         let b = s.new_id();
-        assert!(s.add(b, "Zed".into(), 1, 1).is_err()); // it would push `a` out
+        assert!(s.add(b, "Zed".into(), 1, 1, State::Working).is_err()); // it would push `a` out
         assert_eq!((&s.entries, &read(s.dir()).unwrap()), (&before, &before));
         assert!(recording(s.dir(), &a).exists());
     }

@@ -1,8 +1,7 @@
 //! The look the modes of the search window share: the frame, the header with
-//! the query box and the mode tabs, the rows, the footer, and the histories'
+//! the query box, the rows, the footer, and the histories'
 //! list beside a preview. A mode fills these in; it doesn't style its own.
 
-use super::control::Mode;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,8 +32,8 @@ pub fn frame(cx: &App) -> Div {
 }
 
 /// The query box under its mode's icon. `extras` go between the icon and the
-/// box (what's being named, say); the mode tabs end the row.
-pub fn header(icon: &'static str, input: &Entity<InputState>, mode: Mode, extras: Vec<AnyElement>, cx: &App) -> Div {
+/// box (what's being named, say).
+pub fn header(icon: &'static str, input: &Entity<InputState>, extras: Vec<AnyElement>, cx: &App) -> Div {
     h_flex()
         .h(px(HEADER_H))
         .flex_shrink_0()
@@ -44,36 +43,6 @@ pub fn header(icon: &'static str, input: &Entity<InputState>, mode: Mode, extras
         .child(crate::icons::icon(icon).size(px(20.)).text_color(cx.theme().muted_foreground))
         .children(extras)
         .child(Input::new(input).appearance(false).large().flex_1())
-        .child(tabs(mode, cx))
-}
-
-/// Search | Clipboard. A click switches the window's mode.
-fn tabs(current: Mode, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let tab = |mode: Mode, name: &'static str, icon: &'static str| {
-        let on = mode == current;
-        h_flex()
-            .id(name)
-            .gap_1p5()
-            .px_2()
-            .py_1()
-            .rounded(px(6.))
-            .text_xs()
-            .when(on, |d| d.bg(theme.accent).text_color(theme.accent_foreground))
-            .when(!on, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.accent.opacity(0.5))))
-            .child(crate::icons::icon(icon).size(px(14.)))
-            .child(name)
-            .on_click(move |_: &ClickEvent, window, cx| super::shell::switch_to(mode, window, cx))
-    };
-    h_flex()
-        .flex_shrink_0()
-        .gap_0p5()
-        .p_0p5()
-        .rounded(px(8.))
-        .bg(theme.muted.opacity(0.5))
-        .child(tab(Mode::Search, "Search", "search"))
-        .child(tab(Mode::Clipboard, "Clipboard", "clipboard-list"))
-        .child(tab(Mode::Dictation, "Dictation", "mic"))
 }
 
 /// A one-pixel line across the window.

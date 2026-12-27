@@ -28,8 +28,9 @@ Download from [Releases](https://github.com/barchukmov/drawer/releases):
 - **`Drawer-<version>-portable.zip`** — just `drawer.exe`; unzip anywhere and run it.
   Settings are saved next to the exe.
 
-Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
-(`drawer.exe --background`).
+Running Drawer yourself opens Settings; at sign-in it starts in the tray
+(`drawer.exe --background`) and says **Drawer Available** in the corner. **Settings → Drawer →
+Start with Windows** turns starting at sign-in on or off.
 
 ## Shortcuts
 
@@ -49,12 +50,26 @@ Running Drawer yourself opens Settings; at sign-in it starts quietly in the tray
 | `Alt+Space` | Search window: apps, files, folders and Drawer's actions |
 | `Ctrl+Alt+V` | Search window, on the clipboard history |
 
-Search, the clipboard history and the dictations are the three modes of one window. The
-clipboard and dictation ones have a preview of the selected item beside the list; search is
-just the list, with a small thumbnail on images. Each shortcut opens its mode, switches to it if another is showing, and
-closes the window if it shows that mode already; the tabs at the top switch too (the dictations
-have no shortcut until you give *Dictation history* one). Each mode's own keys (Enter opens
+Search, the clipboard history, the dictations and converting are the four modes of one window, with a
+preview of the selected item beside the list; in search that's for texts, images, PDFs, Photoshop,
+Illustrator and Blender files, Word, PowerPoint and Excel (what they say), and videos and sounds,
+which play when you click them.
+A click opens a search result; the arrow keys, or the mouse over them, preview without opening.
+Each shortcut opens its mode, switches to it if another is showing, and closes the window if it
+shows that mode already. Searching for *Clipboard history* or *Dictation history* gets you there
+too (the dictations have no shortcut until you give them one). The window closes the Start menu
+if that's open, and is gone as soon as another window has the focus. Each mode's own keys (Enter opens
 or copies, Ctrl+P pins, and so on) work only while it shows.
+
+Drag a file or folder out of the results, or files and images out of the clipboard history, into
+Explorer, a web page or any other app. It's a copy or a link: the original stays where it is.
+`Ctrl+Shift+C` copies the web address of the selected result, if it has one: a saved link, a YouTube
+link or an internet shortcut.
+
+Paste a YouTube link into search and it offers **Download video**: the best quality there is, as an
+MP4 in Downloads (H.264 where YouTube has it at that size, which is up to 1080p). It needs
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org/) installed. What a pasted
+text offers is a list in `src/patterns.rs`: each entry says which texts it's for and what to do.
 
 All of them can be changed or turned off in **Settings** (double-click the tray icon,
 or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
@@ -69,9 +84,37 @@ Any shortcut that works anywhere can be off while a given program is focused. Dr
 of the keys there, so the program gets them itself.
 
 **Settings → Search** has separate controls for search history. **Clear recent searches**
-erases Up-arrow recall from `drawer-searches.txt`. **Reset all ranks** erases learned
-query and item counts from `drawer-history.tsv`. Both files live beside the executable.
+erases Up-arrow recall from `drawer-searches.txt`. **Show ranking…** lists what you
+picked and how often, to reset one or all of it: that erases the learned query and item counts from
+`drawer-history.tsv`. Both files live beside the executable.
 Use both controls to clear both records.
+
+## Saved items
+
+For what you copy again and again: an address, a link, a reply, a logo. Type a name (*notes*, say)
+and the text in the empty row of **Settings → Clipboard → Saved items**; Shift+Enter starts a new line.
+For an image or files, paste or drop them where the text goes. It's saved as you type, and
+another empty row comes below it. In the clipboard history, `Ctrl+S` saves the selected copy, a text
+with its formatting (until you edit it). Then search for the name and press Enter: it's on the
+clipboard. The tag button adds nicknames, other names to find it by. A saved item can also have a
+shortcut or a pin, like anything the search finds.
+Texts are kept in `drawer.ini`, unencrypted, so keep that file private if one holds a key. Images and
+formatting are in `clipboard\saved\`; files are only pointed to, where they are.
+
+## Convert files
+
+Search for *Convert files*, or pick **Convert** in a file's menu. Tick one or more files (Ctrl+Space, or
+Shift+click for a range), choose, and press Enter:
+
+- **Videos, images and sound** become MP4 (H.264 or H.265), WebM, ProRes, GIF, MP3, M4A, WAV, JPG, PNG or
+  WebP, at a quality, a file size or a bitrate, and at a resolution or exact pixels. Give only a width or
+  a height to keep the proportions. Crop on the picture and trim on the line below it; those are each
+  file's own, the rest is for all the ticked ones. A video can become sound.
+- **PDFs**: tick several to combine them in the order you ticked them; with one, separate its pages, all of
+  them or as `1-3, 5`.
+
+The new file goes next to the original, which is never changed. It needs
+[FFmpeg](https://ffmpeg.org/) (PDFs don't). The message in the corner shows how far it is, and cancels it.
 
 ## OCR (Google Cloud Vision)
 
@@ -101,7 +144,7 @@ Cleanup runs locally by default, with no internet and no cost:
   (Drawer finds `llama-server.exe` on PATH), or download llama.cpp's Windows CPU build from its
   [releases](https://github.com/ggml-org/llama.cpp/releases) (`llama-*-bin-win-cpu-x64.zip`),
   unzip it anywhere, and point Settings → *llama-server.exe* at it (or put it in a
-  `llama\` folder next to `drawer.exe`). If the configured model isn't there, Drawer uses the
+  `llama\` folder next to `drawer.exe`). If FluidVoice's model isn't there and none is chosen, Drawer uses the
   first `.gguf` in a `models\` folder next to `drawer.exe`. Drawer starts the server hidden on first
   use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits.
 - **Cloud** — Gemini (`gemini-2.5-flash`) or Claude (`claude-haiku-5-5`) with an API
@@ -133,7 +176,8 @@ next to `drawer.exe`; Settings → Clipboard turns it off, sets how many copies 
 ## Dictation
 
 Press `Ctrl+Alt+D`, talk, and press it again; or hold it while you talk and let go. Esc
-cancels. The recording is turned into text on this PC, cleaned up like any other text
+cancels: nothing is pasted, but the recording is in the dictation history, where *Transcribe again*
+turns it into text. The recording is turned into text on this PC, cleaned up like any other text
 (see *Text cleanup*), pasted into the window you're in when you stop, and left on the
 clipboard, so it's in the clipboard history too. If you've gone to another window
 by the time it's ready, it's only copied. If the clean-up fails you get the text as it was heard.
@@ -142,7 +186,7 @@ A dictation can be up to 10 minutes long.
 **What it needs:** [FluidVoice](https://github.com/altic-dev/FluidVoice) installed, with its
 *fluid-speech-mini* model downloaded in it. Drawer uses FluidVoice's speech engine
 ([parakeet.cpp](https://github.com/mudler/parakeet.cpp), MIT) and that model from where FluidVoice
-puts them; neither comes with Drawer. Settings → Dictation takes other paths, and a
+puts them; neither comes with Drawer. Settings → Dictation (or Programs) takes other paths, and a
 `parakeet\parakeet.dll` and a speech `.gguf` in `models\` next to `drawer.exe` are found too. The
 engine runs on the processor in a process of its own, loads while you talk, and is stopped
 after the same idle time as the cleanup model.
@@ -160,13 +204,16 @@ dictated text*, or choose *Local model only*, to keep that here too.
 ## Opening programs, zip and unzip
 
 Terminal needs [Windows Terminal](https://aka.ms/terminal); the archive shortcut needs
-[7-Zip](https://www.7-zip.org/). Paths to Everything, 7-Zip and Zed default to where they
-install themselves and can be changed in Settings.
+[7-Zip](https://www.7-zip.org/).
+
+**Settings → Programs** lists every program and model file Drawer uses but doesn't bring, in one place
+(they're on their tools' pages too). An empty box shows the one Drawer found by itself; choose a
+path to use another. A path that's gone is an error, never quietly replaced. The list is `src/programs.rs`.
 
 ## How it works
 
 Drawer copies the selection, maps each character through the keyboard layouts,
-pastes the result, and then restores your clipboard. Some apps are slow to copy or
+pastes the result, and then restores your clipboard. Text cleanup leaves its result there instead. Some apps are slow to copy or
 paste; the timings in Settings control how long Drawer waits. **Calibrate timings…**
 in Settings measures them for the app you're using.
 

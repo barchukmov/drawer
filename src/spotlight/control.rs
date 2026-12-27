@@ -16,16 +16,41 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+/// The pages of Settings, in the order it lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Shortcuts,
+    Search,
+    Clipboard,
+    Dictation,
+    Language,
+    Refinement,
+    Ocr,
+    OpenHere,
+    Zip,
+    Programs,
+    Drawer,
+}
+
+impl Page {
+    pub const ALL: [Page; 11] =
+        [Page::Shortcuts, Page::Search, Page::Clipboard, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Programs, Page::Drawer];
+}
+
+/// `WM_ASK`'s number for a page of Settings: this and its place.
+const PAGES: usize = 100;
+
 /// What the window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Search,
     Clipboard,
     Dictation,
+    Convert,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Search, Mode::Clipboard, Mode::Dictation];
+    pub const ALL: [Mode; 4] = [Mode::Search, Mode::Clipboard, Mode::Dictation, Mode::Convert];
 
     /// The command-line flag that starts the process showing this mode.
     pub fn flag(self) -> &'static str {
@@ -33,13 +58,15 @@ impl Mode {
             Mode::Search => "--show",
             Mode::Clipboard => crate::clipboard::SHOW,
             Mode::Dictation => crate::dictation::SHOW,
+            Mode::Convert => "--show-convert",
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum Request {
-    Settings,
+    /// On one of its pages, or as it is.
+    Settings(Option<Page>),
     Toggle(Mode),
     ClipboardChanged,
     DictationsChanged,
@@ -79,8 +106,10 @@ pub fn ask(request: Request) -> bool {
         let code = match request {
             Request::Toggle(Mode::Search) => 0,
             Request::Toggle(Mode::Clipboard) => 1,
-            Request::Settings => 2,
+            Request::Settings(None) => 2,
+            Request::Settings(Some(page)) => PAGES + page as usize,
             Request::Toggle(Mode::Dictation) => 3,
+            Request::Toggle(Mode::Convert) => 4,
             Request::ClipboardChanged => return PostMessageW(h, WM_CLIPBOARD_CHANGED, 0, 0) != 0,
             Request::DictationsChanged => return PostMessageW(h, WM_DICTATIONS_CHANGED, 0, 0) != 0,
         };
@@ -115,9 +144,13 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_ASK => match wp {
             0 => Request::Toggle(Mode::Search),
             1 => Request::Toggle(Mode::Clipboard),
-            2 => Request::Settings,
+            2 => Request::Settings(None),
             3 => Request::Toggle(Mode::Dictation),
-            _ => return 0,
+            4 => Request::Toggle(Mode::Convert),
+            n => match n.checked_sub(PAGES).and_then(|n| Page::ALL.get(n)) {
+                Some(&page) => Request::Settings(Some(page)),
+                None => return 0,
+            },
         },
         WM_CLIPBOARD_CHANGED => Request::ClipboardChanged,
         WM_DICTATIONS_CHANGED => Request::DictationsChanged,

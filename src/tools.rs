@@ -46,21 +46,6 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-pub fn default_everything() -> String {
-    let pf = env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
-    format!(r"{pf}\Everything\Everything.exe")
-}
-
-pub fn default_zed() -> String {
-    let local = env("LOCALAPPDATA").unwrap_or_default();
-    format!(r"{local}\Programs\Zed\Zed.exe")
-}
-
-pub fn default_seven_zip() -> String {
-    let pf = env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
-    format!(r"{pf}\7-Zip\7zG.exe")
-}
-
 /// A `Path` value from the registry, with `%VARS%` expanded.
 fn registry_path(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> String {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
@@ -96,6 +81,12 @@ pub fn find_tool(name: &str) -> Option<std::path::PathBuf> {
         dirs.extend(pkgs.flatten().map(|e| e.path()));
     }
     let found = dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())?;
+    // Scoop puts a small program there that only starts the real one, which
+    // then outlives it when it's stopped. The file beside it says where.
+    let real = std::fs::read_to_string(found.with_extension("shim")).ok().and_then(|s| s.lines().find_map(|l| Some(l.strip_prefix("path = ")?.trim().trim_matches('"').to_string())));
+    if let Some(real) = real.map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+        return Some(real);
+    }
     Some(match std::fs::canonicalize(&found) {
         Ok(c) => {
             let s = c.to_string_lossy().into_owned();
@@ -109,11 +100,6 @@ fn is_dir(path: &str) -> bool {
     let w = wide(path);
     let a = unsafe { GetFileAttributesW(w.as_ptr()) };
     a != u32::MAX && a & FILE_ATTRIBUTE_DIRECTORY != 0
-}
-
-fn file_exists(path: &str) -> bool {
-    let w = wide(path);
-    unsafe { GetFileAttributesW(w.as_ptr()) != u32::MAX }
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -606,9 +592,6 @@ pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> Result<(), String> {
 /// nothing to open, Zed just comes up. Through the shell, like the terminal:
 /// Zed may be set to run as administrator, which needs ShellExecute.
 pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> Result<(), String> {
-    if !file_exists(exe) {
-        return Err(format!("Zed not found: {exe} (set its path in Settings → Open program here)"));
-    }
     let targets = here(fg, true);
     // Elevated without a UAC prompt, when that's set up in Settings. The
     // helper can't hand us the foreground, so bring its window up ourselves;
@@ -634,9 +617,6 @@ pub fn zip_or_extract(fg: HWND, seven_zip: &str) -> Result<usize, String> {
     let sel = explorer_selection(fg);
     if sel.is_empty() {
         return Err("Select an archive or folder first".into());
-    }
-    if !file_exists(seven_zip) {
-        return Err(format!("7-Zip not found: {seven_zip} (set its path in Settings → Zip and unzip)"));
     }
     let mut started = 0;
     for path in &sel {

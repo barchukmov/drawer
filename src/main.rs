@@ -6,7 +6,10 @@ mod calibrate;
 mod cleanup;
 mod clip;
 mod clipboard;
+mod convert;
+mod converting;
 mod dictation;
+mod drag;
 mod elevate;
 mod http;
 mod icons;
@@ -14,15 +17,25 @@ mod jobs;
 mod keys;
 mod layout;
 mod log;
+mod media;
 mod ocr;
+mod patterns;
+mod pdf;
+mod player;
+mod programs;
+mod saved_texts;
 mod settings;
 mod settings_ui;
 mod snip;
 mod spotlight;
+mod startup;
+mod tasks;
 mod toast;
 mod tools;
 mod ui;
 mod update;
+mod youtube;
+mod zoom;
 
 use actions::How;
 use bindings::Reg;
@@ -59,6 +72,8 @@ pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
 /// (`dictation::session`).
 pub const WM_DICTATION: u32 = WM_APP + 9;
 pub const WM_SPOTLIGHT_READY: u32 = WM_APP + 10;
+/// A task has something to say (`tasks`).
+pub const WM_TASK: u32 = WM_APP + 11;
 /// WM_PAUSE_HOTKEYS wParam from the search bar: paused while it records a
 /// shortcut. Resumed when it says so, or when the bar is no longer shown.
 pub const PAUSE_FOR_BAR: usize = 2;
@@ -184,7 +199,7 @@ unsafe extern "system" fn on_foreground(_hook: HANDLE, _event: u32, _hwnd: HWND,
 // feature on rebuilds GPUI.
 #[link(name = "user32", kind = "raw-dylib")]
 extern "system" {
-    fn SetWinEventHook(min: u32, max: u32, module: HMODULE, f: unsafe extern "system" fn(HANDLE, u32, HWND, i32, i32, u32, u32), process: u32, thread: u32, flags: u32) -> HANDLE;
+    pub(crate) fn SetWinEventHook(min: u32, max: u32, module: HMODULE, f: unsafe extern "system" fn(HANDLE, u32, HWND, i32, i32, u32, u32), process: u32, thread: u32, flags: u32) -> HANDLE;
 }
 
 /// A shortcut was pressed: run its action, or open its item.
@@ -267,7 +282,7 @@ fn exclusive(hwnd: HWND, what: &str, job: impl FnOnce()) {
     if BUSY.get() {
         // Say so rather than dropping the press silently.
         log!("{what} ignored: busy");
-        ui::notify("Still working on the previous shortcut…", ui::Kind::Info);
+        ui::notify("Still working\nPrevious action isn't done yet", ui::Kind::Hint);
         return;
     }
     BUSY.set(true);
@@ -584,6 +599,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match actions::copydata(lp) {
                 Some((clipboard::COPYDATA, bytes)) => clipboard::asked(hwnd, bytes) as LRESULT,
                 Some((dictation::COPYDATA, bytes)) => dictation::asked(hwnd, bytes) as LRESULT,
+                Some((converting::COPYDATA, bytes)) => converting::asked(hwnd, bytes) as LRESULT,
+                Some((patterns::COPYDATA, bytes)) => patterns::asked(hwnd, bytes) as LRESULT,
                 Some((actions::COPYDATA_RUN, bytes)) => match actions::asked(bytes) {
                     Some(ix) => {
                         PostMessageW(hwnd, WM_RUN_ACTION, ix, spotlight::opened_over() as isize) as LRESULT
@@ -628,6 +645,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_TASK => {
+            tasks::show_news();
+            0
+        }
         WM_LAUNCH_FAILED => {
             jobs::show_failures();
             0
@@ -670,7 +691,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == TIMER_UPDATE => {
             // Restarting would lose what's being said, or cut off a job: this
             // timer runs inside one while it waits (a screen capture, say).
-            if !BUSY.get() && !dictation::session::busy() {
+            if !BUSY.get() && !dictation::session::busy() && !tasks::busy() {
                 update::check(hwnd);
             }
             0
@@ -881,7 +902,10 @@ fn main() {
         log!("drawer started");
         if args.iter().any(|a| a == update::AFTER_UPDATE) {
             // The old copy quit for this one; say so, or the restart is silent.
-            toast::show("Drawer updated to the latest build", toast::Kind::News);
+            toast::show("Drawer updated", toast::Kind::News);
+        } else if background {
+            // At sign-in; started by hand, Settings opens instead.
+            toast::show("Drawer Available", toast::Kind::News);
         }
         if open_settings {
             ui::open_settings();

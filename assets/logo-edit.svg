@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="1024" height="1024">
+  <!-- Lit from the top. All light is white or black over #2563EB, so any tile colour works. -->
+  <defs>
+    <linearGradient id="tile-gradient" x1="20" y1="0" x2="44" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="0.55" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.2"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="47" cy="7" r="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.5"/>
+      <stop offset="0.35" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="0.8" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="back" x1="0" y1="12" x2="0" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.74"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" y1="32" x2="0" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0.35" stop-color="#2563EB" stop-opacity="0"/>
+      <stop offset="1" stop-color="#2563EB" stop-opacity="0.16"/>
+    </linearGradient>
+    <linearGradient id="hollow" x1="0" y1="39" x2="0" y2="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#000000" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-50%" width="160%" height="220%">
+      <feGaussianBlur stdDeviation="2.2"/>
+    </filter>
+    <clipPath id="edge"><rect width="64" height="64" rx="15"/></clipPath>
+  </defs>
+  <g id="tile" clip-path="url(#edge)">
+    <rect id="tile-colour" width="64" height="64" fill="#2563EB"/>
+    <rect id="tile-light" width="64" height="64" fill="url(#tile-gradient)"/>
+    <rect id="glow-top-right" width="64" height="64" fill="url(#glow)"/>
+    <rect id="shadow-back-drawer" x="15" y="14" width="34" height="14" rx="4" fill="#000000" fill-opacity="0.16" filter="url(#soft)"/>
+    <rect id="shadow-front-drawer" x="9" y="35" width="46" height="20" rx="5" fill="#000000" fill-opacity="0.42" filter="url(#soft)"/>
+  </g>
+  <rect id="rim-light" x="0.6" y="0.6" width="62.8" height="62.8" rx="14.4" fill="none" stroke="url(#rim)" stroke-width="1.2"/>
+  <rect id="back-drawer" x="14" y="12" width="36" height="14" rx="4" fill="url(#back)"/>
+  <path id="back-drawer-highlight" d="M18 12.4H46" stroke="#FFFFFF" stroke-opacity="0.8" stroke-width="0.8" stroke-linecap="round"/>
+  <rect id="front-drawer" x="8" y="32" width="48" height="20" rx="5" fill="#FFFFFF"/>
+  <rect id="front-drawer-shade" x="8" y="32" width="48" height="20" rx="5" fill="url(#shade)"/>
+  <rect id="handle-colour" x="24" y="39" width="16" height="6" rx="3" fill="#2563EB"/>
+  <rect id="handle-inner-shadow" x="24" y="39" width="16" height="6" rx="3" fill="url(#hollow)"/>
+</svg>

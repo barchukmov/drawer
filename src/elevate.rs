@@ -63,7 +63,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     unsafe {
         let mut p: *mut u16 = null_mut();
         let hr = SHGetKnownFolderPath(id, 0, null_mut(), &mut p);
@@ -760,7 +760,7 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
 
         // The real Zed, when installed here.
-        let zed = crate::tools::default_zed();
+        let zed = crate::programs::default_zed().display().to_string();
         if Path::new(&zed).is_file() {
             let h = open(&zed);
             assert_eq!(signer(h, &zed).map(|n| normalize_name(&n)), Ok(ZED_SIGNER.into()));

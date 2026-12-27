@@ -1,0 +1,2020 @@
+//! Makes another kind of file of an image, video or sound, with ffmpeg.
+
+use crate::media::{self, Info, Video};
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
+use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Image,
+    Video,
+    Sound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    H264,
+    H265,
+    WebM,
+    ProRes,
+    Gif,
+    Mp3,
+    M4a,
+    Wav,
+    Jpg,
+    Png,
+    WebP,
+}
+
+use Format::*;
+
+impl Format {
+    pub const ALL: [Format; 11] = [H264, H265, WebM, ProRes, Gif, Mp3, M4a, Wav, Jpg, Png, WebP];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            H264 => "h264",
+            H265 => "h265",
+            WebM => "webm",
+            ProRes => "prores",
+            Gif => "gif",
+            Mp3 => "mp3",
+            M4a => "m4a",
+            Wav => "wav",
+            Jpg => "jpg",
+            Png => "png",
+            WebP => "webp",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            H264 => "MP4 (H.264)",
+            H265 => "MP4 (H.265)",
+            WebM => "WebM",
+            ProRes => "MOV (ProRes)",
+            Gif => "GIF",
+            Mp3 => "MP3",
+            M4a => "M4A",
+            Wav => "WAV",
+            Jpg => "JPG",
+            Png => "PNG",
+            WebP => "WebP",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            H264 | H265 => "mp4",
+            ProRes => "mov",
+            f => f.id(),
+        }
+    }
+
+    pub fn makes(self) -> Kind {
+        match self {
+            H264 | H265 | WebM | ProRes | Gif => Kind::Video,
+            Mp3 | M4a | Wav => Kind::Sound,
+            Jpg | Png | WebP => Kind::Image,
+        }
+    }
+
+    /// What a file of this kind can become.
+    pub fn of(from: Kind) -> &'static [Format] {
+        match from {
+            Kind::Video => &[H264, H265, WebM, ProRes, Gif, Mp3, M4a, Wav],
+            Kind::Sound => &[Mp3, M4a, Wav],
+            Kind::Image => &[Jpg, Png, WebP],
+        }
+    }
+
+    /// Whether it takes a goal; the others are as big as they are.
+    pub fn lossy(self) -> bool {
+        !matches!(self, ProRes | Gif | Wav | Png)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goal {
+    High,
+    Medium,
+    Small,
+    /// The file's size at most.
+    Bytes(u64),
+    /// kbit/s: a video's with its sound, or a sound's. Not for images.
+    Rate(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    Same,
+    /// The shorter side at most; never made bigger.
+    Short(u32),
+    /// Just this, stretched if need be. Video is rounded to even. A side of 0
+    /// comes from the other, in proportion; both 0 is the same size.
+    Exact(u32, u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub file: PathBuf,
+    pub format: Format,
+    pub goal: Goal,
+    pub size: Size,
+    /// x, y, width and height as parts of the picture as shown, before resizing.
+    pub crop: Option<[f32; 4]>,
+    /// Seconds, from and to.
+    pub trim: Option<(f64, f64)>,
+}
+
+/// WebP's limit; the others' are above it.
+const WIDEST: u32 = 16383;
+
+impl Job {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "file": self.file.to_string_lossy(),
+            "format": self.format.id(),
+            "goal": match self.goal {
+                Goal::High => json!("high"),
+                Goal::Medium => json!("medium"),
+                Goal::Small => json!("small"),
+                Goal::Bytes(n) => json!({ "bytes": n }),
+                Goal::Rate(k) => json!({ "rate": k }),
+            },
+            "size": match self.size {
+                Size::Same => json!("same"),
+                Size::Short(n) => json!({ "short": n }),
+                Size::Exact(w, h) => json!({ "exact": [w, h] }),
+            },
+            "crop": self.crop,
+            "trim": self.trim.map(|t| [t.0, t.1]),
+        })
+    }
+
+    /// None if anything is missing, unknown or out of range.
+    pub fn from_json(j: &Value) -> Option<Job> {
+        let keys = j.as_object()?;
+        if keys.len() != 6 {
+            return None;
+        }
+        let one = |v: &Value, key: &str| v.as_object().filter(|o| o.len() == 1)?.get(key).cloned();
+        let side = |v: &Value, least: u64| v.as_u64().filter(|n| (least..=WIDEST as u64).contains(n)).map(|n| n as u32);
+        let numbers = |v: &Value, n: usize| -> Option<Vec<f64>> { v.as_array().filter(|a| a.len() == n)?.iter().map(Value::as_f64).collect() };
+        let format = Format::from_id(keys.get("format")?.as_str()?)?;
+        let goal = keys.get("goal")?;
+        let goal = match goal.as_str() {
+            Some("high") => Goal::High,
+            Some("medium") => Goal::Medium,
+            Some("small") => Goal::Small,
+            Some(_) => return None,
+            None => match (one(goal, "bytes"), one(goal, "rate")) {
+                (Some(n), _) => Goal::Bytes(n.as_u64().filter(|n| *n > 0)?),
+                (_, Some(k)) if format.makes() != Kind::Image => Goal::Rate(k.as_u64().filter(|k| (1..=1_000_000).contains(k))? as u32),
+                _ => return None,
+            },
+        };
+        let size = keys.get("size")?;
+        let size = match size.as_str() {
+            Some("same") => Size::Same,
+            Some(_) => return None,
+            None => match (one(size, "short"), one(size, "exact")) {
+                (Some(n), _) => Size::Short(side(&n, 1)?),
+                (_, Some(v)) if v.as_array()?.len() == 2 => Size::Exact(side(&v[0], 0)?, side(&v[1], 0)?),
+                _ => return None,
+            },
+        };
+        let crop = match keys.get("crop")? {
+            Value::Null => None,
+            v => {
+                let n = numbers(v, 4)?;
+                Some([n[0] as f32, n[1] as f32, n[2] as f32, n[3] as f32]).filter(inside).map(Some)?
+            }
+        };
+        let trim = match keys.get("trim")? {
+            Value::Null => None,
+            v => numbers(v, 2).map(|n| (n[0], n[1])).filter(forward).map(Some)?,
+        };
+        let file = PathBuf::from(keys.get("file")?.as_str()?);
+        file.is_absolute().then_some(Job { file, format, goal, size, crop, trim })
+    }
+}
+
+/// Whether a crop is a part of the picture, give or take a rounding.
+fn inside(c: &[f32; 4]) -> bool {
+    let [x, y, w, h] = *c;
+    x >= 0. && y >= 0. && w > 0. && h > 0. && x + w <= 1.0001 && y + h <= 1.0001
+}
+
+fn forward(t: &(f64, f64)) -> bool {
+    t.0 >= 0. && t.1 > t.0 && t.1.is_finite()
+}
+
+const TOO_SMALL: &str = "It can't be made that small";
+const NOTHING: &str = "There's nothing in that part";
+
+/// Converts, beside the source and under a name of its own. `spawned` gets each
+/// ffmpeg as it starts: killing it stops the whole. `progress` is in percent.
+pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, spawned: &dyn Fn(&Child), progress: &mut dyn FnMut(u32)) -> Result<PathBuf, String> {
+    // ffmpeg runs in another folder, and a full path can't look like an option.
+    let file = std::path::absolute(&job.file).map_err(|e| e.to_string())?;
+    if !file.is_file() {
+        return Err("The file isn't there any more".into());
+    }
+    if job.crop.as_ref().is_some_and(|c| !inside(c)) {
+        return Err("The crop is outside the picture".into());
+    }
+    if job.trim.as_ref().is_some_and(|t| !forward(t) || info.length > 0. && t.0 >= info.length) {
+        return Err(NOTHING.into());
+    }
+    let kind = job.format.makes();
+    if kind == Kind::Sound && info.audio.is_none() {
+        return Err("There's no sound in it".into());
+    }
+    if kind != Kind::Sound && info.video.is_none() {
+        return Err("There's no picture in it".into());
+    }
+    if kind != Kind::Sound && info.tiles {
+        return Err("This HEIC is in tiles, which ffmpeg can't join yet".into());
+    }
+    let job = &match job.size {
+        Size::Exact(0, 0) => Job { size: Size::Same, ..job.clone() },
+        _ => job.clone(),
+    };
+    let ffmpeg = std::path::absolute(ffmpeg).map_err(|e| e.to_string())?;
+    let files = Files::new(&file)?;
+    let mut work = Work { ffmpeg: &ffmpeg, info, job, file: &file, files: &files, spawned, meter: Meter::new(progress), length: 0., tone: false };
+    work.length = work.seconds()?;
+    work.tone = work.tones()?;
+    match kind {
+        Kind::Sound => work.sound()?,
+        Kind::Image => work.image()?,
+        Kind::Video => work.video()?,
+    }
+    let made = publish(&files.out, &file, job.format.ext())?;
+    work.meter.done();
+    Ok(made)
+}
+
+/// Moves the finished file to the first free name. Windows itself refuses a
+/// name that is taken, so one that appears meanwhile is safe too.
+fn publish(from: &Path, source: &Path, ext: &str) -> Result<PathBuf, String> {
+    let stem = source.file_stem().unwrap_or_default();
+    let (mut n, mut tries) = (1, 0);
+    loop {
+        let mut name = stem.to_os_string();
+        name.push(if n == 1 { format!(".{ext}") } else { format!(" {n}.{ext}") });
+        let to = source.with_file_name(name);
+        if fs::symlink_metadata(&to).is_ok() {
+            n += 1;
+            continue;
+        }
+        if unsafe { MoveFileExW(wide(from).as_ptr(), wide(&to).as_ptr(), 0) } != 0 {
+            return Ok(to);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(80 | 183) => n += 1,
+            // An antivirus may be looking at it.
+            Some(5 | 32) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => return Err(format!("Could not name the new file: {e}")),
+        }
+    }
+}
+
+fn wide(p: &Path) -> Vec<u16> {
+    // Only so do long paths work.
+    let long = p.as_os_str().len() > 240 && !p.as_os_str().to_string_lossy().starts_with(r"\\");
+    let head: &str = if long { r"\\?\" } else { "" };
+    head.encode_utf16().chain(p.as_os_str().encode_wide()).chain([0]).collect()
+}
+
+/// The files used on the way, gone when this is.
+struct Files {
+    /// What ffmpeg writes.
+    out: PathBuf,
+    /// The best so far, while looking for a better one.
+    best: PathBuf,
+    /// For what the first of two passes leaves; ffmpeg runs in it.
+    dir: PathBuf,
+}
+
+impl Files {
+    fn new(source: &Path) -> Result<Files, String> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let id = format!("convert-{}-{}-{now:x}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let files = Files { out: source.with_file_name(format!("{id}.part")), best: source.with_file_name(format!("{id}.best.part")), dir: std::env::temp_dir().join(id) };
+        fs::create_dir(&files.dir).map_err(|e| format!("Could not make a temporary folder: {e}"))?;
+        // Asked now, so that a folder that can't be written to says so at once.
+        fs::File::create_new(&files.out).map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => "The folder can't be written to".into(),
+            ErrorKind::StorageFull => "The disk is full".to_string(),
+            _ => format!("Could not write beside it: {e}"),
+        })?;
+        Ok(files)
+    }
+
+    fn keep(&self) -> Result<(), String> {
+        fs::rename(&self.out, &self.best).map_err(|e| e.to_string())
+    }
+
+    fn take(&self) -> Result<(), String> {
+        fs::rename(&self.best, &self.out).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        for f in [&self.out, &self.best] {
+            // Held for a moment by an antivirus, or by a killed ffmpeg.
+            for _ in 0..20 {
+                match fs::remove_file(f) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
+                    _ => break,
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Percents over all the passes. How many there will be isn't known, so each
+/// takes a share of what's left.
+struct Meter<'a> {
+    tell: &'a mut dyn FnMut(u32),
+    said: Option<u32>,
+    at: f64,
+}
+
+impl<'a> Meter<'a> {
+    fn new(tell: &'a mut dyn FnMut(u32)) -> Self {
+        let mut m = Meter { tell, said: None, at: 0. };
+        m.say(0.);
+        m
+    }
+
+    fn say(&mut self, percent: f64) {
+        let p = percent.clamp(0., 100.) as u32;
+        if self.said.is_none_or(|s| p > s) {
+            self.said = Some(p);
+            (self.tell)(p);
+        }
+    }
+
+    fn done(&mut self) {
+        self.say(100.);
+    }
+}
+
+/// What a run of ffmpeg said.
+#[derive(Default)]
+struct Ran {
+    /// How far it got, in seconds.
+    seconds: f64,
+    frames: Option<u64>,
+    /// Stopped, as the file got bigger than asked.
+    over: bool,
+}
+
+/// How hard to press a video.
+#[derive(Clone, Copy)]
+enum Press {
+    /// 0 is the best, 2 the smallest.
+    Level(usize),
+    /// kbit/s of the picture and the sound, in two passes.
+    Rate(f64, f64),
+}
+
+/// Looks for the rate that gives a size: encoders keep to one only roughly.
+struct Hunt {
+    aim: f64,
+    /// Rates that came out too low and too high, with their sizes.
+    low: Option<(f64, f64)>,
+    high: Option<(f64, f64)>,
+}
+
+impl Hunt {
+    /// The next rate to try, after this one gave this size.
+    fn next(&mut self, rate: f64, size: f64, fits: bool) -> f64 {
+        let size = size.max(1.);
+        *(if fits { &mut self.low } else { &mut self.high }) = Some((rate, size));
+        match (self.low, self.high) {
+            (Some((r0, s0)), Some((r1, s1))) if r1 > r0 && s1 > s0 => {
+                let part = ((self.aim / s0).ln() / (s1 / s0).ln()).clamp(0.1, 0.9);
+                r0 * (r1 / r0).powf(part)
+            }
+            (_, Some(_)) if !fits => rate * (self.aim / size).min(0.95),
+            _ => rate * (self.aim / size).clamp(1.02, 2.5),
+        }
+    }
+}
+
+/// The size to give the picture.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    Asked,
+    /// So much of its own size, to get the file small.
+    Part(f64),
+}
+
+struct Work<'a> {
+    ffmpeg: &'a Path,
+    info: &'a Info,
+    job: &'a Job,
+    file: &'a Path,
+    files: &'a Files,
+    spawned: &'a dyn Fn(&Child),
+    meter: Meter<'a>,
+    /// Of the result, in seconds; 0 if not known.
+    length: f64,
+    /// HDR has to become plain, and this ffmpeg can.
+    tone: bool,
+}
+
+/// Adds arguments, of any kind of text.
+macro_rules! args {
+    ($to:expr, $($a:expr),+ $(,)?) => {{ $($to.push(OsString::from($a));)+ }};
+}
+
+impl Work<'_> {
+    /// Runs ffmpeg once. `share` is the part of what's left on the meter that
+    /// it takes; past `most` bytes it's stopped.
+    fn run(&mut self, args: &[OsString], share: f64, most: Option<u64>) -> Result<Ran, String> {
+        let mut child = Command::new(self.ffmpeg)
+            .args(["-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-stats_period", "0.2"])
+            .args(args)
+            .current_dir(&self.files.dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+        (self.spawned)(&child);
+        let mut stderr = child.stderr.take().expect("piped");
+        let errors = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = stderr.read_to_end(&mut b);
+            String::from_utf8_lossy(&b).into_owned()
+        });
+        let (from, span) = (self.meter.at, (99. - self.meter.at) * share);
+        let mut ran = Ran::default();
+        for line in BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line);
+            let Some((key, value)) = line.trim().split_once('=') else { continue };
+            match (key, value.trim().parse::<i64>()) {
+                ("out_time_us", Ok(t)) => {
+                    ran.seconds = ran.seconds.max(t as f64 / 1e6);
+                    if self.length > 0. {
+                        self.meter.say(from + span * (ran.seconds / self.length).min(1.));
+                    }
+                }
+                ("frame", Ok(n)) => ran.frames = Some(n.max(0) as u64),
+                ("total_size", Ok(n)) if !ran.over && most.is_some_and(|m| n > m as i64) => {
+                    ran.over = true;
+                    let _ = child.kill();
+                }
+                _ => {}
+            }
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let errors = errors.join().unwrap_or_default();
+        if !status.success() && !ran.over {
+            // Windows' own codes for a crash.
+            let crashed = status.code().is_some_and(|c| c as u32 >= 0xc000_0000);
+            return Err(if crashed && errors.trim().is_empty() { "ffmpeg crashed".into() } else { why(&errors) });
+        }
+        self.meter.at = from + span;
+        self.meter.say(self.meter.at);
+        Ok(ran)
+    }
+
+    /// How long the result will be. Some files don't say (a browser's
+    /// recordings), so they're read through.
+    fn seconds(&mut self) -> Result<f64, String> {
+        if self.job.format.makes() == Kind::Image {
+            return Ok(0.);
+        }
+        let mut whole = self.info.length;
+        if whole <= 0. {
+            let mut a = Vec::new();
+            args!(a, "-i", self.file, "-map", "0:V:0?", "-map", "0:a:0?", "-c", "copy", "-f", "null", "-");
+            whole = self.run(&a, 0., None)?.seconds;
+        }
+        let Some((from, to)) = self.job.trim else { return Ok(whole) };
+        if whole > 0. && from >= whole {
+            return Err(NOTHING.into());
+        }
+        Ok(if whole > 0. { to.min(whole) } else { to } - from)
+    }
+
+    /// Whether to make HDR plain, for what can't hold it.
+    fn tones(&mut self) -> Result<bool, String> {
+        let hdr = self.info.video.as_ref().is_some_and(|v| v.hdr);
+        if !hdr || matches!(self.job.format, H265 | ProRes) || self.job.format.makes() == Kind::Sound {
+            return Ok(false);
+        }
+        let out = Command::new(self.ffmpeg).args(["-v", "error", "-filters"]).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+        let all = String::from_utf8_lossy(&out.stdout);
+        Ok([" zscale ", " tonemap "].iter().all(|f| all.contains(f)))
+    }
+
+    /// The source, from where it's trimmed. Every frame is decoded anew, so the
+    /// cut is exact.
+    fn source(&self, picture: bool) -> Vec<OsString> {
+        let mut a = Vec::new();
+        let trim = (self.job.format.makes() != Kind::Image).then_some(self.job.trim).flatten();
+        let lead = self.lead();
+        let cut = |a: &mut Vec<OsString>| {
+            if let Some((from, to)) = trim {
+                args!(a, "-ss", format!("{:.6}", from - lead), "-t", format!("{:.6}", to - from + lead));
+            }
+        };
+        let seeks = self.info.video.is_some();
+        if seeks {
+            cut(&mut a);
+        }
+        if let (true, Some(v)) = (picture, &self.info.video) {
+            // ffmpeg's own decoders leave the transparency out.
+            match v.id.as_str() {
+                "vp9" if v.alpha => args!(a, "-c:v", "libvpx-vp9"),
+                "vp8" if v.alpha => args!(a, "-c:v", "libvpx"),
+                _ => {}
+            }
+        }
+        for s in media::plain_name(self.file) {
+            args!(a, *s);
+        }
+        args!(a, "-i", self.file);
+        // Sound alone is read from its start: jumping into some (AAC) is a guess.
+        if !seeks {
+            cut(&mut a);
+        }
+        a
+    }
+
+    /// How much earlier than asked the source is read, to be cut off after
+    /// decoding. These have no list of their key frames: ffmpeg jumps between
+    /// two, and shows nothing until the next.
+    fn lead(&self) -> f64 {
+        let ext = self.file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let blind = matches!(ext.as_str(), "ts" | "mts" | "m2ts" | "m2t" | "mpg" | "mpeg" | "vob" | "mod" | "tod" | "flv");
+        match self.job.trim {
+            Some((from, _)) if blind && self.info.video.is_some() => from.min(20.),
+            _ => 0.,
+        }
+    }
+
+    /// The filters that cut the lead off; empty if there's none.
+    fn cut_lead(&self, sound: bool) -> Option<String> {
+        let (lead, a) = (self.lead(), if sound { "a" } else { "" });
+        (lead > 0.).then(|| format!("{a}trim=start={lead:.6},{a}setpts=PTS-{lead:.6}/TB"))
+    }
+
+    /// Holes in the sound become silence, and so does a late start: some
+    /// players don't mind the times, and would shift it.
+    fn steady(&self) -> String {
+        self.cut_lead(true).into_iter().chain(["aresample=async=1:first_pts=0".into()]).collect::<Vec<_>>().join(",")
+    }
+
+    fn size(&self) -> Result<u64, String> {
+        fs::metadata(&self.files.out).map(|m| m.len()).map_err(|e| e.to_string())
+    }
+
+    // Sound
+
+    fn sound(&mut self) -> Result<(), String> {
+        let format = self.job.format;
+        let Goal::Bytes(most) = self.job.goal else {
+            self.sound_run(None, 1.)?;
+            return Ok(());
+        };
+        if !format.lossy() {
+            self.sound_run(None, 1.)?;
+            return Ok(());
+        }
+        if self.length <= 0. {
+            return Err(NOTHING.into());
+        }
+        let (least, top) = (8., 320.);
+        let wanted = (most as f64 * 0.97 - 1000.) * 8. / self.length / 1000.;
+        let mut rate = wanted.clamp(least, top);
+        let mut hunt = Hunt { aim: most as f64 * 0.96, low: None, high: None };
+        let mut kept: Option<u64> = None;
+        for _ in 0..7 {
+            self.sound_run(Some(rate), 0.6)?;
+            let size = self.size()?;
+            let fits = size <= most;
+            if !fits && rate <= least {
+                break;
+            }
+            // More bits may change nothing.
+            let grew = kept.is_none_or(|k| size as f64 > k as f64 * 1.03) || hunt.high.is_some();
+            if fits && kept.is_none_or(|k| size > k) {
+                self.files.keep()?;
+                kept = Some(size);
+            }
+            if fits && (size as f64 >= most as f64 * 0.93 || rate >= top || !grew) {
+                break;
+            }
+            rate = hunt.next(rate, size as f64, fits).clamp(least, top);
+        }
+        kept.ok_or(TOO_SMALL)?;
+        self.files.take()
+    }
+
+    fn sound_run(&mut self, rate: Option<f64>, share: f64) -> Result<Ran, String> {
+        let (format, goal) = (self.job.format, self.job.goal);
+        let mut a = self.source(false);
+        args!(a, "-map", "0:a:0");
+        // A cover has no place in a size to keep to.
+        let cover = self.info.cover.filter(|_| rate.is_none() && format != Wav);
+        match cover {
+            Some(i) => args!(a, "-map", format!("0:{i}"), "-c:v", "copy", "-disposition:v", "attached_pic"),
+            None => args!(a, "-vn"),
+        }
+        args!(a, "-sn", "-dn");
+        if self.info.video.is_some() {
+            args!(a, "-af", self.steady());
+        }
+        let rate = rate.or(match goal {
+            Goal::Rate(k) => Some(k as f64),
+            _ => None,
+        });
+        match (format, rate) {
+            (Wav, _) => args!(a, "-c:a", if self.info.deep_audio { "pcm_s24le" } else { "pcm_s16le" }, "-rf64", "auto", "-f", "wav"),
+            (Mp3, None) => args!(a, "-c:a", "libmp3lame", "-q:a", ["0", "2", "5"][level(goal)]),
+            (_, None) => args!(a, "-c:a", "aac", "-b:a", ["256k", "160k", "96k"][level(goal)]),
+            (_, Some(k)) => sound_rate(&mut a, format, k, matches!(goal, Goal::Bytes(_))),
+        }
+        match format {
+            Mp3 => args!(a, "-id3v2_version", "3", "-f", "mp3"),
+            M4a => args!(a, "-movflags", "+faststart", "-f", "ipod"),
+            _ => {}
+        }
+        args!(a, &self.files.out);
+        let ran = self.run(&a, share, None)?;
+        // With a cover, ffmpeg doesn't say how far it is.
+        if ran.seconds <= 0. && cover.is_none() {
+            return Err(NOTHING.into());
+        }
+        Ok(ran)
+    }
+
+    // Images
+
+    fn image(&mut self) -> Result<(), String> {
+        let v = self.info.video.as_ref().expect("checked");
+        let format = self.job.format;
+        if format == WebP && self.job.size == Size::Same && self.job.crop.is_none() && v.width.max(v.height) > WIDEST {
+            return Err(format!("WebP can be {WIDEST} pixels wide at most"));
+        }
+        // ffmpeg writes no EXIF. Between JPGs it can be carried over as it is.
+        let exif = if format == Jpg && v.id == "mjpeg" { exif(self.file) } else { None };
+        let Goal::Bytes(most) = self.job.goal else {
+            self.image_run([92., 80., 60.][level(self.job.goal)], level(self.job.goal) == 0, Fit::Asked, 1.)?;
+            return self.add_exif(exif);
+        };
+        if !format.lossy() {
+            self.image_run(100., true, Fit::Asked, 1.)?;
+            return self.add_exif(exif);
+        }
+        // Not when it would take most of what there is.
+        let exif = exif.filter(|e| (e.len() as u64) < most / 5);
+        let most = most - exif.as_ref().map_or(0, |e| e.len() as u64);
+        let same = self.job.size == Size::Same;
+        // Rather smaller than worse than this.
+        let least = if same { 20. } else { 1. };
+        let mut part = 1.;
+        for _ in 0..12 {
+            let fit = if part < 1. { Fit::Part(part) } else { Fit::Asked };
+            if self.quality(most, least, fit)? {
+                self.files.take()?;
+                return self.add_exif(exif);
+            }
+            let (w, h) = self.dims(fit);
+            if !same || w.min(h) <= 16. {
+                break;
+            }
+            part *= ((most as f64 / self.size()?.max(1) as f64).sqrt() * 0.9).clamp(0.25, 0.9);
+        }
+        Err(TOO_SMALL.into())
+    }
+
+    /// Finds the best quality that fits, and keeps it. If none does, the last
+    /// file is the lowest's.
+    fn quality(&mut self, most: u64, least: f64, fit: Fit) -> Result<bool, String> {
+        let jpg = self.job.format == Jpg;
+        let fits = |w: &mut Self, q: f64, full: bool| -> Result<Option<u64>, String> {
+            w.image_run(q, full, fit, 0.15)?;
+            let size = w.size()?;
+            if size > most {
+                return Ok(None);
+            }
+            w.files.keep()?;
+            Ok(Some(size))
+        };
+        if fits(self, 100., true)?.is_some() {
+            return Ok(true);
+        }
+        // JPG has full colour only where there's room for it, so that the size
+        // still goes up with the quality.
+        let full = jpg && fits(self, 90., true)?.is_some();
+        let (mut low, mut high) = if full { (90., 100.) } else { (least, if jpg { 101. } else { 100. }) };
+        if !full && fits(self, least, false)?.is_none() {
+            return Ok(false);
+        }
+        // WebP takes parts of a step.
+        let step = if jpg { 1. } else { 0.5 };
+        while high - low > step {
+            let mut q = (low + high) / 2.;
+            if jpg {
+                q = q.floor();
+            }
+            match fits(self, q, full)? {
+                Some(size) if size as f64 >= most as f64 * 0.96 => break,
+                Some(_) => low = q,
+                None => high = q,
+            }
+        }
+        Ok(true)
+    }
+
+    fn image_run(&mut self, quality: f64, full: bool, fit: Fit, share: f64) -> Result<(), String> {
+        let v = self.info.video.as_ref().expect("checked");
+        let format = self.job.format;
+        let mut a = self.source(true);
+        let mut filters = self.filters(v, fit);
+        filters.push(match format {
+            Jpg if full => "format=yuvj444p".into(),
+            Jpg => "format=yuvj420p".into(),
+            WebP => "format=bgra".into(),
+            _ => "null".into(),
+        });
+        args!(a, "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", filters.join(","));
+        let moves = format == WebP && matches!(v.id.as_str(), "gif" | "apng");
+        if !moves {
+            args!(a, "-frames:v", "1");
+        }
+        match format {
+            Jpg => {
+                let (luma, chroma) = tables(quality as u32);
+                // At 8 the encoder takes the tables as they are.
+                args!(a, "-c:v", "mjpeg", "-qmin", "1", "-q:v", "8", "-intra_matrix", luma, "-chroma_intra_matrix", chroma);
+            }
+            Png => args!(a, "-c:v", "png", "-compression_level", "9", "-pred", "mixed"),
+            _ => args!(a, "-c:v", if moves { "libwebp_anim" } else { "libwebp" }, "-quality", quality.to_string(), "-compression_level", "4"),
+        }
+        match moves {
+            true => args!(a, "-fps_mode", "vfr", "-loop", "0", "-f", "webp"),
+            // Or "%d" in the folder's name would be a number to count.
+            false => args!(a, "-f", "image2", "-update", "1"),
+        }
+        args!(a, &self.files.out);
+        if self.run(&a, share, None)?.frames == Some(0) {
+            return Err("There's no picture in it".into());
+        }
+        Ok(())
+    }
+
+    fn add_exif(&self, exif: Option<Vec<u8>>) -> Result<(), String> {
+        let Some(exif) = exif else { return Ok(()) };
+        let mut b = fs::read(&self.files.out).map_err(|e| e.to_string())?;
+        if b.starts_with(&[0xff, 0xd8]) {
+            b.splice(2..2, exif);
+            fs::write(&self.files.out, b).map_err(|e| if e.kind() == ErrorKind::StorageFull { "The disk is full".into() } else { e.to_string() })?;
+        }
+        Ok(())
+    }
+
+    // Video
+
+    fn video(&mut self) -> Result<(), String> {
+        let press = match self.job.goal {
+            _ if self.job.format == Gif => return self.gif(),
+            _ if !self.job.format.lossy() => Press::Level(0),
+            Goal::Bytes(n) => return self.video_to(n),
+            Goal::Rate(k) => {
+                let (v, a) = shares(k as f64, self.info.audio.is_some());
+                Press::Rate(v, a)
+            }
+            g => Press::Level(level(g)),
+        };
+        if let Press::Rate(..) = press {
+            self.video_run(press, 1, Fit::Asked, 0.4, None)?;
+        }
+        self.video_run(press, 2, Fit::Asked, 1., None)?;
+        // Short ones can miss it by a lot.
+        if let (Goal::Rate(k), Press::Rate(v, a)) = (self.job.goal, press) {
+            let over = self.size()? as f64 * 8. / self.length.max(0.001) / 1000. / k as f64;
+            if self.length > 0. && over > 1.08 {
+                self.video_run(Press::Rate((v / over).max(1.), a), 2, Fit::Asked, 1., None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Two passes at the rate that gives the size, and again until it does.
+    fn video_to(&mut self, most: u64) -> Result<(), String> {
+        let v = self.info.video.as_ref().expect("checked");
+        let format = self.job.format;
+        if self.length <= 0. {
+            return Err(NOTHING.into());
+        }
+        let sound = self.info.audio.is_some();
+        let fps = if v.fps > 0. { v.fps.min(240.) } else { 30. };
+        // What the file has beside picture and sound: some for every frame.
+        let beside = 1500. + self.length * (fps * 14. + if sound { 380. } else { 0. });
+        let aim = most as f64 * 0.96;
+        let mut total = ((aim - beside).max(aim * 0.3) * 8. / self.length / 1000.).max(2.);
+        let (w, h) = self.dims(Fit::Asked);
+        let dense = w * h * fps;
+        // With so much room the best may well fit, in one pass.
+        if total * 1000. > dense * 0.15 {
+            let ran = self.video_run(Press::Level(0), 2, Fit::Asked, 0.4, Some(most))?;
+            if !ran.over && self.size()? <= most {
+                return Ok(());
+            }
+        }
+        let same = self.job.size == Size::Same;
+        let bits = if format == H264 { 0.03 } else { 0.018 };
+        let (mut shrink, mut read, mut kept, mut overs) = (1., None, None::<u64>, 0);
+        let mut hunt = Hunt { aim, low: None, high: None };
+        for _ in 0..8 {
+            let (video, audio) = shares(total, sound);
+            let mut part = 1.;
+            if same {
+                part = f64::min(1., (video * 1000. / (dense * bits)).sqrt()) * shrink;
+                // Not below what still shows something, nor for a few pixels.
+                part = part.max(32. / w.min(h)).min(1.);
+                part = if part > 0.93 { 1. } else { (part * 20.).ceil() / 20. };
+            }
+            let fit = if part < 1. { Fit::Part(part) } else { Fit::Asked };
+            let press = Press::Rate(video, audio);
+            if read != Some(part) {
+                self.video_run(press, 1, fit, 0.3, None)?;
+                read = Some(part);
+            }
+            self.video_run(press, 2, fit, 0.7, None)?;
+            let size = self.size()?;
+            let fits = size <= most;
+            let grew = kept.is_none_or(|k| size as f64 > k as f64 * 1.03) || hunt.high.is_some();
+            if fits && kept.is_none_or(|k| size > k) {
+                self.files.keep()?;
+                kept = Some(size);
+            }
+            if fits && (size as f64 >= most as f64 * 0.9 || !grew) {
+                break;
+            }
+            let next = hunt.next(total, size as f64, fits).max(2.);
+            if !fits && kept.is_none() {
+                overs += 1;
+                // The encoder is at its worst already: fewer pixels, then.
+                if overs > 1 || size as f64 > most as f64 * 1.3 {
+                    if total <= 2. && (!same || part * w.min(h) <= 33.) {
+                        break;
+                    }
+                    if same {
+                        shrink *= 0.7;
+                        hunt.high = None;
+                    }
+                }
+            }
+            total = next;
+        }
+        kept.ok_or(TOO_SMALL)?;
+        self.files.take()
+    }
+
+    fn video_run(&mut self, press: Press, pass: u32, fit: Fit, share: f64, most: Option<u64>) -> Result<Ran, String> {
+        let v = self.info.video.as_ref().expect("checked");
+        let format = self.job.format;
+        let mut a = self.source(true);
+        args!(a, "-map", "0:V:0", "-vf", self.filters(v, fit).join(","), "-sn", "-dn");
+        // Frames keep their own times.
+        args!(a, "-fps_mode", "vfr");
+        let two = matches!(press, Press::Rate(..));
+        let crf = |all: [&'static str; 3]| match press {
+            Press::Level(n) => all[n],
+            Press::Rate(..) => "",
+        };
+        match format {
+            H264 => {
+                args!(a, "-c:v", "libx264", "-preset", "medium");
+                if !two {
+                    args!(a, "-crf", crf(["18", "23", "28"]));
+                }
+            }
+            H265 => {
+                args!(a, "-c:v", "libx265", "-preset", "medium", "-tag:v", "hvc1");
+                // It takes its passes here only. The name has no folder: a ":" would end it.
+                let passes = if two { format!(":pass={pass}:stats=passes") } else { String::new() };
+                // On a narrow picture this part of x265 4.1 crashes about every third time.
+                let (w, h) = self.dims(fit);
+                let tree = if w.min(h) < 80. { ":cutree=0" } else { "" };
+                args!(a, "-x265-params", format!("log-level=error{tree}{passes}"));
+                if !two {
+                    args!(a, "-crf", crf(["20", "25", "30"]));
+                }
+            }
+            WebM => {
+                args!(a, "-c:v", "libvpx-vp9", "-deadline", "good", "-row-mt", "1", "-tile-columns", "2", "-cpu-used", if two { "2" } else { crf(["2", "3", "4"]) });
+                if v.alpha && !self.tone {
+                    args!(a, "-auto-alt-ref", "0");
+                }
+                if !two {
+                    args!(a, "-crf", crf(["24", "31", "38"]), "-b:v", "0");
+                }
+            }
+            _ => {
+                args!(a, "-c:v", "prores_ks", "-vendor", "apl0", "-profile:v", if v.alpha { "4444" } else { "hq" });
+                if v.alpha {
+                    args!(a, "-alpha_bits", "16");
+                }
+            }
+        }
+        if let Press::Rate(k, _) = press {
+            args!(a, "-b:v", format!("{:.0}", k * 1000.));
+            if format != H265 {
+                args!(a, "-pass", pass.to_string(), "-passlogfile", "passes");
+            }
+        }
+        if two && pass == 1 {
+            args!(a, "-an", "-f", "null", "-");
+        } else {
+            if self.info.audio.is_some() {
+                args!(a, "-map", "0:a:0", "-af", if format == WebM { format!("{},{LAYOUTS}", self.steady()) } else { self.steady() });
+                match (format, press) {
+                    (ProRes, _) => args!(a, "-c:a", if self.info.deep_audio { "pcm_s24le" } else { "pcm_s16le" }),
+                    (_, Press::Rate(_, k)) => sound_rate(&mut a, format, k, true),
+                    (WebM, Press::Level(n)) => args!(a, "-c:a", "libopus", "-b:a", ["160k", "128k", "96k"][n]),
+                    _ => args!(a, "-c:a", "aac", "-b:a", "192k"),
+                }
+            }
+            match format {
+                WebM => args!(a, "-f", "webm"),
+                ProRes => args!(a, "-f", "mov"),
+                _ => args!(a, "-movflags", "+faststart", "-f", "mp4"),
+            }
+            args!(a, &self.files.out);
+        }
+        let ran = self.run(&a, share, most)?;
+        // VP9's first pass counts none.
+        if ran.frames == Some(0) && !ran.over && !(two && pass == 1) {
+            return Err(NOTHING.into());
+        }
+        Ok(ran)
+    }
+
+    /// The source is read twice, once for its colours: split instead, all its
+    /// frames would wait in memory.
+    fn gif(&mut self) -> Result<(), String> {
+        let v = self.info.video.as_ref().expect("checked");
+        let mut a = self.source(true);
+        a.extend(self.source(true));
+        let mut filters = self.filters(v, Fit::Asked);
+        if v.fps <= 0. || v.fps > 15. {
+            filters.insert(self.cut_lead(false).iter().count(), "fps=15".into());
+        }
+        let f = filters.join(",");
+        args!(a, "-filter_complex", format!("[0:V:0]{f},palettegen=stats_mode=full[p];[1:V:0]{f}[v];[v][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle[out]"));
+        args!(a, "-map", "[out]", "-an", "-f", "gif", &self.files.out);
+        if self.run(&a, 1., None)?.frames == Some(0) {
+            return Err(NOTHING.into());
+        }
+        Ok(())
+    }
+
+    // The picture
+
+    /// About how big the picture will be.
+    fn dims(&self, fit: Fit) -> (f64, f64) {
+        let v = self.info.video.as_ref().expect("checked");
+        let [_, _, cw, ch] = self.job.crop.unwrap_or([0., 0., 1., 1.]);
+        let (w, h) = ((v.width as f64 * cw as f64).max(1.), (v.height as f64 * ch as f64).max(1.));
+        let part = match (fit, self.job.size) {
+            (Fit::Part(p), _) => p,
+            (_, Size::Exact(0, y)) => y as f64 / h,
+            (_, Size::Exact(x, 0)) => x as f64 / w,
+            (_, Size::Exact(x, y)) => return (x as f64, y as f64),
+            (_, Size::Short(n)) => f64::min(1., n as f64 / w.min(h)),
+            _ => 1.,
+        };
+        (w * part, h * part)
+    }
+
+    /// Crop, size, colours, in that order. The sizes are worked out by ffmpeg,
+    /// which knows the real ones; it has turned the picture already.
+    fn filters(&self, v: &Video, fit: Fit) -> Vec<String> {
+        let format = self.job.format;
+        let image = format.makes() == Kind::Image;
+        let even = !image && format != Gif;
+        let mut f: Vec<String> = Vec::new();
+        if image {
+            // Whole pixels, so that a crop can start at any of them.
+            f.push(if v.hdr { "format=yuv444p10le" } else { PLAIN }.into());
+        } else {
+            f.extend(self.cut_lead(false));
+        }
+        if !image && (format == Gif || self.job.size != Size::Same || fit != Fit::Asked) {
+            // Pixels that aren't square become so.
+            f.push("scale=w='max(1,round(iw*sar))':h=ih,setsar=1".into());
+        }
+        let whole = |s: String| if even { format!("2*max(1,round(({s})/2))") } else { format!("max(1,round({s}))") };
+        match self.job.crop {
+            Some([x, y, w, h]) => {
+                let side = |all: &str, part: f32| if even { format!("min(2*floor({all}/2),{})", whole(format!("{all}*{part}"))) } else { format!("min({all},{})", whole(format!("{all}*{part}"))) };
+                f.push(format!("crop=w='{}':h='{}':x='min(round(iw*{x}),iw-ow)':y='min(round(ih*{y}),ih-oh)'", side("iw", w), side("ih", h)));
+            }
+            // An odd line less, rather than all of it scaled.
+            None if even => f.push("crop=w='2*floor(iw/2)':h='2*floor(ih/2)':x=0:y=0".into()),
+            None => {}
+        }
+        let scale = |w: String, h: String| format!("scale=w='{}':h='{}':flags=lanczos+accurate_rnd+full_chroma_int,setsar=1", whole(w), whole(h));
+        let by = |part: String| scale(format!("iw*{part}"), format!("ih*{part}"));
+        match (fit, self.job.size) {
+            (Fit::Part(p), _) => f.push(by(p.to_string())),
+            (_, Size::Exact(0, h)) => f.push(scale(format!("iw*{h}/ih"), h.to_string())),
+            (_, Size::Exact(w, 0)) => f.push(scale(w.to_string(), format!("ih*{w}/iw"))),
+            (_, Size::Exact(w, h)) => f.push(scale(w.to_string(), h.to_string())),
+            (_, Size::Short(n)) => f.push(by(format!("min(1,{n}/min(iw,ih))"))),
+            _ if format == Gif => f.push(by("min(1,640/iw)".into())),
+            _ if image => f.push("setsar=1".into()),
+            _ => {}
+        }
+        let mut rgb = v.rgb;
+        if self.tone {
+            // Its input can't be 4:2:0 with an odd side.
+            f.push("format=yuv444p10le,zscale=pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv444p".into());
+        } else if v.alpha && matches!(format, Jpg | H264 | H265) {
+            // What was hidden may be any colour, so something goes behind it.
+            let back = if format == Jpg { "white" } else { "black" };
+            f.push(format!("format=rgba,split[front][b];[b]drawbox=c={back}:t=fill:replace=1[back];[back][front]overlay=format=rgb"));
+            rgb = true;
+        }
+        if image {
+            if v.hdr {
+                f.push("format=rgb24".into());
+            }
+            return f;
+        }
+        // Players take untagged video as BT.709; ffmpeg would make it BT.601.
+        if rgb && format != Gif && !self.tone {
+            f.push("scale=out_color_matrix=bt709:out_range=tv".into());
+        }
+        let alpha = v.alpha && !self.tone;
+        f.push(format!("format={}", match format {
+            H265 if v.deep || v.hdr => "yuv420p10le",
+            WebM if alpha => "yuva420p",
+            ProRes if alpha => "yuva444p10le",
+            ProRes => "yuv422p10le",
+            Gif => "bgra",
+            _ => "yuv420p",
+        }));
+        f
+    }
+}
+
+/// What Opus takes; other surround is mixed to the nearest.
+const LAYOUTS: &str = "aformat=channel_layouts=mono|stereo|5.1|7.1";
+const PLAIN: &str = "format=rgb24|rgba|rgb48le|rgba64le|gray|gray16le|ya8";
+
+fn level(goal: Goal) -> usize {
+    match goal {
+        Goal::Medium => 1,
+        Goal::Small => 2,
+        _ => 0,
+    }
+}
+
+/// A total rate as the picture's and the sound's.
+fn shares(total: f64, sound: bool) -> (f64, f64) {
+    if !sound {
+        return (total.max(1.), 0.);
+    }
+    let a = if total < 160. { (total * 0.3).max(6.) } else { (total * 0.15).clamp(48., 192.) };
+    ((total - a).max(1.), a)
+}
+
+/// Sound at a rate. Few bits do better on less sound: one channel, fewer samples.
+fn sound_rate(a: &mut Vec<OsString>, format: Format, k: f64, exact: bool) {
+    let k = match format {
+        Mp3 => k.clamp(8., 320.),
+        WebM => k.clamp(6., 510.),
+        _ => k.clamp(6., 512.),
+    };
+    args!(a, "-c:a", match format {
+        Mp3 => "libmp3lame",
+        WebM => "libopus",
+        _ => "aac",
+    });
+    args!(a, "-b:a", format!("{:.0}", k * 1000.));
+    // For a size: a fixed rate is one of a few only.
+    if format == Mp3 && exact && k < 310. {
+        args!(a, "-abr", "1");
+    }
+    if k < 48. {
+        args!(a, "-ac", "1");
+    }
+    // Opus sees to it itself.
+    if format != WebM && k < 48. {
+        args!(a, "-ar", if k < 16. { "11025" } else { "24000" });
+    }
+}
+
+/// JPG's own example tables for a quality of 1 to 100, as every other program
+/// has them. ffmpeg's are flat, and it has 31 steps only.
+fn tables(quality: u32) -> (String, String) {
+    const LUMA: [u32; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72,
+        92, 95, 98, 112, 100, 103, 99,
+    ];
+    const CHROMA: [u32; 64] = [
+        17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99,
+    ];
+    let q = quality.clamp(1, 100);
+    let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+    let of = |t: [u32; 64]| t.map(|n| ((n * scale + 50) / 100).clamp(1, 255).to_string()).join(",");
+    (of(LUMA), of(CHROMA))
+}
+
+/// A JPG's EXIF part, with the picture upright and without the small picture
+/// in it, which would still show what was cropped.
+fn exif(file: &Path) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    fs::File::open(file).ok()?.take(1 << 20).read_to_end(&mut head).ok()?;
+    let mut at = 2;
+    if !head.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    loop {
+        let mark = head.get(at..at + 4)?;
+        let len = u16::from_be_bytes([mark[2], mark[3]]) as usize + 2;
+        if mark[0] != 0xff || matches!(mark[1], 0xda | 0xd9) {
+            return None;
+        }
+        let part = head.get(at..at + len)?;
+        if mark[1] == 0xe1 && part.get(4..10) == Some(b"Exif\0\0") {
+            let mut part = part.to_vec();
+            upright(&mut part[10..])?;
+            return Some(part);
+        }
+        at += len;
+    }
+}
+
+/// None if it isn't as it should be: then it's better left out.
+fn upright(t: &mut [u8]) -> Option<()> {
+    let little = match t.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let two = |t: &[u8], at: usize| t.get(at..at.checked_add(2)?).map(|b| [b[0], b[1]]).map(|b| if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) } as usize);
+    let four = |t: &[u8], at: usize| t.get(at..at.checked_add(4)?).map(|b| [b[0], b[1], b[2], b[3]]).map(|b| if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) } as usize);
+    let first = four(t, 4)?;
+    let count = two(t, first)?;
+    for i in 0..count {
+        let at = first + 2 + i * 12;
+        if two(t, at)? == 0x112 {
+            let one = if little { [1, 0] } else { [0, 1] };
+            t.get_mut(at + 8..at + 10)?.copy_from_slice(&one);
+        }
+    }
+    let next = first + 2 + count * 12;
+    let second = four(t, next)?;
+    if second > 0 {
+        let count = two(t, second)?;
+        let value = |t: &[u8], tag| (0..count).map(|i| second + 2 + i * 12).find(|at| two(t, *at) == Some(tag)).and_then(|at| four(t, at + 8));
+        if let (Some(from), Some(len)) = (value(t, 0x201), value(t, 0x202)) {
+            t.get_mut(from..from.checked_add(len)?)?.fill(0);
+        }
+        t.get_mut(next..next + 4)?.fill(0);
+    }
+    Some(())
+}
+
+/// Why it failed, from what ffmpeg wrote.
+fn why(errors: &str) -> String {
+    let has = |s: &str| errors.contains(s);
+    let known = [
+        ("No space left on device", "The disk is full"),
+        ("Permission denied", "Windows doesn't allow it here"),
+        ("moov atom not found", "The file is damaged, or not finished"),
+        ("Invalid data found when processing input", "The file is damaged, or isn't what its name says"),
+        ("No such file or directory", "The file isn't there any more"),
+        // x264's own floor.
+        ("requested bitrate is too low", TOO_SMALL),
+        ("Cannot allocate memory", "There's not enough memory for it"),
+    ];
+    if let Some((_, text)) = known.iter().find(|(s, _)| has(s)) {
+        return text.to_string();
+    }
+    // "[libx264 @ 000001] what's wrong"
+    let bare = |l: &str| l.trim().rsplit_once("] ").map_or(l.trim(), |x| x.1).to_string();
+    let dull = ["Conversion failed", "Error while", "Error opening output", "Task finished with error", "Terminating thread", "Nothing was written", "Error sending frames", "Could not open encoder", "Error reinitializing filters", "Failed to inject frame"];
+    let lines: Vec<String> = errors.lines().map(bare).filter(|l| !l.is_empty()).collect();
+    let line = lines.iter().rev().find(|l| !dull.iter().any(|d| l.starts_with(d))).or(lines.last());
+    line.cloned().unwrap_or_else(|| "It was stopped".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn job(file: &Path, format: Format, goal: Goal) -> Job {
+        Job { file: file.into(), format, goal, size: Size::Same, crop: None, trim: None }
+    }
+
+    #[test]
+    fn formats() {
+        for f in Format::ALL {
+            assert_eq!(Format::from_id(f.id()), Some(f));
+        }
+        assert_eq!(Format::from_id("H264"), None);
+        assert_eq!((ProRes.ext(), H265.ext(), WebP.ext()), ("mov", "mp4", "webp"));
+        assert!(Format::of(Kind::Video).contains(&Mp3) && !Format::of(Kind::Sound).contains(&Gif));
+        assert_eq!(Format::ALL.into_iter().filter(|f| !f.lossy()).collect::<Vec<_>>(), [ProRes, Gif, Wav, Png]);
+    }
+
+    #[test]
+    fn jobs_as_json() {
+        let file = Path::new(r"C:\א ב\100% 'x' [1].mov");
+        let mut all = vec![job(file, WebP, Goal::Small)];
+        for goal in [Goal::High, Goal::Medium, Goal::Bytes(10_000_000_000), Goal::Rate(900)] {
+            for size in [Size::Same, Size::Short(720), Size::Exact(33, 44), Size::Exact(0, 44), Size::Exact(0, 0)] {
+                all.push(Job { size, crop: Some([0.1, 0.2, 0.7, 0.8]), trim: Some((0.1, 7.25)), ..job(file, H264, goal) });
+            }
+        }
+        for j in all {
+            let text = j.to_json().to_string();
+            assert_eq!(Job::from_json(&serde_json::from_str(&text).unwrap()), Some(j), "{text}");
+        }
+        let good = job(file, Jpg, Goal::High).to_json();
+        for (key, bad) in [
+            ("format", json!("bmp")),
+            ("goal", json!("best")),
+            ("goal", json!({ "rate": 5 })),
+            ("goal", json!({ "bytes": 0 })),
+            ("goal", json!({ "bytes": 5, "rate": 5 })),
+            ("size", json!({ "short": 0 })),
+            ("size", json!({ "exact": [5] })),
+            ("size", json!({ "exact": [5, -1] })),
+            ("size", Value::Null),
+            ("crop", json!([0, 0, 1])),
+            ("crop", json!([0.5, 0, 0.6, 1])),
+            ("crop", json!([0, 0, 0, 1])),
+            ("trim", json!([2, 1])),
+            ("trim", json!([-1, 1])),
+            ("file", json!("-x.jpg")),
+            ("file", json!(5)),
+            ("more", json!(1)),
+        ] {
+            let mut j = good.clone();
+            j[key] = bad.clone();
+            assert_eq!(Job::from_json(&j), None, "{key} {bad}");
+        }
+        let mut j = good;
+        j.as_object_mut().unwrap().remove("trim");
+        assert_eq!(Job::from_json(&j), None);
+    }
+
+    #[test]
+    fn says_why() {
+        assert_eq!(why("[out#0/mp4 @ 0001] Error writing trailer: No space left on device\nConversion failed!\n"), "The disk is full");
+        assert_eq!(why("[libx264 @ 00] width too odd\n[vost#0:0 @ 01] Error while opening encoder\nConversion failed!\n"), "width too odd");
+        assert_eq!(why("[libx264 @ 00] requested bitrate is too low. estimated minimum is 4 kbps\n"), TOO_SMALL);
+        assert_eq!(why(""), "It was stopped");
+    }
+
+    #[test]
+    fn meter_only_goes_up() {
+        let mut all = Vec::new();
+        let mut tell = |p| all.push(p);
+        let mut m = Meter::new(&mut tell);
+        [3., 2., 3.5, 50., 40., 400.].into_iter().for_each(|p| m.say(p));
+        m.done();
+        assert_eq!(all, [0, 3, 50, 100]);
+    }
+
+    #[test]
+    fn shares_and_tables() {
+        assert_eq!(shares(4000., true), (3808., 192.));
+        assert_eq!(shares(4000., false), (4000., 0.));
+        assert!(shares(100., true).1 < 48.);
+        assert!(tables(100).0.starts_with("1,1,1") && tables(50).0.starts_with("16,11,10") && tables(1).0.starts_with("255,"));
+    }
+
+    #[test]
+    fn hunts_a_rate() {
+        // An encoder that gives a third more, and 50 on top.
+        let mut h = Hunt { aim: 960., low: None, high: None };
+        let (mut rate, mut n) = (960., 0);
+        loop {
+            let size = rate * 1.33 + 50.;
+            if (900. ..=1000.).contains(&size) {
+                break;
+            }
+            rate = h.next(rate, size, size <= 1000.);
+            n += 1;
+            assert!(n < 5);
+        }
+    }
+
+    fn exif_part(orientation: u16) -> Vec<u8> {
+        let mut t = b"II*\0\x08\0\0\0".to_vec();
+        let entry = |tag: u16, kind: u16, n: u32, v: u32| [tag.to_le_bytes().to_vec(), kind.to_le_bytes().to_vec(), n.to_le_bytes().to_vec(), v.to_le_bytes().to_vec()].concat();
+        // The second part, at 38, has a small picture at 74.
+        t.extend(2u16.to_le_bytes());
+        t.extend(entry(0x10f, 2, 4, u32::from_le_bytes(*b"Cam\0")));
+        t.extend(entry(0x112, 3, 1, orientation as u32));
+        t.extend(38u32.to_le_bytes());
+        t.extend(2u16.to_le_bytes());
+        t.extend(entry(0x201, 4, 1, 68));
+        t.extend(entry(0x202, 4, 1, 6));
+        t.extend(0u32.to_le_bytes());
+        t.extend(b"SECRET");
+        let mut all = vec![0xff, 0xe1];
+        all.extend((t.len() as u16 + 8).to_be_bytes());
+        all.extend(b"Exif\0\0");
+        all.extend(t);
+        all
+    }
+
+    #[test]
+    fn exif_is_put_upright() {
+        let mut p = exif_part(6);
+        upright(&mut p[10..]).unwrap();
+        let text = String::from_utf8_lossy(&p).into_owned();
+        assert!(text.contains("Cam") && !text.contains("SECRET"));
+        assert_eq!(p[10 + 8 + 2 + 12 + 8], 1);
+        // Broken in any way, it must not panic.
+        for n in 0..p.len() - 10 {
+            let mut cut = exif_part(6)[10..].to_vec();
+            cut.truncate(n);
+            let _ = upright(&mut cut);
+            let mut wild = exif_part(6)[10..].to_vec();
+            wild[n] = 0xff;
+            let _ = upright(&mut wild);
+        }
+    }
+
+    // With the real ffmpeg: cargo test --release -- --ignored
+
+    fn tool(name: &str) -> PathBuf {
+        crate::tools::find_tool(name).unwrap()
+    }
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("convert-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+
+        /// Makes a source, of ffmpeg's arguments.
+        fn make(&self, name: &str, args: &str) -> PathBuf {
+            let to = self.0.join(name);
+            let out = Command::new(tool("ffmpeg.exe")).args(["-nostdin", "-v", "error", "-y"]).args(args.split_whitespace()).arg(&to).output().unwrap();
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            to
+        }
+
+        fn leftovers(&self) -> Vec<String> {
+            self.names().into_iter().filter(|n| n.contains(".part")).collect()
+        }
+
+        fn names(&self) -> Vec<String> {
+            fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn try_run(job: &Job) -> Result<PathBuf, String> {
+        let info = media::probe(&job.file)?;
+        let mut all = Vec::new();
+        let made = convert(&tool("ffmpeg.exe"), &info, job, &|_| {}, &mut |p| all.push(p));
+        assert!(all.windows(2).all(|w| w[0] < w[1]) && all.iter().all(|p| *p <= 100), "{all:?}");
+        if made.is_ok() {
+            assert_eq!(all.last(), Some(&100));
+        }
+        made
+    }
+
+    fn run(job: Job) -> PathBuf {
+        let made = try_run(&job).unwrap_or_else(|e| panic!("{job:?}: {e}"));
+        assert_eq!(made.extension().unwrap(), job.format.ext());
+        made
+    }
+
+    fn probe(file: &Path) -> Value {
+        let out = Command::new(tool("ffprobe.exe")).args(["-v", "error", "-show_streams", "-show_format", "-count_frames", "-of", "json"]).args(media::plain_name(file)).arg(file).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn stream<'a>(j: &'a Value, kind: &str) -> &'a Value {
+        j["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == kind).unwrap_or(&Value::Null)
+    }
+
+    fn wh(file: &Path) -> (u64, u64) {
+        let j = probe(file);
+        let v = stream(&j, "video");
+        (v["width"].as_u64().unwrap(), v["height"].as_u64().unwrap())
+    }
+
+    fn secs(v: &Value) -> f64 {
+        v["duration"].as_str().unwrap().parse().unwrap()
+    }
+
+    fn decode(file: &Path, before: &[&str], after: &[&str]) -> Vec<u8> {
+        let out = Command::new(tool("ffmpeg.exe")).args(["-nostdin", "-v", "error"]).args(before).args(media::plain_name(file)).arg("-i").arg(file).args(after).arg("-").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    }
+
+    /// The first frame's colour (and transparency) at a part of the picture.
+    fn pixel(file: &Path, x: f64, y: f64) -> [u8; 4] {
+        let (w, h) = wh(file);
+        let before: &[&str] = if file.extension().unwrap() == "webm" { &["-c:v", "libvpx-vp9"] } else { &[] };
+        let b = decode(file, before, &["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba"]);
+        assert_eq!(b.len() as u64, w * h * 4);
+        let at = (((y * h as f64) as u64 * w + (x * w as f64) as u64) * 4) as usize;
+        b[at..at + 4].try_into().unwrap()
+    }
+
+    fn near(a: [u8; 4], b: [u8; 3]) -> bool {
+        (0..3).all(|i| a[i].abs_diff(b[i]) < 40)
+    }
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    /// Red and green above, blue and white below.
+    const QUARTERS: &str = "color=red:s=320x200:d=1:r=25,drawbox=x=160:y=0:w=160:h=100:c=lime:t=fill,drawbox=x=0:y=100:w=160:h=100:c=blue:t=fill,drawbox=x=160:y=100:w=160:h=100:c=white:t=fill";
+    const CLIP: &str = "-f lavfi -i testsrc2=s=320x240:d=2:r=30 -f lavfi -i sine=d=2:r=48000";
+
+    fn corners(file: &Path, want: [[u8; 3]; 4]) {
+        let got = [(0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)].map(|(x, y)| pixel(file, x, y));
+        assert!(got.iter().zip(want).all(|(g, w)| near(*g, w)), "{file:?} {got:?}");
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn every_format_and_level() {
+        let d = Dir::new("formats");
+        let clip = d.make("clip.mkv", &format!("{CLIP} -metadata title=Hello -c:v libx264 -preset ultrafast -c:a flac"));
+        let photo = d.make("photo.png", "-f lavfi -i testsrc2=s=322x242,format=rgb24,crop=321:241,noise=alls=10 -frames:v 1");
+        let d = &d;
+        std::thread::scope(|s| {
+            for f in Format::ALL {
+                let source = if f.makes() == Kind::Image { &photo } else { &clip };
+                s.spawn(move || {
+                    let sizes = [Goal::High, Goal::Medium, Goal::Small].map(|g| {
+                        let made = run(job(source, f, g));
+                        let j = probe(&made);
+                        let (v, a) = (stream(&j, "video"), stream(&j, "audio"));
+                        let codec = match f {
+                            H264 => "h264",
+                            H265 => "hevc",
+                            WebM => "vp9",
+                            ProRes => "prores",
+                            Gif => "gif",
+                            Jpg => "mjpeg",
+                            Png => "png",
+                            WebP => "webp",
+                            _ => "",
+                        };
+                        assert_eq!(v["codec_name"].as_str().unwrap_or_default(), codec);
+                        let sound = match f {
+                            H264 | H265 | M4a => "aac",
+                            WebM => "opus",
+                            ProRes | Wav => "pcm_s16le",
+                            Mp3 => "mp3",
+                            _ => "",
+                        };
+                        assert_eq!(a["codec_name"].as_str().unwrap_or_default(), sound);
+                        match f {
+                            H264 | WebM => assert_eq!(v["pix_fmt"], "yuv420p"),
+                            H265 => assert_eq!((&v["pix_fmt"], &v["codec_tag_string"]), (&json!("yuv420p"), &json!("hvc1"))),
+                            ProRes => assert_eq!(v["pix_fmt"], "yuv422p10le"),
+                            Jpg => assert_eq!(v["pix_fmt"], if g == Goal::High { "yuvj444p" } else { "yuvj420p" }),
+                            _ => {}
+                        }
+                        if f.makes() == Kind::Image {
+                            assert_eq!(wh(&made), (321, 241));
+                        } else {
+                            assert!((secs(&j["format"]) - 2.).abs() < 0.06, "{f:?} {}", j["format"]);
+                            if f != Gif {
+                                assert!(j["format"]["tags"].to_string().contains("Hello"), "{f:?}");
+                            } else {
+                                assert_eq!(v["nb_read_frames"], "30");
+                            }
+                        }
+                        fs::metadata(made).unwrap().len()
+                    });
+                    println!("{f:?} {sizes:?}");
+                    assert!(if f.lossy() { sizes[0] > sizes[1] && sizes[1] > sizes[2] } else { sizes[0] == sizes[2] }, "{f:?} {sizes:?}");
+                });
+            }
+        });
+        assert!(d.leftovers().is_empty());
+    }
+
+    fn fits(source: &Path, f: Format, most: u64, least: f64) -> PathBuf {
+        let made = run(job(source, f, Goal::Bytes(most)));
+        let size = fs::metadata(&made).unwrap().len();
+        println!("{f:?} of {}: {size} of {most}, {:.1}% {:?}", source.file_name().unwrap().to_string_lossy(), size as f64 / most as f64 * 100., (f.makes() != Kind::Sound).then(|| wh(&made)));
+        assert!(size <= most && size as f64 >= most as f64 * least, "{f:?} {size} of {most}");
+        made
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn videos_to_a_size() {
+        let d = Dir::new("video-sizes");
+        let noisy = d.make("noisy.mkv", "-f lavfi -i testsrc2=s=480x270:d=3:r=30,noise=alls=25:allf=t -f lavfi -i anoisesrc=d=3:a=0.3:r=48000 -c:v libx264 -preset ultrafast -crf 10 -c:a flac");
+        let (noisy, d) = (&noisy, &d);
+        std::thread::scope(|s| {
+            for f in [H264, H265, WebM] {
+                for most in [1_000_000, 250_000, 40_000] {
+                    s.spawn(move || fits(noisy, f, most, 0.88));
+                }
+                s.spawn(move || assert_eq!(try_run(&job(noisy, f, Goal::Bytes(900))), Err(TOO_SMALL.into())));
+            }
+            // The size asked for stays, even if it can't be met then.
+            s.spawn(move || {
+                let made = run(Job { size: Size::Exact(320, 0), ..job(noisy, H264, Goal::Bytes(150_000)) });
+                assert_eq!(wh(&made), (320, 180));
+            });
+            // The best is smaller already.
+            s.spawn(move || {
+                let easy = d.make("easy.mp4", "-f lavfi -i color=blue:s=320x240:d=1");
+                assert!(fs::metadata(run(job(&easy, H264, Goal::Bytes(5_000_000)))).unwrap().len() < 100_000);
+            });
+            s.spawn(move || {
+                let j = probe(&run(job(noisy, H264, Goal::Rate(2500))));
+                let rate: f64 = j["format"]["bit_rate"].as_str().unwrap().parse().unwrap();
+                println!("rate 2500: {rate}");
+                assert!((rate / 2_500_000. - 1.).abs() < 0.12);
+            });
+        });
+        assert!(d.leftovers().is_empty());
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn sounds_to_a_size() {
+        let d = Dir::new("sound-sizes");
+        let noise = d.make("noise.wav", "-f lavfi -i anoisesrc=d=4:a=0.3:r=44100:c=pink -ac 2");
+        let (noise, d) = (&noise, &d);
+        std::thread::scope(|s| {
+            for f in [Mp3, M4a] {
+                for most in [120_000, 60_000, 25_000, 10_000] {
+                    s.spawn(move || fits(noise, f, most, 0.88));
+                }
+                s.spawn(move || assert_eq!(try_run(&job(noise, f, Goal::Bytes(1000))), Err(TOO_SMALL.into())));
+                s.spawn(move || {
+                    let j = probe(&run(job(noise, f, Goal::Rate(128))));
+                    let rate: f64 = stream(&j, "audio")["bit_rate"].as_str().unwrap().parse().unwrap();
+                    assert!((rate / 128_000. - 1.).abs() < 0.1, "{f:?} {rate}");
+                });
+            }
+        });
+        assert!(d.leftovers().is_empty());
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn images_to_a_size() {
+        let d = Dir::new("image-sizes");
+        let noisy = d.make("noisy.png", "-f lavfi -i testsrc2=s=802x602,format=rgb24,crop=801:601,noise=alls=40 -frames:v 1");
+        let (noisy, d) = (&noisy, &d);
+        std::thread::scope(|s| {
+            for f in [Jpg, WebP] {
+                for most in [400_000, 200_000, 60_000, 8_000, 1500] {
+                    s.spawn(move || fits(noisy, f, most, if most < 5000 { 0.5 } else { 0.84 }));
+                }
+                s.spawn(move || assert_eq!(try_run(&job(noisy, f, Goal::Bytes(30))), Err(TOO_SMALL.into())));
+                s.spawn(move || assert_eq!(try_run(&Job { size: Size::Exact(800, 600), ..job(noisy, f, Goal::Bytes(3000)) }), Err(TOO_SMALL.into())));
+            }
+        });
+        assert!(d.leftovers().is_empty());
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn crop_and_size_on_a_turned_video() {
+        let d = Dir::new("turned");
+        let flat = d.make("flat.mp4", &format!("-f lavfi -i {QUARTERS} -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p"));
+        // Shown a quarter turned: 200x320, blue and red above, white and green below.
+        let turned = d.make("turned.mp4", &format!("-display_rotation -90 -i {} -c copy", flat.display()));
+        assert_eq!(media::probe(&turned).unwrap().video.map(|v| (v.width, v.height)), Some((200, 320)));
+        let turned = &turned;
+        std::thread::scope(|s| {
+            for f in [H264, H265, WebM, ProRes, Gif] {
+                s.spawn(move || {
+                    let plain = run(job(turned, f, Goal::High));
+                    assert_eq!(wh(&plain), (200, 320));
+                    corners(&plain, [BLUE, RED, WHITE, GREEN]);
+                    assert!(!probe(&plain).to_string().contains("rotation"));
+                    // The lower right only.
+                    let part = Job { crop: Some([0.5, 0.5, 0.5, 0.5]), ..job(turned, f, Goal::High) };
+                    let made = run(part.clone());
+                    assert_eq!(wh(&made), (100, 160));
+                    corners(&made, [GREEN; 4]);
+                    let made = run(Job { size: Size::Short(50), trim: Some((0.2, 0.6)), ..part.clone() });
+                    assert_eq!(wh(&made), (50, 80));
+                    corners(&made, [GREEN; 4]);
+                    assert!((secs(&probe(&made)["format"]) - 0.4).abs() < 0.07);
+                    // Never bigger.
+                    assert_eq!(wh(&run(Job { size: Size::Short(1080), ..part.clone() })), (100, 160));
+                    // The lower half: white, green. Stretched; and one side from the other.
+                    let half = Job { crop: Some([0., 0.5, 1., 0.5]), size: Size::Exact(151, 77), ..part };
+                    let made = run(half.clone());
+                    assert_eq!(wh(&made), if f == Gif { (151, 77) } else { (152, 78) });
+                    corners(&made, [WHITE, GREEN, WHITE, GREEN]);
+                    let sizes = [(100, 0), (0, 40), (0, 0), (75, 0)].map(|(w, h)| wh(&run(Job { size: Size::Exact(w, h), ..half.clone() })));
+                    assert_eq!(sizes, [(100, 80), (50, 40), (200, 160), if f == Gif { (75, 60) } else { (76, 60) }]);
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn odd_sizes_and_no_sound() {
+        let d = Dir::new("odd");
+        let odd = d.make("odd.mkv", "-f lavfi -i testsrc2=s=102x76:d=1:r=10,format=yuv444p,crop=101:75 -c:v ffv1");
+        // 4:3 pixels: 160x90 is shown as 213x90.
+        let wide = d.make("wide.mp4", "-f lavfi -i testsrc2=s=160x90:d=1:r=10,setsar=4/3 -c:v libx264 -pix_fmt yuv420p");
+        let (odd, wide) = (&odd, &wide);
+        std::thread::scope(|s| {
+            for f in [H264, H265, WebM, ProRes, Gif] {
+                s.spawn(move || {
+                    assert_eq!(wh(&run(job(odd, f, Goal::Medium))), if f == Gif { (101, 75) } else { (100, 74) });
+                    let made = run(Job { crop: Some([0.33, 0.33, 0.333, 0.333]), ..job(odd, f, Goal::Medium) });
+                    assert_eq!(wh(&made), if f == Gif { (34, 25) } else { (34, 24) });
+                    assert_eq!(wh(&run(Job { size: Size::Short(45), ..job(wide, f, Goal::Medium) })), if f == Gif { (107, 45) } else { (106, 46) });
+                });
+            }
+            s.spawn(move || {
+                let j = probe(&run(job(wide, H264, Goal::Medium)));
+                assert_eq!((&stream(&j, "video")["width"], &stream(&j, "video")["sample_aspect_ratio"]), (&json!(160), &json!("4:3")));
+            });
+        });
+        assert_eq!(try_run(&job(odd, Mp3, Goal::High)), Err("There's no sound in it".into()));
+        assert!(d.leftovers().is_empty());
+    }
+
+    /// Where the sound starts, in seconds.
+    fn onset(file: &Path) -> f64 {
+        let b = decode(file, &[], &["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le"]);
+        b.chunks_exact(2).position(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 3000).expect("sound") as f64 / 8000.
+    }
+
+    /// When the picture turns white, in seconds.
+    fn turns(file: &Path) -> f64 {
+        let out = Command::new(tool("ffprobe.exe")).args(["-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(file).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let times: Vec<f64> = text.lines().filter_map(|l| l.trim_matches([',', ' ', '\r']).parse().ok()).collect();
+        let b = decode(file, &[], &["-an", "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo"]);
+        assert_eq!(b.len(), times.len());
+        times[b.iter().position(|p| *p > 128).expect("white")]
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn trims_to_the_frame() {
+        let d = Dir::new("trim");
+        // White and a tone from 1.5 s on; far between key frames.
+        let flash = "-f lavfi -i color=black:s=160x120:d=3:r=30,drawbox=c=white:t=fill:enable='gte(t,1.499)' -f lavfi -i aevalsrc='if(gte(t,1.5),0.5*sin(2764*t),0)':d=3:s=48000";
+        let clips = [
+            d.make("a.mp4", &format!("{flash} -c:v libx264 -g 300 -pix_fmt yuv420p -c:a aac")),
+            d.make("b.ts", &format!("{flash} -c:v libx264 -g 300 -pix_fmt yuv420p -c:a aac")),
+            d.make("c.webm", &format!("{flash} -c:v libvpx -g 300 -c:a libopus")),
+        ];
+        let sounds = [
+            d.make("s.wav", "-f lavfi -i aevalsrc='if(gte(t,1.5),0.5*sin(2764*t),0)':d=3:s=48000"),
+            d.make("s.aac", "-f lavfi -i aevalsrc='if(gte(t,1.5),0.5*sin(2764*t),0)':d=3:s=48000"),
+            d.make("s.mp3", "-f lavfi -i aevalsrc='if(gte(t,1.5),0.5*sin(2764*t),0)':d=3:s=48000 -q:a 4"),
+        ];
+        std::thread::scope(|s| {
+            for clip in &clips {
+                s.spawn(move || {
+                    for f in [H264, H265, WebM, ProRes] {
+                        let made = run(Job { trim: Some((0.7, 2.2)), ..job(clip, f, Goal::High) });
+                        let (picture, sound, j) = (turns(&made), onset(&made), probe(&made));
+                        println!("{f:?} of {:?}: white at {picture:.3}, sound at {sound:.3}, {} s", clip.extension().unwrap(), j["format"]["duration"]);
+                        // The .ts begins with its sound, and the picture 21 ms on.
+                        let late = if clip.extension().unwrap() == "ts" { 0.0213 } else { 0. };
+                        assert!((picture - 0.8 - late).abs() < 0.034 && (sound - 0.8 - late).abs() < 0.02, "{f:?} {clip:?} {picture} {sound}");
+                        assert!((secs(&j["format"]) - 1.5).abs() < 0.05);
+                        if matches!(f, H265 | ProRes) {
+                            continue;
+                        }
+                        // Whole, the sound is as long as it was.
+                        let made = run(job(clip, f, Goal::Small));
+                        assert!((turns(&made) - 1.5 - late).abs() < 0.034 && (onset(&made) - 1.5 - late).abs() < 0.02 && (secs(&probe(&made)["format"]) - 3.).abs() < 0.06, "{f:?} {clip:?} {} {}", turns(&made), onset(&made));
+                    }
+                });
+            }
+            for source in clips.iter().chain(&sounds) {
+                s.spawn(move || {
+                    for f in [Mp3, M4a, Wav] {
+                        let made = run(Job { trim: Some((0.7, 2.2)), ..job(source, f, Goal::High) });
+                        let sound = onset(&made);
+                        assert!((sound - 0.8).abs() < 0.03, "{f:?} {source:?} {sound}");
+                        assert!((secs(&probe(&made)["format"]) - 1.5).abs() < 0.06, "{f:?} {source:?}");
+                    }
+                });
+            }
+        });
+        // From a .ts, cut after decoding: in two passes, and as a GIF.
+        for (f, goal) in [(H264, Goal::Rate(300)), (H265, Goal::Bytes(40_000)), (Gif, Goal::High)] {
+            let made = run(Job { trim: Some((0.7, 2.2)), ..job(&clips[1], f, goal) });
+            let (picture, long) = (turns(&made), secs(&probe(&made)["format"]));
+            assert!((picture - 0.82).abs() < 0.07 && (long - 1.5).abs() < 0.08, "{f:?} {picture} {long}");
+        }
+        assert_eq!(try_run(&Job { trim: Some((8., 9.)), ..job(&clips[0], H264, Goal::High) }), Err(NOTHING.into()));
+        assert!(d.leftovers().is_empty());
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn uneven_frames_and_late_sound() {
+        let d = Dir::new("uneven");
+        // Frames at 0, 1, 4, 9… thirtieths, and sound from 0.5 s.
+        let src = d.make("v.mkv", "-f lavfi -i testsrc2=s=160x120:d=0.4:r=30,setpts=N*N/30/TB -itsoffset 0.5 -f lavfi -i sine=d=2 -fps_mode passthrough -c:v libx264 -c:a flac");
+        let times = |f: &Path| {
+            let out = Command::new(tool("ffprobe.exe")).args(["-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0"]).arg(f).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim_matches([',', ' ', '\r']).parse::<f64>().ok()).collect::<Vec<_>>()
+        };
+        let was = times(&src);
+        assert_eq!(was.len(), 12);
+        for (f, goal) in [(H264, Goal::High), (H264, Goal::Rate(400)), (H265, Goal::High), (H265, Goal::Rate(400)), (WebM, Goal::High), (ProRes, Goal::High)] {
+            let made = run(job(&src, f, goal));
+            let is = times(&made);
+            assert!(is.len() == 12 && was.iter().zip(&is).all(|(a, b)| (a - b).abs() < 0.003), "{f:?} {was:?} {is:?}");
+            assert!((onset(&made) - 0.5).abs() < 0.03, "{f:?} {}", onset(&made));
+        }
+        // No length in the file, as from a browser.
+        let live = d.make("live.webm", &format!("{CLIP} -c:v libvpx -b:v 2M -c:a libopus -live 1"));
+        assert_eq!(media::probe(&live).unwrap().length, 0.);
+        fits(&live, H264, 60_000, 0.85);
+        fits(&live, Mp3, 20_000, 0.85);
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn sound_alone_covers_and_depth() {
+        let d = Dir::new("sound");
+        let art = d.make("art.jpg", &format!("-f lavfi -i {QUARTERS} -frames:v 1"));
+        let song = d.make("song.mp3", &format!("-f lavfi -i sine=d=2 -i {} -map 0 -map 1 -c:v copy -disposition:v attached_pic -metadata artist=Someone", art.display()));
+        assert!(media::probe(&song).unwrap().video.is_none());
+        assert_eq!(try_run(&job(&song, H264, Goal::High)), Err("There's no picture in it".into()));
+        for (f, goal) in [(M4a, Goal::High), (Mp3, Goal::Medium), (Wav, Goal::High), (M4a, Goal::Bytes(20_000)), (Mp3, Goal::Rate(96))] {
+            let j = probe(&run(job(&song, f, goal)));
+            assert_eq!(stream(&j, "video")["disposition"]["attached_pic"] == 1, f != Wav && !matches!(goal, Goal::Bytes(_)), "{f:?} {goal:?}");
+            assert!(j["format"]["tags"].to_string().contains("Someone"));
+            assert!((secs(stream(&j, "audio")) - 2.).abs() < 0.08);
+        }
+        let deep = d.make("deep.flac", "-f lavfi -i sine=d=1:r=96000 -c:a flac -sample_fmt s32 -ac 6");
+        let j = probe(&run(job(&deep, Wav, Goal::High)));
+        assert_eq!(stream(&j, "audio")["codec_name"], "pcm_s24le");
+        for f in [Mp3, M4a] {
+            run(job(&deep, f, Goal::High));
+        }
+        let around = d.make("around.mkv", "-f lavfi -i testsrc2=s=64x64:d=1 -f lavfi -i sine=d=1:r=48000,aformat=channel_layouts=5.1(side) -c:v libx264 -c:a ac3");
+        for f in [WebM, H264, Mp3] {
+            run(job(&around, f, Goal::High));
+            run(job(&around, f, Goal::Bytes(30_000)));
+        }
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn hdr_stays_or_is_made_plain() {
+        let d = Dir::new("hdr");
+        let tags = "-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc";
+        let hdr = d.make("hdr.mp4", &format!("-f lavfi -i {QUARTERS},scale=out_color_matrix=bt2020,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc -c:v libx265 -x265-params log-level=error:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400 {tags}"));
+        let v = media::probe(&hdr).unwrap().video.unwrap();
+        assert!(v.hdr && v.deep);
+        for f in [H265, H264, WebM, Gif, Jpg, ProRes] {
+            let made = run(Job { size: Size::Short(101), ..job(&hdr, f, Goal::High) });
+            let j = probe(&made);
+            let v = stream(&j, "video");
+            println!("{f:?} {} {} {}", v["pix_fmt"], v["color_transfer"], v["side_data_list"]);
+            match f {
+                H265 => {
+                    assert_eq!((&v["pix_fmt"], &v["color_transfer"], &v["color_primaries"], &v["color_space"]), (&json!("yuv420p10le"), &json!("smpte2084"), &json!("bt2020"), &json!("bt2020nc")));
+                    assert!(made.exists() && String::from_utf8_lossy(&decode_info(&made)).contains("Mastering"));
+                }
+                ProRes => assert_eq!(v["color_transfer"], "smpte2084"),
+                H264 | WebM => assert_eq!((&v["pix_fmt"], &v["color_transfer"]), (&json!("yuv420p"), &json!("bt709"))),
+                _ => assert_ne!(v["color_transfer"], "smpte2084"),
+            }
+        }
+        // 10 bits without HDR stay so.
+        let deep = d.make("deep.mkv", "-f lavfi -i testsrc2=s=160x120:d=0.5 -c:v libx264 -pix_fmt yuv420p10le");
+        assert_eq!(stream(&probe(&run(job(&deep, H265, Goal::Medium))), "video")["pix_fmt"], "yuv420p10le");
+        assert_eq!(stream(&probe(&run(job(&deep, H264, Goal::Medium))), "video")["pix_fmt"], "yuv420p");
+    }
+
+    fn decode_info(file: &Path) -> Vec<u8> {
+        Command::new(tool("ffprobe.exe")).args(["-v", "error", "-show_frames", "-read_intervals", "%+#1"]).arg(file).output().unwrap().stdout
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn transparency() {
+        let d = Dir::new("alpha");
+        // Left half clear, over a hidden red; right half blue.
+        let look = "color=red:s=160x120:d=1:r=10,format=rgba,colorchannelmixer=aa=0,drawbox=x=80:y=0:w=80:h=120:c=blue@1:t=fill:replace=1";
+        let mov = d.make("a.mov", &format!("-f lavfi -i {look} -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le"));
+        let png = d.make("a.png", &format!("-f lavfi -i {look} -frames:v 1"));
+        let webm = run(job(&mov, WebM, Goal::High));
+        assert!(media::probe(&webm).unwrap().video.unwrap().alpha);
+        for source in [&mov, &webm] {
+            for (f, goal) in [(WebM, Goal::High), (WebM, Goal::Bytes(20_000)), (ProRes, Goal::High), (Gif, Goal::High), (H264, Goal::High), (H265, Goal::Small)] {
+                let made = run(job(source, f, goal));
+                let (left, right) = (pixel(&made, 0.25, 0.5), pixel(&made, 0.75, 0.5));
+                assert!(near(right, BLUE) && right[3] > 240, "{f:?} {right:?}");
+                match f {
+                    H264 | H265 => assert!(near(left, [0; 3]), "{f:?} {left:?}"),
+                    _ => assert!(left[3] < 15, "{f:?} {source:?} {left:?}"),
+                }
+            }
+        }
+        for f in [Jpg, Png, WebP] {
+            let made = run(job(&png, f, Goal::High));
+            let (left, right) = (pixel(&made, 0.25, 0.5), pixel(&made, 0.75, 0.5));
+            assert!(near(right, BLUE), "{f:?} {right:?}");
+            assert!(if f == Jpg { near(left, WHITE) } else { left[3] < 15 }, "{f:?} {left:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn photos_come_out_upright() {
+        let d = Dir::new("photo");
+        let flat = d.make("flat.jpg", &format!("-f lavfi -i {QUARTERS},format=yuvj444p -frames:v 1 -q:v 2"));
+        let bytes = fs::read(&flat).unwrap();
+        // How each of EXIF's ways to turn it should look.
+        for (way, want) in [(1, [RED, GREEN, BLUE, WHITE]), (3, [WHITE, BLUE, GREEN, RED]), (5, [RED, BLUE, GREEN, WHITE]), (6, [BLUE, RED, WHITE, GREEN]), (8, [GREEN, WHITE, RED, BLUE])] {
+            let photo = d.0.join(format!("way {way}.jpg"));
+            fs::write(&photo, [&bytes[..2], &exif_part(way), &bytes[2..]].concat()).unwrap();
+            let size = if way < 5 { (320, 200) } else { (200, 320) };
+            assert_eq!(media::probe(&photo).unwrap().video.map(|v| (v.width as u64, v.height as u64)), Some(size));
+            for (f, goal) in [(Jpg, Goal::High), (Jpg, Goal::Bytes(6000)), (Png, Goal::High), (WebP, Goal::Medium)] {
+                let made = run(job(&photo, f, goal));
+                assert_eq!(wh(&made), size);
+                corners(&made, want);
+                let raw = fs::read(&made).unwrap();
+                assert!(!raw.windows(6).any(|w| w == b"SECRET"));
+                assert_eq!(raw.windows(3).any(|w| w == b"Cam"), f == Jpg);
+                if let Goal::Bytes(n) = goal {
+                    assert!(raw.len() as u64 <= n);
+                }
+            }
+            // The upper left, from an odd pixel, bigger.
+            let made = run(Job { crop: Some([0.01, 0.01, 0.4, 0.4]), size: Size::Exact(333, 0), ..job(&photo, Jpg, Goal::High) });
+            assert_eq!(wh(&made).0, 333);
+            corners(&made, [want[0]; 4]);
+        }
+        let made = run(Job { crop: Some([0.5, 0., 0.5, 0.25]), ..job(&flat, Png, Goal::High) });
+        assert_eq!(wh(&made), (160, 50));
+        corners(&made, [GREEN; 4]);
+        assert_eq!([(80, 0), (0, 33), (0, 0)].map(|(w, h)| wh(&run(Job { size: Size::Exact(w, h), ..job(&flat, WebP, Goal::High) }))), [(80, 50), (53, 33), (320, 200)]);
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn moving_gif_to_webp() {
+        let d = Dir::new("gif");
+        let gif = d.make("a.gif", "-f lavfi -i testsrc2=s=120x90:d=1:r=10");
+        let count = |f: &Path| fs::read(f).unwrap().windows(4).filter(|w| w == b"ANMF").count();
+        assert_eq!(count(&run(job(&gif, WebP, Goal::Medium))), 10);
+        assert_eq!(count(&fits(&gif, WebP, 25_000, 0.8)), 10);
+        assert_eq!(wh(&run(job(&gif, Jpg, Goal::Medium))), (120, 90));
+        assert_eq!(probe(&run(job(&gif, Gif, Goal::Medium)))["streams"][0]["nb_read_frames"], "10");
+        run(job(&gif, H264, Goal::Medium));
+        let big = d.make("big.mkv", "-f lavfi -i testsrc2=s=1280x720:d=0.5:r=60 -c:v libx264 -preset ultrafast");
+        assert_eq!(wh(&run(job(&big, Gif, Goal::High))), (640, 360));
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn names_are_safe_and_nothing_is_overwritten() {
+        let d = Dir::new("names");
+        let odd = Dir(d.0.join("%03d שלום, 'x' [1]"));
+        fs::create_dir_all(&odd.0).unwrap();
+        let png = d.make("p.png", "-f lavfi -i testsrc2=s=64x64 -frames:v 1");
+        let clip = d.make("c.mp4", "-f lavfi -i testsrc2=s=64x64:d=0.3 -f lavfi -i sine=d=0.3");
+        for stem in ["-i", "100%", "a%d", "%03d", "it's [a], b;c=d", "שלום עולם", "a b  c", "#x & y^"] {
+            let (p, c) = (odd.0.join(format!("{stem}.png")), odd.0.join(format!("{stem}.mp4")));
+            fs::copy(&png, &p).unwrap();
+            fs::copy(&clip, &c).unwrap();
+            for f in [Jpg, WebP] {
+                assert_eq!(run(job(&p, f, Goal::Medium)), odd.0.join(format!("{stem}.{}", f.ext())));
+            }
+            for (f, goal) in [(WebM, Goal::Rate(100)), (H265, Goal::Bytes(20_000)), (Gif, Goal::High), (Mp3, Goal::High)] {
+                run(job(&c, f, goal));
+            }
+            assert_eq!(fs::read(&c).unwrap(), fs::read(&clip).unwrap());
+        }
+        assert!(odd.leftovers().is_empty());
+
+        // The source itself, then one that's there.
+        let before = fs::read(&clip).unwrap();
+        fs::write(d.0.join("c 3.mp4"), "mine").unwrap();
+        assert_eq!(run(job(&clip, H264, Goal::Small)), d.0.join("c 2.mp4"));
+        assert_eq!(run(job(&clip, H264, Goal::Small)), d.0.join("c 4.mp4"));
+        assert_eq!(fs::read(&clip).unwrap(), before);
+        assert_eq!(fs::read(d.0.join("c 3.mp4")).unwrap(), b"mine");
+        // Many at once each get their own.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| run(job(&clip, Wav, Goal::High)));
+            }
+        });
+        assert_eq!(d.names().iter().filter(|n| n.ends_with(".wav")).count(), 8);
+
+        let info = media::probe(&clip).unwrap();
+        let gone = convert(&tool("ffmpeg.exe"), &info, &job(&d.0.join("gone.mp4"), Mp3, Goal::High), &|_| {}, &mut |_| {});
+        assert_eq!(gone, Err("The file isn't there any more".into()));
+        let junk = d.0.join("junk.mp4");
+        fs::write(&junk, vec![7; 5000]).unwrap();
+        let bad = convert(&tool("ffmpeg.exe"), &info, &job(&junk, H264, Goal::High), &|_| {}, &mut |_| {});
+        println!("{bad:?}");
+        assert!(bad.unwrap_err().contains("damaged"));
+        assert!(d.leftovers().is_empty(), "{:?}", d.names());
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn killed_it_leaves_nothing() {
+        let d = Dir::new("killed");
+        let clip = d.make("c.mkv", "-f lavfi -i testsrc2=s=1280x720:d=4:r=60,noise=alls=30:allf=t -c:v libx264 -preset ultrafast");
+        let info = media::probe(&clip).unwrap();
+        // In the only pass, in the first of two and in the second.
+        for (goal, nth) in [(Goal::High, 1), (Goal::Bytes(500_000), 1), (Goal::Bytes(500_000), 2)] {
+            let (count, dirs) = (RefCell::new(0), RefCell::new(String::new()));
+            let made = convert(
+                &tool("ffmpeg.exe"),
+                &info,
+                &job(&clip, H265, goal),
+                &|child| {
+                    *count.borrow_mut() += 1;
+                    if *count.borrow() == nth {
+                        *dirs.borrow_mut() = d.leftovers().join("");
+                        let id = child.id();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(400));
+                            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+                            unsafe {
+                                let h = OpenProcess(PROCESS_TERMINATE, 0, id);
+                                TerminateProcess(h, 1);
+                                windows_sys::Win32::Foundation::CloseHandle(h);
+                            }
+                        });
+                    }
+                },
+                &mut |_| {},
+            );
+            assert_eq!(made, Err("It was stopped".into()));
+            assert_eq!(*count.borrow(), nth);
+            assert_eq!(d.names(), ["c.mkv"]);
+            let part = dirs.borrow().trim_end_matches(".part").to_string();
+            assert!(!part.is_empty() && !std::env::temp_dir().join(part).exists());
+        }
+    }
+}

@@ -5,7 +5,6 @@ use super::store::{self, Entry, State};
 use super::{ask, Do};
 use crate::icons::icon;
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
-use crate::spotlight::control::Mode;
 use crate::spotlight::keys::{self, Command};
 use crate::spotlight::views::{ago, key_hint};
 use crate::{actions, bindings};
@@ -50,6 +49,7 @@ fn title(e: &Entry) -> (String, bool) {
     match best(e).lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(line) => (line.chars().take(200).collect(), true),
         None if e.state == State::Working => ("Transcribing…".into(), false),
+        None if e.state == State::Cancelled => ("Cancelled".into(), false),
         None => ("No text".into(), false),
     }
 }
@@ -91,6 +91,7 @@ fn sections(e: &Entry) -> (Vec<Section<'_>>, Option<String>) {
     let note = match &e.state {
         State::Working => Some("Transcribing…".into()),
         State::Failed(why) => Some(why.clone()),
+        State::Cancelled => Some("Cancelled".into()),
         State::Done if same => Some("Nothing to correct".into()),
         State::Done if shown.is_empty() => Some("No text".into()),
         State::Done => None,
@@ -538,7 +539,7 @@ impl Render for Dictation {
             None => div().size_full().py(px(LIST_PAD)).child(list).into_any_element(),
         };
         chrome::frame(cx)
-            .child(chrome::header("mic", &self.input, Mode::Dictation, vec![], cx))
+            .child(chrome::header("mic", &self.input, vec![], cx))
             .child(chrome::line(cx))
             .child(chrome::body(list, preview, cx))
             .child(chrome::line(cx))
@@ -573,6 +574,7 @@ mod tests {
         assert_eq!(title(&entry("raw words", " ", "", State::Working)), ("raw words".into(), true));
         assert_eq!(title(&entry("", "", "", State::Working)), ("Transcribing…".into(), false));
         assert_eq!(title(&entry("", "", "", State::Failed("no".into()))), ("No text".into(), false));
+        assert_eq!(title(&entry("", "", "", State::Cancelled)), ("Cancelled".into(), false));
     }
 
     #[test]
@@ -595,5 +597,6 @@ mod tests {
         assert_eq!(shown("yes", "", State::Done), (raw.clone(), None));
         assert_eq!(shown("yes", "", State::Failed("No key.".into())), (raw, Some("No key.".into())));
         assert_eq!(shown("", "", State::Working), (vec![], Some("Transcribing…".into())));
+        assert_eq!(shown("", "", State::Cancelled), (vec![], Some("Cancelled".into())));
     }
 }

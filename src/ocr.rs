@@ -92,7 +92,7 @@ pub fn used_this_month() -> u32 {
 fn reserve_call(limit: u32) -> Result<u32, String> {
     let used = used_this_month();
     if used >= limit {
-        return Err(format!("Monthly Vision limit reached ({used}/{limit}). Raise it in Settings if billing allows."));
+        return Err(format!("Monthly Vision limit reached ({used}/{limit}). See Settings → OCR."));
     }
     let month = this_month();
     let old = crate::settings::read_with_legacy("drawer-usage.ini", "langswap-usage.ini").ok_or(()).unwrap_or_default();
@@ -110,7 +110,7 @@ fn reserve_call(limit: u32) -> Result<u32, String> {
 /// OCRs a PNG; returns the text (empty if none was found). Blocks.
 pub fn vision(png: &[u8], cfg: &Settings) -> Result<String, String> {
     if !cfg.vision_key.is_set() {
-        return Err("Set a Google Cloud Vision API key in Settings".into());
+        return Err("Set a Google Cloud Vision API key. See Settings → OCR.".into());
     }
     let n = reserve_call(cfg.vision_limit)?;
     crate::log!("Vision call {n}/{} this month, {} KB image", cfg.vision_limit, png.len() / 1024);

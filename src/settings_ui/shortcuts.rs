@@ -223,7 +223,7 @@ fn hotkey_row(item: Saved) -> SettingItem {
             .min_w_0()
             .gap_1()
             .child(div().text_sm().truncate().child(item.title.clone()))
-            .children(chips(off, "Enable in this program", move |exe, cx| update(cx, |s| remove_rule(&mut s.shortcuts_off, &chip_id, exe)), cx));
+            .children(chips(off, "Enable in this program", move |exe, _, cx| update(cx, |s| remove_rule(&mut s.shortcuts_off, &chip_id, exe)), cx));
         let disable = tool("off-add", "ban", "Disable while a program is focused").on_click(move |_, window, cx| {
             let id = add_id.clone();
             picker::pick_program(window, cx, move |exe, _, cx| update(cx, |s| add_rule(&mut s.shortcuts_off, &id, &exe)));

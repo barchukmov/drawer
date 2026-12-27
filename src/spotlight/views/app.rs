@@ -1,4 +1,4 @@
-//! Installed apps: the app's own icon, name over where it lives.
+//! Installed apps: the app's own icon and its name.
 
 use crate::spotlight::item::Item;
 use crate::spotlight::sources::apps::AppHit;

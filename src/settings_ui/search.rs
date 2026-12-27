@@ -1,14 +1,13 @@
 //! Settings → Search: the bias list (pins, nicknames, folders up and down),
 //! as the search bar also edits it.
 
-use super::fields::{button_row, path_field, pick_path};
+use super::fields::{button_row, pick_path, program_field};
 use super::rows::{row, titled, tool};
 use super::{picker, reveal};
 use crate::actions;
 use crate::bindings::move_to;
 use crate::icons::{icon, nick_icon};
 use crate::spotlight::bias::{self, Bias, Nick, Saved};
-use crate::spotlight::history;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -35,7 +34,7 @@ pub fn init(cx: &mut App) {
 
 /// Saves a change to the bias list and redraws. A failure is shown and
 /// returned as false.
-fn try_change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias) -> Result<(), String>) -> bool {
+pub(super) fn try_change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias) -> Result<(), String>) -> bool {
     let mut done = Ok(());
     let saved = bias::update(|b| done = f(b));
     let r = saved.and(done);
@@ -117,7 +116,7 @@ fn same_nick(a: &str, b: &str) -> bool {
 
 /// A nickname as typed, with single spaces; not empty, and not one that
 /// names something already (other than `except`).
-fn check_nick(b: &Bias, typed: &str, except: Option<&str>) -> Result<String, String> {
+pub(super) fn check_nick(b: &Bias, typed: &str, except: Option<&str>) -> Result<String, String> {
     let nick = typed.split_whitespace().collect::<Vec<_>>().join(" ");
     if nick.is_empty() {
         return Err("A nickname can't be empty.".into());
@@ -150,9 +149,10 @@ fn is_icon_file(path: &str) -> bool {
 
 type OnCommit = dyn Fn(String, bool, &Entity<InputState>, &mut Window, &mut App);
 
-/// An input for a nickname. Enter, or leaving it, calls `commit` with the
+/// An input for a name. Enter, or leaving it, calls `commit` with the
 /// text (and whether it was Enter); Esc calls `cancel`.
-fn nick_input(
+pub(super) fn name_input(
+    label: &'static str,
     key: String,
     value: &str,
     focus: bool,
@@ -163,7 +163,7 @@ fn nick_input(
 ) -> impl IntoElement {
     let value = value.to_string();
     let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Nickname").default_value(value));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(label).default_value(value));
         let sub = window.subscribe(&input, cx, move |input, ev: &InputEvent, window, cx| {
             let enter = matches!(ev, InputEvent::PressEnter { .. });
             if enter || matches!(ev, InputEvent::Blur) {
@@ -192,7 +192,7 @@ fn nick_input(
                 window.blur(cx);
             }
         })
-        .child(Input::new(&input).aria_label("Nickname"))
+        .child(Input::new(&input).aria_label(label))
 }
 
 /// A nickname's picture: the one set, else its item's own.
@@ -242,7 +242,8 @@ fn nick_row(i: usize, n: &Nick) -> SettingItem {
     let (id, keywords) = (SharedString::from(format!("nick-{}", n.nick)), [NICKS.to_string(), n.nick.clone(), n.item.title.clone()]);
     SettingItem::render(move |_, window, cx| {
         let (old, back, gone) = (n.nick.clone(), n.nick.clone(), n.nick.clone());
-        let input = nick_input(
+        let input = name_input(
+            "Nickname",
             format!("nick-input-{}", n.nick),
             &n.nick,
             false,
@@ -276,7 +277,8 @@ fn new_nick_row(item: &Saved) -> SettingItem {
     let item = item.clone();
     SettingItem::render(move |_, window, cx| {
         let saved = item.clone();
-        let input = nick_input(
+        let input = name_input(
+            "Nickname",
             format!("new-nick-{}", item.id),
             "",
             true,
@@ -377,12 +379,7 @@ fn buried_folders_group(b: &Bias) -> SettingGroup {
 
 pub fn page(cx: &App) -> SettingPage {
     let b = bias::current();
-    let reset = add_row("Ranking", "Reset all ranks", "rotate-ccw", |window, cx| {
-        if let Err(e) = history::reset_all() {
-            window.push_notification(Notification::error(e), cx);
-        }
-        window.refresh();
-    });
+    let ranks = add_row("Ranking", "Show ranking…", "list-ordered", super::ranking::show);
     let clear = add_row("Recent searches", "Clear recent searches", "rotate-ccw", |window, cx| {
         if let Err(e) = crate::spotlight::recent::clear() {
             window.push_notification(Notification::error(e), cx);
@@ -394,9 +391,9 @@ pub fn page(cx: &App) -> SettingPage {
         favorites_group(&b),
         buried_folders_group(&b),
         buried_items_group(&b),
-        SettingGroup::new().title("Ranking").item(reset),
+        SettingGroup::new().title("Ranking").item(ranks),
         SettingGroup::new().title("Recent searches").item(clear),
-        SettingGroup::new().title("Everything").item(path_field("Everything.exe", |s| s.everything_exe.clone(), |s, v| s.everything_exe = v)),
+        SettingGroup::new().title("Everything").item(program_field(&crate::programs::EVERYTHING)),
     ])
 }
 

@@ -1,6 +1,8 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
 use crate::bindings::{self, Binding, Where};
+use crate::programs;
+use crate::saved_texts::{self, SavedText};
 use crate::spotlight::bias::Saved;
 use crate::spotlight::keys;
 use std::collections::HashMap;
@@ -89,6 +91,8 @@ pub fn is_off(rules: &[OffRule], exe: &str, item: &str) -> bool {
 
 /// Actions added after shortcuts were first saved.
 const NEW_ACTIONS: [&str; 3] = ["clipboard", "screenshot", "dictate"];
+/// The same for the windows' own keys (`spotlight::keys`).
+const NEW_KEYS: [&str; 2] = ["search:copy-url", "clipboard:save"];
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -104,6 +108,8 @@ pub struct Settings {
     pub clip_history: bool,
     /// Copies kept, besides the pinned.
     pub clip_keep: u32,
+    /// Texts to copy by name, in the user's order.
+    pub saved_texts: Vec<SavedText>,
     /// Clean up what's dictated before pasting it.
     pub dictation_clean: bool,
     /// Dictations kept, with their recordings.
@@ -139,9 +145,13 @@ pub struct Settings {
     pub anthropic_key: Secret,
     pub anthropic_model: String,
 
+    /// Paths of the programs in `programs`; empty = Drawer looks for them.
     pub everything_exe: String,
     pub seven_zip: String,
     pub zed_exe: String,
+    pub ffmpeg_exe: String,
+    pub yt_dlp_exe: String,
+    pub node_exe: String,
     /// Shortcuts that are off while a program is focused.
     pub shortcuts_off: Vec<OffRule>,
 }
@@ -196,12 +206,13 @@ pub fn default_model_path() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            bindings: bindings::migrate(&HashMap::new(), &crate::tools::default_everything()),
+            bindings: bindings::migrate(&HashMap::new(), &programs::default_everything().to_string_lossy()),
             search_bindings: keys::defaults(keys::SEARCH),
             clip_bindings: keys::defaults(keys::CLIPBOARD),
             dictation_bindings: keys::defaults(keys::DICTATION),
             clip_history: true,
             clip_keep: 500,
+            saved_texts: Vec::new(),
             dictation_clean: true,
             dictation_keep: 200,
             speech_dll: String::new(),
@@ -214,16 +225,19 @@ impl Default for Settings {
             vision_limit: 1000,
             engine: Engine::Auto,
             llama_server: String::new(),
-            fluid_model: default_model_path(),
+            fluid_model: String::new(),
             fluid_port: 47611,
             fluid_idle_min: 15,
             gemini_key: Secret::default(),
             gemini_model: "gemini-2.5-flash".into(),
             anthropic_key: Secret::default(),
             anthropic_model: "claude-haiku-5-5".into(),
-            everything_exe: crate::tools::default_everything(),
-            seven_zip: crate::tools::default_seven_zip(),
-            zed_exe: crate::tools::default_zed(),
+            everything_exe: String::new(),
+            seven_zip: String::new(),
+            zed_exe: String::new(),
+            ffmpeg_exe: String::new(),
+            yt_dlp_exe: String::new(),
+            node_exe: String::new(),
             shortcuts_off: OffRule::from_terminal_skip("AfterFX.exe"),
         }
     }
@@ -333,6 +347,8 @@ fn parse(text: &str) -> Settings {
             "clipboard_shortcuts_saved" => clip_saved = true,
             "clipboard_history" => s.clip_history = v == "1",
             "clipboard_keep" => s.clip_keep = v.parse().unwrap_or(s.clip_keep),
+            saved_texts::KEY => s.saved_texts.extend(saved_texts::parse(v)),
+            saved_texts::ITEM_KEY => s.saved_texts.extend(saved_texts::parse_item(v)),
             "dictation_cleanup" => s.dictation_clean = v == "1",
             "dictation_keep" => s.dictation_keep = v.parse().unwrap_or(s.dictation_keep),
             "speech_engine" => s.speech_dll = v.into(),
@@ -348,16 +364,19 @@ fn parse(text: &str) -> Settings {
             "vision_limit" => s.vision_limit = v.parse().unwrap_or(s.vision_limit),
             "cleanup_engine" => s.engine = Engine::parse(v).unwrap_or(s.engine),
             "llama_server" => s.llama_server = v.into(),
-            "fluid_model" if !v.is_empty() => s.fluid_model = v.into(),
+            "fluid_model" => s.fluid_model = programs::saved_path(v, default_model_path().as_ref()),
             "fluid_port" => s.fluid_port = v.parse().unwrap_or(s.fluid_port),
             "fluid_idle_minutes" => s.fluid_idle_min = v.parse().unwrap_or(s.fluid_idle_min),
             "gemini_key" => s.gemini_key = Secret(v.into()),
             "gemini_model" if !v.is_empty() => s.gemini_model = v.into(),
             "anthropic_key" => s.anthropic_key = Secret(v.into()),
             "anthropic_model" if !v.is_empty() => s.anthropic_model = v.into(),
-            "zed_exe" if !v.is_empty() => s.zed_exe = v.into(),
-            "everything_exe" if !v.is_empty() => s.everything_exe = v.into(),
-            "seven_zip" if !v.is_empty() => s.seven_zip = v.into(),
+            "zed_exe" => s.zed_exe = programs::saved_path(v, &programs::default_zed()),
+            "everything_exe" => s.everything_exe = programs::saved_path(v, &programs::default_everything()),
+            "seven_zip" => s.seven_zip = programs::saved_path(v, &programs::default_seven_zip()),
+            "ffmpeg_exe" => s.ffmpeg_exe = v.into(),
+            "yt_dlp_exe" => s.yt_dlp_exe = v.into(),
+            "node_exe" => s.node_exe = v.into(),
             "shortcut_off" => off.extend(OffRule::parse(v)),
             "shortcuts_off_saved" => off_saved = true,
             // before rules for any shortcut, only the terminal one had them
@@ -371,7 +390,7 @@ fn parse(text: &str) -> Settings {
     if search_saved {
         s.search_bindings = search;
     }
-    s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, &s.everything_exe) };
+    s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, &programs::everything_path(&s).to_string_lossy()) };
     if clip_saved {
         s.clip_bindings = keys::upgrade(clip).into_iter().filter(|b| keys::exists(&b.item)).collect();
         // The first of the new ones, from before they were noted.
@@ -379,6 +398,15 @@ fn parse(text: &str) -> Settings {
     }
     if dictation_saved {
         s.dictation_bindings = dictation;
+    }
+    // Keys newer than the file too, as for the actions below.
+    for (source, list, saved) in [(keys::SEARCH, &mut s.search_bindings, search_saved), (keys::CLIPBOARD, &mut s.clip_bindings, clip_saved)] {
+        for b in keys::defaults(source) {
+            let new = saved && NEW_KEYS.contains(&b.item.id.as_str()) && !known.contains(&b.item.id);
+            if new && !s.bindings.iter().chain(list.iter()).any(|x| x.hotkey == b.hotkey || x.item.id == b.item.id) {
+                list.push(b);
+            }
+        }
     }
     // Actions newer than the file get their shortcut, unless the keys are
     // taken or it was removed since.
@@ -392,7 +420,7 @@ fn parse(text: &str) -> Settings {
             _ => {}
         }
     }
-    let everything = bindings::everything(&s.everything_exe);
+    let everything = bindings::everything(&programs::everything_path(&s).to_string_lossy());
     for b in s.bindings.iter_mut().filter(|b| b.item.id == bindings::OLD_EVERYTHING) {
         b.item = everything.clone();
     }
@@ -430,7 +458,7 @@ fn to_text(s: &Settings) -> String {
     for b in &s.dictation_bindings {
         shortcuts += &format!("; {}\ndictation_shortcut={}\n", describe(b.hotkey), bindings::format(b));
     }
-    shortcuts += &format!("\n; Actions that got their first shortcut already\nshortcuts_known={}\n", NEW_ACTIONS.join(","));
+    shortcuts += &format!("\n; Actions that got their first shortcut already\nshortcuts_known={}\n", [&NEW_ACTIONS[..], &NEW_KEYS].concat().join(","));
     shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id>\nshortcuts_off_saved=1\n";
     // A removed shortcut takes its programs with it, wherever it was removed.
     for r in s.shortcuts_off.iter().filter(|r| bindings::of(&s.bindings, &r.item).is_some()) {
@@ -457,11 +485,13 @@ fn to_text(s: &Settings) -> String {
             s.vision_key.0, s.vision_langs, s.vision_limit, s.engine.name(), s.llama_server, s.fluid_model,
             s.fluid_port, s.fluid_idle_min, s.gemini_key.0, s.gemini_model, s.anthropic_key.0, s.anthropic_model
         )
-        + "\n; Tools\n"
+        + "\n; Programs. Empty paths: Drawer looks for them.\n"
         + &format!(
-            "everything_exe={}\nseven_zip={}\nzed_exe={}\nclipboard_history={}\nclipboard_keep={}\n",
-            s.everything_exe, s.seven_zip, s.zed_exe, s.clip_history as u8, s.clip_keep
+            "everything_exe={}\nseven_zip={}\nzed_exe={}\nffmpeg_exe={}\nyt_dlp_exe={}\nnode_exe={}\nclipboard_history={}\nclipboard_keep={}\n",
+            s.everything_exe, s.seven_zip, s.zed_exe, s.ffmpeg_exe, s.yt_dlp_exe, s.node_exe, s.clip_history as u8, s.clip_keep
         )
+        + "\n; To copy by name: saved_text=<name><TAB><text>, or saved_item=<JSON> if it's more than a line\n"
+        + &s.saved_texts.iter().map(|t| saved_texts::line(t) + "\n").collect::<String>()
         + "\n; Dictation. Empty paths: where FluidVoice has them.\n"
         + &format!("dictation_cleanup={}\ndictation_keep={}\nspeech_engine={}\nspeech_model={}\n", s.dictation_clean as u8, s.dictation_keep, s.speech_dll, s.speech_model)
         + &shortcuts
@@ -551,13 +581,22 @@ mod tests {
         }
         assert_eq!(hotkey_of(&s, "search-bar"), Some(Hotkey { mods: MOD_ALT, vk: VK_SPACE as u32 }));
         assert_eq!(hotkey_of(&s, "settings"), None);
-        let everything = bindings::everything(&crate::tools::default_everything());
+        let everything = bindings::everything(&programs::everything_path(&s).to_string_lossy());
         assert_eq!(s.bindings.iter().find(|b| b.item == everything).map(|b| b.hotkey), Some(Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }));
         assert_eq!(hotkey_of(&s, "clipboard"), Some(Hotkey { mods: CTRL_ALT, vk: 'V' as u32 }));
         assert_eq!(hotkey_of(&s, "screenshot"), Some(Hotkey { mods: CTRL_ALT, vk: 'S' as u32 }));
         assert_eq!(hotkey_of(&s, "dictate"), Some(Hotkey { mods: CTRL_ALT, vk: 'D' as u32 }));
         assert_eq!(s.dictation_bindings, keys::defaults(keys::DICTATION));
         assert_eq!(s.bindings.len(), 13);
+    }
+
+    #[test]
+    fn default_paths_were_never_chosen() {
+        let zed = programs::default_zed();
+        let s = parse(&format!("zed_exe={}\nfluid_model={}\nseven_zip=D:\\7\\7zG.exe\nffmpeg_exe=D:\\f f\\ffmpeg.exe\n", zed.display(), default_model_path()));
+        assert!(s.zed_exe.is_empty() && s.fluid_model.is_empty() && s.everything_exe.is_empty());
+        let again = parse(&to_text(&s));
+        assert_eq!((again.seven_zip.as_str(), again.ffmpeg_exe.as_str(), again.zed_exe.as_str()), (r"D:\7\7zG.exe", r"D:\f f\ffmpeg.exe", ""));
     }
 
     #[test]
@@ -647,6 +686,19 @@ mod tests {
     }
 
     #[test]
+    fn new_keys_of_a_window_come_once() {
+        let save = Hotkey { mods: MOD_CONTROL, vk: 'S' as u32 };
+        let old = "shortcuts_saved=1\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,80\tclipboard\tclipboard:pin\tPin\n";
+        let mut s = parse(old);
+        assert_eq!((s.clip_bindings.len(), s.shortcut_of("clipboard:save")), (2, Some(save)));
+        s.unbind(&s.clip_bindings[1].item.clone());
+        assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings); // removed for good
+        // not from something else the user gave these keys
+        let s = parse(&format!("{old}clipboard_shortcut=2,83\tclipboard\tclipboard:remove\tRemove\n"));
+        assert_eq!(s.shortcut_of("clipboard:save"), None);
+    }
+
+    #[test]
     fn new_actions_get_their_shortcut_once() {
         let action = |id: &str| actions::saved(actions::find(id).unwrap());
         let (d, shot) = (Hotkey { mods: CTRL_ALT, vk: 'D' as u32 }, Hotkey { mods: CTRL_ALT, vk: 'S' as u32 });
@@ -679,8 +731,18 @@ mod tests {
         assert_eq!(s.shortcut_of("clipboard:pin"), Some(Hotkey { mods: MOD_CONTROL, vk: 'P' as u32 }));
         assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings);
         // one we don't know goes, also with nothing to rename
-        let s = parse("clipboard_shortcuts_saved=1\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n");
+        let s = parse("shortcuts_known=clipboard:save\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n");
         assert!(s.clip_bindings.is_empty());
+    }
+
+    #[test]
+    fn saved_texts_round_trip() {
+        let mut s = parse("");
+        assert!(s.saved_texts.is_empty());
+        for (name, text) in [("notes", "https://example.com/?key=a#+$7=;"), ("two lines", "a = 1\n; b\n"), ("Work mail", "me@example.com")] {
+            s.saved_texts.push(SavedText::plain(name, text));
+        }
+        assert_eq!(parse(&to_text(&s)).saved_texts, s.saved_texts);
     }
 
     #[test]

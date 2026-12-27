@@ -11,7 +11,7 @@ pub struct Action;
 
 impl ItemView for Action {
     fn row(&self, item: &Item, cx: &App) -> AnyElement {
-        let Some(ActionHit(a)) = item.data::<ActionHit>() else { return super::plain::Plain.row(item, cx) };
+        let Some(&ActionHit(icon)) = item.data::<ActionHit>() else { return super::plain::Plain.row(item, cx) };
         h_flex()
             .flex_1()
             .min_w_0()
@@ -26,7 +26,7 @@ impl ItemView for Action {
                     .justify_center()
                     .rounded(px(6.))
                     .bg(cx.theme().primary.opacity(0.14))
-                    .child(super::icon(a.icon).size(px(16.)).text_color(cx.theme().primary))
+                    .child(super::icon(icon).size(px(16.)).text_color(cx.theme().primary))
                     .into_any_element()
             }))
             .child(super::two_lines(item, cx))

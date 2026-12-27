@@ -81,9 +81,11 @@ pub enum Do {
     Clear,
     /// CopyQ's history comes in.
     ImportCopyq,
+    /// One of the user's saved items (`crate::saved_texts`), by name.
+    CopySaved,
 }
 
-const NAMES: [(Do, &str); 7] = [
+const NAMES: [(Do, &str); 8] = [
     (Do::Copy, "copy"),
     (Do::CopyPlain, "plain"),
     (Do::ReadImage, "read"),
@@ -91,6 +93,7 @@ const NAMES: [(Do, &str); 7] = [
     (Do::Remove, "remove"),
     (Do::Clear, "clear"),
     (Do::ImportCopyq, "import-copyq"),
+    (Do::CopySaved, "saved"),
 ];
 
 /// Something to do with an entry, by id.
@@ -113,9 +116,11 @@ pub fn asked(tray: HWND, bytes: &[u8]) -> bool {
     let Some(&(what, _)) = NAMES.iter().find(|n| n.1 == name) else { return false };
     let valid = match what {
         Do::Clear | Do::ImportCopyq => id.is_empty(),
+        Do::CopySaved => crate::saved_texts::find(&crate::settings::get().saved_texts, id).is_some(),
         _ => store::is_id(id),
     };
-    if WORKER.get().is_none() || !valid {
+    // Saved items are in the settings, not in the history.
+    if !valid || WORKER.get().is_none() && what != Do::CopySaved {
         return false;
     }
     let mut queue = REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
@@ -141,6 +146,7 @@ pub fn next_request() -> Option<Request> {
 pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
     match what {
         Do::ImportCopyq => return import_copyq(),
+        Do::CopySaved => return copy_saved(hwnd, &id),
         Do::Clear => return with(true, |s| s.clear()),
         Do::Pin => return with(true, move |s| s.toggle_pin(&id)),
         Do::Remove => return with(true, move |s| s.remove(&id)),
@@ -168,6 +174,24 @@ pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
         return Err("Could not write the clipboard".into());
     }
     with(true, move |s| s.touch(&id))
+}
+
+/// Not a copy for the history: it has a place of its own.
+fn copy_saved(hwnd: HWND, name: &str) -> Result<(), String> {
+    let list = crate::settings::get().saved_texts;
+    let t = crate::saved_texts::find(&list, name).filter(|t| t.is_set()).ok_or("That saved item is gone.")?;
+    let formats = match t.entry() {
+        None => vec![(clip::CF_UNICODETEXT, utf16(&t.to_copy()))],
+        Some(e) if e.kind == Kind::Files && !background({ let files = e.files.clone(); move || files.iter().any(|f| std::path::Path::new(f).exists()) }) => {
+            return Err(format!("{} is gone.", e.files.join(", ")));
+        }
+        Some(e) => background(move || formats(&e, &crate::saved_texts::dir(), false))?,
+    };
+    if !clip::put(hwnd, &formats) {
+        return Err("Could not write the clipboard".into());
+    }
+    ui::notify(&format!("Copied\n{}", t.name), Toast::Info);
+    Ok(())
 }
 
 /// CopyQ's history, after ours. Keeps enough copies for all of it.

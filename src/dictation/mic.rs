@@ -4,7 +4,7 @@
 //! 16 kHz mono itself, and follows the default device.
 
 use super::wav::RATE;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -73,6 +73,20 @@ pub enum End {
     Gone,
 }
 
+/// How loud the last buffer was, 0 to 1000: for the toast.
+static LOUD: AtomicU32 = AtomicU32::new(0);
+
+pub fn loudness() -> f32 {
+    LOUD.load(Ordering::Relaxed) as f32 / 1000.
+}
+
+/// From a quiet room (0) to talking up (1), as ears take it.
+fn loudness_of(samples: &[i16]) -> f32 {
+    let sum: f64 = samples.iter().map(|&s| (s as f64).powi(2)).sum();
+    let rms = (sum / samples.len().max(1) as f64).sqrt() / 32768.;
+    ((20. * rms.max(1e-6).log10() + 52.) / 34.).clamp(0., 1.) as f32
+}
+
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
@@ -130,9 +144,9 @@ impl Mic {
 fn problem(what: &str, code: u32) -> String {
     crate::log!("microphone: {what} failed ({code})");
     if code == BAD_DEVICE || code == NO_DRIVER || unsafe { waveInGetNumDevs() } == 0 {
-        return "No microphone found. Plug one in, or choose one in Windows Settings → System → Sound.".into();
+        return "No microphone found. See Windows Settings → Sound.".into();
     }
-    format!("Could not use the microphone (error {code}). Check that Windows Settings → Privacy & security → Microphone lets desktop apps use it, and that no other program keeps it to itself.")
+    format!("Could not use the microphone (error {code}). See Windows Settings → Microphone.")
 }
 
 /// Records into `shared` until told to stop.
@@ -168,11 +182,13 @@ fn record(shared: &Shared, started: impl FnOnce()) -> Result<End, String> {
         let take = |i: usize| {
             let n = (&raw const (*hdr.add(i)).recorded).read_volatile() as usize / 2;
             let new = std::slice::from_raw_parts((*hdr.add(i)).data, n.min(BUFFER));
+            LOUD.store((loudness_of(new) * 1000.) as u32, Ordering::Relaxed);
             shared.samples.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(new);
         };
         let r = waveInStart(h);
         let mut next = 0;
         let mut result = if r == 0 { Ok(End::Stopped) } else { Err(problem("starting", r)) };
+        LOUD.store(0, Ordering::Relaxed);
         if r == 0 {
             started();
             let (t0, mut heard) = (Instant::now(), Instant::now());
@@ -222,6 +238,13 @@ fn record(shared: &Shared, started: impl FnOnce()) -> Result<End, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loudness_goes_from_silence_to_speech() {
+        assert_eq!((loudness_of(&[]), loudness_of(&[0; 800])), (0., 0.));
+        let (quiet, loud) = (loudness_of(&[600; 800]), loudness_of(&[4000; 800]));
+        assert!(0. < quiet && quiet < loud && loud < 1.0001, "{quiet} {loud}");
+    }
 
     #[test]
     fn laid_out_as_windows_has_them() {

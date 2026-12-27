@@ -39,7 +39,7 @@ fn finish<T: 'static>(picked: T, done: &Done<T>, window: &mut Window, cx: &mut A
 
 /// Shows a searchable list in a popup, its search box focused. Escape or a
 /// click outside closes it.
-fn open<D: ListDelegate>(delegate: D, placeholder: &'static str, footer: Option<Rc<dyn Fn() -> Button>>, window: &mut Window, cx: &mut App) {
+pub(super) fn open<D: ListDelegate>(delegate: D, placeholder: &'static str, footer: Option<Rc<dyn Fn() -> Button>>, window: &mut Window, cx: &mut App) {
     let list = cx.new(|cx| ListState::new(delegate, window, cx).searchable(true));
     list.update(cx, |l, cx| {
         let first = (l.delegate().items_count(0, cx) > 0).then(IndexPath::default);

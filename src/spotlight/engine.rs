@@ -182,13 +182,14 @@ impl Search {
     }
 }
 
-/// Whether the top result is plainly what was typed (its nickname, or an app
-/// or action with a word starting that way), so Enter can open it without
+/// Whether the top result is plainly what was typed (its nickname, what a
+/// pasted link is for, or an app,
+/// action or saved text with a word starting that way), so Enter can open it without
 /// waiting for the slower sources.
 pub fn sure(query: &str, items: &[Item]) -> bool {
     let Some(top) = items.first() else { return false };
-    let launches = matches!(top.source, super::sources::apps::NAME | crate::actions::SOURCE);
-    top.alias.is_some() || launches && fuzzy(query.trim(), &top.title).is_some_and(|m| m.score >= SURE)
+    let launches = matches!(top.source, super::sources::apps::NAME | crate::actions::SOURCE | crate::saved_texts::SOURCE);
+    top.alias.is_some() || top.source == crate::patterns::SOURCE || launches && fuzzy(query.trim(), &top.title).is_some_and(|m| m.score >= SURE)
 }
 
 /// A word-start match or better: where `rank::app_priority` gives its all.

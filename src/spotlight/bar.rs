@@ -1,11 +1,15 @@
 //! The search window's Search mode: the query box and, under it, the
-//! results; the window is only as tall as they need. It only wires the layers together: `engine`
+//! results; the window is only as tall as they need. A selected text or image
+//! file is previewed beside them (`preview`). It only wires the layers together: `engine`
 //! (sources + ranker) finds and orders, `views` draw, `chrome` frames.
 
 use super::bias;
 use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
 use super::control::Mode;
 use super::engine;
+use super::preview::{self, Content, Preview};
+use super::watch::Watch;
+use super::sources::everything::FileHit;
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::settings::{describe, Hotkey};
 use super::item::Item;
@@ -14,18 +18,24 @@ use super::rank::{Ranker, Relevance};
 use super::source::Activation;
 use super::view::Views;
 use gpui_kit::component::{
-    h_flex, ActiveTheme as _,
+    h_flex, v_flex, ActiveTheme as _,
     input::{InputEvent, InputState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const LIMIT: usize = 50;
 pub(crate) const WIDTH: f32 = 680.;
+/// A selection is looked at after this long, so the panel doesn't come and go
+/// while typing or passing over results.
+const SETTLE: Duration = Duration::from_millis(120);
 /// Rows shown before the list scrolls.
 const MAX_ROWS: usize = 8;
+const MENU_W: f32 = 240.;
+const MENU_ROW: f32 = 30.;
 /// Group name of a result row, so its buttons can show on hover.
 const ROW_GROUP: &str = "result-row";
 
@@ -48,6 +58,26 @@ fn folder_of(item: &Item) -> Option<String> {
     let hit = item.data::<super::sources::everything::FileHit>()?;
     let dir = if hit.is_dir { Some(hit.path.as_path()) } else { hit.path.parent() };
     dir.map(|d| d.display().to_string())
+}
+
+/// The files a result is dragged out as; none if it isn't any.
+fn dragged(item: &Item) -> Vec<std::path::PathBuf> {
+    match item.data::<FileHit>() {
+        Some(hit) => vec![hit.path.clone()],
+        None if item.source == crate::saved_texts::SOURCE => crate::saved_texts::files(&item.id),
+        None => Vec::new(),
+    }
+}
+
+/// A row's menu, while it's open.
+struct Menu {
+    /// The item it's about.
+    id: String,
+    /// What each entry does, its icon and its name.
+    entries: Vec<(Command, &'static str, &'static str)>,
+    at: Point<Pixels>,
+    /// The entry the arrow keys are on.
+    on: Option<usize>,
 }
 
 pub(crate) struct Bar {
@@ -74,6 +104,17 @@ pub(crate) struct Bar {
     /// An item is being opened on a launch thread.
     launching: bool,
     scroll: ScrollHandle,
+    /// The panel beside the results, when it's open.
+    preview: Option<Preview>,
+    /// Plays the preview, if it's a video or sound.
+    watch: Entity<Watch>,
+    /// The preview's side is open: from the first preview until the window
+    /// closes, whatever is selected, so the window doesn't go back and forth.
+    panel: bool,
+    /// The file being read for it.
+    looking: Option<preview::Key>,
+    _look: Option<Task<()>>,
+    menu: Option<Menu>,
     /// Typing a nickname for this item; the query to go back to.
     naming: Option<(Item, String)>,
     /// Recording a shortcut for this item. The keys go to `focus`
@@ -90,6 +131,9 @@ pub(crate) struct Bar {
     left: Option<Recall>,
     /// Where the mouse was last seen over a result.
     pointer: Option<Point<Pixels>>,
+    /// The item the mouse went to last (its id), if the selection hasn't
+    /// moved since: the preview is of this one.
+    hovered: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -139,6 +183,12 @@ impl Bar {
             _search: None,
             launching: false,
             scroll: ScrollHandle::new(),
+            preview: None,
+            watch: cx.new(|_| Watch::new(false)),
+            panel: false,
+            looking: None,
+            _look: None,
+            menu: None,
             naming: None,
             recording: None,
             focus: cx.focus_handle(),
@@ -147,6 +197,7 @@ impl Bar {
             browsing: None,
             left: None,
             pointer: None,
+            hovered: None,
             _subs: subs,
         };
         bar.read_shortcuts();
@@ -156,18 +207,26 @@ impl Bar {
     /// The window opened in this mode, or switched to it.
     pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.browsing, self.left) = (None, None);
+        (self.pointer, self.hovered) = (None, None);
         self.read_shortcuts();
         self.input.update(cx, |s, cx| {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
+        self.look(true, cx); // it may have been edited since
         cx.notify();
     }
 
     /// The window closed, or switched to the other mode.
     pub(crate) fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = false;
+        self.hovered = None;
+        (self.looking, self._look) = (None, None);
+        self.set_preview(None, cx);
+        cx.notify(); // narrow again, preview or not
         (self.browsing, self.left) = (None, None);
         self.launching = false;
+        self.menu = None;
         self.notice = None;
         self.enter = None;
         self.finish_recording(None, false, window, cx);
@@ -337,13 +396,100 @@ impl Bar {
         let keep = (self.moved && query == self.shown_for).then(|| self.items.get(self.selected).map(|i| i.id.clone())).flatten();
         if query != self.shown_for {
             self.moved = false; // it was in the rows this replaces
+            self.hovered = None;
         }
         self.items = outcome.items;
         self.errors = outcome.errors;
         self.shown_for = query;
         self.pending = pending;
+        if self.menu.as_ref().is_some_and(|m| !self.items.iter().any(|i| i.id == m.id)) {
+            self.menu = None;
+        }
         self.selected = keep.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
         self.scroll.scroll_to_item(self.selected);
+        self.look(false, cx);
+        cx.notify();
+    }
+
+    /// The mouse moved over a row.
+    fn hover(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.menu.is_none() && self.hovered.as_deref() != Some(id) {
+            self.hovered = Some(id.into());
+            self.look(false, cx);
+        }
+    }
+
+    /// The item to preview: the one the mouse is on, else the selected one.
+    fn looked_at(&self) -> Option<&Item> {
+        let hovered = self.hovered.as_ref().and_then(|id| self.items.iter().find(|i| i.id == *id));
+        hovered.or_else(|| self.items.get(self.selected))
+    }
+
+    /// What's looked at may have changed: opens, changes or closes the preview.
+    /// `again`: also if it's of this file already.
+    fn look(&mut self, again: bool, cx: &mut Context<Self>) {
+        let hit = self.looked_at().and_then(|i| i.data::<FileHit>()).filter(|h| preview::could(h));
+        let Some((key, size)) = hit.map(|h| (preview::key(h), h.size)) else {
+            self.looking = None;
+            self._look = None;
+            if self.items.is_empty() {
+                self.set_preview(None, cx);
+            } else if self.preview.is_some() {
+                self._look = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SETTLE).await;
+                    let _ = this.update(cx, |this, cx| this.set_preview(None, cx));
+                }));
+            }
+            return;
+        };
+        if self.looking.as_ref() == Some(&key) {
+            return;
+        }
+        if !again && self.preview.as_ref().is_some_and(|p| p.key == key) {
+            self.looking = None;
+            self._look = None;
+            return;
+        }
+        self.looking = Some(key.clone());
+        let open = self.panel;
+        let passing = self.hovered.is_some(); // the mouse, over rows on its way
+        let svg = cx.svg_renderer();
+        self._look = Some(cx.spawn(async move |this, cx| {
+            if !open || passing {
+                cx.background_executor().timer(SETTLE).await;
+            }
+            let load = Box::pin(preview::load(key.0.clone(), svg));
+            // The file before it stays meanwhile, unless this one is slow.
+            let slow = cx.background_executor().timer(Duration::from_millis(250));
+            let content = match futures::future::select(load, slow).await {
+                futures::future::Either::Left((content, _)) => content,
+                futures::future::Either::Right((_, load)) => {
+                    if open {
+                        let waiting = Preview { key: key.clone(), size, content: Content::Loading };
+                        let _ = this.update(cx, |this, cx| this.set_preview(Some(waiting), cx));
+                    }
+                    load.await
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.looking = None;
+                this.set_preview(content.map(|content| Preview { key, size, content }), cx);
+            });
+        }));
+    }
+
+    fn set_preview(&mut self, preview: Option<Preview>, cx: &mut Context<Self>) {
+        if self.preview.is_none() && preview.is_none() {
+            return;
+        }
+        self.panel |= preview.is_some();
+        match &preview {
+            Some(Preview { key, content: Content::Media(still), .. }) => self.watch.update(cx, |w, cx| w.show(key.0.clone(), still.clone(), true, cx)),
+            _ => self.watch.update(cx, |w, cx| w.clear(cx)),
+        }
+        if let Some(Preview { content: Content::Picture(old), .. }) = std::mem::replace(&mut self.preview, preview) {
+            cx.drop_image(old, None); // its texture, too
+        }
         cx.notify();
     }
 
@@ -357,8 +503,10 @@ impl Bar {
         }
         self.selected = ix.min(self.items.len() - 1);
         self.moved = true;
+        self.hovered = None;
         self.enter = None;
         self.scroll.scroll_to_item(self.selected);
+        self.look(false, cx);
         cx.notify();
     }
 
@@ -373,6 +521,7 @@ impl Bar {
         let mode = crate::actions::by_item_id(&item.id).filter(|_| item.source == crate::actions::SOURCE).and_then(|a| match a.id {
             "clipboard" => Some(Mode::Clipboard),
             "dictations" => Some(Mode::Dictation),
+            "convert" => Some(Mode::Convert),
             _ => None,
         });
         if let Some(mode) = mode {
@@ -427,6 +576,7 @@ impl Bar {
         self.ranker.rank(&self.shown_for, &mut self.items);
         self.selected = keep.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
         self.scroll.scroll_to_item(self.selected);
+        self.look(false, cx);
         cx.notify();
     }
 
@@ -434,6 +584,8 @@ impl Bar {
         let Some(item) = self.items.get(ix).cloned() else { return };
         self.selected = ix;
         self.moved = true;
+        self.hovered = None;
+        self.look(false, cx);
         let saved = bias::Saved { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
         let done = match action {
             Command::Pin => bias::update(|b| b.toggle_pin(saved)),
@@ -443,6 +595,30 @@ impl Bar {
                 None => Err(format!("{} isn't in a folder.", item.title)),
             },
             Command::ResetRank => super::history::reset(&item.id),
+            Command::Convert => {
+                if let Some(h) = item.data::<FileHit>() {
+                    super::shell::convert_file(h.path.clone(), window, cx);
+                }
+                return;
+            }
+            Command::CopyUrl => {
+                match super::links::url_of(&item) {
+                    // It may hold a key, so it stays out of the clipboard history too.
+                    Some(_) if item.source == crate::saved_texts::SOURCE => {
+                        let name = crate::saved_texts::name_of(&item.id).unwrap_or_default();
+                        match crate::clipboard::ask(crate::clipboard::Do::CopySaved, name) {
+                            Ok(()) => super::hide(),
+                            Err(e) => self.show_error(e, cx),
+                        }
+                    }
+                    Some(url) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url));
+                        super::hide();
+                    }
+                    None => self.show_error(format!("{} has no URL.", item.title), cx),
+                }
+                return;
+            }
             Command::Shortcut => {
                 self.start_recording(item, window, cx);
                 return;
@@ -590,6 +766,27 @@ impl Bar {
             cx.stop_propagation();
             return;
         }
+        if let Some(menu) = &mut self.menu {
+            let n = menu.entries.len();
+            match ks.key.as_str() {
+                "down" => menu.on = Some(menu.on.map_or(0, |i| (i + 1) % n)),
+                "up" => menu.on = Some(menu.on.map_or(n - 1, |i| (i + n - 1) % n)),
+                "enter" => {
+                    if let Some(i) = menu.on {
+                        self.pick(i, window, cx);
+                    }
+                }
+                "escape" => self.menu = None,
+                _ => {
+                    // Its key, or typing on.
+                    self.close_menu(cx);
+                    return self.on_key(ks, window, cx);
+                }
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(keys::SEARCH, h));
         if let Some(command) = command {
             self.run(command, window, cx);
@@ -637,91 +834,180 @@ impl Bar {
         }
     }
 
-    /// Buttons for what the user can say about an item (nickname, pin,
-    /// shortcut, favorite folder, push down, reset rank), shown on the selected row and
-    /// on the row under the mouse. Elsewhere only the ones that are on stay
-    /// visible, as marks. Hidden buttons keep their space, so hovering or
-    /// selecting a row doesn't shift its title.
+    /// What can be said about an item, but for pinning, which has a button of
+    /// its own: the row's menu.
+    fn menu_entries(item: &Item) -> Vec<(Command, &'static str, &'static str)> {
+        let b = bias::current();
+        let mut all = Vec::new();
+        if item.data::<FileHit>().is_some_and(|h| !h.is_dir && super::convert::takes(&h.path)) {
+            all.push((Command::Convert, "refresh-cw", "Convert"));
+        }
+        if super::links::url_of(item).is_some() {
+            all.push((Command::CopyUrl, "link", "Copy URL"));
+        }
+        all.extend([
+            (Command::Nickname, "tag", if b.nicks_of(&item.id).next().is_some() { "Change nickname" } else { "Give a nickname" }),
+            (Command::Shortcut, "keyboard", "Set a shortcut"),
+        ]);
+        if let Some(f) = folder_of(item) {
+            all.push((Command::FavoriteFolder, "folder-heart", if b.is_favorite_folder(&f) { "Stop favoring its folder" } else { "Favor its folder" }));
+        }
+        all.push((Command::Bury, "arrow-down", if b.is_buried(&item.id) { "Stop pushing down" } else { "Push to the back" }));
+        if super::history::total(&item.id) > 0 {
+            all.push((Command::ResetRank, "rotate-ccw", "Reset its rank"));
+        }
+        all
+    }
+
+    fn open_menu(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.select(ix, cx);
+        let Some(item) = self.items.get(ix) else { return };
+        self.menu = Some(Menu { id: item.id.clone(), entries: Self::menu_entries(item), at, on: None });
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Does what the menu's entry `n` says, to the item it was opened for.
+    fn pick(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else { return };
+        cx.notify();
+        let ix = self.items.iter().position(|i| i.id == menu.id);
+        if let (Some(ix), Some(entry)) = (ix, menu.entries.get(n)) {
+            self.bias_action(ix, entry.0, window, cx);
+        }
+    }
+
+    /// The menu, over everything: a click elsewhere only closes it.
+    fn menu_layer(&self, menu: &Menu, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (muted, accent) = (theme.muted_foreground, theme.accent);
+        let entries: Vec<_> = menu
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(n, &(command, icon, what))| {
+                h_flex()
+                    .id(("menu", n))
+                    .h(px(MENU_ROW))
+                    .px_2()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .when(menu.on == Some(n), |d| d.bg(accent))
+                    .hover(move |s| s.bg(accent))
+                    .child(super::views::icon(icon).size(px(15.)).text_color(muted))
+                    .child(div().flex_1().child(what))
+                    .children(keys::hint(command).map(|k| div().text_xs().text_color(muted).child(k)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(n, window, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let list = v_flex()
+            .w(px(MENU_W))
+            .p_1()
+            .text_sm()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(8.))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(entries);
+        let close = |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            this.close_menu(cx);
+            cx.stop_propagation();
+        };
+        deferred(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(list)),
+        )
+        .with_priority(1)
+    }
+
+    /// At the end of a row: its shortcut if it has one, the pin, and the menu
+    /// with the rest. The buttons show on the selected row and on the one
+    /// under the mouse; elsewhere only the pin of a pinned item. Hidden ones
+    /// keep their space, so a row's title doesn't shift.
     fn bias_controls(&self, ix: usize, item: &Item, b: &bias::Bias, selected: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
-        let pinned = b.pin_index(&item.id).is_some();
-        let buried = b.is_buried(&item.id);
-        let nicks: Vec<String> = b.nicks_of(&item.id).map(str::to_string).collect();
-        let fav_folder = folder_of(item).map(|f| b.is_favorite_folder(&f));
-        let picked = super::history::total(&item.id) > 0;
-        let bound = bindings::of(&self.bindings, &item.id).map(|b| b.hotkey);
-        let tag_bg = cx.theme().secondary;
-        let mut row = h_flex().gap_1().items_center().flex_shrink_0();
-        for n in nicks.iter().take(2) {
-            row = row.child(div().px_1p5().rounded(px(4.)).bg(tag_bg).text_xs().text_color(muted).child(n.clone()));
-        }
-        if let Some(h) = bound {
-            row = row.child(div().px_1p5().rounded(px(4.)).bg(tag_bg).text_xs().text_color(muted).child(describe(h)));
-        }
-        // `mark`: stays visible when the row is neither selected nor hovered.
-        // `on` (pinned, favored, pushed down) draws in the accent colour, so
-        // it reads at a glance on any row, selected or not.
         let accent = cx.theme().primary;
-        let button = |id: &'static str, icon: &'static str, on: bool, mark: bool, what: &'static str, action: Command, cx: &mut Context<Self>| {
-            let tip = SharedString::from(keys::hint(action).map_or(what.to_string(), |keys| format!("{what} ({keys})")));
+        let pinned = b.pin_index(&item.id).is_some();
+        let bound = bindings::of(&self.bindings, &item.id).map(|b| b.hotkey);
+        let button = |id: &'static str, icon: &'static str, on: bool, what: &'static str, command: Option<Command>| {
+            let tip = SharedString::from(command.and_then(keys::hint).map_or(what.to_string(), |keys| format!("{what} ({keys})")));
             div()
                 .id((id, ix))
                 .p_1()
                 .rounded(px(4.))
-                .when(on, |d| d.bg(accent.opacity(0.18)))
                 .hover(|s| s.bg(gpui_kit::black().opacity(0.12)))
-                .when(!selected && !mark, |d| d.opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)))
+                .when(!selected && !on, |d| d.opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)))
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                .child(super::views::icon(icon).size(px(14.)).text_color(if on { accent } else { muted }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.bias_action(ix, action, window, cx);
-                    cx.stop_propagation();
-                }))
+                .child(super::views::icon(icon).size(px(15.)).text_color(if on { accent } else { muted }))
         };
-        row = row
-            .child(button("nick", "tag", !nicks.is_empty(), false, "Nickname", Command::Nickname, cx))
-            .child(button("pin", "pin", pinned, pinned, if pinned { "Unpin" } else { "Pin to the top" }, Command::Pin, cx))
-            .child(button(
-                "shortcut",
-                "keyboard",
-                bound.is_some(),
-                bound.is_some(),
-                if bound.is_some() { "Change or remove its shortcut" } else { "Set a shortcut" },
-                Command::Shortcut,
-                cx,
-            ));
-        if let Some(fav) = fav_folder {
-            row = row.child(button("folder", "folder-heart", fav, fav, if fav { "Stop favoring its folder" } else { "Favor its folder" }, Command::FavoriteFolder, cx));
-        }
-        row = row.child(button("bury", "arrow-down", buried, buried, if buried { "Stop pushing down" } else { "Push to the back" }, Command::Bury, cx));
-        if picked {
-            row = row.child(button("reset", "rotate-ccw", false, false, "Reset its rank", Command::ResetRank, cx));
-        }
-        row
+        h_flex()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .children(bound.map(|h| div().px_1p5().rounded(px(4.)).bg(cx.theme().secondary).text_xs().text_color(muted).child(describe(h))))
+            .child(button("pin", "pin", pinned, if pinned { "Unpin" } else { "Pin to the top" }, Some(Command::Pin)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.bias_action(ix, Command::Pin, window, cx);
+                cx.stop_propagation();
+            })))
+            .child(button("more", "ellipsis", false, "More", None).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                this.open_menu(ix, ev.position(), cx);
+                cx.stop_propagation();
+            })))
     }
 
     fn render_row(&self, ix: usize, item: &Item, b: &bias::Bias, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let selected = ix == self.selected;
         let controls = self.bias_controls(ix, item, b, selected, cx);
         let content = self.views.get(item.kind).row(item, cx);
+        let id = item.id.clone();
         chrome::row(selected, cx)
             .id(ix)
             .group(ROW_GROUP)
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 // Only if it moved: Windows says so, too, when the window changes under it.
                 if this.pointer.replace(ev.position).is_some_and(|p| p != ev.position) {
                     this.stop_browsing();
+                    this.hover(&id, cx);
                 }
             }))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if ev.click_count() > 1 {
+                    return; // a double-click opens once, too
+                }
                 this.select(ix, cx);
                 let m = ev.modifiers();
                 if m.control {
                     // As Ctrl+Enter and Ctrl+Shift+Enter.
                     this.activate(if m.shift { Activation::Admin } else { Activation::Reveal }, window, cx);
-                } else if ev.click_count() >= 2 {
+                } else {
                     this.activate(Activation::Open, window, cx);
                 }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                // The query box keeps the focus: after a cancelled drag, typing goes on.
+                window.prevent_default();
+                let Some(item) = this.items.get(ix).cloned() else { return };
+                let this = cx.weak_entity();
+                crate::drag::press(ev.position, move || dragged(&item), move |e, cx| {
+                    let _ = this.update(cx, |this, cx| this.show_error(e, cx));
+                });
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                this.open_menu(ix, ev.position, cx);
+                cx.stop_propagation();
             }))
             .child(content)
             .child(controls)
@@ -738,9 +1024,40 @@ impl Bar {
         !self.items.is_empty() || !self.errors.is_empty() || self.notice.is_some() || self.naming.is_some() || self.recording.is_some()
     }
 
-    /// The window's height for what's shown.
-    pub(crate) fn height(&self) -> f32 {
-        height(self.rows(), self.has_footer())
+    /// The window's size for what's shown. With a preview it's always as tall
+    /// as it gets, so going through files doesn't change it.
+    pub(crate) fn size(&self) -> (f32, f32) {
+        if self.panel {
+            return (chrome::WIDTH, chrome::HEIGHT); // as the histories
+        }
+        // An open menu has to fit: it can't leave the window.
+        let menu = self.menu.as_ref().map_or(0., |m| m.entries.len() as f32 * MENU_ROW + 10. + 16.);
+        (WIDTH, height(self.rows(), self.has_footer()).max(menu))
+    }
+
+    fn preview_panel(&self, p: &Preview, cx: &App) -> impl IntoElement + use<> {
+        use super::views::{ago, icon, size_text};
+        let muted = cx.theme().muted_foreground;
+        let path = &p.key.0;
+        let body = div().id(SharedString::from(path.display().to_string())).flex_1().min_h_0().p_3().text_xs();
+        let body = match &p.content {
+            Content::Loading => body.flex().items_center().justify_center().child(icon("file").size(px(32.)).text_color(muted)),
+            Content::Media(_) => body.child(self.watch.clone()),
+            Content::Picture(image) => {
+                body.flex().items_center().justify_center().child(img(image.clone()).max_w_full().max_h_full().object_fit(ObjectFit::ScaleDown))
+            }
+            Content::Text(text) => body.overflow_y_scroll().child(div().w_full().font_family("Consolas").child(text.clone())),
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let details = matches!(p.content, Content::Media(_)).then(|| self.watch.read(cx).info().map(|i| i.line())).flatten().unwrap_or_default();
+        let about = [p.size.map(size_text), p.key.1.map(ago)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        v_flex()
+            .size_full()
+            .min_w_0()
+            // Typing goes on in the query box after a click here.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(body)
+            .child(v_flex().px_3().py_2().min_w_0().text_xs().child(div().truncate().child(name)).when(!details.is_empty(), |d| d.child(div().truncate().text_color(muted).child(details))).child(div().truncate().text_color(muted).child(about)))
     }
 
     /// The footer: what went wrong or happened, else what the keys do.
@@ -769,8 +1086,9 @@ impl Render for Bar {
         let b = bias::current();
         let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, &b, cx).into_any_element()).collect();
         let empty = self.no_results().then(|| chrome::message("search", "No results", cx));
-        let list = (self.rows() > 0).then(|| div().id("results").size_full().py(px(LIST_PAD)).overflow_y_scroll().track_scroll(&self.scroll).children(empty).children(rows));
+        let list = (self.panel || self.rows() > 0).then(|| div().id("results").size_full().py(px(LIST_PAD)).overflow_y_scroll().track_scroll(&self.scroll).children(empty).children(rows));
         let footer = self.has_footer().then(|| self.footer(cx));
+        let menu = self.menu.as_ref().map(|m| self.menu_layer(m, cx));
         let theme = cx.theme();
         let chip = |text: String, bg: Hsla| div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(bg).text_sm().child(text).into_any_element();
         let (icon, extras) = match (&self.recording, &self.naming) {
@@ -780,16 +1098,35 @@ impl Render for Bar {
         };
         chrome::frame(cx)
             .track_focus(&self.focus)
-            .child(chrome::header(icon, &self.input, Mode::Search, extras, cx))
-            .when_some(list, |d, list| d.child(chrome::line(cx)).child(div().flex_1().min_h_0().child(list)))
+            .child(chrome::header(icon, &self.input, extras, cx))
+            .when_some(list, |d, list| {
+                let side = match &self.preview {
+                    Some(p) => Some(self.preview_panel(p, cx).into_any_element()),
+                    // Nothing to preview: what it is, at least.
+                    None => self.looked_at().map(|i| h_flex().size_full().p_8().items_center().child(self.views.get(i.kind).row(i, cx)).into_any_element()),
+                };
+                d.child(chrome::line(cx)).child(if self.panel { chrome::body(list.into_any_element(), side, cx) } else { div().flex_1().min_h_0().child(list) })
+            })
             .when_some(footer, |d, footer| d.child(chrome::line(cx)).child(footer))
+            .children(menu)
     }
 }
 
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{height, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::{dragged, height, FileHit, Item, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[test]
+    fn files_and_folders_drag_and_the_rest_does_not() {
+        let hit = |path: &str, is_dir| FileHit { path: path.into(), is_dir, size: None, modified: None };
+        let item = |data| Item::new("everything", "file", "x".into(), "x".into(), String::new(), 0, data);
+        assert_eq!(dragged(&item(Arc::new(hit(r"C:\a\b.txt", false)))), [PathBuf::from(r"C:\a\b.txt")]);
+        assert_eq!(dragged(&item(Arc::new(hit(r"C:\a", true)))), [PathBuf::from(r"C:\a")]);
+        assert!(dragged(&item(Arc::new(()))).is_empty());
+    }
 
     #[test]
     fn the_window_is_as_tall_as_what_it_shows() {
