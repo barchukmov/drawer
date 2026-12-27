@@ -10,8 +10,8 @@
 use crate::clipboard::store::{self, Copied, Entry};
 use crate::collections::Record as _;
 use crate::core::content::{Body, Content, Origin};
+use crate::core::refs::ItemRef;
 use crate::settings::{Secret, Settings};
-use crate::spotlight::bias::{Bias, Saved};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -129,6 +129,11 @@ pub fn item_id(name: &str) -> String {
     format!("{PREFIX}{name}")
 }
 
+/// What a shortcut, a pin or a nickname for it points at.
+pub fn item(name: &str) -> ItemRef {
+    ItemRef { source: SOURCE.into(), id: item_id(name), title: name.into() }
+}
+
 pub fn name_of(id: &str) -> Option<&str> {
     id.strip_prefix(PREFIX)
 }
@@ -187,18 +192,18 @@ pub fn check_name(list: &[SavedText], typed: &str, except: Option<&str>) -> Resu
     }
 }
 
-/// Renames one, and its shortcut with it. `follow` does the same for the
-/// search's pins and nicknames, which are in a file of their own.
+/// Renames one, and its shortcut with it. The search's pins and nicknames are in
+/// a file of their own: `Bias::follow` is for those.
 pub fn rename(s: &mut Settings, old: &str, typed: &str) -> Result<String, String> {
     let name = check_name(&s.saved_texts, typed, Some(old))?;
     let t = s.saved_texts.iter_mut().find(|t| t.name == old).ok_or("That saved item is gone.")?;
     t.name = name.clone();
-    let (from, to) = (item_id(old), item_id(&name));
+    let (from, to) = (item_id(old), item(&name));
     for b in s.bindings.iter_mut().filter(|b| b.item.id == from) {
-        (b.item.id, b.item.title) = (to.clone(), name.clone());
+        b.item = to.clone();
     }
     for r in s.shortcuts_off.iter_mut().filter(|r| r.item == from) {
-        r.item = to.clone();
+        r.item = to.id.clone();
     }
     Ok(name)
 }
@@ -208,27 +213,6 @@ pub fn remove(s: &mut Settings, name: &str) -> Option<Kept> {
     let at = s.saved_texts.iter().position(|t| t.name == name)?;
     s.bindings.retain(|b| b.item.id != item_id(name));
     s.saved_texts.remove(at).copy
-}
-
-/// Whether pins or nicknames name this text.
-pub fn is_in(b: &Bias, name: &str) -> bool {
-    let id = item_id(name);
-    b.pinned.iter().chain(&b.buried_items).chain(b.nicks.iter().map(|n| &n.item)).any(|s| s.id == id)
-}
-
-/// Pins and nicknames after a text was renamed, or removed (`to` is None).
-pub fn follow(b: &mut Bias, old: &str, to: Option<&str>) {
-    let id = item_id(old);
-    let Some(name) = to else {
-        b.pinned.retain(|s| s.id != id);
-        b.buried_items.retain(|s| s.id != id);
-        b.nicks.retain(|n| n.item.id != id);
-        return;
-    };
-    let items = b.pinned.iter_mut().chain(&mut b.buried_items).chain(b.nicks.iter_mut().map(|n| &mut n.item));
-    for s in items.filter(|s| s.id == id) {
-        *s = Saved { source: SOURCE.into(), id: item_id(name), title: name.into() };
-    }
 }
 
 #[cfg(test)]
@@ -247,10 +231,6 @@ mod tests {
         let (key, v) = line.split_once('=').unwrap();
         // The ini's lines are trimmed.
         if key == KEY { parse(v.trim()) } else { parse_item(v.trim()) }
-    }
-
-    fn item(name: &str) -> Saved {
-        Saved { source: SOURCE.into(), id: item_id(name), title: name.into() }
     }
 
     #[test]
@@ -325,24 +305,17 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_one_keeps_its_shortcut_and_pin() {
+    fn a_renamed_one_keeps_its_shortcut() {
         let mut s = Settings { saved_texts: vec![text("notes", "x"), text("mail", "y")], ..Settings::default() };
         s.bind(Hotkey { mods: 3, vk: 'N' as u32 }, item("notes")).unwrap();
-        let mut b = Bias::default();
-        b.toggle_pin(item("notes"));
-        b.set_nick("n", item("notes")).unwrap();
 
         assert!(rename(&mut s, "notes", "MAIL").is_err() && rename(&mut s, "notes", " ").is_err());
-        let name = rename(&mut s, "notes", " My  notes ").unwrap();
-        follow(&mut b, "notes", Some(&name));
+        assert_eq!(rename(&mut s, "notes", " My  notes ").as_deref(), Ok("My notes"));
         assert_eq!(s.saved_texts[0], text("My notes", "x"));
         assert!(s.bindings.iter().any(|b| b.item == item("My notes")));
-        assert_eq!((&b.pinned[0], &b.nicks[0].item), (&item("My notes"), &item("My notes")));
         assert_eq!(rename(&mut s, "My notes", "my notes").as_deref(), Ok("my notes")); // only its case
 
         assert_eq!(remove(&mut s, "my notes"), None);
-        follow(&mut b, "My notes", None);
         assert!(s.shortcut_of("text:my notes").is_none() && s.saved_texts.len() == 1);
-        assert!(!is_in(&b, "My notes"));
     }
 }

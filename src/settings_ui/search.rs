@@ -5,8 +5,10 @@ use super::fields::{button_row, pick_path, program_field};
 use super::rows::{row, titled, tool};
 use super::{picker, reveal};
 use crate::bindings::move_to;
+use crate::core::refs::ItemRef;
 use crate::icons::{icon, nick_icon};
-use crate::spotlight::bias::{self, Bias, Nick, Saved};
+use crate::spotlight::bias::{self, Bias, Nick};
+use crate::spotlight::names::{self, NameBox, NameError};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -18,9 +20,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::RefCell;
 
 /// An item picked for a nickname that isn't typed yet.
-struct NewNick(Option<Saved>);
+struct NewNick(Option<ItemRef>);
 impl Global for NewNick {}
 
 pub fn closed(cx: &mut App) {
@@ -31,28 +34,31 @@ pub fn init(cx: &mut App) {
     cx.set_global(NewNick(None));
 }
 
-/// Saves a change to the bias list and redraws. A failure is shown and
-/// returned as false.
-pub(super) fn try_change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias) -> Result<(), String>) -> bool {
-    let mut done = Ok(());
-    let saved = bias::update(|b| done = f(b));
-    // Not `done`: it may say a nickname and what it's for.
-    if saved.is_err() {
-        crate::log!("could not save search preferences");
-    }
-    let r = saved.and(done);
+/// After a change to the bias list: redraws, and shows why it wasn't made if it
+/// wasn't. Whether it was.
+fn done(r: Result<(), NameError>, window: &mut Window, cx: &mut App) -> bool {
     if let Err(e) = &r {
-        window.push_notification(Notification::error(crate::base::redact::text(e)), cx);
+        // The rest is the user's to put right, and may name an item.
+        if matches!(e, NameError::File(_)) {
+            crate::log!("could not save search preferences");
+        }
+        window.push_notification(Notification::error(crate::base::redact::text(&e.to_string())), cx);
     }
     window.refresh();
     r.is_ok()
 }
 
 fn change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias)) {
-    try_change(window, cx, |b| {
-        f(b);
-        Ok(())
-    });
+    done(bias::update(f).map_err(NameError::File), window, cx);
+}
+
+/// Saves what's typed in a nickname's box. Whether it could be.
+pub(super) fn save_nick(name: &mut NameBox, typed: &str, window: &mut Window, cx: &mut App) -> bool {
+    done(name.save(typed, names::in_file), window, cx)
+}
+
+pub(super) fn remove_nick(item: &ItemRef, nick: &str, window: &mut Window, cx: &mut App) {
+    done(names::remove(item, nick), window, cx);
 }
 
 /// What's wrong with the bias list's file, if anything, for where what's in it
@@ -73,8 +79,8 @@ fn add_row(what: &'static str, label: &'static str, name: &'static str, add: fn(
 
 /// A list of saved items: pinned or pushed down. `mv` reorders it, if its
 /// order counts.
-fn item_rows(list: &'static str, items: &[Saved], off: (&'static str, &'static str), mv: Option<fn(&mut Bias, usize, usize)>, of: fn(&mut Bias) -> &mut Vec<Saved>) -> Vec<SettingItem> {
-    let each = |(i, item): (usize, &Saved)| {
+fn item_rows(list: &'static str, items: &[ItemRef], off: (&'static str, &'static str), mv: Option<fn(&mut Bias, usize, usize)>, of: fn(&mut Bias) -> &mut Vec<ItemRef>) -> Vec<SettingItem> {
+    let each = |(i, item): (usize, &ItemRef)| {
         let item = item.clone();
         let (id, keywords) = (SharedString::from(format!("{list}-{}", item.id)), [list.to_string(), item.title.clone()]);
         SettingItem::render(move |_, _, cx| {
@@ -112,31 +118,6 @@ fn buried_items_group(b: &Bias) -> SettingGroup {
 
 // --------------------------------------------------------- nicknames ----
 
-fn same_nick(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
-/// A nickname as typed, with single spaces; not empty, and not one that
-/// names something already (other than `except`).
-pub(super) fn check_nick(b: &Bias, typed: &str, except: Option<&str>) -> Result<String, String> {
-    let nick = typed.split_whitespace().collect::<Vec<_>>().join(" ");
-    if nick.is_empty() {
-        return Err("A nickname can't be empty.".into());
-    }
-    match b.nicks.iter().find(|n| same_nick(&n.nick, &nick) && !except.is_some_and(|e| same_nick(e, &nick))) {
-        Some(n) => Err(format!("{} is already the nickname of {}.", n.nick, n.item.title)),
-        None => Ok(nick),
-    }
-}
-
-/// Renames a nickname in place: its item, icon and position stay. One that's
-/// gone (renamed a moment ago, or removed in the bar) is left alone.
-fn rename_nick(b: &mut Bias, old: &str, typed: &str) -> Result<(), String> {
-    let Some(i) = b.nicks.iter().position(|n| same_nick(&n.nick, old)) else { return Ok(()) };
-    b.nicks[i].nick = check_nick(b, typed, Some(old))?;
-    Ok(())
-}
-
 /// Whether Windows has an icon for this: a path, or an installed app.
 fn has_windows_icon(id: &str) -> bool {
     let b = id.as_bytes();
@@ -149,10 +130,10 @@ fn is_icon_file(path: &str) -> bool {
     [".exe", ".lnk", ".ico", ".png", ".jpg", ".jpeg"].iter().any(|e| path.ends_with(e))
 }
 
-type OnCommit = dyn Fn(String, bool, &Entity<InputState>, &mut Window, &mut App);
+type OnCommit = dyn Fn(String, &Entity<InputState>, &mut Window, &mut App);
 
 /// An input for a name. Enter, or leaving it, calls `commit` with the
-/// text (and whether it was Enter); Esc calls `cancel`.
+/// text; Esc calls `cancel`.
 pub(super) fn name_input(
     label: &'static str,
     key: String,
@@ -167,10 +148,9 @@ pub(super) fn name_input(
     let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(label).default_value(value));
         let sub = window.subscribe(&input, cx, move |input, ev: &InputEvent, window, cx| {
-            let enter = matches!(ev, InputEvent::PressEnter { .. });
-            if enter || matches!(ev, InputEvent::Blur) {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 let typed = input.read(cx).value().to_string();
-                commit(typed, enter, &input, window, cx);
+                commit(typed, &input, window, cx);
             }
         });
         if focus {
@@ -198,7 +178,7 @@ pub(super) fn name_input(
 }
 
 /// A nickname's picture: the one set, else its item's own.
-fn picture(item: &Saved, set: Option<&str>, cx: &App) -> AnyElement {
+fn picture(item: &ItemRef, set: Option<&str>, cx: &App) -> AnyElement {
     let size = px(20.);
     match (set, crate::core::registry::shared().find(&item.id)) {
         (None, Some(a)) => icon(crate::icons::bundled(&a.meta.icon)).size(size).text_color(cx.theme().primary).into_any_element(),
@@ -239,26 +219,39 @@ fn move_nick(from: usize, to: usize, w: &mut Window, cx: &mut App) {
     change(w, cx, |b| move_to(&mut b.nicks, from, to));
 }
 
+/// The box of a nickname in the list.
+fn list_box(n: &Nick) -> NameBox {
+    NameBox::new(n.item.clone(), Some(&n.nick))
+}
+
+/// The box of an item picked for a nickname.
+fn new_box(item: &ItemRef) -> NameBox {
+    NameBox::new(item.clone(), None)
+}
+
 fn nick_row(i: usize, n: &Nick) -> SettingItem {
     let n = n.clone();
     let (id, keywords) = (SharedString::from(format!("nick-{}", n.nick)), [NICKS.to_string(), n.nick.clone(), n.item.title.clone()]);
     SettingItem::render(move |_, window, cx| {
-        let (old, back, gone) = (n.nick.clone(), n.nick.clone(), n.nick.clone());
+        let (name, back, gone) = (RefCell::new(list_box(&n)), n.nick.clone(), n.clone());
         let input = name_input(
             "Nickname",
-            format!("nick-input-{}", n.nick),
+            // With the item: the box stays the one of the item it was made for.
+            format!("nick-input-{}-{}", n.nick, n.item.id),
             &n.nick,
             false,
-            Box::new(move |typed, _, input, window, cx| {
-                if typed != old && !try_change(window, cx, |b| rename_nick(b, &old, &typed)) {
-                    input.update(cx, |s, cx| s.set_value(old.clone(), window, cx));
+            Box::new(move |typed, input, window, cx| {
+                let saved = save_nick(&mut name.borrow_mut(), &typed, window, cx);
+                if !saved {
+                    let nick = name.borrow().nick().to_string();
+                    input.update(cx, |s, cx| s.set_value(nick, window, cx));
                 }
             }),
             move |input, window, cx| input.update(cx, |s, cx| s.set_value(back.clone(), window, cx)),
             window,
             cx,
         );
-        let remove = tool("remove", "x", "Remove nickname").on_click(move |_, w, cx| change(w, cx, |b| b.remove_nick(&gone)));
+        let remove = tool("remove", "x", "Remove nickname").on_click(move |_, w, cx| remove_nick(&gone.item, &gone.nick, w, cx));
         let content = h_flex().flex_1().min_w_0().gap_2().items_center().child(icon_button(&n, cx)).child(input).child(titled(&n.item.title, &n.item.id, [remove]));
         row(NICKS, Some(i), &n.nick, move_nick, content, cx)
     })
@@ -275,7 +268,7 @@ fn drop_new_nick(window: &mut Window, cx: &mut App) {
 
 /// The row of an item picked for a nickname: the name is typed here, and
 /// saved by Enter or by leaving the box. Left empty, the row goes.
-fn new_nick_row(item: &Saved) -> SettingItem {
+fn new_nick_row(item: &ItemRef) -> SettingItem {
     let item = item.clone();
     SettingItem::render(move |_, window, cx| {
         let saved = item.clone();
@@ -284,13 +277,12 @@ fn new_nick_row(item: &Saved) -> SettingItem {
             format!("new-nick-{}", item.id),
             "",
             true,
-            Box::new(move |typed, enter, _, window, cx| {
+            Box::new(move |typed, _, window, cx| {
                 // Saving removes the row, and the box loses the focus then too.
                 if cx.global::<NewNick>().0.as_ref() != Some(&saved) {
                     return;
                 }
-                let dropped = !enter && typed.trim().is_empty();
-                if dropped || try_change(window, cx, |b| check_nick(b, &typed, None).and_then(|nick| b.set_nick(&nick, saved.clone()))) {
+                if save_nick(&mut new_box(&saved), &typed, window, cx) {
                     drop_new_nick(window, cx);
                 }
             }),
@@ -399,40 +391,17 @@ pub fn page(cx: &App) -> SettingPage {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{check_nick, has_windows_icon, is_icon_file, rename_nick};
-    use crate::spotlight::bias::{Bias, Saved};
+    use super::{has_windows_icon, is_icon_file, list_box, new_box};
+    use crate::spotlight::names::tests::{item, World};
 
-    fn two() -> Bias {
-        let item = |id: &str| Saved { source: "t".into(), id: id.into(), title: id.to_uppercase() };
-        let mut b = Bias::default();
-        b.set_nick("b3.1", item("x")).unwrap();
-        b.set_nick("Ae", item("y")).unwrap();
-        b.set_nick_icon("b3.1", Some(r"C:\blender.ico".into()));
-        b
+    #[test]
+    fn a_nickname_in_the_list_keeps_the_rules() {
+        World::new("settings-list", item("x")).check_edits(|b, nick| list_box(b.nicks.iter().find(|n| n.nick == nick).unwrap()));
     }
 
     #[test]
-    fn renaming_keeps_icon_and_place() {
-        let mut b = two();
-        rename_nick(&mut b, "b3.1", "  blender   3 ").unwrap();
-        assert_eq!(b.nicks[0].nick, "blender 3");
-        assert_eq!(b.nicks[0].icon.as_deref(), Some(r"C:\blender.ico"));
-        assert_eq!(b.nicks[0].item.id, "x");
-        // only its case changes: not a clash with itself
-        rename_nick(&mut b, "Ae", "AE").unwrap();
-        assert_eq!(b.nicks[1].nick, "AE");
-    }
-
-    #[test]
-    fn a_clash_or_an_empty_name_changes_nothing() {
-        let mut b = two();
-        let before = b.clone();
-        assert!(rename_nick(&mut b, "b3.1", "AE").is_err());
-        assert!(rename_nick(&mut b, "b3.1", "  ").is_err());
-        assert!(rename_nick(&mut b, "gone", "z").is_ok());
-        assert_eq!(b, before);
-        assert!(check_nick(&b, "ae", None).is_err());
-        assert_eq!(check_nick(&b, "new", None).as_deref(), Ok("new"));
+    fn a_new_nickname_keeps_the_rules() {
+        World::new("settings-new", item("x")).check_adds(|| new_box(&item("x")));
     }
 
     #[test]

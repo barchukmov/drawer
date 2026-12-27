@@ -1,11 +1,12 @@
 //! The rules of nicknames, for the search bar and Settings alike.
 //!
 //! An item may have several; a nickname names one item, ignoring case. A taken
-//! one is refused, never moved. A refused change writes nothing. An editor whose
-//! field was emptied calls [`remove`] for the nickname it showed.
+//! one is refused, never moved. A refused change writes nothing. A [`NameBox`] is
+//! what every editor types them in; emptied, it removes the nickname it showed.
 //!
-//! Each of the four edits the file; the `_in` ones are the rules themselves, for
-//! an edit that does more. A file edited by hand may have the same name twice.
+//! Each of the four functions edits the file; the `_in` ones are the rules
+//! themselves, for an edit that does more. A file edited by hand may have the
+//! same name twice.
 
 use super::bias::{self, Bias, Nick};
 use crate::core::refs::ItemRef;
@@ -15,7 +16,8 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq)]
 pub enum NameError {
     Empty,
-    /// It has characters that can't be typed or shown, such as NUL.
+    /// It has control characters, such as NUL: pasted, as they can't be typed or
+    /// seen. Not tabs and line breaks, which become spaces.
     Invalid,
     Taken { by: ItemRef },
     /// The nickname to rename isn't the item's any more.
@@ -94,6 +96,56 @@ pub fn clear_in(b: &mut Bias, item: &ItemRef) {
     b.nicks.retain(|n| n.item.id != item.id);
 }
 
+/// A change to the list that may be refused.
+pub type Edit<'a> = &'a mut dyn FnMut(&mut Bias) -> Result<(), NameError>;
+
+/// Makes the change in the file, for [`NameBox::save`].
+pub fn in_file(edit: Edit) -> Result<(), NameError> {
+    bias::try_update(edit)
+}
+
+/// The box one nickname of an item is typed in.
+pub struct NameBox {
+    item: ItemRef,
+    /// The nickname it's for, as last saved. None: a new one, or removed.
+    nick: Option<String>,
+}
+
+impl NameBox {
+    pub fn new(item: ItemRef, nick: Option<&str>) -> NameBox {
+        NameBox { item, nick: nick.map(String::from) }
+    }
+
+    pub fn item(&self) -> &ItemRef {
+        &self.item
+    }
+
+    /// What the box shows until something is typed.
+    pub fn nick(&self) -> &str {
+        self.nick.as_deref().unwrap_or_default()
+    }
+
+    /// Adds, renames or (nothing typed) removes the nickname, by `save`, which
+    /// isn't called if there's nothing to change. So it's fine to save again
+    /// when Enter closed the box, and the box then loses the focus.
+    pub fn save(&mut self, typed: &str, save: impl FnOnce(Edit) -> Result<(), NameError>) -> Result<(), NameError> {
+        let typed = tidy(typed);
+        if typed == tidy(self.nick()) {
+            return Ok(());
+        }
+        save(&mut |b| match &self.nick {
+            None => add_in(b, &self.item, &typed),
+            Some(old) if typed.is_empty() => {
+                remove_in(b, &self.item, old);
+                Ok(())
+            }
+            Some(old) => rename_in(b, &self.item, old, &typed),
+        })?;
+        self.nick = Some(typed).filter(|n| !n.is_empty());
+        Ok(())
+    }
+}
+
 fn free(b: &Bias, nick: &str) -> Result<(), NameError> {
     b.nicks.iter().find(|n| same(&n.nick, nick)).map_or(Ok(()), |n| Err(NameError::Taken { by: n.item.clone() }))
 }
@@ -119,12 +171,128 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::spotlight::bias::tests::Fixture;
+
+    pub(crate) fn item(id: &str) -> ItemRef {
+        ItemRef { source: "t".into(), id: id.into(), title: id.to_uppercase() }
+    }
+
+    /// A list in a file, to check the rules on through an editor's own box.
+    pub(crate) struct World {
+        file: Fixture,
+        item: ItemRef,
+    }
+
+    impl World {
+        pub(crate) fn new(name: &str, item: ItemRef) -> World {
+            World { file: Fixture::new(name), item }
+        }
+
+        /// The item gets two nicknames, the first with an icon. Another item's
+        /// is between them.
+        fn fill(&self) -> Bias {
+            let nick = |nick: &str, item: &ItemRef, icon: Option<&str>| Nick { nick: nick.into(), item: item.clone(), icon: icon.map(String::from) };
+            let list = vec![nick("one two", &self.item, Some("i")), nick("Ae", &item("other"), None), nick("three", &self.item, None)];
+            self.edit(|b| b.nicks = list);
+            self.file.load()
+        }
+
+        fn edit(&self, f: impl FnOnce(&mut Bias)) {
+            let edit = |b: &mut Bias| {
+                f(b);
+                Ok(())
+            };
+            self.file.try_update::<String>(edit).unwrap();
+        }
+
+        /// Types in the box and saves. Gives the nicknames then; if it's
+        /// refused, the file is the same to the byte.
+        fn save(&self, name: &mut NameBox, typed: &str) -> Result<Vec<Nick>, NameError> {
+            let before = self.file.bytes();
+            let saved = name.save(typed, |edit| self.file.try_update(edit));
+            if saved.is_err() {
+                assert_eq!(self.file.bytes(), before, "{typed:?}");
+            }
+            saved.map(|_| self.file.load().nicks)
+        }
+
+        /// `open`: the editor's box for this one of the item's nicknames.
+        pub(crate) fn check_edits(&self, open: impl Fn(&Bias, &str) -> NameBox) {
+            let refused = [
+                ("aE", NameError::Taken { by: item("other") }),
+                (" THREE ", NameError::Taken { by: self.item.clone() }),
+                ("a\0b", NameError::Invalid),
+                ("\u{1b}", NameError::Invalid),
+            ];
+            for (typed, why) in refused {
+                let mut name = open(&self.fill(), "one two");
+                assert_eq!(self.save(&mut name, typed), Err(why), "{typed:?}");
+                assert_eq!(name.nick(), "one two");
+            }
+            // It keeps its place, its item and its icon; the others stay.
+            for (nick, at, typed, want) in [("one two", 0, "One TWO", "One TWO"), ("one two", 0, " f\to\nur ", "f o ur"), ("three", 2, "four", "four")] {
+                let b = self.fill();
+                let mut name = open(&b, nick);
+                assert_eq!((name.nick(), name.item()), (nick, &self.item));
+                let mut after = b.nicks;
+                after[at].nick = want.into();
+                assert_eq!(self.save(&mut name, typed), Ok(after), "{typed:?}");
+                name.save(typed, |_| panic!("saved twice")).unwrap();
+            }
+            // Emptied, only that one goes.
+            for (nick, at) in [("one two", 0), ("three", 2)] {
+                let b = self.fill();
+                let mut name = open(&b, nick);
+                let mut after = b.nicks;
+                after.remove(at);
+                assert_eq!(self.save(&mut name, " \t"), Ok(after), "{nick}");
+                name.save("", |_| panic!("saved twice")).unwrap();
+            }
+            // It's removed meanwhile, then given to the other item.
+            let mut name = open(&self.fill(), "one two");
+            self.edit(|b| remove_in(b, &self.item, "one two"));
+            assert_eq!(self.save(&mut name, "four"), Err(NameError::Gone));
+            self.edit(|b| add_in(b, &item("other"), "one two").unwrap());
+            assert_eq!(self.save(&mut name, "four"), Err(NameError::Gone));
+            let now = self.file.load().nicks;
+            assert_eq!(self.save(&mut name, ""), Ok(now));
+            // Nothing was changed in the box.
+            open(&self.fill(), "one two").save(" one two", |_| panic!("saved")).unwrap();
+        }
+
+        /// `open`: the editor's box for one more nickname of the item.
+        pub(crate) fn check_adds(&self, open: impl Fn() -> NameBox) {
+            let mut after = self.fill().nicks;
+            for (typed, why) in [("AE", NameError::Taken { by: item("other") }), ("Three", NameError::Taken { by: self.item.clone() }), ("a\0b", NameError::Invalid)] {
+                assert_eq!(self.save(&mut open(), typed), Err(why), "{typed:?}");
+            }
+            open().save(" ", |_| panic!("saved nothing")).unwrap();
+            let mut name = open();
+            assert_eq!((name.nick(), name.item()), ("", &self.item));
+            after.push(Nick { nick: "New One".into(), item: self.item.clone(), icon: None });
+            assert_eq!(self.save(&mut name, " New  One"), Ok(after));
+            name.save("New One", |_| panic!("saved twice")).unwrap();
+        }
+    }
+
+    /// Reads the editors' code: why a nickname was refused may name an item, so
+    /// it's shown and never logged.
+    #[test]
+    fn no_editor_logs_a_name() {
+        let editors = [include_str!("bar.rs"), include_str!("../settings_ui/search.rs"), include_str!("../settings_ui/texts.rs"), include_str!("bias.rs"), include_str!("names.rs")];
+        let logged: Vec<&str> = editors.iter().flat_map(|s| s.split(concat!("log", "!(")).skip(1)).map(|l| &l[..l.find(");").unwrap()]).collect();
+        assert!(logged.len() > 10, "{}", logged.len());
+        for line in logged {
+            for private in ["{e", ", e", "&e", "title", "typed", "nick}", "name}", "result}"] {
+                assert!(!line.contains(private), "{private} in log!({line})");
+            }
+        }
+    }
 
     #[test]
     fn the_rules() {
-        let item = |id: &str| ItemRef { source: "t".into(), id: id.into(), title: id.to_uppercase() };
         let (x, y) = (item("x"), item("y"));
         let mut b = Bias::default();
         add_in(&mut b, &x, " one  two ").unwrap();

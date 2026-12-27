@@ -239,7 +239,7 @@ pub fn give_focus_back(before: HWND) -> bool {
 /// Opens an item a shortcut is bound to, through the source that found it,
 /// as Enter in the bar would. In the tray, on a launch thread: finding the
 /// item may read the app list or touch the disk, and the shell takes its time.
-pub fn open(saved: &bias::Saved) -> Result<LaunchOutcome, crate::base::notices::Problem> {
+pub fn open(saved: &crate::core::refs::ItemRef) -> Result<LaunchOutcome, crate::base::notices::Problem> {
     let cfg = crate::settings::get();
     let all = sources::all(&cfg);
     let Some(src) = all.iter().find(|s| s.name() == saved.source).cloned() else {

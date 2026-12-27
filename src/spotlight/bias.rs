@@ -18,6 +18,7 @@
 //! it is never written over.
 
 use crate::base::storage::{self, StorageError};
+use crate::core::refs::ItemRef;
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Range;
@@ -51,13 +52,11 @@ pub const DEFAULT_BURIED: &[&str] = &["node_modules", ".git", "target", "$recycl
 /// The file's first line.
 const HEADING: &str = "# drawer search bias: pin / nick / bury / favorite-folder / buried-folder, tab-separated";
 
-pub use crate::core::refs::ItemRef as Saved;
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Nick {
     /// As typed, lowercased.
     pub nick: String,
-    pub item: Saved,
+    pub item: ItemRef,
     /// Its picture, as a shell parsing name whose Windows icon is drawn: a
     /// path (.exe, .lnk, .ico, or an image for its picture) or
     /// `shell:AppsFolder\...`. None = the item's own icon.
@@ -67,9 +66,9 @@ pub struct Nick {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Bias {
     /// Hard favorites, best first.
-    pub pinned: Vec<Saved>,
+    pub pinned: Vec<ItemRef>,
     pub nicks: Vec<Nick>,
-    pub buried_items: Vec<Saved>,
+    pub buried_items: Vec<ItemRef>,
     pub favorite_folders: Vec<String>,
     pub buried_folders: Vec<String>,
 }
@@ -166,13 +165,13 @@ impl Bias {
     /// The saved items this query should bring up at once, before any
     /// source answers: nicknamed items it finds (by nickname or title) and
     /// pins it matches.
-    pub fn wanted(&self, query: &str) -> Vec<Saved> {
+    pub fn wanted(&self, query: &str) -> Vec<ItemRef> {
         let q = norm(query);
         if q.is_empty() {
             return Vec::new();
         }
-        let mut out: Vec<Saved> = Vec::new();
-        let mut add = |s: &Saved| {
+        let mut out: Vec<ItemRef> = Vec::new();
+        let mut add = |s: &ItemRef| {
             if !out.iter().any(|o| o.id == s.id) {
                 out.push(s.clone());
             }
@@ -201,20 +200,13 @@ impl Bias {
     // may not be what the file says. If it's so already, nothing changes.
 
     /// Pins it, below the other pins, or unpins it.
-    pub fn set_pinned(&mut self, item: Saved, on: bool) {
+    pub fn set_pinned(&mut self, item: ItemRef, on: bool) {
         if !on {
             self.pinned.retain(|s| s.id != item.id);
         } else if self.pin_index(&item.id).is_none() {
             self.buried_items.retain(|s| s.id != item.id);
             self.pinned.push(item);
         }
-    }
-
-    /// For the test in `saved_texts`.
-    #[cfg(test)]
-    pub fn toggle_pin(&mut self, item: Saved) {
-        let on = self.pin_index(&item.id).is_none();
-        self.set_pinned(item, on);
     }
 
     /// Moves a pin from one place to another.
@@ -225,7 +217,7 @@ impl Bias {
         }
     }
 
-    pub fn set_buried(&mut self, item: Saved, on: bool) {
+    pub fn set_buried(&mut self, item: ItemRef, on: bool) {
         if !on {
             self.buried_items.retain(|s| s.id != item.id);
         } else if !self.is_buried(&item.id) {
@@ -234,9 +226,30 @@ impl Bias {
         }
     }
 
-    /// Sets a nickname, kept as typed (matched ignoring case); a nickname
-    /// names one item, so it moves if taken.
-    pub fn set_nick(&mut self, nick: &str, item: Saved) -> Result<(), String> {
+    /// Whether a pin, a nickname or a pushed-down item is this one.
+    pub fn refers_to(&self, id: &str) -> bool {
+        self.pinned.iter().chain(&self.buried_items).chain(self.nicks.iter().map(|n| &n.item)).any(|s| s.id == id)
+    }
+
+    /// The item has a new id or title (`to`), or is gone (None): what refers to
+    /// it follows, or goes too.
+    pub fn follow(&mut self, id: &str, to: Option<&ItemRef>) {
+        let Some(to) = to else {
+            self.pinned.retain(|s| s.id != id);
+            self.buried_items.retain(|s| s.id != id);
+            self.nicks.retain(|n| n.item.id != id);
+            return;
+        };
+        let items = self.pinned.iter_mut().chain(&mut self.buried_items).chain(self.nicks.iter_mut().map(|n| &mut n.item));
+        for s in items.filter(|s| s.id == id) {
+            *s = to.clone();
+        }
+    }
+
+    /// Only for tests by now: what the user types goes through `names`, which
+    /// refuses a taken nickname. Here it moves.
+    #[cfg(test)]
+    pub fn set_nick(&mut self, nick: &str, item: ItemRef) -> Result<(), String> {
         let nick = tidy(nick);
         if nick.is_empty() {
             return Err("A nickname can't be empty.".into());
@@ -262,11 +275,6 @@ impl Bias {
     /// The icon of the item's first nickname that has one.
     pub fn icon_of(&self, id: &str) -> Option<&str> {
         self.nicks.iter().filter(|n| n.item.id == id).find_map(|n| n.icon.as_deref())
-    }
-
-    pub fn remove_nick(&mut self, nick: &str) {
-        let nick = norm(nick);
-        self.nicks.retain(|n| n.nick.to_lowercase() != nick);
     }
 
     pub fn set_favorite_folder(&mut self, folder: &str, on: bool) {
@@ -321,8 +329,8 @@ impl Bias {
         let mut damaged = None;
         for (i, line) in text.strip_prefix('\u{feff}').unwrap_or(text).lines().enumerate() {
             let f: Vec<&str> = line.split('\t').collect();
-            let saved = |at: usize| -> Option<Saved> {
-                Some(Saved { source: f.get(at)?.to_string(), id: f.get(at + 1)?.to_string(), title: f.get(at + 2).unwrap_or(&"").to_string() })
+            let saved = |at: usize| -> Option<ItemRef> {
+                Some(ItemRef { source: f.get(at)?.to_string(), id: f.get(at + 1)?.to_string(), title: f.get(at + 2).unwrap_or(&"").to_string() })
             };
             let whole = match f[0] {
                 "pin" => {
@@ -362,7 +370,7 @@ impl Bias {
 
     fn to_text(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r', '\0'], " ");
-        let saved = |s: &Saved| format!("{}\t{}\t{}", clean(&s.source), clean(&s.id), clean(&s.title));
+        let saved = |s: &ItemRef| format!("{}\t{}\t{}", clean(&s.source), clean(&s.id), clean(&s.title));
         let mut out = format!("{HEADING}\n");
         for s in &self.pinned {
             out += &format!("pin\t{}\n", saved(s));
@@ -629,12 +637,12 @@ fn try_edit_at<E: From<String>>(path: &Path, f: impl FnOnce(&mut Bias) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::windows::process::CommandExt as _;
     use super::*;
 
-    fn saved(id: &str, title: &str) -> Saved {
-        Saved { source: "t".into(), id: id.into(), title: title.into() }
+    fn saved(id: &str, title: &str) -> ItemRef {
+        ItemRef { source: "t".into(), id: id.into(), title: title.into() }
     }
 
     #[test]
@@ -699,10 +707,6 @@ mod tests {
         two.set_nick("b3", launcher.clone()).unwrap();
         assert_eq!(two.nick_for("b3", id), Some(("b3".to_string(), vec![0..2]))); // the one it spells
         assert_eq!(b.wanted("b3")[0].id, id);
-        // one name, one item
-        b.set_nick("b3.1", saved("other", "other")).unwrap();
-        assert_eq!(b.nicks.len(), 1);
-        assert!(b.set_nick("  ", launcher).is_err());
     }
 
     /// What the ranker adds for an item: the title's fuzzy score (0..100),
@@ -780,7 +784,7 @@ mod tests {
         let mut b = Bias::default();
         let it = saved("x", "x");
         b.set_nick("one", it.clone()).unwrap();
-        b.set_nick("two", it.clone()).unwrap();
+        b.set_nick("two", it).unwrap();
         assert_eq!(b.icon_for("tw", "x"), None);
         b.set_nick_icon("two", Some(r"shell:AppsFolder\Star".into()));
         b.set_nick_icon("one", Some(r"C:\pics\a b.png".into()));
@@ -788,11 +792,6 @@ mod tests {
         assert_eq!(b.icon_for("tw", "x"), Some(r"shell:AppsFolder\Star"));
         assert_eq!(b.icon_for("on", "x"), Some(r"C:\pics\a b.png"));
         assert_eq!(b.icon_for("", "x"), Some(r"C:\pics\a b.png"));
-        // re-setting a nickname keeps its icon, for the same item only
-        b.set_nick("TWO", it).unwrap();
-        assert_eq!(b.icon_for("tw", "x"), Some(r"shell:AppsFolder\Star"));
-        b.set_nick("two", saved("y", "y")).unwrap();
-        assert_eq!(b.icon_for("tw", "y"), None);
         // the file keeps it, and reads old lines without the column
         let mut c = Bias::default();
         c.set_nick("one", saved("x", "x")).unwrap();
@@ -811,6 +810,24 @@ mod tests {
         assert!(b.pinned.is_empty() && b.is_buried("x"));
         b.set_pinned(saved("x", "x"), true);
         assert!(!b.is_buried("x") && b.pin_index("x") == Some(0));
+    }
+
+    #[test]
+    fn everything_follows_an_item() {
+        let mut b = Bias::default();
+        b.set_pinned(saved("x", "X"), true);
+        b.set_nick("one", saved("x", "X")).unwrap();
+        b.set_nick_icon("one", Some("i".into()));
+        b.set_nick("two", saved("y", "Y")).unwrap();
+        b.set_buried(saved("down", "Down"), true);
+        b.follow("x", Some(&saved("z", "Z")));
+        b.follow("down", Some(&saved("low", "Low")));
+        assert_eq!((&b.pinned[..], &b.buried_items[..]), (&[saved("z", "Z")][..], &[saved("low", "Low")][..]));
+        assert_eq!(b.nicks[0], Nick { nick: "one".into(), item: saved("z", "Z"), icon: Some("i".into()) });
+        assert!(b.refers_to("z") && b.refers_to("low") && !b.refers_to("x") && !b.refers_to("down"));
+        b.follow("z", None);
+        b.follow("low", None);
+        assert!(b.pinned.is_empty() && b.buried_items.is_empty() && b.nicks_of("y").eq(["two"]) && b.nicks.len() == 1);
     }
 
     /// What the user saw is undone or done, whatever the file says by now.
@@ -865,10 +882,10 @@ mod tests {
     // ------------------------------------------------------- the file ----
 
     /// A list in a directory of its own, removed at the end.
-    struct Fixture(PathBuf);
+    pub(crate) struct Fixture(PathBuf);
 
     impl Fixture {
-        fn new(name: &str) -> Fixture {
+        pub(crate) fn new(name: &str) -> Fixture {
             let dir = std::env::temp_dir().join(format!("drawer-bias-{name}-{}", std::process::id()));
             fs::create_dir(&dir).unwrap();
             Fixture(dir)
@@ -876,6 +893,19 @@ mod tests {
 
         fn path(&self) -> PathBuf {
             self.0.join("drawer-bias.tsv")
+        }
+
+        /// What [`try_update`] does, to this list.
+        pub(crate) fn try_update<E: From<String>>(&self, f: impl FnOnce(&mut Bias) -> Result<(), E>) -> Result<(), E> {
+            try_edit_at(&self.path(), f).map(drop)
+        }
+
+        pub(crate) fn load(&self) -> Bias {
+            load_at(&self.path()).unwrap()
+        }
+
+        pub(crate) fn bytes(&self) -> Vec<u8> {
+            fs::read(self.path()).unwrap()
         }
 
         /// With a pin, a nickname and a pushed-down item. Returns the bytes.

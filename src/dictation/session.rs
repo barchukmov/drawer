@@ -10,9 +10,10 @@
 
 use super::mic::{self, Mic};
 use super::store::{self, Entry, State, Store};
-use super::{engine, wav, with};
+use super::{engine, wav, worker};
 use crate::actions::{self, Ctx};
 use crate::base::{notices::{Button, Problem}, redact};
+use crate::collections::{self, Refusal};
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, Target, To, Why};
 use crate::core::steps;
@@ -463,25 +464,26 @@ fn give(job: Job) -> Result<(), String> {
 
 /// On the store's thread: transcribes an entry's recording again, for the
 /// window. Nothing is pasted.
-pub fn start_again(s: &mut Store, id: &str) -> Result<(), String> {
-    match s.get(id) {
-        Some(e) if e.state == State::Working => return Err("It's being transcribed already.".into()),
-        Some(_) => {}
-        None => return Err("That dictation is gone.".into()),
+pub fn start_again(s: &mut Store, id: &str) -> collections::Change<()> {
+    let marked = s.again(id);
+    if !marked.outcome.saved() {
+        return marked;
     }
-    s.update(id, |e| e.state = State::Working)?;
-    give(Job::Again(id.into())).inspect_err(|e| {
-        let _ = s.update(id, |x| x.state = State::Failed(redact::text(e)));
-    })
+    let Err(e) = give(Job::Again(id.into())) else { return marked };
+    let why = redact::text(&e);
+    if let Some(why) = s.update(id, |x| x.state = State::Failed(why)).outcome.problem() {
+        not_kept(why);
+    }
+    collections::Change { outcome: collections::Outcome::Partial((), e.into()), refresh: true }
 }
 
 /// The text matters more than the list, so a failure is only logged; but that
 /// the list is gone, the user hears, once.
-fn not_kept(e: &str) {
+fn not_kept(why: &Refusal) {
     static TOLD: AtomicBool = AtomicBool::new(false);
-    log!("dictation: could not save recording or history");
-    if e == store::LOST && !TOLD.swap(true, Ordering::Relaxed) {
-        say(e);
+    log!("dictation: could not save recording or history: {why:?}");
+    if matches!(why, Refusal::Lost) && !TOLD.swap(true, Ordering::Relaxed) {
+        say(&store::about(why));
     }
 }
 
@@ -491,19 +493,26 @@ type Edit = Box<dyn FnOnce(&mut Entry) + Send>;
 /// no entry, or not any more.
 fn save(id: Option<&str>, f: Edit) -> bool {
     let Some(id) = id.map(str::to_string) else { return false };
-    with(true, move |s| s.update(&id, f)).inspect_err(|e| not_kept(e)).unwrap_or(false)
+    match worker().and_then(|w| w.change(move |s| s.update(&id, f)).wait().whole()) {
+        Ok(()) => true,
+        Err(Refusal::Missing) => false,
+        Err(why) => {
+            not_kept(&why);
+            false
+        }
+    }
 }
 
 /// Writes the recording, then the list. Without them there's still the text.
 fn keep(samples: &[i16], app: String, keep: Option<usize>, state: State) -> Option<String> {
-    let ms = wav::ms(samples);
-    let kept = with(false, |s| Ok((s.new_id(), s.dir().to_path_buf()))).and_then(|(id, dir)| {
-        wav::write(&store::recording(&dir, &id), samples).map_err(|e| format!("Could not save the recording: {e}"))?;
-        let new = id.clone();
-        with(true, move |s| s.add(new, app, ms, keep, state))?;
+    let kept = worker().and_then(|w| {
+        let (id, dir) = w.read(|s| Ok((s.new_id(), s.dir().to_path_buf()))).wait().whole()?;
+        wav::write(&store::recording(&dir, &id), samples).map_err(Refusal::File)?;
+        let new = Entry::new(id.clone(), app, wav::ms(samples), state);
+        w.change(move |s| s.recorded(new, keep)).wait().whole()?;
         Ok(id)
     });
-    kept.inspect_err(|e| not_kept(e)).ok()
+    kept.inspect_err(not_kept).ok()
 }
 
 const MICROPHONE: Button = Button::Windows("ms-settings:privacy-microphone");
