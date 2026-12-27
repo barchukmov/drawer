@@ -105,6 +105,7 @@ const LAYERS: &[(&str, Layer)] = &[
     ("clipboard::store", Collections),
     ("clipboard::hash", Collections),
     ("dictation::store", Collections),
+    ("dictation::wav", Collections),
 
     ("calibrate", Features),
     ("cleanup", Features),
@@ -125,7 +126,6 @@ const LAYERS: &[(&str, Layer)] = &[
     ("dictation", Features),
     ("dictation::engine", Features),
     ("dictation::session", Features),
-    ("dictation::wav", Features),
     ("spotlight::links", Features),
     ("spotlight::sources::patterns", Features),
     ("spotlight::sources::pinned", Features),
@@ -191,7 +191,6 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("dictation::session", "jobs", 2),
     ("dictation::session", "main", 5),
     ("dictation::session", "ui", 12),
-    ("dictation::store", "dictation::wav", 3),
     ("elevate", "log", 1),
     ("elevate", "programs", 1),
     ("elevate", "update", 1),

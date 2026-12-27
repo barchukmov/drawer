@@ -336,6 +336,10 @@ impl<P: Policy> Tx<'_, P> {
         self.rows.get(id)
     }
 
+    pub fn dir(&self) -> &Path {
+        self.dir
+    }
+
     /// Whether there's a list on disk. Without one, files that no entry has
     /// don't mean that their entries were removed.
     pub fn has_list(&self) -> bool {

@@ -15,8 +15,8 @@
 //!
 //! # The rules
 //!
-//! From `clipboard::store`, which is built on this, and `dictation::store`, which
-//! isn't yet. Kept here for every collection:
+//! From `clipboard::store` and `dictation::store`, which are built on this. Kept
+//! here for every collection:
 //!
 //! 1. **One damaged row stops everything.** Not JSON, not what the entry type
 //!    writes, an id that isn't ours or is there twice, a blank line: the list
@@ -60,7 +60,7 @@
 //!
 //! Nothing here logs what's in an entry, nor its id: only counts and outcomes.
 
-#![allow(dead_code)] // dictation's part waits for it to move here
+#![allow(dead_code)] // some of it waits for the saved items to move here
 
 mod change;
 mod collection;
