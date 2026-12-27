@@ -285,6 +285,21 @@ pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<
 mod tests {
     use super::*;
 
+    /// A launch's error may name a saved item: the user sees it, the log doesn't.
+    #[test]
+    fn a_failed_launch_is_shown_but_its_text_is_not_logged() {
+        crate::log::init();
+        let what = format!("test launch {}", std::process::id());
+        let error = format!("Could not open Secret plans {} (error 2).", std::process::id());
+        let outcome = LaunchOutcome::Failed(error.clone());
+        let done = launch_then(what.clone(), move || outcome);
+        assert_eq!(launched(futures::executor::block_on(done)), LaunchOutcome::Failed(error));
+        let log = std::env::current_exe().unwrap().with_file_name("drawer.log");
+        let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+        assert!(log.contains(&format!("{what} failed after ")));
+        assert!(!log.contains("Secret plans"));
+    }
+
     #[test]
     fn launches_run_side_by_side_off_this_thread() {
         use windows_sys::Win32::System::Com::{CoGetApartmentType, APTTYPE_MAINSTA, APTTYPE_STA};
