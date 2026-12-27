@@ -431,7 +431,7 @@ mod tests {
         assert!(e.text.ends_with("The raw text is ready to copy."), "{e}");
         assert_eq!(fake::on_clipboard(), had);
         let Some(Button::CopyHeld(id)) = e.button else { panic!() };
-        held::copy(TRAY, id).unwrap();
+        held::copy(TRAY, id, Baseline::now()).unwrap();
         assert_eq!(fake::text().as_deref(), Some("um one"));
     }
 

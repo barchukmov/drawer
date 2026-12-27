@@ -47,10 +47,14 @@ struct State {
 struct Changes {
     /// The clipboard's sequence number when we last looked.
     seq: u32,
-    /// How often it had changed by the user's doing.
+    /// How often it had changed by the user's doing, outside Drawer.
     copies: u64,
-    /// How many of those were made through Drawer.
+    /// How many copies they made through Drawer.
     picks: u64,
+    /// The number of the last thing they asked for (`Baseline`), and of the
+    /// last pick that got there.
+    asks: u64,
+    picked: u64,
     /// Drawer's window that writes: what it owns is Drawer's.
     ours: usize,
     /// The program that was sent Ctrl+C: what it copies is for Drawer.
@@ -66,7 +70,7 @@ impl State {
             rendered: AtomicBool::new(false),
             borrowed: AtomicBool::new(false),
             restored: AtomicU32::new(0),
-            changes: Mutex::new(Changes { seq: 0, copies: 0, picks: 0, ours: 0, asked: 0 }),
+            changes: Mutex::new(Changes { seq: 0, copies: 0, picks: 0, asks: 0, picked: 0, ours: 0, asked: 0 }),
         }
     }
 }
@@ -86,6 +90,44 @@ fn state() -> &'static State {
 
 fn changes() -> MutexGuard<'static, Changes> {
     state().changes.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What the user had copied when they asked for something, whatever Drawer did
+/// to the clipboard itself, and its place among all they asked for: what
+/// they pick is written in the order it was asked for, however long it waited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Baseline {
+    copies: u64,
+    ask: u64,
+}
+
+impl Baseline {
+    /// Take it as the user asks: at the shortcut or the click, or when they
+    /// stop talking. One for each thing they ask for.
+    pub fn now() -> Baseline {
+        let mut c = look();
+        c.asks += 1;
+        Baseline { copies: c.copies, ask: c.asks }
+    }
+}
+
+/// What mustn't be written over.
+#[derive(Clone, Copy, Debug)]
+pub enum Since {
+    /// Anything after this was asked for: the user's own copies since then,
+    /// and what they picked in Drawer later.
+    Asked(Baseline),
+    /// Anything after so many ([`user_copies`]): since a loan.
+    Copies(u64),
+}
+
+impl Since {
+    fn passed(self, c: &Changes) -> bool {
+        match self {
+            Since::Asked(b) => c.copies != b.copies || c.picked > b.ask,
+            Since::Copies(n) => c.copies + c.picks != n,
+        }
+    }
 }
 
 pub fn borrowed() -> bool {
@@ -124,6 +166,11 @@ pub fn give_back() {
 /// sequence number again then. If neither we nor the history asked, that
 /// looks like a new copy: a result is then held, never lost.
 pub fn user_copies() -> u64 {
+    let c = look();
+    c.copies + c.picks
+}
+
+fn look() -> MutexGuard<'static, Changes> {
     let mut c = changes();
     let now = win::seq();
     if now != c.seq {
@@ -135,12 +182,7 @@ pub fn user_copies() -> u64 {
             c.copies += 1;
         }
     }
-    c.copies
-}
-
-/// How many of [`user_copies`] were made through Drawer.
-pub fn picks() -> u64 {
-    changes().picks
+    c
 }
 
 /// With the clipboard open: what changed since the last look was our doing.
@@ -394,13 +436,14 @@ impl From<Refusal> for String {
     }
 }
 
-/// Saves and empties it, open as it is. `since`: with no user's copy after
-/// that one, it needn't be saved.
-fn borrow(hwnd: HWND, target: HWND, since: Option<u64>) -> Result<Loan, Refusal> {
+/// Saves and empties it, open as it is. `since`: with nothing the user copied
+/// after that, it needn't be saved.
+fn borrow(hwnd: HWND, target: HWND, since: Option<Baseline>) -> Result<Loan, Refusal> {
     let copies = user_copies();
+    let replaceable = since.is_some_and(|s| !Since::Asked(s).passed(&changes()));
     state().borrowed.store(true, Ordering::SeqCst);
     let taken = (|| {
-        let saved = if since == Some(copies) { None } else { Some(snapshot().ok_or(Refusal::Unavailable)?) };
+        let saved = if replaceable { None } else { Some(snapshot().ok_or(Refusal::Unavailable)?) };
         // Reading delayed data may have changed the focus.
         if !in_front(target) {
             return Err(Refusal::NotInFront);
@@ -457,8 +500,8 @@ pub fn selection(hwnd: HWND, loan: &Loan) -> Result<(String, bool), String> {
 pub fn finish(hwnd: HWND, loan: Loan) -> Result<Written, Saved> {
     let back = match loan.saved {
         // Worth waiting for once more.
-        Some(saved) => match write_as(hwnd, &saved.formats, None, Some(loan.copies)) {
-            Written::Failed => match write_as(hwnd, &saved.formats, None, Some(loan.copies)) {
+        Some(saved) => match write_as(hwnd, &saved.formats, None, Since::Copies(loan.copies)) {
+            Written::Failed => match write_as(hwnd, &saved.formats, None, Since::Copies(loan.copies)) {
                 Written::Failed => Err(saved),
                 back => Ok(back),
             },
@@ -478,7 +521,7 @@ pub fn begin_calibration(hwnd: HWND, target: HWND, sentinel: &str) -> Result<Loa
         let _o = open(hwnd).ok_or(refused(Refusal::Unavailable))?;
         borrow(hwnd, target, None).map_err(refused)?
     };
-    if write_as(hwnd, &[(CF_UNICODETEXT, utf16(sentinel))], None, Some(loan.copies)) != Written::Yes {
+    if write_as(hwnd, &[(CF_UNICODETEXT, utf16(sentinel))], None, Since::Copies(loan.copies)) != Written::Yes {
         return Err(("The clipboard changed or is unavailable".into(), finish(hwnd, loan).err()));
     }
     give_back(); // the trials borrow it themselves
@@ -488,20 +531,19 @@ pub fn begin_calibration(hwnd: HWND, target: HWND, sentinel: &str) -> Result<Loa
 /// Puts `formats` on the clipboard for good.
 ///
 /// - `pick`: the user chose to copy this, so it counts as their last copy.
-/// - `since`: not over anything the user copied after that (`user_copies`),
-///   which is looked up with the clipboard open, so nothing gets in between.
-pub fn write(hwnd: HWND, formats: &Formats, record: Record, pick: bool, since: Option<u64>) -> Written {
+/// - `since`: not over anything the user copied after that, which is looked
+///   up with the clipboard open, so nothing gets in between.
+pub fn write(hwnd: HWND, formats: &Formats, record: Record, pick: bool, since: Since) -> Written {
     write_as(hwnd, formats, Some((record, pick)), since)
 }
 
 /// `new`: None when putting something back as it was.
-fn write_as(hwnd: HWND, formats: &Formats, new: Option<(Record, bool)>, since: Option<u64>) -> Written {
+fn write_as(hwnd: HWND, formats: &Formats, new: Option<(Record, bool)>, since: Since) -> Written {
     let mut ok = true;
     let for_history = new.is_some_and(|n| n.0 == Record::History);
     {
         let Some(_o) = open(hwnd) else { return Written::Failed };
-        let copies = user_copies();
-        if since.is_some_and(|s| s != copies) {
+        if since.passed(&look()) {
             forget(); // that's not on the clipboard any more
             return Written::NewerCopy;
         }
@@ -524,8 +566,10 @@ fn write_as(hwnd: HWND, formats: &Formats, new: Option<(Record, bool)>, since: O
         own_changes();
         if new.is_some_and(|n| n.1) {
             let mut c = changes();
-            c.copies += 1;
             c.picks += 1;
+            if let Since::Asked(b) = since {
+                c.picked = b.ask;
+            }
         }
         if !for_history {
             state().restored.store(win::seq(), Ordering::SeqCst);
@@ -582,7 +626,7 @@ pub fn locale_of(text: &str) -> u32 {
 
 /// Borrows the clipboard to paste `text` into `target`. `since`: see `borrow`.
 /// Give it back with [`finish`], or replace the text with [`write`].
-pub fn offer_text(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option<u64>) -> Result<Loan, Refusal> {
+pub fn offer_text(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option<Baseline>) -> Result<Loan, Refusal> {
     let _o = open(hwnd).ok_or(Refusal::Unavailable)?;
     let loan = borrow(hwnd, target, since)?;
     let s = state();

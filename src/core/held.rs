@@ -6,7 +6,7 @@
 //! What's in them is never logged, or shown in the menu.
 
 use crate::base::notices::{Button, HeldId, Problem};
-use crate::clip::{self, Record, Saved, Written};
+use crate::clip::{self, Baseline, Record, Saved, Since, Written};
 use crate::core::formats::Formats;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -61,13 +61,19 @@ fn ago(minutes: u64) -> String {
 }
 
 /// Puts one on the clipboard, as the user asked, and lets it go. It stays if
-/// that failed. Returns what it's from.
-pub fn copy(hwnd: HWND, id: HeldId) -> Result<&'static str, Problem> {
+/// that failed, or if they copied something else after asking (`since`: at the
+/// click, as it may have to wait). Returns what it's from.
+pub fn copy(hwnd: HWND, id: HeldId, since: Baseline) -> Result<&'static str, Problem> {
     let held = HELD.with_borrow(|h| h.iter().find(|h| h.id == id).cloned());
     let held = held.ok_or("That result is gone\nIt was copied already, or newer ones took its place")?;
     // Not with the list borrowed: this may wait, and handle messages.
-    if clip::write(hwnd, &held.formats, held.record, true, None) != Written::Yes {
-        return Err(Problem::new("Failed to copy to clipboard\nThe result is still kept", Button::CopyHeld(id)));
+    let kept = match clip::write(hwnd, &held.formats, held.record, true, Since::Asked(since)) {
+        Written::Yes => None,
+        Written::NewerCopy => Some("Ready to copy\nYou copied something else meanwhile"),
+        Written::Failed => Some("Failed to copy to clipboard\nThe result is still kept"),
+    };
+    if let Some(why) = kept {
+        return Err(Problem::new(why, Button::CopyHeld(id)));
     }
     HELD.with_borrow_mut(|h| h.retain(|h| h.id != id));
     Ok(held.what)
@@ -95,6 +101,11 @@ pub const NOT_PUT_BACK: &str = "Your clipboard couldn't be put back";
 mod tests {
     use super::*;
     use crate::platform::fake::{self, OTHER, TRAY};
+
+    /// Asked for now.
+    fn copy(hwnd: HWND, id: HeldId) -> Result<&'static str, Problem> {
+        super::copy(hwnd, id, Baseline::now())
+    }
 
     fn hold_text(text: &str, record: Record) -> HeldId {
         hold("Test", vec![(clip::CF_UNICODETEXT, clip::utf16(text))], record)
@@ -140,6 +151,22 @@ mod tests {
         fake::lock(false);
         assert_eq!((fake::text().as_deref(), ids()), (Some("mine"), vec![id]));
         assert_eq!(copy(TRAY, id), Ok("Test"));
+    }
+
+    /// It had to wait, and something else was copied after the click.
+    #[test]
+    fn a_late_one_replaces_nothing_newer() {
+        let (a, b) = (hold_text("a", Record::History), hold_text("b", Record::History));
+        let since = Baseline::now();
+        copy(TRAY, b).unwrap();
+        for newer in ["b", "mine"] {
+            if newer == "mine" {
+                fake::copies(OTHER, newer);
+            }
+            let e = super::copy(TRAY, a, since).unwrap_err();
+            assert_eq!((e.button, fake::text().as_deref(), ids()), (Some(Button::CopyHeld(a)), Some(newer), vec![a]));
+        }
+        assert_eq!(copy(TRAY, a), Ok("Test"));
     }
 
     #[test]

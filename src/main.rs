@@ -104,8 +104,8 @@ thread_local! {
     /// What was accepted and is still to do, oldest first; each has a
     /// WM_ASKED on its way.
     static ASKED: RefCell<VecDeque<Asked>> = const { RefCell::new(VecDeque::new()) };
-    /// Held results the user asked to copy.
-    static HELD_ASKED: RefCell<VecDeque<HeldId>> = const { RefCell::new(VecDeque::new()) };
+    /// Held results the user asked to copy, and when.
+    static HELD_ASKED: RefCell<VecDeque<(HeldId, clip::Baseline)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 /// How many actions may wait for their turn.
@@ -310,7 +310,7 @@ fn exclusive(hwnd: HWND, what: &str, job: impl FnOnce()) {
 /// no job is borrowing the clipboard. A job may be waiting right now, and this
 /// be called from inside that.
 pub fn copy_held(hwnd: HWND, id: HeldId) {
-    HELD_ASKED.with_borrow_mut(|q| q.push_back(id));
+    HELD_ASKED.with_borrow_mut(|q| q.push_back((id, clip::Baseline::now())));
     unsafe { PostMessageW(hwnd, WM_HELD, 0, 0) };
 }
 
@@ -320,8 +320,8 @@ fn on_held(hwnd: HWND) {
         return;
     }
     let copy = || {
-        while let Some(id) = HELD_ASKED.with_borrow_mut(|q| q.pop_front()) {
-            match held::copy(hwnd, id) {
+        while let Some((id, since)) = HELD_ASKED.with_borrow_mut(|q| q.pop_front()) {
+            match held::copy(hwnd, id, since) {
                 Ok(what) => ui::notify(format!("Copied\n{what}"), ui::Kind::Info),
                 Err(e) => ui::notify(e, ui::Kind::Error),
             }
@@ -482,11 +482,17 @@ mod input_tests {
         fake::copies(OTHER, "mine");
         let id = held::hold("Test", vec![(clip::CF_UNICODETEXT, clip::utf16("result"))], clip::Record::History);
         let loan = clip::begin_copy(TRAY, EDITOR).unwrap();
-        HELD_ASKED.with_borrow_mut(|q| q.push_back(id));
+        copy_held(std::ptr::null_mut(), id);
         on_held(std::ptr::null_mut());
         assert_eq!((fake::text(), HELD_ASKED.with_borrow(|q| q.len())), (None, 1));
         assert_eq!(clip::finish(TRAY, loan), Ok(clip::Written::Yes));
         assert_eq!((fake::text().as_deref(), held::any()), (Some("mine"), true));
+        // Something picked since the click isn't replaced.
+        let entry = vec![(clip::CF_UNICODETEXT, clip::utf16("entry"))];
+        core::delivery::copy(TRAY, "Test", entry, true, clip::Baseline::now(), clip::Record::Kept);
+        let (id, clicked) = HELD_ASKED.take()[0];
+        assert!(held::copy(TRAY, id, clicked).is_err());
+        assert_eq!((fake::text().as_deref(), held::any()), (Some("entry"), true));
     }
 
     #[test]

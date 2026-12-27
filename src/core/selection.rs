@@ -162,7 +162,7 @@ mod tests {
             assert_eq!(e.text, error);
             assert!(!clip::borrowed());
             let Some(Button::CopyHeld(id)) = e.button else { panic!() };
-            assert_eq!(held::copy(TRAY, id), Ok("Your clipboard"));
+            assert_eq!(held::copy(TRAY, id, clip::Baseline::now()), Ok("Your clipboard"));
             let there = fake::on_clipboard();
             assert!(had.iter().all(|f| there.contains(f)));
         }

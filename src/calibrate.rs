@@ -16,7 +16,7 @@ use crate::base::notices::Button;
 use crate::core::{delivery, held, selection};
 use crate::platform::wait::pump_for;
 use crate::platform::wide;
-use crate::platform::window::process_name;
+use crate::platform::window::{in_front, process_name};
 use crate::settings::{self, Settings};
 use crate::{clip, keys, log};
 use std::time::Instant;
@@ -42,6 +42,18 @@ struct Ctx {
     trials: u32,
     /// Slowest Ctrl+C seen, for the copy timeout.
     copy_max_ms: u64,
+    /// The user's copies (`clip::user_copies`) as it began.
+    copies: u64,
+    /// One they made since then couldn't be put back, and is held.
+    held: bool,
+}
+
+impl Ctx {
+    /// Whether what a trial couldn't put back may be the user's. Else it's
+    /// only the sentinel; what they had before comes back at the end.
+    fn user_copied(&self) -> bool {
+        clip::user_copies() != self.copies
+    }
 }
 
 fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -60,7 +72,11 @@ fn read_line(cx: &mut Ctx) -> Result<Option<String>, String> {
     let t = Instant::now();
     let copied = selection::copy_timed(&c, 1000).map_err(|e| {
         if let Some(Button::CopyHeld(id)) = e.button {
-            held::forget(&[id]); // only the sentinel; the user's comes back at the end
+            if cx.user_copied() {
+                cx.held = true;
+            } else {
+                held::forget(&[id]);
+            }
         }
         e.text
     })?;
@@ -76,7 +92,7 @@ fn check_still_here(cx: &Ctx) -> Result<(), String> {
     if !clip::still_ours(cx.hwnd) {
         return Err("the clipboard changed".into());
     }
-    if unsafe { GetForegroundWindow() } != cx.fg {
+    if !in_front(cx.fg) {
         return Err("the target window lost focus".into());
     }
     Ok(())
@@ -89,7 +105,12 @@ fn trial(cx: &mut Ctx, ready_ms: u64, post_ms: u64) -> Result<bool, String> {
     cx.trials += 1;
     let token = format!("lsw{}cal", cx.tokens);
     let cfg = Settings { ready_ms, post_ms, ..cx.base.clone() };
-    delivery::paste_only(cx.hwnd, cx.fg, &token, cx.lcid, &cfg)?;
+    delivery::paste_only(cx.hwnd, cx.fg, &token, cx.lcid, &cfg).map_err(|(e, was)| {
+        if let Some(was) = was.filter(|_| cx.user_copied()) {
+            cx.held |= held::hold_clipboard(was).is_some();
+        }
+        e
+    })?;
     let got = read_line(cx)?;
     check_still_here(cx)?;
     if let Some(line) = &got {
@@ -212,10 +233,11 @@ pub fn run(hwnd: HWND, interactive: bool) {
     unsafe { GetAsyncKeyState(VK_ESCAPE as i32) }; // reset the "pressed since" state
 
     let t0 = Instant::now();
-    let mut cx = Ctx { hwnd, fg, lcid, base: base.clone(), tokens: 0, trials: 0, copy_max_ms: 0 };
+    let mut cx = Ctx { hwnd, fg, lcid, base: base.clone(), tokens: 0, trials: 0, copy_max_ms: 0, copies: 0, held: false };
     let mut owed = None;
     let mut result = match clip::begin_calibration(hwnd, fg, SENTINEL) {
         Ok(loan) => {
+            cx.copies = loan.copies;
             let result = calibrate(&mut cx);
             match clip::finish(hwnd, loan) {
                 Ok(clip::Written::Yes) => result,
@@ -230,7 +252,7 @@ pub fn run(hwnd: HWND, interactive: bool) {
             Err(e)
         }
     };
-    if owed.and_then(held::hold_clipboard).is_some() {
+    if owed.and_then(held::hold_clipboard).is_some() || cx.held {
         result = Err(format!("{}: right-click the tray icon to copy it", held::NOT_PUT_BACK));
     }
     let secs = t0.elapsed().as_secs();
@@ -264,5 +286,58 @@ pub fn run(hwnd: HWND, interactive: bool) {
         if interactive {
             message(&e, MB_OK | MB_ICONWARNING);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::{Baseline, Loan, Written};
+    use crate::platform::fake::{self, When, EDITOR, OTHER, TRAY};
+
+    fn begin() -> (Ctx, Loan) {
+        fake::copies(OTHER, "before");
+        let loan = clip::begin_calibration(TRAY, EDITOR, SENTINEL).unwrap();
+        let cx = Ctx { hwnd: TRAY, fg: EDITOR, lcid: 0x0409, base: Settings::default(), tokens: 0, trials: 0, copy_max_ms: 0, copies: loan.copies, held: false };
+        (cx, loan)
+    }
+
+    /// Another program keeps the clipboard open as a trial is to put back
+    /// what it found: the sentinel, or what the user copied just before.
+    fn stopped(copied: bool, locked: When, step: fn(&mut Ctx) -> bool) {
+        let (mut cx, loan) = begin();
+        if copied {
+            fake::at(fake::next_open(1), || fake::copies(OTHER, "mine"));
+        }
+        fake::at(locked, || fake::lock(true));
+        assert!(step(&mut cx));
+        fake::lock(false);
+        assert_eq!((cx.held, held::list().len()), (copied, copied as usize));
+        if copied {
+            assert_eq!(clip::finish(TRAY, loan), Ok(Written::NewerCopy));
+            assert_eq!(held::copy(TRAY, held::list()[0].0, Baseline::now()), Ok("Your clipboard"));
+            assert_eq!(fake::text().as_deref(), Some("mine"));
+        } else {
+            assert_eq!(clip::finish(TRAY, loan), Ok(Written::Yes));
+            assert_eq!(fake::text().as_deref(), Some("before"));
+        }
+    }
+
+    #[test]
+    fn a_copy_made_meanwhile_is_not_lost_by_reading_the_line() {
+        fake::answer_copy(|| fake::copies(EDITOR, "line"));
+        for copied in [true, false] {
+            // Opened to set the scene, to borrow it, and to read the answer.
+            stopped(copied, fake::next_close(4), |cx| read_line(cx).is_err());
+        }
+    }
+
+    #[test]
+    fn a_copy_made_meanwhile_is_not_lost_by_a_test_paste() {
+        for copied in [true, false] {
+            stopped(copied, When::Pasted, |cx| trial(cx, 0, 0).is_err());
+            assert!(!held::any());
+        }
+        assert_eq!(fake::pasted().len(), 2);
     }
 }

@@ -226,7 +226,7 @@ enum Outcome { Pasted { on_clipboard: bool }, Copied(Why), Held(HeldId, Why), Fa
 | Paste refused | Copy and say so | Hold it, offer **Copy** |
 | A copy-only job | Copy | Hold it, offer **Copy** |
 
-- **Baseline** is taken when the user asks: on the shortcut, or for dictation when they stop talking. It means "the last clipboard change that wasn't Drawer's". A bare sequence number isn't enough, because borrowing the clipboard changes it.
+- **Baseline** is taken when the user asks: on the shortcut, or for dictation when they stop talking. It means "the last clipboard change that wasn't Drawer's". A bare sequence number isn't enough, because borrowing the clipboard changes it. It also numbers what the user asks for: something may replace what they picked in Drawer before asking for it, even if that pick had to wait for a job, but never what they picked after.
 - The final check happens while the clipboard is open, so there is no gap. `clip.rs` already works this way.
 - **Held** keeps the five most recent undelivered results in tray memory only. Each gets a unique ID and retains its original privacy and history policy. Evict oldest first and clear on exit. Never include contents in logs or notification actions.
 - A toast copies only its own ID. If expired, say so. “Copy last result” targets the newest remaining result. A tray submenu lists the rest by operation and time. Closing a toast, or another toast replacing it, doesn't remove the result. Remove a result only after successful copy, dismissal in the tray submenu, eviction or exit. Test two out-of-order completions, a stale button, failed copy and private saved text.

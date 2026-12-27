@@ -760,7 +760,7 @@ mod tests {
         assert_eq!((notice.text, kind), (format!("Ready to copy\nThe window changed meanwhile. Not cleaned up: {CUT_OFF}"), Kind::Error));
         assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("newer")));
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
-        assert_eq!(held::copy(TRAY, id), Ok("Dictation"));
+        assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Dictation"));
         assert_eq!(fake::text().as_deref(), Some("um hi"));
     }
 

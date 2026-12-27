@@ -378,7 +378,7 @@ mod tests {
             assert!(queue(here, copy(&i.to_string())));
         }
         assert!(!queue(here, copy("more")));
-        assert_eq!(next_request(), Some(copy("0")));
+        assert_eq!(next_request().unwrap().id, "0");
         assert!(queue(here, copy("more")));
         REQUESTS.lock().unwrap().clear();
     }
@@ -439,7 +439,7 @@ mod tests {
         let (notice, _) = step_on(TRAY, step_of("test-shout").unwrap(), Content::plain("one".into(), Origin::Unknown), false, since, &|_| {}).unwrap();
         assert_eq!(fake::text().as_deref(), Some("newer"));
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
-        assert_eq!(held::copy(TRAY, id), Ok("Shouted text"));
+        assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Shouted text"));
         assert_eq!(fake::text().as_deref(), Some("ONE"));
     }
 
@@ -462,18 +462,18 @@ mod tests {
         let (notice, _) = copy_saved(TRAY, &item, since).unwrap();
         assert!(!notice.text.contains("Key") && fake::text().as_deref() == Some("newer"));
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
-        held::copy(TRAY, id).unwrap();
+        held::copy(TRAY, id, Baseline::now()).unwrap();
         assert!(fake::text().as_deref() == Some("um one") && is_private());
     }
 
     #[test]
     fn a_web_address_is_copied_without_a_word() {
-        let since = Baseline::now();
+        let (since, copies) = (Baseline::now(), clip::user_copies());
         assert_eq!(copy_url(TRAY, " https://a.b/c ", since), Ok(None));
         assert!(fake::text().as_deref() == Some("https://a.b/c") && !is_private());
         assert!(copy_url(TRAY, "steam://run/1", since).is_err());
         // The user copied it, so an older job's result doesn't replace it.
-        assert!(Baseline::now() != since);
+        assert!(clip::user_copies() != copies);
         fake::copies(OTHER, "newer");
         let (notice, _) = copy_url(TRAY, "https://a.b", since).unwrap().unwrap();
         assert!(matches!(notice.button, Some(Button::CopyHeld(_))) && fake::text().as_deref() == Some("newer"));
