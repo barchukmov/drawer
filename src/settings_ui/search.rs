@@ -37,9 +37,12 @@ pub fn init(cx: &mut App) {
 pub(super) fn try_change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias) -> Result<(), String>) -> bool {
     let mut done = Ok(());
     let saved = bias::update(|b| done = f(b));
+    // Not `done`: it may say a nickname and what it's for.
+    if let Err(e) = &saved {
+        crate::log!("search bias: {e}");
+    }
     let r = saved.and(done);
     if let Err(e) = &r {
-        crate::log!("search bias: {e}");
         window.push_notification(Notification::error(e.clone()), cx);
     }
     window.refresh();

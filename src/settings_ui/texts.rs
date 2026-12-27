@@ -34,10 +34,10 @@ fn failed(e: String, window: &mut Window, cx: &mut App) {
 
 /// Pins and nicknames go along with a new name, or go.
 fn follow(old: &str, to: Option<&str>, window: &mut Window, cx: &mut App) {
-    if texts::is_in(&bias::current(), old) {
-        if let Err(e) = bias::update(|b| texts::follow(b, old, to)) {
-            failed(e, window, cx);
-        }
+    let done = bias::load().and_then(|b| if texts::is_in(&b, old) { bias::update(|b| texts::follow(b, old, to)) } else { Ok(()) });
+    if let Err(e) = done {
+        crate::log!("search bias: {e}");
+        failed(e, window, cx);
     }
 }
 

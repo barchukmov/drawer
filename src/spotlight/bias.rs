@@ -14,10 +14,13 @@
 //! Kept in `drawer-bias.tsv` next to the exe, shared by the bar and the
 //! settings window (separate processes). Each process caches it and reads it
 //! again when the file changes. Without a file, a few noisy folders are
-//! buried by default.
+//! buried by default. A file that can't be read, or is damaged, is not that:
+//! it is never written over.
 
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -288,28 +291,55 @@ impl Bias {
 
     // ----------------------------------------------------------- file ----
 
+    /// What can be read of the list, for showing it. An edit needs all of it
+    /// (`load_at`), as saving drops the rest.
     fn parse(text: &str) -> Bias {
+        Bias::parse_lines(text).0
+    }
+
+    /// The list, and the number of the first line that isn't one of ours: it
+    /// is damaged, and wouldn't survive a save.
+    fn parse_lines(text: &str) -> (Bias, Option<usize>) {
         let mut b = Bias::default();
-        for line in text.lines() {
+        // Even an empty list has its heading, so this was cut short.
+        let mut damaged = text.trim().is_empty().then_some(1);
+        for (i, line) in text.strip_prefix('\u{feff}').unwrap_or(text).lines().enumerate() {
             let f: Vec<&str> = line.split('\t').collect();
             let saved = |at: usize| -> Option<Saved> {
                 Some(Saved { source: f.get(at)?.to_string(), id: f.get(at + 1)?.to_string(), title: f.get(at + 2).unwrap_or(&"").to_string() })
             };
-            match f[0] {
-                "pin" => b.pinned.extend(saved(1)),
-                "bury" => b.buried_items.extend(saved(1)),
+            let whole = match f[0] {
+                "pin" => {
+                    b.pinned.extend(saved(1));
+                    (3..=4).contains(&f.len())
+                }
+                "bury" => {
+                    b.buried_items.extend(saved(1));
+                    (3..=4).contains(&f.len())
+                }
                 "nick" => {
                     if let (Some(n), Some(item)) = (f.get(1), saved(2)) {
                         let icon = f.get(5).filter(|s| !s.is_empty()).map(|s| s.to_string());
                         b.nicks.push(Nick { nick: n.to_string(), item, icon });
                     }
+                    (4..=6).contains(&f.len())
                 }
-                "favorite-folder" => b.favorite_folders.extend(f.get(1).map(|s| s.to_string())),
-                "buried-folder" => b.buried_folders.extend(f.get(1).map(|s| s.to_string())),
-                _ => {}
+                "favorite-folder" => {
+                    b.favorite_folders.extend(f.get(1).map(|s| s.to_string()));
+                    f.len() == 2
+                }
+                "buried-folder" => {
+                    b.buried_folders.extend(f.get(1).map(|s| s.to_string()));
+                    f.len() == 2
+                }
+                _ => line.trim().is_empty() || line.starts_with('#'),
+            };
+            // A write that lost power can leave zeros.
+            if !whole || line.contains('\0') {
+                damaged.get_or_insert(i + 1);
             }
         }
-        b
+        (b, damaged)
     }
 
     fn to_text(&self) -> String {
@@ -430,21 +460,44 @@ fn file() -> PathBuf {
     std::env::current_exe().map(|p| p.with_file_name("drawer-bias.tsv")).unwrap_or_else(|_| "drawer-bias.tsv".into())
 }
 
-fn read() -> Bias {
-    match std::fs::read_to_string(file()) {
-        Ok(t) => Bias::parse(&t),
-        Err(_) => Bias::defaults(),
+/// The file's text; None if there is no file. Anything else is an error, so
+/// that it's never taken for an empty list.
+fn read_at(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not read the pins and nicknames: {e}")),
     }
 }
 
-fn modified() -> Option<SystemTime> {
-    std::fs::metadata(file()).and_then(|m| m.modified()).ok()
+/// The whole list, or an error.
+fn load_at(path: &Path) -> Result<Bias, String> {
+    let Some(text) = read_at(path)? else { return Ok(Bias::defaults()) };
+    match Bias::parse_lines(&text) {
+        (b, None) => Ok(b),
+        (_, Some(line)) => Err(format!("The pins and nicknames can't be changed: line {line} of drawer-bias.tsv is damaged.")),
+    }
+}
+
+/// The list as it can be shown, and whether the file could be read. If not,
+/// the last one that could be stays.
+fn show_at(path: &Path, last: Option<Arc<Bias>>) -> (Arc<Bias>, Result<(), String>) {
+    match read_at(path) {
+        Ok(text) => (Arc::new(text.map_or_else(Bias::defaults, |t| Bias::parse(&t))), Ok(())),
+        Err(e) => (last.unwrap_or_else(|| Arc::new(Bias::defaults())), Err(e)),
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 struct Cache {
     bias: Arc<Bias>,
     stamp: Option<SystemTime>,
     checked: Instant,
+    /// The file couldn't be read, so this may not be what it says.
+    failed: bool,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -452,33 +505,84 @@ static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 const RECHECK: Duration = Duration::from_millis(500);
 
 /// The bias, from memory; re-read when the file changed (checked at most
-/// every half second).
+/// every half second). For showing and ranking: what an edit depends on comes
+/// from `load`.
 pub fn current() -> Arc<Bias> {
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let path = file();
     if let Some(c) = g.as_mut() {
         if c.checked.elapsed() < RECHECK {
             return c.bias.clone();
         }
-        let stamp = modified();
         c.checked = Instant::now();
-        if stamp == c.stamp {
+        if !c.failed && modified(&path) == c.stamp {
             return c.bias.clone();
         }
     }
-    let stamp = modified();
-    let bias = Arc::new(read());
-    *g = Some(Cache { bias: bias.clone(), stamp, checked: Instant::now() });
+    let stamp = modified(&path);
+    let (last, failed_before) = g.take().map_or((None, false), |c| (Some(c.bias), c.failed));
+    let (bias, read) = show_at(&path, last);
+    if let (Err(e), false) = (&read, failed_before) {
+        crate::log!("search bias: {e}");
+    }
+    *g = Some(Cache { bias: bias.clone(), stamp, checked: Instant::now(), failed: read.is_err() });
     bias
 }
 
-/// Changes the bias on a fresh read of the file and saves it.
+/// The bias as the file has it now, or why it can't be read.
+pub fn load() -> Result<Bias, String> {
+    load_at(&file())
+}
+
+/// Changes the bias on a fresh read of the file and saves it. If either
+/// fails, the file stays as it is.
 pub fn update(f: impl FnOnce(&mut Bias)) -> Result<(), String> {
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    let mut b = read();
-    f(&mut b);
-    std::fs::write(file(), b.to_text()).map_err(|e| format!("Saving the search bias failed: {e}"))?;
-    *g = Some(Cache { bias: Arc::new(b), stamp: modified(), checked: Instant::now() });
+    let (b, stamp) = edit_at(&file(), f)?;
+    *g = Some(Cache { bias: Arc::new(b), stamp, checked: Instant::now(), failed: false });
     Ok(())
+}
+
+/// The bar and settings take turns for the whole read, edit and replace. The
+/// lock is on a stable neighbor, as the file itself is replaced.
+fn edit_at(path: &Path, f: impl FnOnce(&mut Bias)) -> Result<(Bias, Option<SystemTime>), String> {
+    let failed = |e: std::io::Error| format!("Could not save the pins and nicknames: {e}");
+    let lock = fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("lock")).map_err(failed)?;
+    lock.lock().map_err(failed)?;
+    let mut b = load_at(path)?;
+    f(&mut b);
+    replace(path, &b.to_text()).map_err(failed)?;
+    Ok((b, modified(path)))
+}
+
+/// Only an entirely written file takes the old one's place.
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    // A leftover from an interrupted save is never published.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(&tmp)?;
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let done = written.and_then(|()| retry(|| fs::rename(&tmp, path)));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Windows refuses a rename while another process has the file open, which
+/// may only take a moment.
+fn retry(mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for _ in 0..9 {
+        match rename() {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(10)),
+            result => return result,
+        }
+    }
+    rename()
 }
 
 #[cfg(test)]
@@ -676,5 +780,237 @@ mod tests {
         // an emptied list stays empty (no defaults coming back)
         let empty = Bias::default();
         assert_eq!(Bias::parse(&empty.to_text()), empty);
+    }
+
+    // ------------------------------------------------------- the file ----
+
+    /// A list in a directory of its own, removed at the end.
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let dir = std::env::temp_dir().join(format!("drawer-bias-{name}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            Fixture(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("drawer-bias.tsv")
+        }
+
+        /// With a pin, a nickname and a pushed-down item. Returns the bytes.
+        fn filled(&self) -> Vec<u8> {
+            edit_at(&self.path(), |b| {
+                b.toggle_pin(saved("ae", "After Effects"));
+                b.set_nick("b3.1", saved("bl", "Blender")).unwrap();
+                b.toggle_buried(saved("junk", "junk.txt"));
+            })
+            .unwrap();
+            fs::read(self.path()).unwrap()
+        }
+
+        /// The file, and nothing left beside it but the lock.
+        fn assert_kept(&self, before: &[u8]) {
+            assert_eq!(fs::read(self.path()).unwrap(), before);
+            assert!(!self.path().with_extension("tmp").is_file());
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Opens a file as another program would, letting others only do `share`
+    /// (1 read, 2 write, 4 delete).
+    fn hold(path: &Path, share: u32) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options().read(true).share_mode(share).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_missing_file_gets_the_defaults() {
+        let dir = Fixture::new("missing");
+        assert_eq!(load_at(&dir.path()), Ok(Bias::defaults()));
+        edit_at(&dir.path(), |b| b.toggle_pin(saved("x", "X"))).unwrap();
+        let mut want = Bias::defaults();
+        want.toggle_pin(saved("x", "X"));
+        assert_eq!(load_at(&dir.path()), Ok(want));
+        assert!(!dir.path().with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_not_overwritten() {
+        let dir = Fixture::new("unreadable");
+        let before = dir.filled();
+        // Others may write and replace it, just not read it: only the failed
+        // read can stop the edit.
+        let held = hold(&dir.path(), 2 | 4);
+        let mut asked = false;
+        let e = edit_at(&dir.path(), |_| asked = true).unwrap_err();
+        assert!(!asked && e.starts_with("Could not read"), "{e}");
+        assert!(load_at(&dir.path()).is_err());
+        drop(held);
+        dir.assert_kept(&before);
+        // it works again once it can be read
+        let (b, _) = edit_at(&dir.path(), |b| b.toggle_pin(saved("x", "X"))).unwrap();
+        assert_eq!((b.pinned.len(), b.nicks.len(), b.buried_items.len()), (2, 1, 1));
+
+        let other = Fixture::new("directory");
+        fs::create_dir(other.path()).unwrap();
+        assert!(edit_at(&other.path(), |_| ()).is_err());
+        assert!(other.path().is_dir());
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_overwritten() {
+        let dir = Fixture::new("damaged");
+        let good = String::from_utf8(dir.filled()).unwrap();
+        let line = good.lines().count() + 1;
+        for bad in ["pin\tapps", "nick\tb3\tapps", "bury", "favorite-folder", "buried-folder\ta\tb", "pin\ta\tb\tc\td", "secret words", "pin\tapps\tid\0\0", "\0\0\0"] {
+            let text = format!("{good}{bad}\n");
+            fs::write(dir.path(), &text).unwrap();
+            let e = edit_at(&dir.path(), |b| b.pinned.clear()).unwrap_err();
+            assert!(e.contains(&format!("line {line} ")), "{bad:?}: {e}");
+            assert!(!e.contains("secret")); // it goes to the log
+            dir.assert_kept(text.as_bytes());
+            // what can be read is still shown
+            assert!(show_at(&dir.path(), None).0.nicks_of("bl").eq(["b3.1"]));
+        }
+        for bad in [&b""[..], b"\r\n", b"\0\0\0\0", b"pin\ta\t\xff\tx\n"] {
+            fs::write(dir.path(), bad).unwrap();
+            assert!(edit_at(&dir.path(), |_| ()).is_err(), "{bad:?}");
+            dir.assert_kept(bad);
+        }
+    }
+
+    #[test]
+    fn a_hand_edited_file_is_fine() {
+        let (b, damaged) = Bias::parse_lines("\u{feff}# mine\r\n\r\npin\tapps\tx\r\nnick\tn\tapps\tx\r\nfavorite-folder\tC:\\a");
+        assert_eq!(damaged, None);
+        assert_eq!((b.pinned.len(), b.nicks.len(), b.favorite_folders), (1, 1, vec![r"C:\a".to_string()]));
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_file() {
+        let dir = Fixture::new("commit");
+        let before = dir.filled();
+        // The old file can't be replaced.
+        let held = hold(&dir.path(), 1);
+        let e = edit_at(&dir.path(), |b| b.pinned.clear()).unwrap_err();
+        assert!(e.starts_with("Could not save"), "{e}");
+        dir.assert_kept(&before);
+        drop(held);
+        // The new one can't be written.
+        let tmp = dir.path().with_extension("tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(edit_at(&dir.path(), |b| b.pinned.clear()).is_err());
+        dir.assert_kept(&before);
+        fs::remove_dir(&tmp).unwrap();
+        // A leftover isn't in the way, and isn't published.
+        fs::write(&tmp, "cut sho").unwrap();
+        let (b, _) = edit_at(&dir.path(), |b| b.pinned.clear()).unwrap();
+        assert_eq!(load_at(&dir.path()), Ok(b));
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn a_refused_rename_is_tried_again() {
+        let dir = Fixture::new("retry");
+        let before = dir.filled();
+        let new = dir.0.join("new");
+        fs::write(&new, "new").unwrap();
+        // Refused by a reader of the file, who is done by the third time.
+        let (mut held, mut tries) = (Some(hold(&dir.path(), 1)), 0);
+        retry(|| {
+            tries += 1;
+            if tries == 3 {
+                dir.assert_kept(&before);
+                held = None;
+            }
+            fs::rename(&new, dir.path())
+        })
+        .unwrap();
+        assert!(tries >= 3);
+        assert_eq!(fs::read(dir.path()).unwrap(), b"new");
+        // What waiting can't help isn't tried again.
+        let mut tries = 0;
+        let e = retry(|| {
+            tries += 1;
+            fs::rename(&new, dir.path())
+        });
+        assert_eq!((e.unwrap_err().kind(), tries), (ErrorKind::NotFound, 1));
+    }
+
+    /// Threads here, and processes running only this test, which edit the
+    /// list they're given.
+    #[test]
+    fn edits_at_once_all_stay() {
+        const LIST: &str = "DRAWER_BIAS_TEST_LIST";
+        const EACH: usize = 10;
+        let edit = |path: &Path, who: &str| {
+            for i in 0..EACH {
+                let id = format!("{who}-{i}");
+                edit_at(path, |b| match i % 3 {
+                    0 => b.toggle_pin(saved(&id, &id)),
+                    1 => b.set_nick(&id, saved(&id, &id)).unwrap(),
+                    _ => b.toggle_buried(saved(&id, &id)),
+                })
+                .unwrap();
+            }
+        };
+        if let Some(path) = std::env::var_os(LIST) {
+            return edit(Path::new(&path), &format!("process{}", std::process::id()));
+        }
+        let dir = Fixture::new("at-once");
+        dir.filled();
+        let path = dir.path();
+        let children: Vec<_> = (0..3)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "spotlight::bias::tests::edits_at_once_all_stay"])
+                    .env(LIST, &path)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut who: Vec<String> = children.iter().map(|c| format!("process{}", c.id())).collect();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let name = format!("thread{t}");
+                who.push(name.clone());
+                let (path, edit) = (&path, &edit);
+                s.spawn(move || edit(path, &name));
+            }
+        });
+        for mut c in children {
+            assert!(c.wait().unwrap().success());
+        }
+        let b = load_at(&path).unwrap();
+        for w in &who {
+            for i in 0..EACH {
+                let id = format!("{w}-{i}");
+                assert!(b.pin_index(&id).is_some() || b.nicks_of(&id).next().is_some() || b.is_buried(&id), "{id} is gone");
+            }
+        }
+        assert_eq!(b.pinned.len() + b.nicks.len() + b.buried_items.len(), 3 + who.len() * EACH);
+        assert!(b.pin_index("ae").is_some() && b.is_buried("junk") && b.nicks_of("bl").eq(["b3.1"]));
+    }
+
+    #[test]
+    fn a_failed_read_shows_the_last_list() {
+        let dir = Fixture::new("shown");
+        dir.filled();
+        let (first, read) = show_at(&dir.path(), None);
+        assert!(read.is_ok() && first.pin_index("ae").is_some());
+        let held = hold(&dir.path(), 2 | 4);
+        let (now, read) = show_at(&dir.path(), Some(first.clone()));
+        assert!(read.is_err());
+        assert_eq!(now, first);
+        drop(held);
+        fs::remove_file(dir.path()).unwrap();
+        assert_eq!(*show_at(&dir.path(), Some(first)).0, Bias::defaults());
     }
 }

@@ -625,8 +625,13 @@ impl Bar {
             }
             Command::Nickname => {
                 // The query box takes the nickname; Enter saves, Esc cancels.
+                // From the file: left empty, the box removes the nicknames,
+                // so it can't be empty just because they couldn't be read.
+                let current = match bias::load() {
+                    Ok(b) => b.nicks_of(&item.id).next().unwrap_or_default().to_string(),
+                    Err(e) => return self.show_error(e, cx),
+                };
                 let query = self.query(cx);
-                let current = bias::current().nicks_of(&item.id).next().unwrap_or_default().to_string();
                 self.naming = Some((item, query));
                 self.input.update(cx, |s, cx| {
                     s.set_value(current, window, cx);
