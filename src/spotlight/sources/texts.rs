@@ -3,8 +3,7 @@
 
 use crate::platform::shell::LaunchOutcome;
 use super::actions::{ActionHit, KIND};
-use crate::clipboard::store::{self, Kind};
-use crate::clipboard::window::title;
+use crate::core::content::{Body, Icon};
 use crate::saved_texts::{self as texts, SavedText};
 use crate::spotlight::fuzzy::fuzzy;
 use crate::spotlight::item::{Item, Query};
@@ -24,19 +23,18 @@ pub struct Texts(pub Vec<SavedText>);
 fn item(t: &SavedText) -> Item {
     let (what, icon) = match t.whole() {
         None => (t.text.0.chars().take(SHOWN).map(|c| if c.is_whitespace() { ' ' } else { c }).collect(), "copy"),
-        Some(e) => (title(e), match e.kind {
-            Kind::Image => "file-image",
-            Kind::Files => "file",
-            Kind::Text => "file-text",
+        Some(e) => (e.content.title(), match e.content.body {
+            Body::Image(_) => "file-image",
+            Body::Files(_) => "file",
+            Body::Text(_) => "file-text",
         }),
     };
     let mut it = Item::new(texts::SOURCE, KIND, texts::item_id(&t.name), t.name.clone(), format!("Copy {what}"), 0, Arc::new(ActionHit(icon)));
     it.boost = BOOST;
     // What it looks like, until a nickname says otherwise.
-    it.nick_icon = t.whole().and_then(|e| match e.kind {
-        Kind::Image => Some(store::file(&texts::dir(), &e.id, "icon.png").to_string_lossy().into_owned()),
-        Kind::Files => e.files.first().cloned(),
-        Kind::Text => None,
+    it.nick_icon = t.whole().and_then(|e| match e.content.icon() {
+        Icon::Picture(f) | Icon::OfFile(f) => Some(f.to_string_lossy().into_owned()),
+        Icon::Swatch(_) | Icon::Sign(_) => None,
     });
     it
 }

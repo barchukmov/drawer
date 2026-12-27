@@ -2,9 +2,11 @@
 //! the pinned, with the selected one shown beside the list.
 
 use crate::platform::shell::LaunchOutcome;
-use super::store::{self, Entry, Kind, Look};
+use super::store::{self, Entry};
 use super::{ask, Do};
+use crate::base::messages::NOT_APPLIED;
 use crate::bindings;
+use crate::core::content::{file_name, Body, Content, Icon, Look};
 use crate::icons::{icon, nick_icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
 use crate::spotlight::keys::{self, Command};
@@ -16,7 +18,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Of a text, only so much is drawn in the preview.
@@ -43,12 +44,13 @@ const FILTERS: [(Filter, &str); 6] = [
 
 impl Filter {
     fn takes(self, e: &Entry) -> bool {
+        let c = &e.content;
         match self {
             Filter::All => true,
-            Filter::Text => e.kind == Kind::Text && e.look() != Look::Link,
-            Filter::Links => e.look() == Look::Link,
-            Filter::Files => e.kind == Kind::Files,
-            Filter::Images => e.kind == Kind::Image,
+            Filter::Text => matches!(c.body, Body::Text(_)) && c.look() != Look::Link,
+            Filter::Links => c.look() == Look::Link,
+            Filter::Files => matches!(c.body, Body::Files(_)),
+            Filter::Images => matches!(c.body, Body::Image(_)),
             Filter::Pinned => e.pinned,
         }
     }
@@ -62,41 +64,17 @@ fn matching(all: &[Entry], filter: Filter, query: &str) -> Vec<usize> {
         if words.is_empty() {
             return true;
         }
-        let kind = if e.kind == Kind::Image { "image" } else { "" };
-        let all = format!("{}\n{}\n{}\n{kind}", e.text, e.files.join("\n"), e.app).to_lowercase();
+        let all = match &e.content.body {
+            Body::Text(t) => t.start.clone(),
+            Body::Files(files) => files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>().join("\n"),
+            Body::Image(_) => "image".into(),
+        };
+        let all = format!("{all}\n{}", e.content.origin.name()).to_lowercase();
         words.iter().all(|w| all.contains(w))
     };
     let mut found: Vec<usize> = (0..all.len()).filter(|&i| filter.takes(&all[i]) && has(&all[i])).collect();
     found.sort_by_key(|&i| !all[i].pinned);
     found
-}
-
-/// An entry's name in the list.
-pub fn title(e: &Entry) -> String {
-    match e.kind {
-        Kind::Text => e.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect(),
-        Kind::Image => format!("Image {} × {}", e.size.0, e.size.1),
-        Kind::Files => {
-            let first = e.files.first().map_or("", |f| file_name(f));
-            match e.files.len() {
-                0 | 1 => first.into(),
-                n => format!("{first} and {} more", n - 1),
-            }
-        }
-    }
-}
-
-fn file_name(path: &str) -> &str {
-    path.trim_end_matches('\\').rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or(path)
-}
-
-/// The files an entry is dragged out as; none for text.
-fn dragged(e: &Entry, dir: &std::path::Path) -> Vec<PathBuf> {
-    match e.kind {
-        Kind::Files => e.files.iter().map(PathBuf::from).collect(),
-        Kind::Image => vec![store::file(dir, &e.id, "png")],
-        Kind::Text => Vec::new(),
-    }
 }
 
 pub(crate) struct Clipboard {
@@ -239,10 +217,10 @@ impl Clipboard {
 
     /// The query box takes a name for the copy; Enter saves, Esc cancels.
     fn start_naming(&mut self, e: Entry, window: &mut Window, cx: &mut Context<Self>) {
-        let base = match e.kind {
-            Kind::Image => "Image".to_string(),
-            Kind::Files => title(&e),
-            Kind::Text => String::new(),
+        let base = match e.content.body {
+            Body::Image(_) => "Image".to_string(),
+            Body::Files(_) => e.content.title(),
+            Body::Text(_) => String::new(),
         };
         let name = if base.is_empty() { base } else { crate::saved_texts::free_name(&crate::settings::load().saved_texts, &base) };
         let query = match self.naming.take() {
@@ -277,7 +255,7 @@ impl Clipboard {
         let saved = cx.background_spawn(async move {
             let (text, copy) = texts::keep(&e)?;
             let spare = copy.clone();
-            crate::settings::edit(|s| {
+            crate::settings::edit_confirmed(|_| false, |s| {
                 let name = texts::check_name(&s.saved_texts, &typed, None)?;
                 s.saved_texts.push(SavedText { name, text, copy });
                 Ok(())
@@ -287,7 +265,10 @@ impl Clipboard {
         cx.spawn(async move |this, cx| {
             let result = saved.await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok((settings, ())) => {
+                Ok((settings, (), told)) => {
+                    if let Some(warning) = told.or_warn(NOT_APPLIED) {
+                        this.show_error(warning, cx);
+                    }
                     crate::settings_ui::changed(settings, cx);
                     cx.notify();
                 }
@@ -310,12 +291,12 @@ impl Clipboard {
         let (what, hides) = match command {
             Command::CopyAgain => (Do::Copy, true),
             Command::CopyPlain => (Do::CopyPlain, true),
-            Command::ReadImage if e.kind == Kind::Image => (Do::ReadImage, true),
+            Command::ReadImage if matches!(e.content.body, Body::Image(_)) => (Do::ReadImage, true),
             Command::PinCopy => (Do::Pin, false),
             Command::Remove => (Do::Remove, false),
             Command::OpenCopy => {
                 // On a launch thread: the shell may pump this thread's messages.
-                let Some(open) = opener(&e) else { return };
+                let Some(open) = opener(&e.content) else { return };
                 let session = crate::spotlight::session();
                 let done = crate::jobs::launch_then("Open from the clipboard history".into(), open);
                 cx.spawn(async move |this, cx| {
@@ -399,7 +380,7 @@ impl Clipboard {
 
     /// The mouse went down on this entry, maybe to drag its files.
     fn press(e: &Entry, cx: &mut Context<Self>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        let (files, this) = (Rc::new(dragged(e, &store::dir())), cx.weak_entity());
+        let (files, this) = (Rc::new(e.content.files()), cx.weak_entity());
         move |ev, window, _| {
             window.prevent_default(); // the query box keeps the focus
             let (files, this) = (files.clone(), this.clone());
@@ -414,15 +395,15 @@ impl Clipboard {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let selected = self.selected.as_ref() == Some(&e.id);
-        let below = [e.app.clone(), e.when().map(ago).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let below = [e.content.origin.name().to_string(), e.when().map(ago).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         chrome::row(selected, cx)
             .id(ix)
-            .child(lead(e, &store::dir(), cx))
+            .child(lead(&e.content, cx))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_sm().truncate().child(title(e)))
+                    .child(div().text_sm().truncate().child(e.content.title()))
                     .child(div().text_xs().truncate().text_color(muted).child(below)),
             )
             .when(e.pinned, |d| d.child(icon("pin").size(px(14.)).text_color(muted)))
@@ -440,38 +421,48 @@ impl Clipboard {
 
     fn preview(&self, e: &Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let body = div().id(SharedString::from(e.id.clone())).flex_1().min_h_0().p_3().text_sm().on_mouse_down(MouseButton::Left, Self::press(e, cx));
-        let body = match e.kind {
-            Kind::Image => body.flex().items_center().justify_center().child(img(store::file(&store::dir(), &e.id, "view.png")).max_w_full().max_h_full().object_fit(ObjectFit::ScaleDown)),
-            Kind::Files => body.overflow_y_scroll().child(v_flex().gap_2().children(e.files.iter().take(200).map(|f| {
-                let (name, folder) = (file_name(f).to_string(), f[..f.len() - file_name(f).len().min(f.len())].to_string());
-                h_flex().gap_3().min_w_0().child(nick_icon(f, px(24.), cx)).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().child(name))
-                        .child(div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(folder)),
+        let c = &e.content;
+        let (body, about) = match &c.body {
+            Body::Image(i) => (
+                body.flex().items_center().justify_center().child(img(i.view()).max_w_full().max_h_full().object_fit(ObjectFit::ScaleDown)),
+                format!("{} × {}, {}", i.size.0, i.size.1, size_text(i.bytes)),
+            ),
+            Body::Files(files) => (
+                body.overflow_y_scroll().child(v_flex().gap_2().children(files.iter().take(200).map(|f| {
+                    let f: &str = &f.to_string_lossy();
+                    let (name, folder) = (file_name(f).to_string(), f[..f.len() - file_name(f).len().min(f.len())].to_string());
+                    h_flex().gap_3().min_w_0().child(nick_icon(f, px(24.), cx)).child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(name))
+                            .child(div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(folder)),
+                    )
+                }))),
+                format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" }),
+            ),
+            Body::Text(t) => {
+                let text: String = t.start.chars().take(SHOWN_CHARS).collect();
+                let swatch = match c.look() {
+                    Look::Color(c) => Some(rgb(c)),
+                    _ => None,
+                };
+                (
+                    body.overflow_y_scroll()
+                        .when_some(swatch, |d, c| d.child(div().w_full().h(px(120.)).mb_3().rounded(px(8.)).bg(c)))
+                        .child(div().w_full().when(c.is_code(), |d| d.font_family("Consolas")).child(text)),
+                    format!("{} character{}", t.chars, if t.chars == 1 { "" } else { "s" }),
                 )
-            }))),
-            Kind::Text => {
-                let text: String = e.text.chars().take(SHOWN_CHARS).collect();
-                body.overflow_y_scroll()
-                    .when_some(swatch(e), |d, c| d.child(div().w_full().h(px(120.)).mb_3().rounded(px(8.)).bg(c)))
-                    .child(div().w_full().when(is_code(e), |d| d.font_family("Consolas")).child(text))
             }
         };
-        let about = match e.kind {
-            Kind::Text => format!("{} character{}", e.chars, if e.chars == 1 { "" } else { "s" }),
-            Kind::Image => format!("{} × {}, {}", e.size.0, e.size.1, size_text(e.bytes)),
-            Kind::Files => format!("{} file{}", e.files.len(), if e.files.len() == 1 { "" } else { "s" }),
-        };
         let mut tools = h_flex().gap_1().flex_shrink_0();
-        if e.kind == Kind::Image {
+        if matches!(c.body, Body::Image(_)) {
             tools = tools.child(tool("scan-text", "Copy text from image", Command::ReadImage, false, cx));
         }
-        if e.kind == Kind::Files {
+        if matches!(c.body, Body::Files(_)) {
             tools = tools.child(tool("folder", "Show in folder", Command::OpenCopy, false, cx));
         }
-        if e.look() == Look::Link {
+        if c.link().is_some() {
             tools = tools.child(tool("external-link", "Open link", Command::OpenCopy, false, cx));
         }
         tools = tools
@@ -488,7 +479,7 @@ impl Clipboard {
                         .flex_1()
                         .min_w_0()
                         .text_xs()
-                        .child(div().truncate().child(e.app.clone()))
+                        .child(div().truncate().child(c.origin.name().to_string()))
                         .child(div().truncate().text_color(cx.theme().muted_foreground).child(about)),
                 )
                 .child(tools),
@@ -513,53 +504,34 @@ fn tool(name: &'static str, what: &'static str, command: Command, on: bool, cx: 
 }
 
 /// Before a row's title: the image itself, the files' icon, a colour, or an
-/// icon for the kind of text. `dir` has the entry's files.
-pub fn lead(e: &Entry, dir: &std::path::Path, cx: &App) -> AnyElement {
+/// icon for the kind of text.
+pub fn lead(c: &Content, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let frame = div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.)).overflow_hidden();
-    let sign = |name: &str| icon(name).size(px(16.)).text_color(theme.muted_foreground);
-    match e.kind {
-        Kind::Image => {
-            let picture: PathBuf = store::file(dir, &e.id, "icon.png");
-            frame.bg(theme.muted).child(img(picture).size_full().rounded(px(5.)).object_fit(ObjectFit::Cover)).into_any_element()
-        }
-        Kind::Files => match e.files.first() {
-            Some(f) => frame.child(nick_icon(f, px(28.), cx)).into_any_element(),
-            None => frame.child(sign("file")).into_any_element(),
-        },
-        Kind::Text => match (swatch(e), e.look()) {
-            (Some(c), _) => frame.bg(c).border_1().border_color(theme.border).into_any_element(),
-            (_, Look::Link) => frame.bg(theme.muted).child(sign("link")).into_any_element(),
-            _ if is_code(e) => frame.bg(theme.muted).child(sign("code")).into_any_element(),
-            _ => frame.bg(theme.muted).child(sign("file-text")).into_any_element(),
-        },
+    match c.icon() {
+        Icon::Picture(f) => frame.bg(theme.muted).child(img(f).size_full().rounded(px(5.)).object_fit(ObjectFit::Cover)),
+        Icon::OfFile(f) => frame.child(nick_icon(&f.to_string_lossy(), px(28.), cx)),
+        Icon::Swatch(c) => frame.bg(rgb(c)).border_1().border_color(theme.border),
+        // No background, as behind the icon of a file.
+        Icon::Sign(name) => frame.when(!matches!(c.body, Body::Files(_)), |d| d.bg(theme.muted)).child(icon(name).size(px(16.)).text_color(theme.muted_foreground)),
     }
-}
-
-fn swatch(e: &Entry) -> Option<Hsla> {
-    match e.look() {
-        Look::Color(c) => Some(rgb(c).into()),
-        _ => None,
-    }
-}
-
-/// Copied in an editor or a terminal.
-fn is_code(e: &Entry) -> bool {
-    let app = e.app.to_lowercase();
-    e.kind == Kind::Text && ["zed", "visual studio", "terminal", "powershell", "command processor", "sublime", "notepad++", "jetbrains"].iter().any(|a| app.starts_with(a) || app.contains(&format!(" {a}")))
+    .into_any_element()
 }
 
 /// What opens a link, or the folder the files are in. None for anything else.
-fn opener(e: &Entry) -> Option<impl FnOnce() -> LaunchOutcome + Send + 'static> {
-    let link = (e.look() == Look::Link).then(|| e.text.trim().to_string());
-    let first = e.files.first().cloned();
+fn opener(c: &Content) -> Option<impl FnOnce() -> LaunchOutcome + Send + 'static> {
+    let link = c.link().map(String::from);
+    let first = match &c.body {
+        Body::Files(files) => files.first().cloned(),
+        _ => None,
+    };
     if link.is_none() && first.is_none() {
         return None;
     }
     Some(move || match (link, first) {
         (Some(url), _) => crate::platform::shell::open(&url),
-        (None, Some(f)) if !std::path::Path::new(&f).exists() => LaunchOutcome::Failed(format!("{f} is gone.")),
-        (None, Some(f)) => crate::platform::shell::reveal(std::path::Path::new(&f)),
+        (None, Some(f)) if !f.exists() => LaunchOutcome::Failed(format!("{} is gone.", f.display())),
+        (None, Some(f)) => crate::platform::shell::reveal(&f),
         (None, None) => unreachable!(),
     })
 }
@@ -615,7 +587,7 @@ impl Render for Clipboard {
         let theme = cx.theme();
         let (sign, extras) = match &self.naming {
             Some((e, _)) => {
-                let what = div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.secondary).text_sm().child(format!("Name for {}", title(e)));
+                let what = div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(theme.secondary).text_sm().child(format!("Name for {}", e.content.title()));
                 ("bookmark", vec![what.into_any_element()])
             }
             None => ("clipboard-list", vec![]),
@@ -638,7 +610,7 @@ impl Render for Clipboard {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{dragged, failed, file_name, is_code, matching, title, Entry, Filter};
+    use super::{failed, matching, Entry, Filter};
     use crate::clipboard::store;
 
     fn entries() -> Vec<Entry> {
@@ -648,7 +620,7 @@ mod tests {
             r#"{"id":"3","kind":"files","files":["D:\\Renders\\a.mov","D:\\Renders\\b.mov"],"app":"Explorer","time":0,"pinned":false,"text":"","long":false,"chars":0,"w":0,"h":0,"bytes":0,"hash":3}"#,
             r#"{"id":"4","kind":"text","text":"https://example.com","app":"Google Chrome","pinned":true,"time":0,"long":false,"chars":19,"files":[],"w":0,"h":0,"bytes":19,"hash":4}"#,
         ];
-        store::parse(&lines.join("\n")).unwrap()
+        store::parse(&lines.join("\n"), std::path::Path::new(r"C:\clips")).unwrap()
     }
 
     #[test]
@@ -678,21 +650,5 @@ mod tests {
         let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
         assert!(log.contains(&format!("clipboard window: {what} failed")));
         assert!(!log.contains("Quiet item") && !log.contains("Quiet folder"));
-    }
-
-    #[test]
-    fn files_and_images_drag() {
-        let dir = std::path::Path::new(r"C:\clips");
-        let got: Vec<Vec<String>> = entries().iter().map(|e| dragged(e, dir).iter().map(|p| p.display().to_string()).collect()).collect();
-        let none: Vec<String> = vec![];
-        assert_eq!(got, [none.clone(), vec![r"C:\clips\2.png".into()], vec![r"D:\Renders\a.mov".into(), r"D:\Renders\b.mov".into()], none]);
-    }
-
-    #[test]
-    fn titles() {
-        let titles: Vec<String> = entries().iter().map(title).collect();
-        assert_eq!(titles, ["Hello שלום", "Image 1920 × 1080", "a.mov and 1 more", "https://example.com"]);
-        assert_eq!((file_name("C:\\"), file_name("C:\\a\\b\\")), ("C:", "b"));
-        assert_eq!(entries().iter().map(is_code).collect::<Vec<_>>(), [true, false, false, false]);
     }
 }

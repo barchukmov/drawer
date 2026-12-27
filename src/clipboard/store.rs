@@ -5,7 +5,9 @@
 
 use super::picture::Picture;
 use crate::base::storage;
+use crate::core::content::{read_optional, Body, Content, ImageRef, Origin, Text};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -18,39 +20,15 @@ const MAX_IMAGE_BYTES: u64 = 1 << 30;
 /// Every file an entry can have is `<id>.` and one of these.
 pub(super) const FILES: [&str; 6] = ["txt", "html", "rtf", "png", "view.png", "icon.png"];
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind {
-    Text,
-    Files,
-    Image,
-}
-
+/// A content in the list: `content`, and what the list knows about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub id: String,
-    pub kind: Kind,
     /// Seconds since 1970; 0 if not known (brought from elsewhere).
     pub time: u64,
-    /// The program it was copied in.
-    pub app: String,
     pub pinned: bool,
-    /// The text, or its start if `long`.
-    pub text: String,
-    pub long: bool,
-    pub chars: usize,
-    pub files: Vec<String>,
-    /// An image's.
-    pub size: (u32, u32),
-    pub bytes: u64,
+    pub content: Content,
     hash: u64,
-}
-
-/// What can be told from the text alone.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Look {
-    Plain,
-    Link,
-    Color(u32),
 }
 
 fn now() -> Duration {
@@ -67,79 +45,85 @@ impl Entry {
         if self.time == 0 { None } else { UNIX_EPOCH.checked_add(Duration::from_secs(self.time)) }
     }
 
-    pub fn look(&self) -> Look {
-        if self.kind != Kind::Text || self.long {
-            return Look::Plain;
-        }
-        look(&self.text)
-    }
-
     pub fn to_json(&self) -> Value {
-        let kind = match self.kind {
-            Kind::Text => "text",
-            Kind::Files => "files",
-            Kind::Image => "image",
+        let (mut text, mut long, mut chars, mut bytes) = ("", false, 0, 0);
+        let (mut files, mut size) = (Vec::<Cow<str>>::new(), (0, 0));
+        let kind = match &self.content.body {
+            Body::Text(t) => {
+                (text, long, chars, bytes) = (&t.start, t.full.is_some(), t.chars, t.bytes);
+                "text"
+            }
+            Body::Files(f) => {
+                files = f.iter().map(|f| f.to_string_lossy()).collect();
+                "files"
+            }
+            Body::Image(i) => {
+                (size, bytes) = (i.size, i.bytes);
+                "image"
+            }
         };
         json!({
-            "id": self.id, "kind": kind, "time": self.time, "app": self.app, "pinned": self.pinned, "text": self.text, "long": self.long,
-            "chars": self.chars, "files": self.files, "w": self.size.0, "h": self.size.1, "bytes": self.bytes, "hash": self.hash,
+            "id": self.id, "kind": kind, "time": self.time, "app": self.content.origin.name(), "pinned": self.pinned, "text": text, "long": long,
+            "chars": chars, "files": files, "w": size.0, "h": size.1, "bytes": bytes, "hash": self.hash,
         })
     }
 
-    fn from_line(line: &str) -> Option<Entry> {
-        Entry::from_json(&serde_json::from_str(line).ok()?)
+    fn from_line(line: &str, dir: &Path) -> Option<Entry> {
+        Entry::from_json(&serde_json::from_str(line).ok()?, dir)
     }
 
-    pub fn from_json(v: &Value) -> Option<Entry> {
+    /// `dir`: where its files are.
+    pub fn from_json(v: &Value, dir: &Path) -> Option<Entry> {
         // Even the first writer included every field, also for kinds that
         // don't use it. Guessing a missing pin or payload flag can lose a copy.
         let id = v["id"].as_str()?;
         if !is_id(id) {
             return None;
         }
+        let text: String = v["text"].as_str()?.into();
+        let long = v["long"].as_bool()?;
+        let chars = v["chars"].as_u64()?.try_into().ok()?;
+        let files = v["files"].as_array()?.iter().map(|f| f.as_str().map(PathBuf::from)).collect::<Option<_>>()?;
+        let size = (v["w"].as_u64()?.try_into().ok()?, v["h"].as_u64()?.try_into().ok()?);
+        let bytes = v["bytes"].as_u64()?;
+        let body = match v["kind"].as_str()? {
+            "text" => text_body(text, long, chars, bytes),
+            "files" => Body::Files(files),
+            "image" => image_body(size, bytes),
+            _ => return None,
+        };
         Some(Entry {
             id: id.into(),
-            kind: match v["kind"].as_str()? {
-                "text" => Kind::Text,
-                "files" => Kind::Files,
-                "image" => Kind::Image,
-                _ => return None,
-            },
             time: v["time"].as_u64()?,
-            app: v["app"].as_str()?.into(),
             pinned: v["pinned"].as_bool()?,
-            text: v["text"].as_str()?.into(),
-            long: v["long"].as_bool()?,
-            chars: v["chars"].as_u64()?.try_into().ok()?,
-            files: v["files"].as_array()?.iter().map(|f| f.as_str().map(String::from)).collect::<Option<_>>()?,
-            size: (v["w"].as_u64()?.try_into().ok()?, v["h"].as_u64()?.try_into().ok()?),
-            bytes: v["bytes"].as_u64()?,
+            content: Content { body: placed(body, dir, id), origin: Origin::app(v["app"].as_str()?.into()) },
             hash: v["hash"].as_u64()?,
         })
     }
 }
 
-pub fn look(text: &str) -> Look {
-    let t = text.trim();
-    let link = t.starts_with("https://") || t.starts_with("http://");
-    if link && !t.contains(char::is_whitespace) {
-        return Look::Link;
-    }
-    color(t).map_or(Look::Plain, Look::Color)
+// What's kept in files gets their names from `placed`.
+
+fn text_body(start: String, long: bool, chars: usize, bytes: u64) -> Body {
+    Body::Text(Text { start, full: long.then(PathBuf::new), html: None, rtf: None, chars, bytes })
 }
 
-/// `#RGB` or `#RRGGBB` as 0xRRGGBB.
-fn color(t: &str) -> Option<u32> {
-    let h = t.strip_prefix('#')?;
-    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+fn image_body(size: (u32, u32), bytes: u64) -> Body {
+    Body::Image(ImageRef { png: PathBuf::new(), size, bytes })
+}
+
+/// The content with its files being those of `id` in `dir`. The list doesn't
+/// say whether a text has formatting: its files do, by being there.
+fn placed(mut body: Body, dir: &Path, id: &str) -> Body {
+    match &mut body {
+        Body::Text(t) => {
+            t.full = t.full.is_some().then(|| file(dir, id, "txt"));
+            (t.html, t.rtf) = (Some(file(dir, id, "html")), Some(file(dir, id, "rtf")));
+        }
+        Body::Image(i) => i.png = file(dir, id, "png"),
+        Body::Files(_) => {}
     }
-    let n = u32::from_str_radix(h, 16).ok()?;
-    match h.len() {
-        6 => Some(n),
-        3 => Some((n >> 8 & 15) * 0x110000 | (n >> 4 & 15) * 0x1100 | (n & 15) * 0x11),
-        _ => None,
-    }
+    body
 }
 
 /// Something copied, as it came off the clipboard.
@@ -178,15 +162,16 @@ pub fn list_path(dir: &Path) -> PathBuf {
 
 /// The list as saved; empty if there's none yet.
 pub fn read(dir: &Path) -> std::io::Result<Vec<Entry>> {
-    storage::read(&list_path(dir))?.map_or(Ok(Vec::new()), |t| parse(&t))
+    storage::read(&list_path(dir))?.map_or(Ok(Vec::new()), |t| parse(&t, dir))
 }
 
-pub(super) fn parse(text: &str) -> std::io::Result<Vec<Entry>> {
+/// `dir`: where the entries' files are.
+pub(super) fn parse(text: &str, dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut ids = HashSet::new();
     text.lines()
         .enumerate()
         .map(|(i, line)| {
-            Entry::from_line(line).filter(|e| ids.insert(e.id.clone())).ok_or_else(|| {
+            Entry::from_line(line, dir).filter(|e| ids.insert(e.id.clone())).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("Invalid clipboard history at line {}. The original files were left intact.", i + 1),
@@ -217,7 +202,9 @@ pub fn write_to(new: Copied, dir: PathBuf) -> Result<Entry, String> {
 /// A copy of an entry, its files copied from one folder to the other.
 pub fn copy_to(e: &Entry, from: &Path, dir: PathBuf) -> Result<Entry, String> {
     let mut s = loose(dir)?;
-    let new = Entry { id: s.new_id(), pinned: false, ..e.clone() };
+    let id = s.new_id();
+    let content = Content { body: placed(e.content.body.clone(), &s.dir, &id), origin: e.content.origin.clone() };
+    let new = Entry { id, pinned: false, content, ..*e };
     for what in FILES {
         match std::fs::copy(file(from, &e.id, what), file(&s.dir, &new.id, what)) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
@@ -227,12 +214,12 @@ pub fn copy_to(e: &Entry, from: &Path, dir: PathBuf) -> Result<Entry, String> {
             _ => {}
         }
     }
-    let needs = match e.kind {
-        Kind::Image => Some("png"),
-        Kind::Text if e.long => Some("txt"),
-        _ => None,
+    let needs = match &new.content.body {
+        Body::Image(i) => Some(&i.png),
+        Body::Text(t) => t.full.as_ref(),
+        Body::Files(_) => None,
     };
-    if needs.is_some_and(|what| !file(&s.dir, &new.id, what).exists()) {
+    if needs.is_some_and(|f| !f.exists()) {
         s.delete_files(&new);
         return Err("That copy is gone.".into());
     }
@@ -240,8 +227,12 @@ pub fn copy_to(e: &Entry, from: &Path, dir: PathBuf) -> Result<Entry, String> {
 }
 
 pub fn delete_from(e: &Entry, dir: &Path) {
+    delete_files_of(&e.id, dir);
+}
+
+fn delete_files_of(id: &str, dir: &Path) {
     for what in FILES {
-        let _ = std::fs::remove_file(file(dir, &e.id, what));
+        let _ = std::fs::remove_file(file(dir, id, what));
     }
 }
 
@@ -251,7 +242,7 @@ impl Store {
     pub fn open(dir: PathBuf) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         let index = storage::read(&list_path(&dir)).map_err(|e| e.about("the clipboard history"))?;
-        let entries = index.as_deref().map_or(Ok(Vec::new()), parse).map_err(|e| e.to_string())?;
+        let entries = index.as_deref().map_or(Ok(Vec::new()), |t| parse(t, &dir)).map_err(|e| e.to_string())?;
         // A missing or truncated index cannot prove that a payload is abandoned.
         // Only reclaim files explicitly retired by a committed change.
         Ok(Store { dir, entries, seen_index: index.is_some(), ids: 0 })
@@ -261,6 +252,7 @@ impl Store {
         self.entries.iter().find(|e| e.id == id)
     }
 
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -273,7 +265,7 @@ impl Store {
         let saved = storage::edit(&list_path(&self.dir), |old| {
             if let Some(text) = old {
                 self.seen_index = true;
-                self.entries = parse(text).map_err(|e| e.to_string())?;
+                self.entries = parse(text, &self.dir).map_err(|e| e.to_string())?;
                 before = self.entries.clone();
             } else if self.seen_index {
                 return Err("Clipboard history.jsonl disappeared. Restore the file before changing clipboard history.".into());
@@ -311,11 +303,7 @@ impl Store {
     /// A format the entry has. One that can't be read isn't one it hasn't: a
     /// new entry without it would take its place.
     fn format(&self, e: &Entry, what: &str) -> Result<Option<Vec<u8>>, String> {
-        match std::fs::read(file(&self.dir, &e.id, what)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(format!("Could not read the formatting of the earlier copy: {err}")),
-        }
+        read_optional(&file(&self.dir, &e.id, what)).map_err(|err| format!("Could not read the formatting of the earlier copy: {err}"))
     }
 
     fn delete_files(&self, e: &Entry) {
@@ -340,7 +328,7 @@ impl Store {
                 }
                 (Some(mut e), _) => {
                     e.time = time;
-                    e.app = app;
+                    e.content.origin = Origin::app(app);
                     e
                 }
                 (None, new) => s.make(new, app, time, hash)?,
@@ -376,65 +364,46 @@ impl Store {
 
     /// A new entry, with its files written.
     fn make(&mut self, new: Copied, app: String, time: u64, hash: u64) -> Result<Entry, String> {
-        let mut e = Entry {
-            id: self.new_id(),
-            kind: Kind::Text,
-            time,
-            app,
-            pinned: false,
-            text: String::new(),
-            long: false,
-            chars: 0,
-            files: Vec::new(),
-            size: (0, 0),
-            bytes: 0,
-            hash,
-        };
-        let written = (|| -> Result<(), String> {
-            match new {
-                Copied::Text { text, html, rtf } => {
-                    e.chars = text.chars().count();
-                    e.bytes = text.len() as u64;
-                    if text.len() > INLINE {
-                        self.write(&e.id, "txt", text.as_bytes())?;
-                        e.long = true;
-                        let mut end = INLINE;
-                        while !text.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        e.text = text[..end].into();
-                    } else {
-                        e.text = text;
-                    }
-                    if let Some(bytes) = html {
-                        self.write(&e.id, "html", &bytes)?;
-                    }
-                    if let Some(bytes) = rtf {
-                        self.write(&e.id, "rtf", &bytes)?;
-                    }
-                }
-                Copied::Files(files) => {
-                    e.kind = Kind::Files;
-                    e.files = files;
-                }
-                Copied::Image { png, picture } => {
-                    e.kind = Kind::Image;
-                    e.size = (picture.w, picture.h);
-                    e.bytes = png.len() as u64;
-                    // Sharp at 200% in the window's preview and rows.
-                    let small = |p: Picture| p.to_png().ok_or("Could not scale the copied image");
-                    self.write(&e.id, "png", &png)?;
-                    self.write(&e.id, "view.png", &small(picture.fit(760, 720))?)?;
-                    self.write(&e.id, "icon.png", &small(picture.square(64))?)?;
-                }
+        let id = self.new_id();
+        match self.write_files(&id, new) {
+            Ok(body) => Ok(Entry { time, pinned: false, content: Content { body: placed(body, &self.dir, &id), origin: Origin::app(app) }, hash, id }),
+            Err(error) => {
+                delete_files_of(&id, &self.dir);
+                Err(error)
             }
-            Ok(())
-        })();
-        if let Err(error) = written {
-            self.delete_files(&e);
-            return Err(error);
         }
-        Ok(e)
+    }
+
+    fn write_files(&self, id: &str, new: Copied) -> Result<Body, String> {
+        Ok(match new {
+            Copied::Text { mut text, html, rtf } => {
+                let (chars, bytes, long) = (text.chars().count(), text.len() as u64, text.len() > INLINE);
+                if long {
+                    self.write(id, "txt", text.as_bytes())?;
+                    let mut end = INLINE;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text = text[..end].into();
+                }
+                if let Some(bytes) = html {
+                    self.write(id, "html", &bytes)?;
+                }
+                if let Some(bytes) = rtf {
+                    self.write(id, "rtf", &bytes)?;
+                }
+                text_body(text, long, chars, bytes)
+            }
+            Copied::Files(files) => Body::Files(files.into_iter().map(PathBuf::from).collect()),
+            Copied::Image { png, picture } => {
+                // Sharp at 200% in the window's preview and rows.
+                let small = |p: Picture| p.to_png().ok_or("Could not scale the copied image");
+                self.write(id, "png", &png)?;
+                self.write(id, "view.png", &small(picture.fit(760, 720))?)?;
+                self.write(id, "icon.png", &small(picture.square(64))?)?;
+                image_body((picture.w, picture.h), png.len() as u64)
+            }
+        })
     }
 
     fn write(&self, id: &str, what: &str, bytes: &[u8]) -> Result<(), String> {
@@ -450,11 +419,13 @@ impl Store {
                 return true;
             }
             n += 1;
-            if e.kind == Kind::Image {
-                images += e.bytes;
-            }
+            let image = match &e.content.body {
+                Body::Image(i) => Some(i.bytes),
+                _ => None,
+            };
+            images += image.unwrap_or(0);
             // The one just copied stays, however big.
-            n == 1 || (n <= keep && (e.kind != Kind::Image || images <= MAX_IMAGE_BYTES))
+            n == 1 || (n <= keep && (image.is_none() || images <= MAX_IMAGE_BYTES))
         });
     }
 
@@ -497,12 +468,28 @@ impl Store {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::core::content::{Icon, Look};
 
-    pub fn entry(text: &str) -> Entry {
-        Entry {
-            id: "1-1".into(), kind: Kind::Text, time: 0, app: String::new(), pinned: false, text: text.into(),
-            long: false, chars: text.chars().count(), files: Vec::new(), size: (0, 0), bytes: text.len() as u64, hash: 0,
-        }
+    /// Rows as Drawer wrote them before entries held a `Content`.
+    pub const ROWS: [&str; 12] = [
+        r##"{"id":"1","kind":"text","time":1766400000,"app":"Zed","pinned":false,"text":"\n  Hello שלום\nmore","long":false,"chars":18,"files":[],"w":0,"h":0,"bytes":22,"hash":18446744073709551615}"##,
+        r##"{"id":"2","kind":"text","time":1766400000,"app":"Google Chrome","pinned":false,"text":" https://example.com/a?b=c \r\n","long":false,"chars":29,"files":[],"w":0,"h":0,"bytes":29,"hash":18446744073709551615}"##,
+        r##"{"id":"3","kind":"text","time":1766400000,"app":"Zedless","pinned":false,"text":"see https://example.com","long":false,"chars":23,"files":[],"w":0,"h":0,"bytes":23,"hash":18446744073709551615}"##,
+        r##"{"id":"4","kind":"text","time":1766400000,"app":"Microsoft Visual Studio Code","pinned":true,"text":"#E87D0D","long":false,"chars":7,"files":[],"w":0,"h":0,"bytes":7,"hash":18446744073709551615}"##,
+        r##"{"id":"5","kind":"text","time":1766400000,"app":"Windows PowerShell","pinned":false,"text":"#fa0","long":false,"chars":4,"files":[],"w":0,"h":0,"bytes":4,"hash":18446744073709551615}"##,
+        r##"{"id":"6","kind":"text","time":1766400000,"app":"","pinned":false,"text":"#12","long":false,"chars":3,"files":[],"w":0,"h":0,"bytes":3,"hash":18446744073709551615}"##,
+        r##"{"id":"7","kind":"text","time":1766400000,"app":"My Terminal","pinned":false,"text":"https://example.com/long","long":true,"chars":24,"files":[],"w":0,"h":0,"bytes":24,"hash":18446744073709551615}"##,
+        r##"{"id":"9","kind":"text","time":1766400000,"app":"Drawer","pinned":false,"text":" \n\t","long":false,"chars":3,"files":[],"w":0,"h":0,"bytes":3,"hash":18446744073709551615}"##,
+        r##"{"id":"10","kind":"image","time":1766400000,"app":"Zed","pinned":false,"text":"","long":false,"chars":0,"files":[],"w":640,"h":480,"bytes":0,"hash":18446744073709551615}"##,
+        r##"{"id":"11","kind":"files","time":1766400000,"app":"Explorer","pinned":false,"text":"","long":false,"chars":0,"files":["C:\\"],"w":0,"h":0,"bytes":0,"hash":18446744073709551615}"##,
+        r##"{"id":"12","kind":"files","time":1766400000,"app":"Explorer","pinned":false,"text":"","long":false,"chars":0,"files":["C:\\a b\\ג.mov","D:\\x\\","\\\\nas\\share\\f.txt"],"w":0,"h":0,"bytes":0,"hash":18446744073709551615}"##,
+        r##"{"id":"13","kind":"files","time":1766400000,"app":"Zed","pinned":false,"text":"","long":false,"chars":0,"files":[],"w":0,"h":0,"bytes":0,"hash":18446744073709551615}"##,
+    ];
+
+    /// A text, as if its files were in `dir`.
+    pub fn entry(text: &str, dir: &Path) -> Entry {
+        let body = text_body(text.into(), false, text.chars().count(), text.len() as u64);
+        Entry { id: "1-1".into(), time: 0, pinned: false, content: Content { body: placed(body, dir, "1-1"), origin: Origin::Unknown }, hash: 0 }
     }
 
     pub fn picture_of(png: &[u8]) -> Copied {
@@ -520,7 +507,8 @@ pub(crate) mod tests {
         delete_from(&e, &a);
         assert_eq!(std::fs::read_dir(&a).unwrap().count(), 0);
         assert_eq!(std::fs::read_to_string(file(&b, &copy.id, "txt")).unwrap(), long);
-        assert!(copy.long && file(&b, &copy.id, "html").exists());
+        assert_eq!(copy.content.text().unwrap().unwrap(), long);
+        assert!(file(&b, &copy.id, "html").exists());
         // its text is gone, so there's nothing to keep, and nothing is left
         assert!(copy_to(&e, &a, root.join("c")).is_err());
         assert_eq!(std::fs::read_dir(root.join("c")).unwrap().count(), 0);
@@ -549,7 +537,14 @@ pub(crate) mod tests {
     }
 
     fn texts(s: &Store) -> Vec<&str> {
-        s.entries.iter().map(|e| e.text.as_str()).collect()
+        s.entries.iter().map(|e| start(e)).collect()
+    }
+
+    fn start(e: &Entry) -> &str {
+        match &e.content.body {
+            Body::Text(t) => &t.start,
+            _ => "",
+        }
     }
 
     #[test]
@@ -632,7 +627,7 @@ pub(crate) mod tests {
         for key in good.as_object().unwrap().keys() {
             let mut missing = good.clone();
             missing.as_object_mut().unwrap().remove(key);
-            assert!(Entry::from_json(&missing).is_none(), "{key}");
+            assert!(Entry::from_json(&missing, s.dir()).is_none(), "{key}");
         }
         for (key, bad) in [
             ("pinned", json!("true")), ("long", json!(1)), ("text", json!(false)),
@@ -694,8 +689,7 @@ pub(crate) mod tests {
         s.add(image(9), "Blender".into(), 10).unwrap();
         let back = Store::open(s.dir().into()).unwrap();
         assert_eq!(back.entries, s.entries);
-        assert_eq!(back.entries[0].size, (40, 30));
-        assert!(file(s.dir(), &back.entries[0].id, "icon.png").exists());
+        assert!(matches!(&back.entries[0].content.body, Body::Image(i) if i.size == (40, 30) && i.icon().exists() && i.view().exists()));
     }
 
     #[test]
@@ -706,7 +700,7 @@ pub(crate) mod tests {
         assert_eq!(s.import(vec![text("new"), text("both"), image(3), text("old")], "CopyQ").unwrap(), 3);
         assert_eq!(texts(&s), ["both", "ours", "new", "", "old"]);
         assert_eq!((s.entries[2].when(), s.entries[0].when().is_some()), (None, true));
-        assert_eq!((s.entries[2].app.as_str(), s.unpinned()), ("CopyQ", 5));
+        assert_eq!((s.entries[2].content.origin.name(), s.unpinned()), ("CopyQ", 5));
         assert_eq!(Store::open(s.dir().into()).unwrap().entries, s.entries);
     }
 
@@ -719,7 +713,7 @@ pub(crate) mod tests {
         s.add(text("b"), "X".into(), 10).unwrap();
         s.add(text("a"), "Y".into(), 10).unwrap();
         assert_eq!(texts(&s), ["a", "b"]);
-        assert_eq!((s.entries[0].id.as_str(), s.entries[0].pinned, s.entries[0].app.as_str()), (id.as_str(), true, "Y"));
+        assert_eq!((s.entries[0].id.as_str(), s.entries[0].pinned, s.entries[0].content.origin.name()), (id.as_str(), true, "Y"));
         assert!(file(s.dir(), &id, "html").exists());
         s.touch(&s.entries[1].id.clone()).unwrap();
         assert_eq!(texts(&s), ["b", "a"]);
@@ -748,19 +742,83 @@ pub(crate) mod tests {
         let t = format!("x{}", "א".repeat(INLINE));
         s.add(text(&t), "X".into(), 10).unwrap();
         let e = &s.entries[0];
-        assert!(e.long && e.text.len() <= INLINE && e.chars == INLINE + 1);
+        let Body::Text(kept) = &e.content.body else { panic!() };
+        assert!(kept.full.is_some() && kept.start.len() <= INLINE && kept.chars == INLINE + 1);
+        assert_eq!(e.content.text().unwrap().unwrap(), t);
         assert_eq!(std::fs::read_to_string(file(s.dir(), &e.id, "txt")).unwrap(), t);
     }
 
+    /// Shown as before entries held a `Content`, and written the same.
     #[test]
-    fn links_and_colors() {
-        let look = |t: &str| entry(t).look();
-        assert_eq!(look("https://a.b/c?d=e"), Look::Link);
-        assert_eq!(look("https://a.b and more"), Look::Plain);
-        assert_eq!((look("#E87D0D"), look("#fa0"), look("#12"), look("#zzz")), (Look::Color(0xE87D0D), Look::Color(0xFFAA00), Look::Plain, Look::Plain));
+    fn older_rows_look_and_save_the_same() {
+        let dir = Path::new(r"C:\clips");
+        let entries = parse(&ROWS.join("\n"), dir).unwrap();
+        assert_eq!(entries.iter().map(|e| e.to_json().to_string()).collect::<Vec<_>>(), ROWS);
+        let got: Vec<_> = entries.iter().map(|e| (e.content.title(), e.content.look(), e.content.is_code())).collect();
+        let plain = |title: &str, code| (title.to_string(), Look::Plain, code);
+        assert_eq!(got, [
+            plain("Hello שלום", true),
+            ("https://example.com/a?b=c".into(), Look::Link, false),
+            plain("see https://example.com", true),
+            ("#E87D0D".into(), Look::Color(0xE87D0D), true),
+            ("#fa0".into(), Look::Color(0xFFAA00), true),
+            plain("#12", false),
+            plain("https://example.com/long", true), // the start of a long one
+            plain("", false),
+            plain("Image 640 × 480", false),
+            plain("C:", false),
+            plain("ג.mov and 2 more", false),
+            plain("", false),
+        ]);
+        let icons: Vec<_> = entries.iter().map(|e| e.content.icon()).collect();
+        use Icon::*;
+        assert_eq!(icons, [
+            Sign("code"), Sign("link"), Sign("code"), Swatch(0xE87D0D), Swatch(0xFFAA00), Sign("file-text"), Sign("code"), Sign("file-text"),
+            Picture(r"C:\clips\10.icon.png".into()), OfFile("C:\\".into()), OfFile(r"C:\a b\ג.mov".into()), Sign("file"),
+        ]);
+        // what they're dragged out as
+        let files: Vec<PathBuf> = entries.iter().flat_map(|e| e.content.files()).collect();
+        assert_eq!(files.iter().map(|f| f.to_str().unwrap()).collect::<Vec<_>>(), [r"C:\clips\10.png", "C:\\", r"C:\a b\ג.mov", r"D:\x\", r"\\nas\share\f.txt"]);
+        let long = |e: &Entry| matches!(&e.content.body, Body::Text(t) if t.full.as_deref() == Some(Path::new(r"C:\clips\7.txt")));
+        assert_eq!(entries.iter().filter(|e| long(e)).count(), 1);
+    }
+
+    /// Every kind: kept, read back from the list, and all of it still there.
+    #[test]
+    fn every_kind_survives_the_list() {
+        let (_t, mut s) = temp("kinds");
+        let long = format!("start\r\n{}end", "ש".repeat(INLINE));
+        let formatted = |t: &str| Copied::Text { text: t.into(), html: Some(b"<b>".to_vec()), rtf: Some(b"{rtf}".to_vec()) };
+        let Copied::Image { png, .. } = image(5) else { unreachable!() };
+        for new in [formatted("short"), text(&long), image(5), Copied::Files(vec![r"C:\a b\ג.mov".into(), "D:\\".into()])] {
+            s.add(new, "Zed".into(), 10).unwrap();
+        }
+        let back = read(s.dir()).unwrap();
+        assert_eq!(back, s.entries);
+        let [files, picture, long_text, short] = &back[..] else { panic!() };
+        assert_eq!(short.content.text().unwrap().unwrap(), "short");
+        let Body::Text(t) = &short.content.body else { panic!() };
+        assert_eq!([&t.html, &t.rtf].map(|f| std::fs::read(f.as_ref().unwrap()).unwrap()), [b"<b>".to_vec(), b"{rtf}".to_vec()]);
+        assert_eq!(long_text.content.text().unwrap().unwrap(), long);
+        assert_eq!(files.content.files(), [PathBuf::from(r"C:\a b\ג.mov"), "D:\\".into()]);
+        let Body::Image(i) = &picture.content.body else { panic!() };
+        assert_eq!((std::fs::read(&i.png).unwrap(), i.bytes), (png.clone(), png.len() as u64));
+        assert_eq!((files.content.text(), picture.content.text()), (Ok(None), Ok(None)));
+
+        // and new rows are written as ever
+        let row = |e: &Entry, kind: &str, rest: &str| format!(r#"{{"id":"{}","kind":"{kind}","time":{},"app":"Zed","pinned":false,{rest},"hash":{}}}"#, e.id, e.time, e.hash);
+        assert_eq!(short.to_json().to_string(), row(short, "text", r#""text":"short","long":false,"chars":5,"files":[],"w":0,"h":0,"bytes":5"#));
+        assert_eq!(files.to_json().to_string(), row(files, "files", r#""text":"","long":false,"chars":0,"files":["C:\\a b\\ג.mov","D:\\"],"w":0,"h":0,"bytes":0"#));
+        assert_eq!(picture.to_json().to_string(), row(picture, "image", &format!(r#""text":"","long":false,"chars":0,"files":[],"w":40,"h":30,"bytes":{}"#, png.len())));
+        let long_row = long_text.to_json().to_string();
+        assert!(long_row.ends_with(&format!(r#""long":true,"chars":{},"files":[],"w":0,"h":0,"bytes":{},"hash":{}}}"#, INLINE + 10, long.len(), long_text.hash)));
+    }
+
+    #[test]
+    fn an_id_is_no_path() {
         // a doctored id can't name a file elsewhere
-        let mut bad = entry("").to_json();
+        let mut bad = entry("", Path::new("")).to_json();
         bad["id"] = json!("..\\x");
-        assert!(Entry::from_json(&bad).is_none());
+        assert!(Entry::from_json(&bad, Path::new("")).is_none());
     }
 }

@@ -6,8 +6,8 @@ use super::rows::{chips, row, tool};
 use super::search::{check_nick, name_input, problem_row, try_change};
 use super::{cfg, commit, update};
 use crate::bindings::move_to;
-use crate::clipboard::store::{Copied, Entry, Kind};
-use crate::clipboard::{capture, window::{lead, title}};
+use crate::clipboard::{capture, store::Copied, window::lead};
+use crate::core::content::{Body, Content};
 use crate::saved_texts::{self as texts, Kept, SavedText};
 use crate::settings::Secret;
 use crate::spotlight::bias::{self, Bias, Saved};
@@ -265,7 +265,7 @@ impl Boxes {
         } else {
             commit(cx, |s| {
                 let list = &s.saved_texts;
-                let name = texts::check_name(list, &typed, None).unwrap_or_else(|_| texts::free_name(list, &own_name(&copy.0)));
+                let name = texts::check_name(list, &typed, None).unwrap_or_else(|_| texts::free_name(list, &own_name(&copy.0.content)));
                 s.saved_texts.push(SavedText { name: name.clone(), text: Secret::default(), copy: Some(copy) });
                 Ok((name, None))
             })
@@ -309,10 +309,10 @@ impl Boxes {
 }
 
 /// What to call an image or files until the user does.
-fn own_name(e: &Entry) -> String {
-    match e.kind {
-        Kind::Image => "Image".into(),
-        _ => title(e),
+fn own_name(c: &Content) -> String {
+    match c.body {
+        Body::Image(_) => "Image".into(),
+        _ => c.title(),
     }
 }
 
@@ -357,19 +357,18 @@ fn boxes(key: u64, t: Option<&SavedText>, window: &mut Window, cx: &mut App) -> 
 }
 
 /// An image, files or a long text, in place of the text's box.
-fn shown(e: &Entry, cx: &App) -> Div {
-    let picture = (e.kind == Kind::Image).then(|| crate::clipboard::store::file(&texts::dir(), &e.id, "view.png"));
+fn shown(c: &Content, cx: &App) -> Div {
     let theme = cx.theme();
-    let content = match picture {
-        Some(p) => h_flex().child(img(p).h(px(72.)).max_w(px(260.)).rounded(px(4.)).object_fit(ObjectFit::ScaleDown)),
-        None => h_flex().gap_2().min_w_0().child(lead(e, &texts::dir(), cx)).child(div().flex_1().min_w_0().truncate().text_sm().child(title(e))),
+    let content = match &c.body {
+        Body::Image(i) => h_flex().child(img(i.view()).h(px(72.)).max_w(px(260.)).rounded(px(4.)).object_fit(ObjectFit::ScaleDown)),
+        _ => h_flex().gap_2().min_w_0().child(lead(c, cx)).child(div().flex_1().min_w_0().truncate().text_sm().child(c.title())),
     };
     content.w_full().p_1p5().border_1().border_color(theme.border).rounded(theme.radius)
 }
 
 /// The two boxes, side by side; `whole` is what's saved if it's no text to
 /// edit.
-fn drawn(b: &Boxes, whole: Option<&Entry>, cx: &App) -> [Div; 2] {
+fn drawn(b: &Boxes, whole: Option<&Content>, cx: &App) -> [Div; 2] {
     let (esc, out) = (b.clone(), b.name.clone());
     let name = div()
         .w_48()
@@ -400,7 +399,7 @@ fn drawn(b: &Boxes, whole: Option<&Entry>, cx: &App) -> [Div; 2] {
     let ring = cx.theme().ring;
     let text = div().flex_1().min_w_0().rounded(cx.theme().radius);
     let text = match whole {
-        Some(e) => text.child(shown(e, cx)),
+        Some(c) => text.child(shown(c, cx)),
         None => text
             .child(Textarea::new(&b.text).aria_label("Text").on_paste(move |item, window, cx| {
                 let takes = pasted(item) && paste.takes(cx);
@@ -484,7 +483,7 @@ fn text_row(i: usize, t: &SavedText, bias: &Bias) -> SettingItem {
                 refused("removed", e, window, cx);
             }
         });
-        let line = h_flex().w_full().gap_2().items_start().children(drawn(&b, t.whole(), cx)).child(h_flex().h(LINE).gap_2().child(more).child(remove));
+        let line = h_flex().w_full().gap_2().items_start().children(drawn(&b, t.whole().map(|e| &e.content), cx)).child(h_flex().h(LINE).gap_2().child(more).child(remove));
         let content = v_flex().flex_1().min_w_0().gap_2().child(line).children(other_names(key, &t, nicks.clone(), window, cx));
         row(TITLE, Some(i), &t.name, |from, to, _, cx| update(cx, |s| move_to(&mut s.saved_texts, from, to)), content, cx)
     })

@@ -1,6 +1,8 @@
-//! Text operations shared by selections and stored content.
+//! Text operations shared by selections and stored content. The list of them
+//! is `core::steps`.
 
 use super::commands::Meta;
+use super::content::{Content, Origin};
 use crate::base::notices::Problem;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -43,6 +45,7 @@ pub type CleanConfig = crate::settings::Settings;
 pub struct Keyboard {
     pub source: isize,
     pub caps: bool,
+    /// The layouts to swap to, the ones used last first.
     pub others: Vec<isize>,
 }
 
@@ -52,9 +55,28 @@ pub struct StepContext<'a> {
     pub keyboard: Option<&'a Keyboard>,
 }
 
+/// Something done to a text, wherever it is. `run` blocks, so it's for a
+/// worker, and touches nothing but the text it's given.
 #[derive(Clone)]
 pub struct TextStep {
     pub meta: Arc<Meta>,
+    /// Then it's only for a selection.
     pub needs_keyboard: bool,
     pub run: Arc<dyn Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync>,
+}
+
+impl TextStep {
+    /// The step on something kept: the text to copy, which is all of the
+    /// original one if there was nothing to change. `content` stays as it is.
+    /// After an error there's nothing to copy.
+    pub fn on(&self, content: &Content, context: &StepContext<'_>) -> Result<Content, Problem> {
+        if self.needs_keyboard && context.keyboard.is_none() {
+            return Err(format!("{} works only on a selection", self.meta.title).into());
+        }
+        let text = content.text()?.ok_or("There's no text in it")?;
+        Ok(match (self.run)(&text, context)? {
+            Change::Unchanged => Content::plain(text.into_owned(), content.origin.clone()),
+            Change::Changed(new) => Content::plain(new, Origin::Cleaned),
+        })
+    }
 }

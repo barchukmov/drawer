@@ -7,7 +7,8 @@
 //! own (`Kept`), as in the history but never trimmed: its files are in
 //! `clipboard\saved`, written once by whoever saves it.
 
-use crate::clipboard::store::{self, Copied, Entry, Kind, Look};
+use crate::clipboard::store::{self, Copied, Entry};
+use crate::core::content::{Body, Content, Origin};
 use crate::settings::{Secret, Settings};
 use crate::spotlight::bias::{Bias, Saved};
 use serde_json::{json, Value};
@@ -39,7 +40,7 @@ pub struct Kept(pub Entry);
 
 impl std::fmt::Debug for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{:?} {}", self.0.kind, self.0.id)
+        write!(f, "{:?} {}", self.0.content.body, self.0.id)
     }
 }
 
@@ -55,21 +56,22 @@ impl SavedText {
 
     /// What isn't a text to edit: an image, files, or a long text.
     pub fn whole(&self) -> Option<&Entry> {
-        self.copy.as_ref().map(|k| &k.0).filter(|e| e.kind != Kind::Text || e.long)
+        self.copy.as_ref().map(|k| &k.0).filter(|e| !matches!(&e.content.body, Body::Text(t) if t.full.is_none()))
     }
 
-    /// The entry to copy.
-    pub fn entry(&self) -> Option<Entry> {
-        let mut e = self.copy.as_ref()?.0.clone();
-        if e.kind == Kind::Text && !e.long {
-            e.text = self.to_copy();
+    /// What it copies.
+    pub fn content(&self) -> Content {
+        // The line ends Windows programs expect.
+        let text = || self.text.0.replace('\n', "\r\n");
+        let Some(Kept(e)) = &self.copy else { return Content::plain(text(), Origin::Unknown) };
+        let mut content = e.content.clone();
+        // Of a formatted text, the text is kept here.
+        if let Body::Text(t) = &mut content.body {
+            if t.full.is_none() {
+                t.start = text();
+            }
         }
-        Some(e)
-    }
-
-    /// The text with the line ends Windows programs expect.
-    pub fn to_copy(&self) -> String {
-        self.text.0.replace('\n', "\r\n")
+        content
     }
 }
 
@@ -79,16 +81,14 @@ pub fn dir() -> PathBuf {
 
 /// For a new one: its text and the rest. `e` was just written to `dir()`.
 fn made(mut e: Entry) -> (Secret, Option<Kept>) {
-    if e.kind != Kind::Text {
-        return (Secret::default(), Some(Kept(e)));
-    }
-    if e.long {
+    let Body::Text(t) = &mut e.content.body else { return (Secret::default(), Some(Kept(e))) };
+    if t.full.is_some() {
         // The start, to tell it by.
-        e.text = e.text.trim_start().chars().take(200).collect();
+        t.start = t.start.trim_start().chars().take(200).collect();
         return (Secret::default(), Some(Kept(e)));
     }
-    let text = Secret(std::mem::take(&mut e.text).replace("\r\n", "\n"));
-    let formatted = ["html", "rtf"].iter().any(|what| store::file(&dir(), &e.id, what).exists());
+    let text = Secret(std::mem::take(&mut t.start).replace("\r\n", "\n"));
+    let formatted = t.is_formatted();
     (text, formatted.then_some(Kept(e)))
 }
 
@@ -116,19 +116,12 @@ fn of_item(id: &str) -> Option<SavedText> {
 
 /// The link a search item is, if it's a saved link.
 pub fn link(id: &str) -> Option<String> {
-    let t = of_item(id)?;
-    let text = t.text.0.trim();
-    (store::look(text) == Look::Link).then(|| text.into())
+    of_item(id)?.content().link().map(String::from)
 }
 
 /// The files a search item stands for, if it's a saved image or files.
 pub fn files(id: &str) -> Vec<PathBuf> {
-    let Some(Kept(e)) = of_item(id).and_then(|t| t.copy) else { return Vec::new() };
-    match e.kind {
-        Kind::Files => e.files.iter().map(PathBuf::from).collect(),
-        Kind::Image => vec![store::file(&dir(), &e.id, "png")],
-        Kind::Text => Vec::new(),
-    }
+    of_item(id).map_or(Vec::new(), |t| t.content().files())
 }
 
 pub fn item_id(name: &str) -> String {
@@ -158,7 +151,7 @@ pub fn parse(v: &str) -> Option<SavedText> {
 pub fn parse_item(v: &str) -> Option<SavedText> {
     let v: Value = serde_json::from_str(v).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    let copy = Entry::from_json(&v["copy"]).map(Kept);
+    let copy = Entry::from_json(&v["copy"], &dir()).map(Kept);
     Some(SavedText { name: s("name"), text: Secret(s("text")), copy }).filter(|t| !t.name.trim().is_empty())
 }
 
@@ -273,25 +266,55 @@ mod tests {
 
     #[test]
     fn never_in_the_log() {
-        let mut e = store::tests::entry("hush");
-        e.long = true;
+        let mut e = store::tests::entry("hush", &dir());
+        let shorter = SavedText { copy: Some(Kept(e.clone())), ..text("notes", "hush") };
+        assert!(!format!("{shorter:?}").contains("hush"));
+        let Body::Text(long) = &mut e.content.body else { unreachable!() };
+        long.full = Some(PathBuf::new());
         let t = SavedText { copy: Some(Kept(e)), ..text("notes", "hush") };
         assert!(!format!("{t:?}").contains("hush"));
     }
 
     #[test]
     fn copies_round_trip() {
-        let mut files = store::tests::entry("");
-        (files.kind, files.files) = (Kind::Files, vec![r"C:\a b\c.txt".into()]);
+        let mut files = store::tests::entry("", &dir());
+        files.content.body = Body::Files(vec![r"C:\a b\c.txt".into()]);
         let t = SavedText { copy: Some(Kept(files)), ..text("cv", "") };
         assert_eq!(again(&t).as_ref(), Some(&t));
         assert!(t.is_set() && t.whole().is_some());
 
         // of a formatted text, the text is the one that's edited
-        let t = SavedText { copy: Some(Kept(store::tests::entry(""))), ..text("sign", "Best,\nBar") };
+        let t = SavedText { copy: Some(Kept(store::tests::entry("", &dir()))), ..text("sign", "Best,\nBar") };
         assert_eq!(again(&t).as_ref(), Some(&t));
         assert!(t.whole().is_none());
-        assert_eq!(t.entry().unwrap().text, "Best,\r\nBar");
+        assert_eq!(t.content().text().unwrap().unwrap(), "Best,\r\nBar");
+    }
+
+    /// drawer.ini's lines are the ones written before items held a `Content`.
+    #[test]
+    fn older_lines_are_written_the_same() {
+        for row in store::tests::ROWS {
+            for text in [r#""""#, r#""one\nשתיים \"3\"""#] {
+                let v = format!(r#"{{"name":"n ש","text":{text},"copy":{row}}}"#);
+                assert_eq!(line(&parse_item(&v).unwrap()), format!("saved_item={v}"));
+            }
+        }
+        let v = r#"{"name":"two","text":"a\nb","copy":null}"#;
+        assert_eq!(line(&parse_item(v).unwrap()), format!("saved_item={v}"));
+    }
+
+    #[test]
+    fn what_a_search_item_copies() {
+        let copied = |t: &SavedText| t.content().text().unwrap().map(|t| t.into_owned());
+        let t = text("a", "one\ntwo");
+        assert_eq!((copied(&t).as_deref(), t.content().link()), (Some("one\r\ntwo"), None));
+        assert_eq!(text("a", "https://a.b").content().link(), Some("https://a.b"));
+        // of a formatted one, the text as it's kept here
+        let mut e = store::tests::entry("", &dir());
+        assert_eq!(copied(&SavedText { copy: Some(Kept(e.clone())), ..text("a", "x\ny") }).as_deref(), Some("x\r\ny"));
+        e.content.body = Body::Files(vec![r"C:\a".into()]);
+        let t = SavedText { copy: Some(Kept(e)), ..text("a", "") };
+        assert_eq!((copied(&t), t.content().files()), (None, vec![r"C:\a".into()]));
     }
 
     #[test]
