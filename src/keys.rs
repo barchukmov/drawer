@@ -2,12 +2,15 @@
 //! scan code (raw-input apps like Blender read the scan code), and navigation
 //! keys carry the extended flag so they are not mistaken for numpad 7/1.
 
-use std::mem::size_of;
+use crate::platform::wait::pump_for;
+use crate::platform::window::in_front;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-pub const MAGIC: usize = 0x4C53_5750; // "LSWP", marks our own injected input
+#[cfg(not(test))]
+const MAGIC: usize = 0x4C53_5750; // "LSWP", marks our own injected input
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, allow(dead_code))]
 struct Key {
     vk: u16,
     sc: u16,
@@ -25,6 +28,7 @@ const CAPS: Key = Key { vk: VK_CAPITAL, sc: 0x3A, ext: false };
 const ALT: Key = Key { vk: VK_MENU, sc: 0x38, ext: false };
 const LWIN: Key = Key { vk: VK_LWIN, sc: 0x5B, ext: true };
 
+#[cfg(not(test))]
 fn ev(k: Key, up: bool) -> INPUT {
     let mut flags = 0;
     if up {
@@ -41,6 +45,9 @@ fn ev(k: Key, up: bool) -> INPUT {
     }
 }
 
+/// False if Windows didn't let all of it through: it doesn't for a program run
+/// as administrator.
+#[cfg(not(test))]
 fn chord(mods: &[Key], key: Key) -> bool {
     let mut v = Vec::new();
     for &m in mods {
@@ -51,12 +58,14 @@ fn chord(mods: &[Key], key: Key) -> bool {
     for &m in mods.iter().rev() {
         v.push(ev(m, true));
     }
-    let sent = unsafe { SendInput(v.len() as u32, v.as_ptr(), size_of::<INPUT>() as i32) };
-    if sent as usize != v.len() {
-        crate::log!("SendInput sent {sent}/{} (blocked by UIPI? target elevated?)", v.len());
-        return false;
-    }
-    true
+    let sent = unsafe { SendInput(v.len() as u32, v.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    sent as usize == v.len()
+}
+
+/// The tests press no real keys.
+#[cfg(test)]
+fn chord(mods: &[Key], key: Key) -> bool {
+    crate::platform::fake::press(mods.iter().map(|m| m.vk).collect(), key.vk)
 }
 
 pub fn copy() -> bool {
@@ -66,11 +75,11 @@ pub fn paste() -> bool {
     chord(&[CTRL], KEY_V)
 }
 pub fn select_line(target: windows_sys::Win32::Foundation::HWND) -> bool {
-    if !crate::in_front(target) || !chord(&[], HOME) {
+    if !in_front(target) || !chord(&[], HOME) {
         return false;
     }
-    crate::pump_for(30);
-    crate::in_front(target) && chord(&[SHIFT], END)
+    pump_for(30);
+    in_front(target) && chord(&[SHIFT], END)
 }
 pub fn end() {
     chord(&[], END);
@@ -83,6 +92,13 @@ pub fn toggle_caps() {
 }
 
 /// True while a modifier, a mouse button or the hotkey's own key is down.
+#[cfg(test)]
+pub fn any_held(_: u32) -> bool {
+    crate::platform::fake::held()
+}
+
+/// True while a modifier, a mouse button or the hotkey's own key is down.
+#[cfg(not(test))]
 pub fn any_held(hotkey_vk: u32) -> bool {
     const KEYS: [u16; 7] = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON];
     KEYS.iter()

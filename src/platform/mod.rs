@@ -1,9 +1,13 @@
 //! Shared Windows primitives.
 
 pub mod com;
+#[cfg(test)]
+pub mod fake;
 pub mod images;
 pub mod png;
 pub mod shell;
+pub mod wait;
+pub mod window;
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;

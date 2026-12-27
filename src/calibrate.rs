@@ -12,9 +12,12 @@
 //! passing after several clean trials in a row, and the final pair (plus a
 //! margin) must survive a longer confirmation run, growing until it does.
 
+use crate::core::{delivery, selection};
+use crate::platform::wait::pump_for;
 use crate::platform::wide;
+use crate::platform::window::process_name;
 use crate::settings::{self, Settings};
-use crate::{clip, keys, log, process_name, pump_for};
+use crate::{clip, keys, log};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -54,7 +57,7 @@ fn read_line(cx: &mut Ctx) -> Result<Option<String>, String> {
     pump_for(30);
     let c = crate::actions::Ctx { hwnd: cx.hwnd, target: cx.fg, vk: 0 };
     let t = Instant::now();
-    let Some((text, _)) = crate::copy_selection_timed(&c, 1000)? else { return Ok(None) };
+    let Some((text, _)) = selection::copy_timed(&c, 1000)? else { return Ok(None) };
     cx.copy_max_ms = cx.copy_max_ms.max(t.elapsed().as_millis() as u64);
     Ok((!text.is_empty()).then_some(text))
 }
@@ -79,7 +82,7 @@ fn trial(cx: &mut Ctx, ready_ms: u64, post_ms: u64) -> Result<bool, String> {
     cx.trials += 1;
     let token = format!("lsw{}cal", cx.tokens);
     let cfg = Settings { ready_ms, post_ms, ..cx.base.clone() };
-    crate::paste_text(cx.hwnd, cx.fg, &token, cx.lcid, &cfg)?;
+    delivery::paste_only(cx.hwnd, cx.fg, &token, cx.lcid, &cfg)?;
     let got = read_line(cx)?;
     check_still_here(cx)?;
     if let Some(line) = &got {
@@ -205,7 +208,7 @@ pub fn run(hwnd: HWND, interactive: bool) {
     let mut cx = Ctx { hwnd, fg, lcid, base: base.clone(), tokens: 0, trials: 0, copy_max_ms: 0 };
     let result = clip::begin_calibration(hwnd, fg, SENTINEL).and_then(|saved| {
         let result = calibrate(&mut cx);
-        if !clip::finish_calibration(hwnd, saved, SENTINEL) {
+        if clip::finish(hwnd, saved) != clip::Written::Yes {
             return Err("clipboard changed or could not be restored".into());
         }
         result

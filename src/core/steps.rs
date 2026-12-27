@@ -13,15 +13,15 @@ use crate::base::notices::{Button, Problem};
 use crate::base::redact;
 use crate::bindings::Where;
 use crate::cleanup;
-use crate::layout::{convert, lang, Hkl, Layout, LANG_ENGLISH, LANG_HEBREW};
+use crate::layout;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 static STEPS: LazyLock<Vec<TextStep>> = LazyLock::new(|| {
     vec![
         step("clean-selection", |text, c| clean(text, &crate::settings::get(), c.progress, c.cancel)),
-        keyboard_step("layout-swap", swap),
-        keyboard_step("caps-swap", flip_caps),
+        keyboard_step("layout-swap", layout::swap),
+        keyboard_step("caps-swap", layout::flip_caps),
         #[cfg(test)]
         tests::shout(),
     ]
@@ -101,34 +101,6 @@ fn problem(e: CleanError) -> Problem {
         CleanError::Refused => "The cleanup service declined this text".into(),
         CleanError::Cancelled => "The clean-up was cancelled".into(),
     }
-}
-
-// ----------------------------------------------- the wrong keyboard ----
-
-/// As if typed on the other layout, with Caps Lock off.
-pub fn swap(text: &str, keyboard: &Keyboard) -> Change {
-    let source = lang(keyboard.source as Hkl);
-    let to = match source {
-        // Caps Lock on the Hebrew layout types English letters.
-        _ if keyboard.caps => LANG_HEBREW,
-        LANG_ENGLISH => LANG_HEBREW,
-        LANG_HEBREW => LANG_ENGLISH,
-        _ => return Change::Unchanged,
-    };
-    match keyboard.others.iter().find(|&&h| lang(h as Hkl) == to) {
-        Some(&to) => retype(text, keyboard, to, false),
-        None => Change::Unchanged,
-    }
-}
-
-/// As if typed on the same layout with Caps Lock the other way.
-pub fn flip_caps(text: &str, keyboard: &Keyboard) -> Change {
-    retype(text, keyboard, keyboard.source, !keyboard.caps)
-}
-
-fn retype(text: &str, keyboard: &Keyboard, to: isize, caps: bool) -> Change {
-    let new = convert(text, &Layout::load(keyboard.source as Hkl), keyboard.caps, &Layout::load(to as Hkl), caps);
-    if new == text { Change::Unchanged } else { Change::Changed(new) }
 }
 
 #[cfg(test)]
