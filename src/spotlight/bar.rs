@@ -12,6 +12,7 @@ use super::preview::{self, Content, Preview};
 use super::watch::Watch;
 use super::sources::everything::FileHit;
 use crate::actions::{Action, How};
+use crate::base::messages::{to_tray, Recorder, ToTray};
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::jobs::{record_open, record_pick};
 use crate::settings::{describe, Hotkey};
@@ -724,7 +725,7 @@ impl Bar {
         self.errors.clear();
         self.notice = None;
         window.focus(&self.focus, cx);
-        crate::tell_tray(crate::WM_PAUSE_HOTKEYS, crate::PAUSE_FOR_BAR);
+        to_tray(&ToTray::PauseHotkeys(Some(Recorder::Search)));
         cx.notify();
     }
 
@@ -756,13 +757,13 @@ impl Bar {
                         (None, _) => format!("{} has no shortcut now.", item.title),
                     });
                     self.read_shortcuts();
-                    crate::tell_tray(crate::WM_RELOAD_SETTINGS, 0);
+                    to_tray(&ToTray::SettingsChanged { expect_capture: None });
                 }
                 Err(e) => self.errors = vec![e],
             }
         }
         // After the reload, so the tray registers the new set.
-        crate::tell_tray(crate::WM_PAUSE_HOTKEYS, 0);
+        to_tray(&ToTray::PauseHotkeys(None));
         self.input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }

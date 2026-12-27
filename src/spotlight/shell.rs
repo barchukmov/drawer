@@ -11,6 +11,7 @@ use super::bar::{self, Bar};
 use super::chrome::{HEIGHT, WIDTH};
 use super::control::{self, Mode};
 use super::convert::{self, Convert};
+use crate::base::messages::{to_tray, ToTray, ToWindow};
 use crate::clipboard::window::Clipboard;
 use crate::dictation::window::Dictation;
 use futures::StreamExt as _;
@@ -135,7 +136,7 @@ impl Shell {
         // Apply a launcher's initial hidden state to the popup now, before
         // Windows can apply it to the first Settings window instead.
         super::hide();
-        crate::tell_tray(crate::WM_SPOTLIGHT_READY, 0);
+        to_tray(&ToTray::WindowReady);
         Shell { mode, search, clip, dictation, convert, fitting: None, _subs: subs }
     }
 
@@ -309,8 +310,8 @@ pub fn run(show: Option<Mode>) {
             while let Some(request) = asked.next().await {
                 let Some((shell, handle)) = cx.update(|cx| cx.try_global::<Current>().and_then(|c| Some((c.0.upgrade()?, c.1)))) else { continue };
                 match request {
-                    control::Request::Settings(page) => cx.update(|cx| crate::settings_ui::open(page, cx)).await,
-                    control::Request::ClipboardChanged => {
+                    ToWindow::Settings(page) => cx.update(|cx| crate::settings_ui::open(page, cx)).await,
+                    ToWindow::ClipboardChanged => {
                         let _ = handle.update(cx, |_, window, cx| {
                             if window.is_window_active() && shell.read(cx).mode == Mode::Clipboard {
                                 let clip = shell.read(cx).clip.clone();
@@ -318,7 +319,7 @@ pub fn run(show: Option<Mode>) {
                             }
                         });
                     }
-                    control::Request::DictationsChanged => {
+                    ToWindow::DictationsChanged => {
                         let _ = handle.update(cx, |_, window, cx| {
                             if window.is_window_active() && shell.read(cx).mode == Mode::Dictation {
                                 let dictation = shell.read(cx).dictation.clone();
@@ -326,7 +327,7 @@ pub fn run(show: Option<Mode>) {
                             }
                         });
                     }
-                    control::Request::Toggle(mode) => {
+                    ToWindow::Toggle(mode) => {
                         let show = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.asked(mode, window, cx).then(|| s.wanted(cx))));
                         if let Ok(Some(size)) = show {
                             super::appear(size, cx.background_executor().clone()).await;
