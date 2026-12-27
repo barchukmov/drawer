@@ -196,7 +196,8 @@ impl Dictation {
         self.loaded(store::read(&store::dir()), cx);
     }
 
-    /// The tray changed the list: reads it again.
+    /// The list may be another one than what's shown: the tray changed it, or
+    /// found it changed.
     pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
         self._read = Some(cx.spawn(async move |this, cx| {
             let list = cx.background_executor().spawn(async { store::read(&store::dir()) }).await;
@@ -204,7 +205,7 @@ impl Dictation {
         }));
     }
 
-    fn loaded(&mut self, list: std::io::Result<Vec<Entry>>, cx: &mut Context<Self>) {
+    fn loaded(&mut self, list: Result<Vec<Entry>, String>, cx: &mut Context<Self>) {
         match list {
             Ok(all) => {
                 // Where the selection was, before the list it's found in changes.
@@ -215,7 +216,7 @@ impl Dictation {
                 }
                 self.place(was, cx);
             }
-            Err(e) => self.fail(format!("Could not read the dictations: {e}"), cx),
+            Err(e) => self.fail(e, cx),
         }
     }
 

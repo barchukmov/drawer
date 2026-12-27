@@ -1,6 +1,7 @@
 //! A recording as a file: 16 kHz, one channel, 16 bits, the only kind
 //! written and read here. And whether there's anything to hear in one.
 
+use std::io::Write as _;
 use std::path::Path;
 
 pub const RATE: u32 = 16_000;
@@ -54,10 +55,16 @@ pub fn parse(b: &[u8]) -> Option<Vec<i16>> {
     }
 }
 
-/// Renamed into place, so a recording is there whole or not at all.
+/// Renamed into place, so a recording is there whole or not at all. It's on
+/// disk before the list that names it.
 pub fn write(path: &Path, samples: &[i16]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes(samples)).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+    let whole = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes(samples))?;
+        file.sync_all()
+    };
+    whole().and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }

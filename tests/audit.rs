@@ -8,6 +8,12 @@ mod collections;
 mod core {
     pub mod content;
 }
+// Without the rest of it, which records and transcribes.
+#[path = "../src/dictation"]
+mod dictation {
+    pub mod store;
+    pub mod wav;
+}
 #[path = "../src/clipboard/hash.rs"]
 mod hash;
 #[path = "../src/spotlight/history.rs"]
@@ -21,6 +27,7 @@ mod store;
 
 use std::{fs, path::PathBuf};
 use collections::Policy as _;
+use dictation::store::{Dictations, Entry, State};
 use store::{Copied, Copies, Store};
 
 struct Fixture(PathBuf);
@@ -96,6 +103,43 @@ fn failed_write_does_not_publish_old_temp() {
     );
     assert!(result.is_err());
     assert_eq!(store::read(&dir.0).unwrap().len(), 1);
+}
+
+fn recorded(name: &str) -> (Fixture, dictation::store::Store, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("drawer-audit-dictation-{name}-{}", std::process::id()));
+    let guard = Fixture(dir.clone());
+    let mut s = dictation::store::Store::open(dir.clone(), Dictations).unwrap();
+    let id = s.new_id();
+    let recording = dictation::store::recording(&dir, &id);
+    dictation::wav::write(&recording, &[1; 160]).unwrap();
+    s.recorded(Entry::new(id, "fixture".into(), 10, State::Done), Some(5)).outcome.whole().unwrap();
+    (guard, s, recording)
+}
+
+#[test]
+#[ignore = "audit regression"]
+fn damaged_dictations_keep_their_recordings() {
+    let (dir, s, recording) = recorded("damage");
+    drop(s);
+    fs::write(dir.0.join(Dictations::LIST), "{").unwrap();
+    assert!(dictation::store::Store::open(dir.0.clone(), Dictations).is_err());
+    assert!(recording.exists());
+    assert_eq!(fs::read_to_string(dir.0.join(Dictations::LIST)).unwrap(), "{");
+}
+
+#[test]
+#[ignore = "audit regression"]
+fn failed_clear_preserves_recording() {
+    let (dir, mut s, recording) = recorded("clear");
+    use std::os::windows::fs::OpenOptionsExt;
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(dir.0.join(Dictations::LIST))
+        .unwrap();
+    assert!(s.clear().outcome.whole().is_err());
+    assert_eq!(dictation::store::read(&dir.0).unwrap().len(), 1);
+    assert!(recording.exists());
 }
 
 #[test]
