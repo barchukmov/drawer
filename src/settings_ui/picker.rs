@@ -92,8 +92,8 @@ impl Drop for Items {
 /// the disk (`resolve`): off the UI thread.
 fn best(text: &str, answered: &engine::Answers, all: &[Arc<dyn Source>], accept: fn(&str) -> bool) -> Vec<Item> {
     let outcome = engine::merge(text, answered.iter().flatten(), &Relevance, LIMIT);
-    for e in &outcome.errors {
-        crate::log!("settings, picking an item: {e}");
+    if !outcome.errors.is_empty() {
+        crate::log!("settings picker: {} search errors", outcome.errors.len());
     }
     let mut items = outcome.items;
     items.retain(|i| accept(&i.id) && all.iter().any(|s| s.name() == i.source && s.resolve(&i.id).is_some()));
@@ -220,7 +220,7 @@ pub fn pick_program(window: &mut Window, cx: &mut App, done: impl Fn(String, &mu
                 if name.to_lowercase().ends_with(".exe") {
                     finish(name, &done, window, cx);
                 } else {
-                    window.push_notification(Notification::error(format!("{name} isn't an .exe.")), cx);
+                    window.push_notification(Notification::error(crate::base::redact::text(&format!("{name} isn't an .exe."))), cx);
                 }
             });
         })

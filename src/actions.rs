@@ -53,10 +53,10 @@ pub enum How {
 /// What an action does.
 #[derive(Clone, Copy)]
 pub enum Run {
-    Job(fn(&Ctx) -> Result<(), String>),
+    Job(fn(&Ctx) -> Result<(), crate::base::notices::Problem>),
     /// For [`How::Launch`]: the user may also decline it, which is neither a
     /// success nor an error.
-    Launch(fn(&Ctx) -> LaunchOutcome),
+    Launch(fn(&Ctx) -> Result<LaunchOutcome, crate::base::notices::Problem>),
 }
 
 pub struct Action {
@@ -94,7 +94,7 @@ pub static ALL: [Action; 16] = [
         how: How::Selection,
         legacy: Some(("lang_hotkey", hk(CTRL_SHIFT, VK_F10 as u32))),
         in_bar: true,
-        run: Run::Job(crate::lang_swap),
+        run: Run::Job(|c| crate::lang_swap(c).map_err(Into::into)),
     },
     Action {
         id: "caps-swap",
@@ -105,7 +105,7 @@ pub static ALL: [Action; 16] = [
         how: How::Selection,
         legacy: Some(("caps_hotkey", hk(CTRL_SHIFT, VK_F11 as u32))),
         in_bar: true,
-        run: Run::Job(crate::caps_swap),
+        run: Run::Job(|c| crate::caps_swap(c).map_err(Into::into)),
     },
     Action {
         id: "clean-selection",
@@ -171,7 +171,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: None,
         in_bar: true,
-        run: Run::Job(crate::dictation::toggle_window),
+        run: Run::Job(|c| crate::dictation::toggle_window(c).map_err(Into::into)),
     },
     Action {
         id: "terminal",
@@ -226,7 +226,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: None,
         in_bar: true,
-        run: Run::Job(|_| crate::spotlight::toggle_mode(Mode::Convert)),
+        run: Run::Job(|_| crate::spotlight::toggle_mode(Mode::Convert).map_err(Into::into)),
     },
     Action {
         id: "search-bar",
@@ -248,7 +248,7 @@ pub static ALL: [Action; 16] = [
         how: How::Instant,
         legacy: Some(("clipboard_hotkey", hk(CTRL_ALT, 'V' as u32))),
         in_bar: true,
-        run: Run::Job(crate::clipboard::toggle),
+        run: Run::Job(|c| crate::clipboard::toggle(c).map_err(Into::into)),
     },
     Action {
         id: "settings",

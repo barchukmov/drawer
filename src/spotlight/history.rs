@@ -155,7 +155,7 @@ pub fn record(query: &str, id: &str) {
     if id.contains(['\t', '\n']) {
         return;
     }
-    if let Err(e) = update(&file(), |c| {
+    if update(&file(), |c| {
         let n = c.by_item.entry(id.to_string()).or_default();
         *n = n.saturating_add(1);
         let q = key(query);
@@ -163,8 +163,8 @@ pub fn record(query: &str, id: &str) {
             let n = c.by_query.entry(format!("{q}\t{id}")).or_default();
             *n = n.saturating_add(1);
         }
-    }) {
-        crate::log!("{e}");
+    }).is_err() {
+        crate::log!("could not save search history");
     }
 }
 

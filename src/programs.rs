@@ -7,6 +7,7 @@
 //! a path that's set is used as it is, so a wrong one is an error, never
 //! quietly something else.
 
+use crate::base::{messages::Page, notices::{Button, Problem}};
 use crate::settings::{self, Settings};
 use crate::tools::find_tool;
 use std::path::{Path, PathBuf};
@@ -146,28 +147,28 @@ impl Program {
 
     /// The file to use. The error is for the user, and says where to fix it.
     /// It may look through many folders: not for a UI thread.
-    pub fn find(&self, s: &Settings) -> Result<PathBuf, String> {
+    pub fn find(&self, s: &Settings) -> Result<PathBuf, Problem> {
         match self.chosen(s) {
             Some(p) if p.is_file() => Ok(p),
-            Some(p) => Err(format!("{} not found: {}. See Settings → Programs.", self.name, p.display())),
-            None => (self.auto)().ok_or_else(|| format!("{} isn't installed\n{}. See Settings → Programs.", self.name, self.install)),
+            Some(p) => Err(Problem::new(format!("{} not found: {}.", self.name, p.display()), Button::Settings(Page::Programs))),
+            None => (self.auto)().ok_or_else(|| Problem::new(format!("{} isn't installed\n{}.", self.name, self.install), Button::Settings(Page::Programs))),
         }
     }
 
     /// [`find`](Self::find) with the settings as saved, for where they aren't
     /// at hand. Works in every one of our processes.
-    pub fn locate(&self) -> Result<PathBuf, String> {
+    pub fn locate(&self) -> Result<PathBuf, Problem> {
         self.find(&settings::load())
     }
 }
 
 /// ffprobe, which comes with FFmpeg: the one beside it, else any.
-pub fn ffprobe() -> Result<PathBuf, String> {
+pub fn ffprobe() -> Result<PathBuf, Problem> {
     let beside = FFMPEG.locate()?.with_file_name("ffprobe.exe");
     if beside.is_file() {
         return Ok(beside);
     }
-    find_tool("ffprobe.exe").ok_or_else(|| format!("ffprobe.exe not found next to FFmpeg: {}. See Settings → Programs.", beside.display()))
+    find_tool("ffprobe.exe").ok_or_else(|| Problem::new(format!("ffprobe.exe not found next to FFmpeg: {}.", beside.display()), Button::Settings(Page::Programs)))
 }
 
 /// Everything's path, also when it isn't there: a shortcut to it is saved
@@ -226,7 +227,9 @@ mod tests {
             assert_eq!(p.find(&s).as_ref(), Ok(&me), "{}", p.name);
             // Never another one instead of a wrong path.
             (p.set)(&mut s, r"C:\gone\x.exe".into());
-            assert_eq!(p.find(&s), Err(format!(r"{} not found: C:\gone\x.exe. See Settings → Programs.", p.name)));
+            let error = p.find(&s).unwrap_err();
+            assert_eq!(error.button, Some(Button::Settings(Page::Programs)));
+            assert_eq!(error.to_string(), format!(r"{} not found: C:\gone\x.exe. See Settings → Programs.", p.name));
         }
     }
 

@@ -2,8 +2,9 @@
 //! own thread, and shortcuts and other jobs go on meanwhile. What it says goes
 //! through [`NEWS`] to the UI thread, which has the toast.
 
-use crate::ui::{self, Kind, Place};
-use crate::{cleanup, log, settings, toast, WM_TASK};
+use crate::ui::{self, Kind};
+use crate::base::notices::{Button, Problem};
+use crate::{log, toast, WM_TASK};
 use std::os::windows::io::AsRawHandle as _;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,12 +17,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// What a task ends with: a message, and where its button leads.
 pub struct Finished {
     pub text: String,
-    pub place: Option<Place>,
+    pub button: Option<Button>,
 }
 
 enum News {
     Step(String),
-    End(Result<Finished, String>),
+    End(Result<Finished, Problem>),
 }
 
 /// The way to stop a task: its programs are in a job object, which goes with
@@ -93,7 +94,7 @@ pub fn cancel(id: u64) {
 }
 
 /// Runs `f`, unless a task with the same `key` runs already. On the UI thread.
-pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, String> + Send + 'static) {
+pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
     let id = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -111,7 +112,7 @@ pub fn start(tray: HWND, key: String, title: &'static str, f: impl FnOnce(&Task)
         let end = f(&task);
         match &end {
             Ok(_) => log!("{title}: done in {} s", t.elapsed().as_secs()),
-            Err(e) => log!("{title}: failed after {} s: {}", t.elapsed().as_secs(), cleanup::redact(e, &settings::get())),
+            Err(_) => log!("{title}: failed after {} s", t.elapsed().as_secs()),
         }
         task.post(News::End(end));
     });
@@ -139,8 +140,8 @@ pub fn show_news() {
                 let canceled = ended(id);
                 match end {
                     Err(_) if canceled => ui::notify("Canceled", Kind::Hint),
-                    Ok(f) => toast::done(&f.text, f.place),
-                    Err(e) => ui::notify(&cleanup::redact(&e, &settings::get()), Kind::Error),
+                    Ok(f) => toast::done(&f.text, f.button),
+                    Err(e) => ui::notify(e, Kind::Error),
                 }
             }
         }

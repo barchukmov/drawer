@@ -29,8 +29,8 @@ pub fn remember(query: &str) {
     if query.is_empty() || query.contains(['\n', '\r']) {
         return;
     }
-    if let Err(e) = add_to(&file(), query) {
-        crate::log!("{e}");
+    if add_to(&file(), query).is_err() {
+        crate::log!("could not save recent search");
     }
 }
 

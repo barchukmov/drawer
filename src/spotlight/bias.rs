@@ -575,8 +575,8 @@ fn refresh<'a>(cache: &'a mut Option<Cache>, path: &Path) -> &'a Cache {
             let (last, known) = old.map_or((None, None), |c| (Some(c.bias), c.problem));
             let (bias, read) = show_at(path, last);
             let problem = read.err();
-            if let (Some(e), None) = (&problem, known) {
-                crate::log!("search bias: {e}");
+            if problem.is_some() && known.is_none() {
+                crate::log!("could not load search preferences");
             }
             Cache { bias, stamp, checked: Instant::now(), problem }
         }

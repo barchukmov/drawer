@@ -353,7 +353,7 @@ impl Clipboard {
     }
 
     fn show_error(&mut self, e: String, cx: &mut Context<Self>) {
-        self.error = Some(e);
+        self.error = Some(crate::base::redact::text(&e));
         cx.notify();
     }
 

@@ -39,8 +39,8 @@ pub fn open_store() {
         std::thread::Builder::new().name("dictation-store".into()).spawn(run).map_err(|e| e.to_string())?;
         WORKER.set(tx).map_err(|_| "The dictation history is open already.".to_string())
     });
-    if let Err(e) = started {
-        crate::log!("{e}");
+    if started.is_err() {
+        crate::log!("could not open dictation history");
     }
 }
 
@@ -67,7 +67,7 @@ fn with<T: Send + 'static>(change: bool, f: impl FnOnce(&mut Store) -> Result<T,
 /// From the window (or Settings): asks the tray. Only that it's accepted: the
 /// list says how it went, and the tray shows what didn't.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Dictation { what, id: id.into() }).or_refused("The dictation history isn't available. drawer.log says why.")
+    to_tray(&ToTray::Dictation { what, id: id.into() }).or_refused("The dictation history isn't available.")
 }
 
 /// Whether it's about one of our ids. Clearing is about none.
@@ -93,7 +93,7 @@ pub fn asked(tray: HWND, what: Do, id: String) -> bool {
             Do::Clear => s.clear(),
         };
         result.inspect_err(|e| {
-            crate::log!("dictation {what:?}: {e}");
+            crate::log!("dictation {what:?} failed");
             session::say(e);
         })
     })
@@ -107,7 +107,7 @@ fn text_of(s: &Store, id: &str, raw: bool) -> Result<String, String> {
 }
 
 /// The action: starts recording, or stops and turns it into text.
-pub fn toggle(c: &Ctx) -> Result<(), String> {
+pub fn toggle(c: &Ctx) -> Result<(), crate::base::notices::Problem> {
     session::toggle(c)
 }
 

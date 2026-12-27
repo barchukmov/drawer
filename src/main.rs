@@ -762,7 +762,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ui::set_busy(None);
                 if let Err(e) = result {
                     log!("clipboard: {what:?} failed"); // `e` may name a file
-                    ui::notify(&cleanup::redact(&e, &settings::get()), ui::Kind::Error);
+                    ui::notify(e, ui::Kind::Error);
                 }
             });
             0

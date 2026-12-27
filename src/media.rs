@@ -109,8 +109,8 @@ fn codec(name: &str) -> String {
 
 /// Asks ffprobe about the file, giving up once `canceled` says so. `spawned`
 /// gets ffprobe as it starts, for a task's Cancel to end it too.
-pub fn probe(file: &Path, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, String> {
-    probe_with(&crate::programs::ffprobe()?, file, PROBE_TIME, canceled, spawned)
+pub fn probe(file: &Path, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, crate::base::notices::Problem> {
+    probe_with(&crate::programs::ffprobe()?, file, PROBE_TIME, canceled, spawned).map_err(Into::into)
 }
 
 fn probe_with(ffprobe: &Path, file: &Path, time: Duration, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, String> {

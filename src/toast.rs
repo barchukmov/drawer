@@ -10,8 +10,8 @@
 //! which gives it smooth corners and a shadow.
 
 use crate::platform::wide;
-use crate::spotlight::control::Page;
-use crate::ui::Place;
+pub use crate::base::notices::Kind;
+use crate::base::notices::{Button, Notice, Problem, TaskId};
 use gpui_kit::AssetSource as _;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -57,22 +57,6 @@ const BAR_H: f32 = 22.;
 const CLOCK: f32 = 34.;
 const BUTTON_H: f32 = 28.;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind {
-    /// Work in progress: stays up, turning, until replaced.
-    Progress,
-    /// The same for a task (`tasks`), which goes on whatever else is shown.
-    Task,
-    /// The microphone is on: stays up too.
-    Listening,
-    Done,
-    /// Nothing went wrong, but nothing was done either.
-    Hint,
-    /// Something that happened by itself (an update).
-    News,
-    Error,
-}
-
 struct Card {
     kind: Kind,
     title: String,
@@ -85,7 +69,7 @@ struct Card {
     right: f32,
     middle: f32,
     /// Where the button is in the picture, and where it leads.
-    button: Option<([f32; 4], Place)>,
+    button: Option<([f32; 4], Button)>,
     /// The window's place, for sliding in.
     at: (i32, i32),
 }
@@ -121,8 +105,8 @@ fn light_mode() -> bool {
 /// The kind's colour, `0xRRGGBB`.
 fn tint(kind: Kind, light: bool) -> u32 {
     match (kind, light) {
-        (Kind::Done, false) => 0x4ADE80,
-        (Kind::Done, true) => 0x16A34A,
+        (Kind::Info, false) => 0x4ADE80,
+        (Kind::Info, true) => 0x16A34A,
         (Kind::Error | Kind::Listening, false) => 0xF87171,
         (Kind::Error | Kind::Listening, true) => 0xDC2626,
         (Kind::Hint, false) => 0xA3A3A3,
@@ -139,7 +123,7 @@ fn inks(light: bool) -> (u32, u32) {
 
 fn glyph(kind: Kind) -> &'static str {
     match kind {
-        Kind::Done => "check",
+        Kind::Info => "check",
         Kind::Error => "triangle-alert",
         Kind::Hint => "info",
         Kind::News => "sparkles",
@@ -284,25 +268,6 @@ impl Drop for Font {
 
 const WRAPPED: u32 = DT_WORDBREAK | DT_EDITCONTROL;
 
-/// What a message says to see, and where its button leads. Where there are no
-/// buttons (the dictations, the search window) it reads as it is.
-const PLACES: [(&str, Place); 6] = [
-    ("See Windows Settings → Sound.", Place::Windows("ms-settings:sound")),
-    ("See Windows Settings → Microphone.", Place::Windows("ms-settings:privacy-microphone")),
-    ("See Settings → Text refinement.", Place::Drawer(Page::Refinement)),
-    ("See Settings → OCR.", Place::Drawer(Page::Ocr)),
-    ("See Settings → Programs.", Place::Drawer(Page::Programs)),
-    ("See Settings → Shortcuts.", Place::Drawer(Page::Shortcuts)),
-];
-
-/// A message without what it says to see, and that.
-fn place(text: &str) -> (String, Option<Place>) {
-    match PLACES.iter().find_map(|(says, place)| text.split_once(says).map(|parts| (parts, place.clone()))) {
-        Some(((before, after), place)) => (format!("{} {}", before.trim_end(), after.trim_start()).trim().to_string(), Some(place)),
-        None => (text.trim().to_string(), None),
-    }
-}
-
 /// A message as a title and the quieter line below: split at a line break, or
 /// after what happened, before why (a colon, a new sentence, brackets).
 fn parts(text: &str) -> (String, String) {
@@ -335,7 +300,7 @@ fn parts(text: &str) -> (String, String) {
 }
 
 /// The card, all but what moves on it.
-fn draw(kind: Kind, title: &str, detail: &str, place: Option<Place>, dpi: u32, light: bool) -> Card {
+fn draw(kind: Kind, title: &str, detail: &str, place: Option<Button>, dpi: u32, light: bool) -> Card {
     let k = dpi as f32 / 96.;
     let px = |v: f32| (v * k).round();
     // A long title is a sentence: not in bold.
@@ -350,7 +315,7 @@ fn draw(kind: Kind, title: &str, detail: &str, place: Option<Place>, dpi: u32, l
     let text_h = title_h + between + detail_h;
     let meter = if kind == Kind::Listening { px(GAP) + px(BAR_STEP * BARS as f32 + CLOCK) } else { 0. };
     let label = Font::new(px(DETAIL), FW_SEMIBOLD);
-    let says = place.as_ref().map_or("", Place::label);
+    let says = place.as_ref().map_or("", Button::label);
     let button_w = label.measure(says, 999.).0 + px(12.) * 2.;
     let action = if place.is_some() { px(GAP + 6.) + button_w } else { 0. };
     let card_w = px(PAD) + px(TILE) + px(GAP) + text_w + meter + action + px(if place.is_some() { PAD } else { PAD + 4. });
@@ -389,7 +354,7 @@ fn draw(kind: Kind, title: &str, detail: &str, place: Option<Place>, dpi: u32, l
 }
 
 impl Card {
-    fn on_button(&self, lp: LPARAM) -> Option<Place> {
+    fn on_button(&self, lp: LPARAM) -> Option<Button> {
         let (x, y) = ((lp & 0xFFFF) as i16 as f32, (lp >> 16 & 0xFFFF) as i16 as f32);
         self.button.as_ref().filter(|([l, t, w, h], _)| x >= *l && x < l + w && y >= *t && y < t + h).map(|b| b.1.clone())
     }
@@ -519,7 +484,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let place = CARD.with_borrow(|c| c.as_ref().and_then(|c| c.on_button(lp)));
             fade_out();
             if let Some(place) = place {
-                crate::ui::open_place(place);
+                crate::ui::activate(place);
             }
             0
         }
@@ -544,9 +509,15 @@ unsafe fn window() -> HWND {
     HWND_.get()
 }
 
-/// Shows (or updates) the toast. A line break in `text` ends its title.
-pub fn show(text: &str, kind: Kind) {
-    show_since(text, kind, Instant::now());
+/// Sanitize the whole message before splitting it or changing capitalization.
+fn notice(message: impl Into<Problem>, kind: Kind) -> Notice {
+    let Problem { text, button } = message.into();
+    let (title, detail) = parts(&crate::base::redact::text(&text));
+    Notice { title, detail, kind, button }
+}
+
+pub fn show(message: impl Into<Problem>, kind: Kind) {
+    show_card(notice(message, kind), Instant::now());
 }
 
 /// The microphone is on since `since`.
@@ -554,7 +525,7 @@ pub fn listening(text: &str, since: Instant) {
     if kind() != Some(Kind::Listening) {
         LOUD.set([0.; BARS]);
     }
-    show_since(text, Kind::Listening, since);
+    show_card(notice(text, Kind::Listening), since);
 }
 
 /// How far a task is. A `new` one takes the toast; after that only while the
@@ -565,25 +536,20 @@ pub fn task(id: u64, text: &str, new: bool) {
     } else if TASK.get() != id || kind() != Some(Kind::Task) || GOING.get().is_some() {
         return;
     }
-    show_card(text, Some(Place::Cancel(id)), Kind::Task, Instant::now());
+    show(Problem::new(text, Button::CancelTask(TaskId(id))), Kind::Task);
 }
 
-/// A result with a button.
-pub fn done(text: &str, place: Option<Place>) {
-    show_card(text, place, Kind::Done, Instant::now());
+/// A result with an optional action.
+pub fn done(text: &str, button: Option<Button>) {
+    show(Problem { text: text.into(), button }, Kind::Info);
 }
 
-fn show_since(text: &str, kind: Kind, since: Instant) {
-    let (text, place) = place(text);
-    show_card(&text, place, kind, since);
-}
-
-fn show_card(text: &str, place: Option<Place>, kind: Kind, since: Instant) {
+fn show_card(notice: Notice, since: Instant) {
     let hwnd = unsafe { window() };
     if hwnd.is_null() {
         return;
     }
-    let (title, detail) = parts(text);
+    let Notice { title, detail, kind, button: place } = notice;
     let has_button = place.is_some();
     let was = CARD.with_borrow(|c| c.as_ref().map(|c| (c.kind, c.title == title && c.detail == detail)));
     // The same step again: goes on turning where it was.
@@ -603,7 +569,6 @@ fn show_card(text: &str, place: Option<Place>, kind: Kind, since: Instant) {
         let mut card = draw(kind, &title, &detail, place, dpi.max(96), light_mode());
         let gap = ((EDGE - SHADOW) * card.dpi) as i32;
         card.at = (mi.rcWork.right - card.still.w - gap, mi.rcWork.bottom - card.still.h - gap);
-        let (at, size) = (card.at, (card.still.w, card.still.h));
         let visible = IsWindowVisible(hwnd) != 0;
         CARD.set(Some(card));
         // The next step of a task, under the same mouse: still on its button.
@@ -614,15 +579,12 @@ fn show_card(text: &str, place: Option<Place>, kind: Kind, since: Instant) {
         }
         present(hwnd);
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if kind == Kind::News {
-            crate::log!("toast {title:?} at {},{} {}x{}, visible: {}", at.0, at.1, size.0, size.1, IsWindowVisible(hwnd) != 0);
-        }
         KillTimer(hwnd, TIMER_HIDE);
         SetTimer(hwnd, TIMER_FRAME, 33, None);
         let stays = match kind {
             Kind::Progress | Kind::Task | Kind::Listening => return,
             _ if has_button => BUTTON_MS,
-            Kind::Done => DONE_MS,
+            Kind::Info => DONE_MS,
             Kind::Hint => HINT_MS,
             Kind::News => NEWS_MS,
             Kind::Error => ERROR_MS,
@@ -678,24 +640,28 @@ mod tests {
     }
 
     #[test]
-    fn settings_become_a_button() {
-        let (text, to) = place("Could not use the microphone (error 4). See Windows Settings → Microphone. The recording is kept.");
-        assert_eq!(parts(&text), ("Could not use the microphone".into(), "Error 4. The recording is kept.".into()));
-        assert_eq!(to, Some(Place::Windows("ms-settings:privacy-microphone")));
-        assert_eq!(place("No sound detected"), ("No sound detected".into(), None));
-        // Every place a message sends to has a button.
-        for src in [include_str!("jobs.rs"), include_str!("ocr.rs"), include_str!("cleanup.rs"), include_str!("programs.rs"), include_str!("dictation/engine.rs"), include_str!("dictation/mic.rs"), include_str!("dictation/session.rs")] {
-            for (i, _) in src.match_indices("Settings → ") {
-                let line = src[..i].rfind('\n').map_or(0, |n| n + 1)..src[i..].find('\n').map_or(src.len(), |n| i + n);
-                let line = &src[line];
-                assert!(line.contains("assert!") || place(line).1.is_some(), "{line}");
+    fn wording_cannot_add_or_change_a_button() {
+        use crate::base::messages::Page;
+        let text = "Dictated\nSee Settings → OCR. See Windows Settings → Sound.";
+        let plain = notice(text, Kind::Info);
+        assert_eq!(plain.button, None);
+        assert!(plain.detail.contains("Settings → OCR"));
+        for button in [
+            Button::Settings(Page::Shortcuts),
+            Button::Windows("ms-settings:privacy-microphone"),
+            Button::CancelTask(TaskId(42)),
+            Button::ShowFile(r"C:\folder\name.txt".into()),
+        ] {
+            for wording in [text, "Another wording"] {
+                let n = notice(Problem::new(wording, button.clone()), Kind::Error);
+                assert_eq!(n.button.as_ref(), Some(&button));
             }
         }
     }
 
     #[test]
     fn every_kind_draws() {
-        for kind in [Kind::Progress, Kind::Task, Kind::Listening, Kind::Done, Kind::Hint, Kind::News, Kind::Error] {
+        for kind in [Kind::Progress, Kind::Task, Kind::Listening, Kind::Info, Kind::Hint, Kind::News, Kind::Error] {
             assert!(glyph(kind).is_empty() || matches!(crate::icons::Assets.load(&format!("icons/{}.svg", glyph(kind))), Ok(Some(_))), "{kind:?}");
             let card = draw(kind, "Title", "And a detail", None, 96, false);
             let c = card.frame(0.3, &[0.5; BARS], 4);
@@ -712,21 +678,20 @@ mod tests {
     fn render_preview() {
         let loud = [0.05, 0.1, 0.35, 0.6, 0.9, 0.7, 0.4, 0.55, 0.8, 1., 0.65, 0.3, 0.45, 0.7];
         let all = [
-            (Kind::Listening, "Listening\nCtrl+Alt+D to finish, Esc to cancel"),
-            (Kind::Task, "Downloading video 43%\nBig Buck Bunny 60fps 4K - Official Blender Foundation Short Film"),
-            (Kind::Done, "Dictated\nSo the thing we want here is a toast that looks like it belongs, not a big line of text across the corner of the screen."),
-            (Kind::Done, "Captured\nCopied"),
-            (Kind::Hint, "Copied\nThe window changed meanwhile"),
-            (Kind::Hint, "No sound detected. See Windows Settings → Microphone."),
-            (Kind::Error, r"Speech engine not found: C:\Program Files\FluidVoice\parakeet.dll. See Settings → Programs."),
+            (Kind::Listening, "Listening\nCtrl+Alt+D to finish, Esc to cancel", None),
+            (Kind::Task, "Downloading video 43%\nBig Buck Bunny 60fps 4K - Official Blender Foundation Short Film", None),
+            (Kind::Info, "Dictated\nSo the thing we want here is a toast that looks like it belongs, not a big line of text across the corner of the screen.", None),
+            (Kind::Info, "Captured\nCopied", None),
+            (Kind::Hint, "Copied\nThe window changed meanwhile", None),
+            (Kind::Hint, "No sound detected.", Some(Button::Windows("ms-settings:privacy-microphone"))),
+            (Kind::Error, r"Speech engine not found: C:\Program Files\FluidVoice\parakeet.dll.", Some(Button::Settings(crate::base::messages::Page::Programs))),
         ];
         let sheets: Vec<Canvas> = [(144, false), (144, true)].iter().map(|&(dpi, light)| {
             let mut sheet = Canvas::new(800, 1010);
             sheet.fill([0., 0., 800., 1010.], if light { 0xD8DCE2 } else { 0x33415A }, |_, _| 1.);
             let mut y = 0;
-            for (kind, text) in all {
-                let (text, place) = place(text);
-                let (title, detail) = parts(&text);
+            for (kind, text, place) in all.clone() {
+                let (title, detail) = parts(text);
                 let c = draw(kind, &title, &detail, place, dpi, light).frame(0.4, &loud, 7);
                 for i in 0..c.px.len() as i32 {
                     let (p, x, yy) = (c.px[i as usize], i % c.w, y + i / c.w);

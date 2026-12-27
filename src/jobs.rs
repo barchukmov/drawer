@@ -4,6 +4,7 @@
 //! flowing. Opening something waits for other programs (Explorer, a UAC
 //! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
+use crate::base::notices::Problem;
 use crate::platform::shell::LaunchOutcome;
 use crate::actions::{self, Action, Ctx, How, Run};
 use crate::settings::{self, Settings};
@@ -31,7 +32,7 @@ thread_local! {
 
 /// What went wrong in launches, for the UI thread to show: toasts and the
 /// tray icon belong to it.
-static FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FAILURES: Mutex<Vec<Problem>> = Mutex::new(Vec::new());
 
 /// While a job waits on the user (the snip), the window that was in front
 /// before: another hotkey then cancels the wait instead of being dropped.
@@ -53,11 +54,11 @@ pub fn run(action: &'static Action, ctx: &Ctx, picked: Option<String>) {
             let c = *ctx;
             return launch(c.hwnd, action.id.into(), move || {
                 let c = c; // all of it, so its Send counts
-                let outcome = open(&c);
+                let outcome = open(&c)?;
                 if let Some(query) = picked {
                     record_open(&outcome, || record_pick(&query, &actions::item_id(action)));
                 }
-                outcome
+                Ok(outcome)
             });
         }
     };
@@ -67,7 +68,7 @@ pub fn run(action: &'static Action, ctx: &Ctx, picked: Option<String>) {
         ui::set_busy(None); // else the busy icon is another job's
     }
     if let Err(e) = result {
-        ui::notify(&failed(action.id, t, &e), Kind::Error);
+        ui::notify(failed(action.id, t, e), Kind::Error);
     }
 }
 
@@ -87,29 +88,29 @@ pub fn record_pick(query: &str, id: &str) {
 
 /// An action's or a launch's error, fit to show. It may name a file, a link or
 /// a saved item, so the log gets only what failed and after how long.
-fn failed(what: &str, since: Instant, e: &str) -> String {
+fn failed(what: &str, since: Instant, e: Problem) -> Problem {
     log!("{what} failed after {} ms", since.elapsed().as_millis());
-    cleanup::redact(e, &settings::get())
+    Problem { text: crate::base::redact::text(&e.text), ..e }
 }
 
 /// Opens something on its own thread, so shortcuts and the search bar keep
 /// working meanwhile, however long it takes. `f` may use COM (Explorer, the
 /// shell); `pump_for` in it pumps that thread's own messages, as an STA must.
 /// An error comes back to the `tray` window as WM_LAUNCH_FAILED.
-pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> LaunchOutcome + Send + 'static) {
+pub fn launch(tray: HWND, what: String, f: impl FnOnce() -> Result<LaunchOutcome, Problem> + Send + 'static) {
     let tray = tray as isize;
     let spawned = std::thread::Builder::new().name("launch".into()).spawn(move || {
         let t = Instant::now();
         let _com = crate::platform::com::ComApartment::enter();
-        match f() {
-            LaunchOutcome::Opened => pump_for(LINGER_MS),
-            LaunchOutcome::Declined => {}
-            LaunchOutcome::Failed(e) => {
-                let e = failed(&what, t, &e);
-                FAILURES.lock().unwrap_or_else(|p| p.into_inner()).push(e);
-                unsafe { PostMessageW(tray as HWND, WM_LAUNCH_FAILED, 0, 0) };
-            }
-        }
+        let error = match f() {
+            Ok(LaunchOutcome::Opened) => return pump_for(LINGER_MS),
+            Ok(LaunchOutcome::Declined) => return,
+            Ok(LaunchOutcome::Failed(e)) => e.into(),
+            Err(e) => e,
+        };
+        let e = failed(&what, t, error);
+        FAILURES.lock().unwrap_or_else(|p| p.into_inner()).push(e);
+        unsafe { PostMessageW(tray as HWND, WM_LAUNCH_FAILED, 0, 0) };
     });
     if let Err(e) = spawned {
         ui::notify(&format!("Could not start: {e}"), Kind::Error);
@@ -127,7 +128,7 @@ pub fn launch_then(what: String, f: impl FnOnce() -> LaunchOutcome + Send + 'sta
         let t = Instant::now();
         let _com = crate::platform::com::ComApartment::enter();
         let outcome = match f() {
-            LaunchOutcome::Failed(e) => LaunchOutcome::Failed(failed(&what, t, &e)),
+            LaunchOutcome::Failed(e) => LaunchOutcome::Failed(failed(&what, t, e.into()).text),
             other => other,
         };
         let opened = outcome == LaunchOutcome::Opened;
@@ -147,27 +148,32 @@ pub fn launched(r: Result<LaunchOutcome, futures::channel::oneshot::Canceled>) -
 /// On WM_LAUNCH_FAILED. Leaves the tray icon alone: it may be another job's.
 pub fn show_failures() {
     let errors = std::mem::take(&mut *FAILURES.lock().unwrap_or_else(|p| p.into_inner()));
-    if !errors.is_empty() {
-        ui::notify(&errors.join(" "), Kind::Error);
+    if let Some(error) = errors.into_iter().reduce(|mut first, next| {
+        first.text.push(' ');
+        first.text.push_str(&next.text);
+        first.button = first.button.or(next.button);
+        first
+    }) {
+        ui::notify(error, Kind::Error);
     }
 }
 
 // The actions' entry points (see `actions::ALL`).
 
-pub fn clean(c: &Ctx) -> Result<(), String> {
+pub fn clean(c: &Ctx) -> Result<(), Problem> {
     clean_selection(c, &settings::get())
 }
 
-pub fn snip_text(c: &Ctx) -> Result<(), String> {
+pub fn snip_text(c: &Ctx) -> Result<(), Problem> {
     snip_ocr(c.hwnd, false, &settings::get())
 }
 
-pub fn snip_text_clean(c: &Ctx) -> Result<(), String> {
+pub fn snip_text_clean(c: &Ctx) -> Result<(), Problem> {
     snip_ocr(c.hwnd, true, &settings::get())
 }
 
 /// A rectangle or a window of the screen, as a picture on the clipboard.
-pub fn screenshot(c: &Ctx) -> Result<(), String> {
+pub fn screenshot(c: &Ctx) -> Result<(), Problem> {
     let Some(shot) = snip("Drag a region, or Ctrl+click a window…")? else { return Ok(()) };
     let formats = [(clip::register("PNG"), shot.png()?), (CF_DIB, shot.dib())];
     if !clip::copy(c.hwnd, &formats) {
@@ -178,36 +184,36 @@ pub fn screenshot(c: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-pub fn terminal(c: &Ctx) -> LaunchOutcome {
-    tools::open_terminal(c.target, &pump_for)
+pub fn terminal(c: &Ctx) -> Result<LaunchOutcome, Problem> {
+    Ok(tools::open_terminal(c.target, &pump_for))
 }
 
-pub fn zed(c: &Ctx) -> LaunchOutcome {
-    match programs::ZED.find(&settings::get()) {
-        Ok(exe) => tools::open_zed(c.target, &exe.to_string_lossy(), &pump_for),
-        Err(e) => LaunchOutcome::Failed(e),
-    }
+pub fn zed(c: &Ctx) -> Result<LaunchOutcome, Problem> {
+    let exe = programs::ZED.find(&settings::get())?;
+    Ok(tools::open_zed(c.target, &exe.to_string_lossy(), &pump_for))
 }
 
-pub fn seven_zip(c: &Ctx) -> LaunchOutcome {
-    let exe = programs::SEVEN_ZIP.find(&settings::get());
-    exe.and_then(|exe| tools::zip_or_extract(c.target, &exe.to_string_lossy())).map(|n| log!("7-Zip: {n} job(s) started")).into()
+pub fn seven_zip(c: &Ctx) -> Result<LaunchOutcome, Problem> {
+    let exe = programs::SEVEN_ZIP.find(&settings::get())?;
+    let n = tools::zip_or_extract(c.target, &exe.to_string_lossy())?;
+    log!("7-Zip: {n} job(s) started");
+    Ok(LaunchOutcome::Opened)
 }
 
-pub fn zoom_room(_: &Ctx) -> LaunchOutcome {
-    crate::zoom::open_room()
+pub fn zoom_room(_: &Ctx) -> Result<LaunchOutcome, Problem> {
+    Ok(crate::zoom::open_room())
 }
 
-pub fn search_bar(_: &Ctx) -> Result<(), String> {
-    crate::spotlight::toggle()
+pub fn search_bar(_: &Ctx) -> Result<(), Problem> {
+    crate::spotlight::toggle().map_err(Into::into)
 }
 
-pub fn open_settings(_: &Ctx) -> Result<(), String> {
-    crate::spotlight::settings(None)
+pub fn open_settings(_: &Ctx) -> Result<(), Problem> {
+    crate::spotlight::settings(None).map_err(Into::into)
 }
 
 /// Cleans `text` with the configured engine, loading the local model first if needed.
-fn clean_text(text: &str, cfg: &Settings) -> Result<String, String> {
+fn clean_text(text: &str, cfg: &Settings) -> Result<String, Problem> {
     let t = Instant::now();
     let (text_owned, c) = (text.to_string(), cfg.clone());
     let cloud = cleanup::use_cloud(text, cfg);
@@ -232,7 +238,7 @@ fn clean_text(text: &str, cfg: &Settings) -> Result<String, String> {
 }
 
 /// Copies the selection, cleans it and pastes it back over the selection.
-fn clean_selection(c: &Ctx, cfg: &Settings) -> Result<(), String> {
+fn clean_selection(c: &Ctx, cfg: &Settings) -> Result<(), Problem> {
     crate::wait_for_target(c)?;
     let Some((text, _)) = crate::copy_selection(c)?.filter(|(t, line)| !line && !t.trim().is_empty()) else {
         ui::notify("Nothing is selected", Kind::Hint);
@@ -267,16 +273,18 @@ fn snip(busy: &str) -> Result<Option<crate::snip::Snip>, String> {
     r
 }
 
-fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), String> {
-    if !cfg.vision_key.is_set() {
-        return Err("Set a Google Cloud Vision API key. See Settings → OCR.".into());
-    }
+fn snip_ocr(hwnd: HWND, clean: bool, cfg: &Settings) -> Result<(), Problem> {
+    ocr::require_key(cfg)?;
     let Some(shot) = snip("Select a region…")? else { return Ok(()) };
     ocr_png(hwnd, shot.png()?, clean, cfg)
 }
 
+fn raw_fallback(error: Problem, copied: bool) -> Problem {
+    error.followed_by(if copied { "The raw text was copied." } else { "Failed to copy the raw text." })
+}
+
 /// Reads the text in an image, puts it on the clipboard and says so.
-pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<(), String> {
+pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<(), Problem> {
     ui::progress("Reading text…");
     let c = cfg.clone();
     let text = background(move || ocr::vision(&png, &c))?;
@@ -288,13 +296,7 @@ pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<
     let text = if clean {
         match clean_text(&text, cfg) {
             Ok(t) => t,
-            Err(e) => {
-                return if clip::set_text(hwnd, &text) {
-                    Err(format!("{}. The raw text was copied.", e.trim_end_matches('.')))
-                } else {
-                    Err(format!("{}. Failed to copy the raw text.", e.trim_end_matches('.')))
-                };
-            }
+            Err(e) => return Err(raw_fallback(e, clip::set_text(hwnd, &text))),
         }
     } else {
         text
@@ -309,6 +311,17 @@ pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: bool, cfg: &Settings) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_copy_outcome_preserves_the_cleanup_button() {
+        use crate::base::{messages::Page, notices::Button};
+        let e = cleanup::cloud("hello", &Settings::default()).unwrap_err();
+        for copied in [true, false] {
+            let error = raw_fallback(e.clone(), copied);
+            assert_eq!(error.button, Some(Button::Settings(Page::Refinement)));
+            assert!(error.text.contains(if copied { "was copied" } else { "Failed to copy" }));
+        }
+    }
 
     /// A launch's error may name a saved item: the user sees it, the log doesn't.
     #[test]
@@ -331,7 +344,7 @@ mod tests {
         crate::log::init();
         let what = format!("test job {}", std::process::id());
         let error = format!(r"Cleanup model not found: C:\Hidden folder {}\a.gguf.", std::process::id());
-        assert_eq!(failed(&what, Instant::now(), &error), error);
+        assert_eq!(failed(&what, Instant::now(), error.clone().into()).text, error);
         let log = std::env::current_exe().unwrap().with_file_name("drawer.log");
         let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
         assert!(log.contains(&format!("{what} failed after ")));
@@ -362,7 +375,7 @@ mod tests {
                 let (mut apt, mut q) = (-1, 0);
                 unsafe { CoGetApartmentType(&mut apt, &mut q) };
                 let _ = tx.send((std::thread::current().id(), apt));
-                LaunchOutcome::Failed("failed".into())
+                Ok(LaunchOutcome::Failed("failed".into()))
             });
         }
         for _ in 0..2 {
@@ -375,6 +388,6 @@ mod tests {
         while FAILURES.lock().unwrap().len() < 2 && Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(std::mem::take(&mut *FAILURES.lock().unwrap()), ["failed", "failed"]);
+        assert_eq!(std::mem::take(&mut *FAILURES.lock().unwrap()), [Problem::from("failed"), Problem::from("failed")]);
     }
 }

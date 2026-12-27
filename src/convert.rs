@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     fn probed(file: &Path) -> Result<Info, String> {
-        media::probe(file, &|| false, &|_| {})
+        media::probe(file, &|| false, &|_| {}).map_err(|e| e.to_string())
     }
 
     struct Dir(PathBuf);

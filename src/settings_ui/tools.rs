@@ -29,7 +29,7 @@ pub fn clipboard(cx: &App) -> SettingPage {
             window.open_alert_dialog(cx, |dialog, _, _| {
                 dialog.confirm().title("Clear the clipboard history?").description("Pinned copies stay. The others can't be brought back.").ok_text("Clear").on_ok(|_, window, cx| {
                     if let Err(e) = crate::clipboard::ask(crate::clipboard::Do::Clear, "") {
-                        window.push_notification(Notification::error(e), cx);
+                        window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
                     }
                     true
                 })
@@ -49,7 +49,7 @@ pub fn dictation() -> SettingPage {
             window.open_alert_dialog(cx, |dialog, _, _| {
                 dialog.confirm().title("Clear the dictations?").description("Their texts and recordings are deleted, and can't be brought back.").ok_text("Clear").on_ok(|_, window, cx| {
                     if let Err(e) = crate::dictation::ask(crate::dictation::Do::Clear, "") {
-                        window.push_notification(Notification::error(e), cx);
+                        window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
                     }
                     true
                 })
@@ -136,7 +136,7 @@ fn admin_setup(window: &mut Window, cx: &mut App, remove: bool) {
                     Ok(()) if remove => window.push_notification(Notification::success("Removed. Zed and Terminal ask UAC again."), cx),
                     Ok(()) => window.push_notification(Notification::success("Set up. Zed and Terminal now open without a UAC prompt."), cx),
                     Err(e) if e == "Cancelled" => {}
-                    Err(e) => window.push_notification(Notification::error(e), cx),
+                    Err(e) => window.push_notification(Notification::error(crate::base::redact::text(&e)), cx),
                 }
                 window.refresh();
             });
@@ -202,8 +202,8 @@ pub fn drawer() -> SettingPage {
         SettingField::render(|_, _, _| {
             Switch::new("startup").accessibility_label("Start with Windows").checked(crate::startup::enabled()).on_click(|on, window, cx| {
                 if let Err(e) = crate::startup::set(*on) {
-                    crate::log!("start with Windows: {e}");
-                    window.push_notification(Notification::error(e), cx);
+                    crate::log!("could not change startup registration");
+                    window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
                 }
                 window.refresh();
             })

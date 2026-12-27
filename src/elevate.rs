@@ -209,8 +209,8 @@ pub fn launch(l: &Launch, pump: &dyn Fn(u64)) -> bool {
     let Some(req) = request_path() else { return false };
     let tmp = req.with_extension("tmp");
     let written = std::fs::create_dir_all(req.parent().unwrap()).and_then(|_| std::fs::write(&tmp, encode(l, now_secs()))).and_then(|_| std::fs::rename(&tmp, &req));
-    if let Err(e) = written {
-        log!("elevated launch: can't write the request: {e}");
+    if written.is_err() {
+        log!("elevated launch: can't write the request");
         return false;
     }
     // We hold the foreground (a hotkey just fired); let the new window take it.
@@ -426,8 +426,8 @@ pub fn remove() -> Result<(), String> {
 pub fn helper_main() -> i32 {
     match take_request().and_then(|l| run(&l)) {
         Ok(()) => 0,
-        Err(e) => {
-            log!("elevated launch refused: {e}");
+        Err(_) => {
+            log!("elevated launch refused");
             1
         }
     }
@@ -472,7 +472,7 @@ fn run(l: &Launch) -> Result<(), String> {
             }
             let exe = terminal_exe().ok_or("Windows Terminal isn't installed")?;
             let exe = exe.display().to_string();
-            log!("elevated launch: Windows Terminal in {dir}");
+            log!("elevated launch: Windows Terminal");
             spawn_checked(&exe, &format!("{} -d {}", quote(&exe), quote(dir)), dir)
         }
         Launch::Zed { exe, paths } => {

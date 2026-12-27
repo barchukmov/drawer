@@ -96,7 +96,7 @@ struct Shared {
 /// A recording under way.
 pub struct Mic {
     shared: Arc<Shared>,
-    end: Receiver<Result<End, String>>,
+    end: Receiver<Result<End, Failure>>,
 }
 
 pub enum News {
@@ -132,7 +132,7 @@ impl Mic {
     }
 
     /// Waits for the last buffers. Blocks: not on the tray's thread.
-    pub fn finish(self) -> Result<(Vec<i16>, End), String> {
+    pub fn finish(self) -> Result<(Vec<i16>, End), Failure> {
         self.stop();
         // A driver that hangs doesn't take what it gave before with it.
         let end = self.end.recv_timeout(Duration::from_secs(5)).unwrap_or(Ok(End::Gone))?;
@@ -141,16 +141,22 @@ impl Mic {
     }
 }
 
-fn problem(what: &str, code: u32) -> String {
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    NoDevice,
+    Driver(u32),
+}
+
+fn problem(what: &str, code: u32) -> Failure {
     crate::log!("microphone: {what} failed ({code})");
     if code == BAD_DEVICE || code == NO_DRIVER || unsafe { waveInGetNumDevs() } == 0 {
-        return "No microphone found. See Windows Settings → Sound.".into();
+        return Failure::NoDevice;
     }
-    format!("Could not use the microphone (error {code}). See Windows Settings → Microphone.")
+    Failure::Driver(code)
 }
 
 /// Records into `shared` until told to stop.
-fn record(shared: &Shared, started: impl FnOnce()) -> Result<End, String> {
+fn record(shared: &Shared, started: impl FnOnce()) -> Result<End, Failure> {
     struct Event(HANDLE);
     impl Drop for Event {
         fn drop(&mut self) {

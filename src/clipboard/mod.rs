@@ -116,13 +116,13 @@ pub fn next_request() -> Option<Request> {
 
 /// In the tray: copies or reads an entry. Uses the clipboard, so one at a
 /// time with the other jobs that do.
-pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
+pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), crate::base::notices::Problem> {
     match what {
-        Do::ImportCopyq => return import_copyq(),
-        Do::CopySaved => return copy_saved(hwnd, &id),
-        Do::Clear => return with(true, |s| s.clear()),
-        Do::Pin => return with(true, move |s| s.toggle_pin(&id)),
-        Do::Remove => return with(true, move |s| s.remove(&id)),
+        Do::ImportCopyq => return import_copyq().map_err(Into::into),
+        Do::CopySaved => return copy_saved(hwnd, &id).map_err(Into::into),
+        Do::Clear => return with(true, |s| s.clear()).map_err(Into::into),
+        Do::Pin => return with(true, move |s| s.toggle_pin(&id)).map_err(Into::into),
+        Do::Remove => return with(true, move |s| s.remove(&id)).map_err(Into::into),
         _ => {}
     }
     enum Output { Formats(Vec<(u32, Vec<u8>)>), Ocr(Vec<u8>) }
@@ -146,7 +146,7 @@ pub fn run(hwnd: HWND, (what, id): Request) -> Result<(), String> {
     if !clip::put(hwnd, &formats) {
         return Err("Could not write the clipboard".into());
     }
-    with(true, move |s| s.touch(&id))
+    with(true, move |s| s.touch(&id)).map_err(Into::into)
 }
 
 /// Not a copy for the history: it has a place of its own.

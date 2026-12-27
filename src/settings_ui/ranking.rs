@@ -66,10 +66,10 @@ fn reset_all() -> Button {
         Ok(backup) => {
             window.close_dialog(cx);
             if let Some(path) = backup {
-                window.push_notification(Notification::success(format!("Ranks reset. Original file saved at {}", path.display())), cx);
+                window.push_notification(Notification::success(crate::base::redact::text(&format!("Ranks reset. Original file saved at {}", path.display()))), cx);
             }
         }
-        Err(e) => window.push_notification(Notification::error(e), cx),
+        Err(e) => window.push_notification(Notification::error(crate::base::redact::text(&e)), cx),
     })
 }
 
@@ -105,7 +105,7 @@ impl ListDelegate for Ranking {
         let reset = tool("reset", "rotate-ccw", "Reset its rank").on_click(cx.listener(move |list, _, window, cx| {
             cx.stop_propagation();
             if let Err(e) = history::reset(&id) {
-                return window.push_notification(Notification::error(e), cx);
+                return window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
             }
             let d = list.delegate_mut();
             d.all.retain(|e| e.picked.id != id);

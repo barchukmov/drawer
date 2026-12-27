@@ -51,6 +51,7 @@ fn unconfirmed(answer: SendResult) -> Option<String> {
 fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Option<T> {
     let result = match settings::edit(change) {
         Ok((settings, value)) => {
+            settings::set(settings.clone());
             let warning = if settings.clip_history != cfg(cx).clip_history || cx.global::<Current>().1.is_some() {
                 confirm_capture(settings.clip_history)
             } else {
@@ -72,6 +73,7 @@ fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, Strin
 
 /// Changed in another of this process's windows.
 pub fn changed(settings: Settings, cx: &mut App) {
+    settings::set(settings.clone());
     if cx.has_global::<Current>() {
         cx.set_global(Current(settings, None));
         cx.refresh_windows();
@@ -107,7 +109,7 @@ impl Render for SettingsView {
             .size_full()
             .bg(cx.theme().background)
             .child(title_bar::title_bar(window, cx))
-            .children(cx.global::<Current>().1.clone().map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(e)))
+            .children(cx.global::<Current>().1.clone().map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
             .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(200.)).pages(pages)))
             // Last, so it paints once every row has been drawn.
             .child(shortcuts::watch_recording())
@@ -138,7 +140,10 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         Theme::sync_system_appearance(Some(window), cx);
         window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
         cx.set_global(match settings::try_load() {
-            Ok(s) => Current(s, None),
+            Ok(s) => {
+                settings::set(s.clone());
+                Current(s, None)
+            }
             Err(e) => Current(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing defaults. Recording state unknown."))),
         });
         let keys = shortcuts::init(window.window_handle().window_id(), cx);
@@ -162,8 +167,8 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         })
     });
     cx.spawn(async move |_| {
-        if let Err(e) = opening.await {
-            crate::log!("Could not open Settings: {e}");
+        if opening.await.is_err() {
+            crate::log!("Could not open Settings");
         }
     })
 }

@@ -169,8 +169,8 @@ impl Search {
                 let first = std::mem::take(&mut self.firsts[i]);
                 self.answers[i] = Some(match answer {
                     Ok(items) => Ok(join(items, first)),
-                    Err(e) if !first.is_empty() => {
-                        crate::log!("spotlight, only the first files: {e}");
+                    Err(_) if !first.is_empty() => {
+                        crate::log!("spotlight: file search returned partial results");
                         Ok(first)
                     }
                     Err(e) => Err(e),

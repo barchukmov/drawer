@@ -256,22 +256,12 @@ pub fn set_busy(text: Option<&str>) {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Kind {
-    Info,
-    /// Nothing went wrong, but nothing was done, or not as asked.
-    Hint,
-    Error,
-}
+pub use crate::base::notices::Kind;
+use crate::base::notices::{Button, Problem};
 
-/// A result or error, as drawer's on-screen toast (Windows notifications
-/// are easy to miss or muted). A line break ends its title.
-pub fn notify(text: &str, kind: Kind) {
-    crate::toast::show(text, match kind {
-        Kind::Info => crate::toast::Kind::Done,
-        Kind::Hint => crate::toast::Kind::Hint,
-        Kind::Error => crate::toast::Kind::Error,
-    });
+/// A result or error. A line break ends the title.
+pub fn notify(message: impl Into<Problem>, kind: Kind) {
+    crate::toast::show(message, kind);
 }
 
 /// A step of a job in progress: tray icon turns orange and the toast says it.
@@ -304,35 +294,24 @@ pub fn on_tray(_hwnd: HWND, lp: LPARAM) {
     }
 }
 
-/// Where a toast's button leads.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Place {
-    Drawer(crate::spotlight::control::Page),
-    /// A page of Windows Settings, by its address.
-    Windows(&'static str),
-    /// A file, in its folder.
-    File(std::path::PathBuf),
-    /// Stops a task (`crate::tasks`).
-    Cancel(u64),
-}
-
-impl Place {
-    /// What the button says.
+impl Button {
     pub fn label(&self) -> &'static str {
         match self {
-            Place::File(_) => "Show in folder",
-            Place::Cancel(_) => "Cancel",
-            _ => "Open settings",
+            Button::ShowFile(_) => "Show in folder",
+            Button::CancelTask(_) => "Cancel",
+            Button::Settings(_) | Button::Windows(_) => "Open settings",
+            Button::CopyHeld(_) => "",
         }
     }
 }
 
-pub fn open_place(place: Place) {
-    match place {
-        Place::Cancel(id) => crate::tasks::cancel(id),
-        Place::Drawer(page) => show_settings(Some(page)),
-        Place::File(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || crate::platform::shell::reveal(&path)),
-        Place::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || crate::platform::shell::open(address)),
+pub fn activate(button: Button) {
+    match button {
+        Button::CancelTask(id) => crate::tasks::cancel(id.0),
+        Button::Settings(page) => show_settings(Some(page)),
+        Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
+        Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),
+        Button::CopyHeld(_) => {}
     }
 }
 

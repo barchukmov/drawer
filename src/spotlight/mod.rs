@@ -111,8 +111,8 @@ pub fn ready() {
 }
 
 pub fn prewarm() {
-    if let Err(e) = request(None) {
-        crate::log!("{e}");
+    if request(None).is_err() {
+        crate::log!("could not start search");
     }
 }
 
@@ -220,22 +220,19 @@ pub fn give_focus_back(before: HWND) -> bool {
 /// Opens an item a shortcut is bound to, through the source that found it,
 /// as Enter in the bar would. In the tray, on a launch thread: finding the
 /// item may read the app list or touch the disk, and the shell takes its time.
-pub fn open(saved: &bias::Saved) -> LaunchOutcome {
+pub fn open(saved: &bias::Saved) -> Result<LaunchOutcome, crate::base::notices::Problem> {
     let cfg = crate::settings::get();
     let all = sources::all(&cfg);
     let Some(src) = all.iter().find(|s| s.name() == saved.source).cloned() else {
-        return LaunchOutcome::Failed(format!("{} can't be opened by a shortcut.", saved.title));
+        return Err(format!("{} can't be opened by a shortcut.", saved.title).into());
     };
     let Some(item) = src.resolve(&saved.id) else {
-        let error = if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
-            crate::programs::EVERYTHING.find(&cfg).err()
-        } else {
-            None
+        if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
+            crate::programs::EVERYTHING.find(&cfg)?;
         }
-        .unwrap_or_else(|| format!("{} is gone, so its shortcut does nothing.", saved.title));
-        return LaunchOutcome::Failed(error);
+        return Err(format!("{} is gone, so its shortcut does nothing.", saved.title).into());
     };
-    src.activate(&item, source::Activation::Open)
+    Ok(src.activate(&item, source::Activation::Open))
 }
 
 /// In the tray, whenever the shortcuts change: the app list is read ahead
@@ -250,7 +247,11 @@ pub fn prepare_shortcuts(bindings: &[crate::bindings::Binding]) {
 /// In the bar's process, when one of its windows shows: reads its keys
 /// again. Returns the shortcuts that work anywhere.
 pub fn read_shortcuts() -> Vec<crate::bindings::Binding> {
-    let s = crate::settings::load();
+    match crate::settings::try_load() {
+        Ok(s) => crate::settings::set(s),
+        Err(_) => crate::log!("could not reload settings"), // the last ones that could be read stay
+    }
+    let s = crate::settings::get();
     keys::set_current(s.window_bindings());
     s.bindings
 }

@@ -11,6 +11,7 @@ use super::mic::{self, Mic};
 use super::store::{self, Entry, State, Store};
 use super::{engine, wav, with};
 use crate::actions::{self, Ctx};
+use crate::base::{notices::{Button, Problem}, redact};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
 use crate::{cleanup, clip, keys, log, WM_DICTATION};
@@ -89,14 +90,14 @@ struct Heard {
     target: isize,
     vk: u32,
     /// Something to say with it: that it isn't cleaned up, say.
-    note: Option<String>,
+    note: Option<Problem>,
 }
 
 enum Event {
     Hearing(u32),
     Ended(u32),
     Step(&'static str),
-    Finished(Result<Heard, (String, Kind)>),
+    Finished(Result<Heard, (Problem, Kind)>),
     /// For the clipboard: the window asked.
     Copy(String),
     /// What the window asked for failed.
@@ -155,7 +156,7 @@ pub fn busy() -> bool {
     LIVE.with_borrow(Option::is_some) || IN_WORK.get() > 0 || PENDING.load(Ordering::SeqCst) > 0 || OUT.with_borrow(|o| !o.is_empty())
 }
 
-pub fn toggle(ctx: &Ctx) -> Result<(), String> {
+pub fn toggle(ctx: &Ctx) -> Result<(), Problem> {
     listen(ctx.hwnd);
     match LIVE.take() {
         Some(live) => {
@@ -166,7 +167,7 @@ pub fn toggle(ctx: &Ctx) -> Result<(), String> {
     }
 }
 
-fn start(ctx: &Ctx) -> Result<(), String> {
+fn start(ctx: &Ctx) -> Result<(), Problem> {
     let cfg = settings::get();
     engine::paths(&cfg)?; // before talking for nothing
     let n = COUNT.get() + 1;
@@ -195,12 +196,12 @@ fn start(ctx: &Ctx) -> Result<(), String> {
     }
     // Both models load while the user talks. Failures show when they're needed.
     std::thread::spawn(move || {
-        if let Err(e) = engine::warm(&cfg) {
-            log!("dictation: {e}");
+        if engine::warm(&cfg).is_err() {
+            log!("dictation: could not warm up speech engine");
         }
         if cfg.dictation_clean && !cleanup::use_cloud("", &cfg) {
-            if let Err(e) = cleanup::start_server(&cfg) {
-                log!("dictation: {}", cleanup::redact(&e, &cfg));
+            if cleanup::start_server(&cfg).is_err() {
+                log!("dictation: could not warm up cleanup model");
             }
         }
     });
@@ -233,7 +234,7 @@ fn finish(hwnd: HWND, live: Live, target: HWND) {
     let_go(hwnd);
     live.mic.stop();
     let app = app_of(target);
-    log!("dictation: stopped after {} ms, for {app}", live.since.elapsed().as_millis());
+    log!("dictation: stopped after {} ms", live.since.elapsed().as_millis());
     if IN_WORK.get() == 0 {
         STEP.set("Transcribing…");
     }
@@ -260,8 +261,8 @@ pub fn on_escape(hwnd: HWND, id: i32) -> bool {
         live.mic.stop();
         log!("dictation: cancelled");
         let app = app_of(unsafe { GetForegroundWindow() });
-        if let Err(e) = give(Job::Cancelled { mic: live.mic, app }) {
-            log!("dictation: {e}");
+        if give(Job::Cancelled { mic: live.mic, app }).is_err() {
+            log!("dictation: could not queue canceled recording");
         }
         ui::notify("Dictation cancelled", Kind::Hint);
         settle(hwnd);
@@ -357,7 +358,7 @@ pub fn on_events(hwnd: HWND) -> bool {
                 match r {
                     Ok(heard) => OUT.with_borrow_mut(|o| o.push_back(Out::Paste(heard))),
                     Err((why, kind)) => {
-                        ui::notify(&why, kind);
+                        ui::notify(why, kind);
                         settle(hwnd);
                     }
                 }
@@ -387,7 +388,7 @@ pub fn deliver(hwnd: HWND) {
             Out::Copy(_) => ("Failed to copy to clipboard".into(), Kind::Error),
             Out::Paste(heard) => paste(hwnd, heard),
         };
-        ui::notify(&text, kind);
+        ui::notify(text, kind);
         if OUT.with_borrow(|o| !o.is_empty()) {
             // The program must have read this one before the next replaces it.
             crate::pump_for(settings::get().post_ms);
@@ -400,7 +401,7 @@ pub fn deliver(hwnd: HWND) {
 
 /// Leaves the text on the clipboard and pastes it, if the window it's for is
 /// still in front. Returns what to say.
-fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
+fn paste(hwnd: HWND, h: Heard) -> (Problem, Kind) {
     let there = || h.target != 0 && unsafe { GetForegroundWindow() } as isize == h.target;
     // What's held would mix with Ctrl+V.
     let released = !there() || crate::pump_until(3000, || !keys::any_held(h.vk));
@@ -410,7 +411,7 @@ fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
     crate::pump_for(30); // programs that watch the clipboard take note first
     let in_time = released && there();
     // Windows can refuse the keys, for a program run as administrator say.
-    let pasted = in_time && crate::paste_to(h.target as HWND).inspect_err(|e| log!("dictation: {e}")).is_ok();
+    let pasted = in_time && crate::paste_to(h.target as HWND).inspect_err(|_| log!("dictation: paste failed")).is_ok();
     log!("dictation: {} characters {}, {}", h.text.chars().count(), if pasted { "pasted" } else { "copied" }, if h.saved { "saved" } else { "not saved" });
     let done = match (pasted, released) {
         (true, _) => format!("Dictated\n{}", h.text.split_whitespace().take(60).collect::<Vec<_>>().join(" ")),
@@ -420,8 +421,8 @@ fn paste(hwnd: HWND, h: Heard) -> (String, Kind) {
     };
     match h.note {
         Some(note) if pasted => (note, Kind::Error),
-        Some(note) => (format!("Copied\n{}", note.replace('\n', ", ")), Kind::Error),
-        None => (done, if pasted { Kind::Info } else { Kind::Hint }),
+        Some(note) => (Problem { text: format!("Copied\n{}", note.text.replace('\n', ", ")), ..note }, Kind::Error),
+        None => (done.into(), if pasted { Kind::Info } else { Kind::Hint }),
     }
 }
 
@@ -463,7 +464,7 @@ pub fn start_again(s: &mut Store, id: &str) -> Result<(), String> {
     }
     s.update(id, |e| e.state = State::Working)?;
     give(Job::Again(id.into())).inspect_err(|e| {
-        let _ = s.update(id, |x| x.state = State::Failed(e.clone()));
+        let _ = s.update(id, |x| x.state = State::Failed(redact::text(e)));
     })
 }
 
@@ -471,7 +472,7 @@ pub fn start_again(s: &mut Store, id: &str) -> Result<(), String> {
 /// the list is gone, the user hears, once.
 fn not_kept(e: &str) {
     static TOLD: AtomicBool = AtomicBool::new(false);
-    log!("dictation: {e}");
+    log!("dictation: could not save recording or history");
     if e == store::LOST && !TOLD.swap(true, Ordering::Relaxed) {
         say(e);
     }
@@ -498,38 +499,49 @@ fn keep(samples: &[i16], app: String, keep: Option<usize>, state: State) -> Opti
     kept.inspect_err(|e| not_kept(e)).ok()
 }
 
-/// Why a recording isn't worth transcribing. The engine would make words up.
-fn unheard(samples: &[i16]) -> Option<&'static str> {
-    if wav::ms(samples) < SHORTEST_MS {
-        return Some("Too short to be a dictation");
+const MICROPHONE: Button = Button::Windows("ms-settings:privacy-microphone");
+
+impl From<mic::Failure> for Problem {
+    fn from(failure: mic::Failure) -> Self {
+        match failure {
+            mic::Failure::NoDevice => Problem::new("No microphone found.", Button::Windows("ms-settings:sound")),
+            mic::Failure::Driver(code) => Problem::new(format!("Could not use the microphone (error {code})."), MICROPHONE),
+        }
     }
-    if samples.iter().all(|&s| s == samples[0]) {
-        return Some("No sound detected. See Windows Settings → Microphone.");
-    }
-    wav::silent(samples).then_some("Nothing was heard")
 }
 
-fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (String, Kind)> {
+/// Why a recording isn't worth transcribing. The engine would make words up.
+fn unheard(samples: &[i16]) -> Option<Problem> {
+    if wav::ms(samples) < SHORTEST_MS {
+        return Some("Too short to be a dictation".into());
+    }
+    if samples.iter().all(|&s| s == samples[0]) {
+        return Some(Problem::new("No sound detected.", MICROPHONE));
+    }
+    wav::silent(samples).then(|| "Nothing was heard".into())
+}
+
+fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (Problem, Kind)> {
     let cfg = settings::get();
-    let error = |e: String| (e, Kind::Error);
-    let (samples, end) = mic.finish().map_err(error)?;
+    let error = |e: Problem| (e, Kind::Error);
+    let (samples, end) = mic.finish().map_err(|e| error(e.into()))?;
     if let Some(why) = unheard(&samples) {
-        log!("dictation: {} ms, not used: {why}", wav::ms(&samples));
-        return Err((why.into(), Kind::Hint));
+        log!("dictation: {} ms, not used", wav::ms(&samples));
+        return Err((why, Kind::Hint));
     }
     let id = keep(&samples, app, cfg.dictation_limit(), State::Working);
     let id = id.as_deref();
     let raw = match hear(&samples, &cfg) {
         Ok(raw) => raw,
         Err(e) => {
-            let why = e.clone();
+            let why = redact::text(&e.to_string());
             save(id, Box::new(move |x| x.state = State::Failed(why)));
-            return Err(error(if id.is_some() { format!("{}. The recording is kept.", e.trim_end_matches('.')) } else { e }));
+            return Err(error(if id.is_some() { e.followed_by("The recording is kept.") } else { e }));
         }
     };
     let Refined { text, failed, saved } = refine(|f| save(id, f), raw, &cfg, |step| post(Event::Step(step)));
     let note = match (failed, end) {
-        (Some(e), _) => Some(format!("Not cleaned up: {e}")),
+        (Some(e), _) => Some(e.context("Not cleaned up")),
         (None, mic::End::Gone) => Some("Microphone stopped\nStopped transcribing".into()),
         (None, mic::End::TooLong) => Some("Stopped at 10 minutes\nThe longest a dictation can be".into()),
         (None, mic::End::Stopped) => None,
@@ -539,17 +551,17 @@ fn new(mic: Mic, target: isize, app: String, vk: u32) -> Result<Heard, (String, 
 
 /// A recording given up with Esc, kept to be transcribed later if wanted.
 fn cancelled(mic: Mic, app: String) {
-    let Ok((samples, _)) = mic.finish().inspect_err(|e| log!("dictation: {e}")) else { return };
-    if let Some(why) = unheard(&samples) {
-        log!("dictation: {} ms, not kept: {why}", wav::ms(&samples));
+    let Ok((samples, _)) = mic.finish().inspect_err(|_| log!("dictation: microphone failed")) else { return };
+    if unheard(&samples).is_some() {
+        log!("dictation: {} ms, not kept", wav::ms(&samples));
         return;
     }
     keep(&samples, app, settings::get().dictation_limit(), State::Cancelled);
 }
 
-fn hear(samples: &[i16], cfg: &Settings) -> Result<String, String> {
+fn hear(samples: &[i16], cfg: &Settings) -> Result<String, Problem> {
     let t = Instant::now();
-    let raw = engine::transcribe(samples, cfg).inspect_err(|e| log!("dictation: {e}"))?;
+    let raw = engine::transcribe(samples, cfg).inspect_err(|_| log!("dictation: transcription failed"))?;
     log!("dictation: {} ms of sound -> {} characters in {} ms", wav::ms(samples), raw.chars().count(), t.elapsed().as_millis());
     if raw.is_empty() { Err("No words were heard.".into()) } else { Ok(raw) }
 }
@@ -557,7 +569,7 @@ fn hear(samples: &[i16], cfg: &Settings) -> Result<String, String> {
 struct Refined {
     text: String,
     /// Why it's the raw one, if it had to be.
-    failed: Option<String>,
+    failed: Option<Problem>,
     /// `text` is in the list.
     saved: bool,
 }
@@ -579,14 +591,14 @@ fn refine(save: impl Fn(Change) -> bool, raw: String, cfg: &Settings, step: impl
             Refined { text, failed: None, saved }
         }
         Err(e) => {
-            let why = format!("Not cleaned up: {e}");
+            let why = redact::text(&format!("Not cleaned up: {e}"));
             save(Box::new(move |x| x.state = State::Failed(why)));
             Refined { text: raw, failed: Some(e), saved: raw_saved }
         }
     }
 }
 
-fn clean(raw: &str, cfg: &Settings, step: impl Fn(&'static str)) -> Result<String, String> {
+fn clean(raw: &str, cfg: &Settings, step: impl Fn(&'static str)) -> Result<String, Problem> {
     let t = Instant::now();
     let cloud = cleanup::use_cloud(raw, cfg);
     let r = if cloud {
@@ -598,24 +610,23 @@ fn clean(raw: &str, cfg: &Settings, step: impl Fn(&'static str)) -> Result<Strin
         ready.and_then(|()| cleanup::local(raw, cfg))
     };
     let r = r.map(|s| s.trim().to_string()).and_then(|s| if s.is_empty() { Err("the clean-up returned nothing".into()) } else { Ok(s) });
-    let r = r.map_err(|e| cleanup::redact(&e, cfg));
     let how = if cloud { "cloud" } else { "local" };
     match &r {
         Ok(s) => log!("dictation: cleanup ({how}) {} -> {} characters in {} ms", raw.chars().count(), s.chars().count(), t.elapsed().as_millis()),
-        Err(e) => log!("dictation: cleanup ({how}) failed after {} ms: {e}", t.elapsed().as_millis()),
+        Err(_) => log!("dictation: cleanup ({how}) failed after {} ms", t.elapsed().as_millis()),
     }
     r
 }
 
 fn again(id: &str) {
     let cfg = settings::get();
-    match wav::read(&store::recording(&store::dir(), id)).and_then(|s| hear(&s, &cfg)) {
+    match wav::read(&store::recording(&store::dir(), id)).map_err(Problem::from).and_then(|s| hear(&s, &cfg)) {
         Ok(raw) => {
             refine(|f| save(Some(id), f), raw, &cfg, |_| {});
         }
         // What it had before stays.
         Err(e) => {
-            save(Some(id), Box::new(move |x| x.state = State::Failed(e)));
+            save(Some(id), Box::new(move |x| x.state = State::Failed(redact::text(&e.to_string()))));
         }
     }
 }
@@ -641,11 +652,21 @@ mod tests {
     }
 
     #[test]
+    fn microphone_errors_retain_their_action_and_plain_text_guidance() {
+        let missing = Problem::from(mic::Failure::NoDevice);
+        assert_eq!(missing.button, Some(Button::Windows("ms-settings:sound")));
+        assert!(missing.to_string().contains("Windows Settings → Sound"));
+        let driver = Problem::from(mic::Failure::Driver(4)).followed_by("The recording is kept.");
+        assert_eq!(driver.button, Some(MICROPHONE));
+        assert!(driver.to_string().contains("Windows Settings → Microphone"));
+    }
+
+    #[test]
     fn nothing_heard_is_not_transcribed() {
-        assert_eq!(unheard(&[]), Some("Too short to be a dictation"));
-        assert_eq!(unheard(&tone(400, 5000.)), Some("Too short to be a dictation"));
-        assert!(unheard(&vec![0; 32_000]).unwrap().contains("No sound"));
-        assert_eq!(unheard(&tone(2000, 15.)), Some("Nothing was heard"));
+        assert_eq!(unheard(&[]), Some("Too short to be a dictation".into()));
+        assert_eq!(unheard(&tone(400, 5000.)), Some("Too short to be a dictation".into()));
+        assert_eq!(unheard(&vec![0; 32_000]).unwrap().button, Some(MICROPHONE));
+        assert_eq!(unheard(&tone(2000, 15.)), Some("Nothing was heard".into()));
         assert_eq!(unheard(&tone(600, 500.)), None);
     }
 
@@ -660,7 +681,9 @@ mod tests {
         cfg.engine = settings::Engine::Cloud;
         let r = refine(|_| true, "um hi".into(), &cfg, |_| {});
         assert_eq!(r.text, "um hi");
-        assert!(r.failed.unwrap().contains("key"));
+        let error = r.failed.unwrap().context("Not cleaned up");
+        assert_eq!(error.button, Some(Button::Settings(crate::base::messages::Page::Refinement)));
+        assert!(error.to_string().contains("Settings → Text refinement"));
     }
 
     #[test]

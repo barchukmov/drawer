@@ -14,6 +14,7 @@
 //! An answer is a status byte, a length (u32) and that much UTF-8: the text,
 //! or what went wrong. The first answer says whether the model loaded.
 
+use crate::base::{messages::Page, notices::{Button, Problem}};
 use crate::platform::wide;
 use super::wav;
 use crate::programs;
@@ -34,6 +35,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, CREATE_NO_WINDOW}
 pub const FLAG: &str = "--speech-engine";
 const OK: u8 = b'+';
 const FAILED: u8 = b'-';
+const PROGRAMS: u8 = b'P';
 /// More than this isn't a message of ours.
 const MAX: usize = 64 << 20;
 const LOADING: Duration = Duration::from_secs(60);
@@ -95,7 +97,7 @@ pub fn own_model() -> Option<PathBuf> {
 }
 
 /// The DLL and the model.
-pub fn paths(cfg: &Settings) -> Result<(PathBuf, PathBuf), String> {
+pub fn paths(cfg: &Settings) -> Result<(PathBuf, PathBuf), Problem> {
     Ok((programs::SPEECH_ENGINE.find(cfg)?, programs::SPEECH_MODEL.find(cfg)?))
 }
 
@@ -123,7 +125,7 @@ fn receive(from: &mut impl Read) -> Option<Vec<u8>> {
     Some(b)
 }
 
-type Answer = Result<String, String>;
+type Answer = Result<String, Problem>;
 
 fn answer(from: &mut impl Read) -> Option<Answer> {
     let mut status = [0];
@@ -131,7 +133,8 @@ fn answer(from: &mut impl Read) -> Option<Answer> {
     let text = String::from_utf8_lossy(&receive(from)?).into_owned();
     match status[0] {
         OK => Some(Ok(text)),
-        FAILED => Some(Err(text)),
+        FAILED => Some(Err(text.into())),
+        PROGRAMS => Some(Err(Problem::new(text, Button::Settings(Page::Programs)))),
         _ => None,
     }
 }
@@ -194,7 +197,7 @@ impl Engine {
                 }
             }
         });
-        crate::log!("speech engine starting (pid {}): {}", e.child.id(), e.files.0.display());
+        crate::log!("speech engine starting (pid {})", e.child.id());
         Ok(e)
     }
 
@@ -208,7 +211,7 @@ impl Engine {
         })
     }
 
-    fn wait_ready(&mut self) -> Result<Result<(), String>, Died> {
+    fn wait_ready(&mut self) -> Result<Result<(), Problem>, Died> {
         if !self.ready {
             let t = self.used;
             if let Err(e) = self.next(LOADING)? {
@@ -255,11 +258,11 @@ fn our_exe() -> Result<PathBuf, String> {
 }
 
 /// Has the model loaded by the time there's something to transcribe.
-pub fn warm(cfg: &Settings) -> Result<(), String> {
+pub fn warm(cfg: &Settings) -> Result<(), Problem> {
     let files = paths(cfg)?;
     let mut slot = ENGINE.lock().unwrap_or_else(|p| p.into_inner());
     let r = running(&mut slot, &our_exe()?, &files)?.wait_ready();
-    let r = r.unwrap_or_else(|Died(e)| Err(e));
+    let r = r.unwrap_or_else(|Died(e)| Err(e.into()));
     if r.is_err() {
         *slot = None;
     }
@@ -267,11 +270,11 @@ pub fn warm(cfg: &Settings) -> Result<(), String> {
 }
 
 /// The words in a recording, as heard; empty if there are none.
-pub fn transcribe(samples: &[i16], cfg: &Settings) -> Result<String, String> {
+pub fn transcribe(samples: &[i16], cfg: &Settings) -> Answer {
     transcribe_with(&our_exe()?, samples, &paths(cfg)?)
 }
 
-fn transcribe_with(exe: &Path, samples: &[i16], files: &(PathBuf, PathBuf)) -> Result<String, String> {
+fn transcribe_with(exe: &Path, samples: &[i16], files: &(PathBuf, PathBuf)) -> Answer {
     let mut slot = ENGINE.lock().unwrap_or_else(|p| p.into_inner());
     let mut text = String::new();
     for piece in wav::pieces(samples) {
@@ -286,10 +289,10 @@ fn transcribe_with(exe: &Path, samples: &[i16], files: &(PathBuf, PathBuf)) -> R
                     return Err(e);
                 }
                 Err(Died(e)) => {
-                    crate::log!("{e}");
+                    crate::log!("speech engine stopped responding");
                     *slot = None;
                     if tries == 2 {
-                        return Err(e);
+                        return Err(e.into());
                     }
                 }
             }
@@ -355,18 +358,22 @@ fn plain(p: &Path) -> std::ffi::CString {
     std::ffi::CString::new(s).unwrap_or_default()
 }
 
+fn incompatible(version: i32) -> Problem {
+    Problem::new(format!("Drawer can't use this version of the speech engine ({version}). Choose another parakeet.dll."), Button::Settings(Page::Programs))
+}
+
 impl Dll {
-    fn load(dll: &Path, model: &Path) -> Result<Dll, String> {
+    fn load(dll: &Path, model: &Path) -> Result<Dll, Problem> {
         unsafe {
             // Its own folder too, for the DLLs it needs.
             let h = LoadLibraryExW(wide(dll).as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
             if h.is_null() {
-                return Err(format!("Could not load the speech engine {} (error {})", dll.display(), GetLastError()));
+                return Err(format!("Could not load the speech engine {} (error {})", dll.display(), GetLastError()).into());
             }
             let f = |name: &std::ffi::CStr| GetProcAddress(h, name.as_ptr().cast()).ok_or_else(|| format!("{} isn't a speech engine Drawer can use (no {}).", dll.display(), name.to_string_lossy()));
             let version = std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(f(c"parakeet_capi_abi_version")?)();
             if !VERSIONS.contains(&version) {
-                return Err(format!("Drawer can't use this version of the speech engine ({version}). Choose another parakeet.dll. See Settings → Programs."));
+                return Err(incompatible(version));
             }
             let load = std::mem::transmute::<_, unsafe extern "C" fn(*const core::ffi::c_char) -> Ctx>(f(c"parakeet_capi_load")?);
             let mut d = Dll {
@@ -377,7 +384,7 @@ impl Dll {
             };
             d.ctx = load(plain(model).as_ptr());
             if d.ctx.is_null() {
-                return Err(format!("The speech model could not be loaded: {}", model.display()));
+                return Err(format!("The speech model could not be loaded: {}", model.display()).into());
             }
             Ok(d)
         }
@@ -390,7 +397,7 @@ impl Dll {
             let p = (self.transcribe)(self.ctx, samples.as_ptr(), samples.len() as i32, wav::RATE as i32, 0);
             if p.is_null() {
                 let e = (self.last_error)(self.ctx);
-                return Err(format!("The speech engine failed: {}", if e.is_null() { String::new() } else { text(e) }));
+                return Err(format!("The speech engine failed: {}", if e.is_null() { String::new() } else { text(e) }).into());
             }
             let s = text(p);
             (self.free_string)(p);
@@ -419,10 +426,13 @@ pub fn child_main(args: &[String]) -> i32 {
     if ok { 0 } else { 1 }
 }
 
-fn serve<F: Fn(&[u8]) -> Answer>(input: &mut impl Read, out: &mut impl Write, load: impl FnOnce() -> Result<F, String>) -> bool {
+fn serve<F: Fn(&[u8]) -> Answer>(input: &mut impl Read, out: &mut impl Write, load: impl FnOnce() -> Result<F, Problem>) -> bool {
     let mut say = |a: Answer| match a {
         Ok(t) => send(out, Some(OK), t.as_bytes()).is_ok(),
-        Err(e) => send(out, Some(FAILED), e.as_bytes()).is_ok(),
+        Err(e) => {
+            let status = if e.button == Some(Button::Settings(Page::Programs)) { PROGRAMS } else { FAILED };
+            send(out, Some(status), e.text.as_bytes()).is_ok()
+        }
     };
     let f = match load() {
         Ok(f) => f,
@@ -453,7 +463,7 @@ mod tests {
         send(&mut asked, None, &[]).unwrap();
         asked.extend([9, 0, 0, 0, 1]); // cut off
         let mut out = Vec::new();
-        let count = |b: &[u8]| if b.is_empty() { Err("ריק".to_string()) } else { Ok(format!("{} é", b.len())) };
+        let count = |b: &[u8]| if b.is_empty() { Err("ריק".into()) } else { Ok(format!("{} é", b.len())) };
         assert!(serve(&mut asked.as_slice(), &mut out, || Ok(count)));
         let mut from = out.as_slice();
         assert_eq!(answer(&mut from), Some(Ok(String::new()))); // ready
@@ -466,12 +476,21 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_engine_keeps_its_button_across_the_pipe() {
+        let mut out = Vec::new();
+        assert!(!serve(&mut [].as_slice(), &mut out, || Err::<fn(&[u8]) -> Answer, _>(incompatible(100))));
+        let error = answer(&mut out.as_slice()).unwrap().unwrap_err();
+        assert_eq!(error.button, Some(Button::Settings(Page::Programs)));
+        assert!(error.to_string().contains("Settings → Programs"));
+    }
+
+    #[test]
     fn a_model_that_does_not_load_says_so() {
         let mut out = Vec::new();
         assert!(!serve(&mut [].as_slice(), &mut out, || Err::<fn(&[u8]) -> Answer, _>("no".into())));
         assert_eq!(answer(&mut out.as_slice()), Some(Err("no".into())));
         let e = Dll::load(Path::new(r"C:\nowhere\parakeet.dll"), Path::new("x")).err().unwrap();
-        assert!(e.contains("Could not load"), "{e}");
+        assert!(e.text.contains("Could not load"), "{e}");
     }
 
     #[test]
@@ -492,7 +511,7 @@ mod tests {
         assert_eq!(model_in(&m), Some(m.join("b.gguf")));
         let mut s = Settings::default();
         s.speech_dll = m.join("gone.dll").display().to_string();
-        assert!(paths(&s).unwrap_err().contains("Settings → Programs"));
+        assert_eq!(paths(&s).unwrap_err().button, Some(Button::Settings(Page::Programs)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -525,7 +544,7 @@ mod tests {
         // A file that isn't an engine, through the process too.
         let e = transcribe_with(&exe, short, &(PathBuf::from(r"C:\Windows\System32\version.dll"), files.1.clone())).unwrap_err();
         println!("{e}");
-        assert!(e.contains("isn't a speech engine"));
+        assert!(e.text.contains("isn't a speech engine"));
         assert!(ENGINE.lock().unwrap().is_none());
     }
 }

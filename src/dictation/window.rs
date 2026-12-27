@@ -90,7 +90,7 @@ fn sections(e: &Entry) -> (Vec<Section<'_>>, Option<String>) {
     }
     let note = match &e.state {
         State::Working => Some("Transcribing…".into()),
-        State::Failed(why) => Some(why.clone()),
+        State::Failed(why) => Some(crate::base::redact::text(why)),
         State::Cancelled => Some("Cancelled".into()),
         State::Done if same => Some("Nothing to correct".into()),
         State::Done if shown.is_empty() => Some("No text".into()),
@@ -352,8 +352,8 @@ impl Dictation {
     }
 
     fn fail(&mut self, e: String, cx: &mut Context<Self>) {
-        crate::log!("dictation window: {e}");
-        self.error = Some(e);
+        crate::log!("dictation window request failed");
+        self.error = Some(crate::base::redact::text(&e));
         cx.notify();
     }
 
