@@ -46,14 +46,16 @@ pub fn show(window: &mut Window, cx: &mut App) {
             let item = all.iter().find_map(|s| s.resolve(&picked.id)).unwrap_or_else(|| gone(&picked.id));
             Entry { place: i + 1, picked, item }
         };
-        history::all().into_iter().enumerate().map(entry).collect::<Vec<_>>()
+        let (rows, damaged) = history::all();
+        (rows.into_iter().enumerate().map(entry).collect::<Vec<_>>(), damaged)
     });
     window
         .spawn(cx, async move |cx| {
-            let all = look.await;
+            let (all, damaged) = look.await;
             let _ = cx.update(|window, cx| {
-                let footer = (!all.is_empty()).then(|| Rc::new(reset_all) as Rc<dyn Fn() -> Button>);
-                picker::open(Ranking { shown: all.clone(), all, views: views::standard(), selected: None }, "Search the ranking", footer, window, cx);
+                let footer = (damaged || !all.is_empty()).then(|| Rc::new(reset_all) as Rc<dyn Fn() -> Button>);
+                let ranking = Ranking { shown: all.clone(), all, damaged, views: views::standard(), selected: None };
+                picker::open(ranking, "Search the ranking", footer, window, cx);
             });
         })
         .detach();
@@ -61,7 +63,12 @@ pub fn show(window: &mut Window, cx: &mut App) {
 
 fn reset_all() -> Button {
     Button::new("reset-ranks").outline().icon(icon("rotate-ccw")).label("Reset all ranks").on_click(|_, window, cx| match history::reset_all() {
-        Ok(()) => window.close_dialog(cx),
+        Ok(backup) => {
+            window.close_dialog(cx);
+            if let Some(path) = backup {
+                window.push_notification(Notification::success(format!("Ranks reset. Original file saved at {}", path.display())), cx);
+            }
+        }
         Err(e) => window.push_notification(Notification::error(e), cx),
     })
 }
@@ -69,6 +76,7 @@ fn reset_all() -> Button {
 struct Ranking {
     all: Vec<Entry>,
     shown: Vec<Entry>,
+    damaged: bool,
     views: Views,
     selected: Option<usize>,
 }
@@ -125,7 +133,14 @@ impl ListDelegate for Ranking {
     }
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<ListState<Self>>) -> impl IntoElement {
-        div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(if self.all.is_empty() { "Nothing picked yet" } else { "No matches" })
+        let message = if !self.all.is_empty() {
+            "No matches"
+        } else if self.damaged {
+            "Could not read the ranks. Reset all ranks to back up the file and start over."
+        } else {
+            "Nothing picked yet"
+        };
+        div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(message)
     }
 
     fn set_selected_index(&mut self, ix: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {

@@ -91,30 +91,30 @@ impl Entry {
     }
 
     pub fn from_json(v: &Value) -> Option<Entry> {
-        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-        let n = |k: &str| v[k].as_u64().unwrap_or(0);
-        let id = s("id");
-        if !is_id(&id) {
+        // Even the first writer included every field, also for kinds that
+        // don't use it. Guessing a missing pin or payload flag can lose a copy.
+        let id = v["id"].as_str()?;
+        if !is_id(id) {
             return None;
         }
         Some(Entry {
-            id,
+            id: id.into(),
             kind: match v["kind"].as_str()? {
                 "text" => Kind::Text,
                 "files" => Kind::Files,
                 "image" => Kind::Image,
                 _ => return None,
             },
-            time: n("time"),
-            app: s("app"),
-            pinned: v["pinned"].as_bool().unwrap_or(false),
-            text: s("text"),
-            long: v["long"].as_bool().unwrap_or(false),
-            chars: n("chars") as usize,
-            files: v["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-            size: (n("w") as u32, n("h") as u32),
-            bytes: n("bytes"),
-            hash: n("hash"),
+            time: v["time"].as_u64()?,
+            app: v["app"].as_str()?.into(),
+            pinned: v["pinned"].as_bool()?,
+            text: v["text"].as_str()?.into(),
+            long: v["long"].as_bool()?,
+            chars: v["chars"].as_u64()?.try_into().ok()?,
+            files: v["files"].as_array()?.iter().map(|f| f.as_str().map(String::from)).collect::<Option<_>>()?,
+            size: (v["w"].as_u64()?.try_into().ok()?, v["h"].as_u64()?.try_into().ok()?),
+            bytes: v["bytes"].as_u64()?,
+            hash: v["hash"].as_u64()?,
         })
     }
 }
@@ -164,6 +164,7 @@ impl Copied {
 pub struct Store {
     dir: PathBuf,
     entries: Vec<Entry>,
+    seen_index: bool,
     ids: u64,
 }
 
@@ -204,7 +205,7 @@ pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {
 
 fn loose(dir: PathBuf) -> Result<Store, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    Ok(Store { dir, entries: Vec::new(), ids: 0 })
+    Ok(Store { dir, entries: Vec::new(), seen_index: false, ids: 0 })
 }
 
 /// A new entry with its files in `dir`.
@@ -249,10 +250,11 @@ impl Store {
     /// empty one over it.
     pub fn open(dir: PathBuf) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-        let entries = read(&dir).map_err(|e| format!("Could not read the clipboard history: {e}"))?;
+        let index = storage::read(&list_path(&dir)).map_err(|e| e.about("the clipboard history"))?;
+        let entries = index.as_deref().map_or(Ok(Vec::new()), parse).map_err(|e| e.to_string())?;
         // A missing or truncated index cannot prove that a payload is abandoned.
         // Only reclaim files explicitly retired by a committed change.
-        Ok(Store { dir, entries, ids: 0 })
+        Ok(Store { dir, entries, seen_index: index.is_some(), ids: 0 })
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
@@ -264,15 +266,17 @@ impl Store {
     }
 
     /// `change` works on the list as it is on disk now, and is saved entirely
-    /// or not at all. A list that's damaged meanwhile is left alone, as in
-    /// `open`; if it's gone, ours is written again.
+    /// or not at all. Only a store that's never seen a list may start one.
     fn edit<T>(&mut self, change: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
         let mut before = self.entries.clone();
         let mut value = None;
         let saved = storage::edit(&list_path(&self.dir), |old| {
             if let Some(text) = old {
+                self.seen_index = true;
                 self.entries = parse(text).map_err(|e| e.to_string())?;
                 before = self.entries.clone();
+            } else if self.seen_index {
+                return Err("Clipboard history.jsonl disappeared. Restore the file before changing clipboard history.".into());
             }
             value = Some(change(self)?);
             Ok(self.entries.iter().map(|e| format!("{}\n", e.to_json())).collect())
@@ -286,7 +290,11 @@ impl Store {
                 self.delete_files(&e);
             }
         }
+        if matches!(saved, Err(storage::StorageError::Read { .. })) {
+            self.seen_index = true;
+        }
         saved.map_err(|e| e.about("the clipboard history"))?;
+        self.seen_index = true;
         Ok(value.expect("a saved edit has a result"))
     }
 
@@ -491,8 +499,10 @@ pub(crate) mod tests {
     use super::*;
 
     pub fn entry(text: &str) -> Entry {
-        let line = json!({ "id": "1-1", "kind": "text", "text": text, "chars": text.chars().count() }).to_string();
-        Entry::from_line(&line).unwrap()
+        Entry {
+            id: "1-1".into(), kind: Kind::Text, time: 0, app: String::new(), pinned: false, text: text.into(),
+            long: false, chars: text.chars().count(), files: Vec::new(), size: (0, 0), bytes: text.len() as u64, hash: 0,
+        }
     }
 
     pub fn picture_of(png: &[u8]) -> Copied {
@@ -549,7 +559,8 @@ pub(crate) mod tests {
         let original = s.entries.clone();
         let id = &original[0].id;
         let payload = file(s.dir(), id, "txt");
-        std::fs::create_dir(s.dir().join("history.tmp")).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let _held = std::fs::File::options().read(true).share_mode(1).open(list_path(s.dir())).unwrap();
         assert!(s.toggle_pin(id).is_err());
         assert_eq!(s.entries, original);
         assert!(s.import(vec![image(2)], "CopyQ").is_err());
@@ -558,7 +569,7 @@ pub(crate) mod tests {
         assert_eq!(s.entries, original);
         assert_eq!(read(s.dir()).unwrap(), original);
         assert!(payload.exists());
-        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 4); // the list, its lock, `history.tmp` and the payload
+        assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 3); // the list, its lock and the payload
     }
 
     #[test]
@@ -589,8 +600,56 @@ pub(crate) mod tests {
         assert!(file(a.dir(), &long, "txt").exists());
         // the list lost while Drawer runs isn't an empty one
         std::fs::remove_file(list_path(a.dir())).unwrap();
-        a.toggle_pin(&long).unwrap();
-        assert_eq!((texts(&a).len(), read(a.dir()).unwrap()), (2, a.entries.clone()));
+        assert!(a.toggle_pin(&long).unwrap_err().contains("disappeared"));
+        assert!(a.clear().is_err() && a.add(text("4"), "X".into(), 1).is_err());
+        assert!(!list_path(a.dir()).exists() && file(a.dir(), &long, "txt").exists());
+        assert_eq!(a.entries, b.entries);
+    }
+
+    #[test]
+    fn an_empty_or_newly_created_index_can_also_disappear() {
+        let (_t, mut first) = temp("empty-index");
+        let mut other = Store::open(first.dir().into()).unwrap();
+        first.clear().unwrap();
+        let mut opened_empty = Store::open(first.dir().into()).unwrap();
+        assert!(other.remove("1").is_err()); // saw the index, but didn't save
+        std::fs::remove_file(list_path(first.dir())).unwrap();
+        for s in [&mut first, &mut opened_empty, &mut other] {
+            assert!(s.add(text("new"), "X".into(), 1).is_err());
+            assert!(!list_path(s.dir()).exists());
+        }
+    }
+
+    #[test]
+    fn damaged_fields_never_cost_a_pinned_payload() {
+        let (_t, mut s) = temp("fields");
+        let long = "a".repeat(INLINE + 1);
+        s.add(text(&long), "X".into(), 1).unwrap();
+        s.toggle_pin(&s.entries[0].id.clone()).unwrap();
+        let before = s.entries.clone();
+        let index = list_path(s.dir());
+        let good = before[0].to_json();
+        for key in good.as_object().unwrap().keys() {
+            let mut missing = good.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(Entry::from_json(&missing).is_none(), "{key}");
+        }
+        for (key, bad) in [
+            ("pinned", json!("true")), ("long", json!(1)), ("text", json!(false)),
+            ("files", json!("x")), ("files", json!(["x", null])), ("app", json!(null)),
+            ("time", json!(-1)), ("chars", json!("1")), ("bytes", json!(0.5)),
+            ("hash", json!(null)), ("w", json!(u64::MAX)), ("h", json!("0")),
+        ] {
+            let mut row = good.clone();
+            row[key] = bad;
+            let damaged = format!("{row}\n");
+            std::fs::write(&index, &damaged).unwrap();
+            assert!(Store::open(s.dir().into()).is_err(), "{key}");
+            assert!(s.add(text("new"), "X".into(), 1).is_err(), "{key}");
+            assert_eq!(s.entries, before);
+            assert_eq!(std::fs::read_to_string(&index).unwrap(), damaged);
+            assert_eq!(std::fs::read_to_string(file(s.dir(), &before[0].id, "txt")).unwrap(), long);
+        }
     }
 
     #[test]
@@ -695,11 +754,13 @@ pub(crate) mod tests {
 
     #[test]
     fn links_and_colors() {
-        let look = |t: &str| Entry::from_line(&json!({"id": "1", "kind": "text", "text": t}).to_string()).unwrap().look();
+        let look = |t: &str| entry(t).look();
         assert_eq!(look("https://a.b/c?d=e"), Look::Link);
         assert_eq!(look("https://a.b and more"), Look::Plain);
         assert_eq!((look("#E87D0D"), look("#fa0"), look("#12"), look("#zzz")), (Look::Color(0xE87D0D), Look::Color(0xFFAA00), Look::Plain, Look::Plain));
         // a doctored id can't name a file elsewhere
-        assert!(Entry::from_line(r#"{"id":"..\\x","kind":"text"}"#).is_none());
+        let mut bad = entry("").to_json();
+        bad["id"] = json!("..\\x");
+        assert!(Entry::from_json(&bad).is_none());
     }
 }

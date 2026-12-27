@@ -4,7 +4,7 @@
 
 use crate::base::storage;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -46,8 +46,9 @@ fn parse(text: &str) -> (Counts, Option<usize>) {
             }
             continue;
         };
-        if id.contains('\0') {
+        if id.is_empty() || id.contains('\0') || q.contains('\0') {
             damaged.get_or_insert(i + 1); // a write that lost power can leave zeros
+            continue;
         }
         if q.is_empty() {
             c.by_item.insert(id.to_string(), n);
@@ -80,14 +81,8 @@ fn with<R>(f: impl FnOnce(&Counts) -> R) -> R {
     f(&g.as_ref().unwrap().c)
 }
 
-fn save(path: &Path, change: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), String> {
-    storage::edit(path, change).map_err(|e| e.about("the search ranks"))?;
-    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    Ok(())
-}
-
 fn update(path: &Path, edit: impl FnOnce(&mut Counts)) -> Result<(), String> {
-    save(path, |old| {
+    storage::edit(path, |old| {
         let (mut c, damaged) = parse(old.unwrap_or_default());
         if let Some(line) = damaged {
             return Err(format!("Line {line} of drawer-history.tsv is damaged, so the search ranks stay as they are. Reset all ranks to start over."));
@@ -95,6 +90,9 @@ fn update(path: &Path, edit: impl FnOnce(&mut Counts)) -> Result<(), String> {
         edit(&mut c);
         Ok(serialize(&mut c))
     })
+    .map_err(|e| e.about("the search ranks"))?;
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    Ok(())
 }
 
 fn key(query: &str) -> String {
@@ -116,9 +114,20 @@ pub struct Picked {
     pub queries: Vec<String>,
 }
 
-/// Everything picked, most picked first.
-pub fn all() -> Vec<Picked> {
-    with(ranked)
+/// Read fresh for Settings. Reset must be available even when no row survived.
+pub fn all() -> (Vec<Picked>, bool) {
+    all_at(&file())
+}
+
+fn all_at(path: &Path) -> (Vec<Picked>, bool) {
+    match storage::read(path) {
+        Ok(Some(text)) => {
+            let (counts, damaged) = parse(&text);
+            (ranked(&counts), damaged.is_some())
+        }
+        Ok(None) => (Vec::new(), false),
+        Err(_) => (Vec::new(), true),
+    }
 }
 
 fn ranked(c: &Counts) -> Vec<Picked> {
@@ -169,8 +178,14 @@ pub fn reset(id: &str) -> Result<(), String> {
 }
 
 /// Whatever the file says, so also when it's damaged.
-pub fn reset_all() -> Result<(), String> {
-    save(&file(), |_| Ok(String::new()))
+pub fn reset_all() -> Result<Option<PathBuf>, String> {
+    reset_at(&file())
+}
+
+fn reset_at(path: &Path) -> Result<Option<PathBuf>, String> {
+    let backup = storage::reset(path, |text| parse(text).1.is_some()).map_err(|e| e.about("the search ranks"))?;
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    Ok(backup)
 }
 
 /// Times this item was picked at all.
@@ -229,13 +244,54 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), bad);
         }
         assert!(pick("b").unwrap_err().starts_with("Line 2 of"));
-        save(&path, |_| Ok(String::new())).unwrap(); // as `reset_all`
+        let backup = reset_at(&path).unwrap().unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"5\t\ta\nx\t\tb\n");
         pick("b").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"1\t\tb\n");
         // Something else in its place.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(pick("b").is_err() && path.is_dir());
+        assert!(reset_at(&path).is_err() && path.is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reset_recovers_even_when_no_rank_can_be_displayed() {
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("drawer-rank-reset-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawer-history.tsv");
+        assert_eq!(all_at(&path), (vec![], false));
+        for (i, bytes) in [b"bad\n".as_slice(), b"\xff\xfe", b"2\t\ta\nbad\n"].into_iter().enumerate() {
+            let sub = dir.join(i.to_string());
+            fs::create_dir(&sub).unwrap();
+            let path = sub.join("drawer-history.tsv");
+            fs::write(&path, bytes).unwrap();
+            let (rows, damaged) = all_at(&path);
+            assert!(damaged);
+            assert_eq!(rows.len(), usize::from(i == 2));
+            let backup = reset_at(&path).unwrap().unwrap();
+            assert!(backup.file_name().unwrap().to_str().unwrap().starts_with("drawer-history.tsv.damaged-"));
+            assert_eq!(all_at(&path), (vec![], false));
+            update(&path, |c| { c.by_item.insert("new".into(), 1); }).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"1\t\tnew\n");
+            assert_eq!(reset_at(&path).unwrap(), None);
+            assert_eq!(fs::read(&path).unwrap(), b"");
+            assert_eq!(fs::read(&backup).unwrap(), bytes);
+        }
+        fs::write(&path, b"unreadable").unwrap();
+        let held = fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(all_at(&path), (vec![], true));
+        assert!(reset_at(&path).is_err());
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), b"unreadable");
+        // A handle can forbid reading while still permitting rename.
+        let held = fs::File::options().read(true).share_mode(4).open(&path).unwrap();
+        let backup = reset_at(&path).unwrap().unwrap();
+        drop(held);
+        assert_eq!(fs::read(backup).unwrap(), b"unreadable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

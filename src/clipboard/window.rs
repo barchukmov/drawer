@@ -638,10 +638,10 @@ mod tests {
 
     fn entries() -> Vec<Entry> {
         let lines = [
-            r#"{"id":"1","kind":"text","text":"\n  Hello שלום\nmore","app":"Zed"}"#,
-            r#"{"id":"2","kind":"image","w":1920,"h":1080,"app":"Blender"}"#,
-            r#"{"id":"3","kind":"files","files":["D:\\Renders\\a.mov","D:\\Renders\\b.mov"],"app":"Explorer"}"#,
-            r#"{"id":"4","kind":"text","text":"https://example.com","app":"Google Chrome","pinned":true}"#,
+            r#"{"id":"1","kind":"text","text":"\n  Hello שלום\nmore","app":"Zed","time":0,"pinned":false,"long":false,"chars":18,"files":[],"w":0,"h":0,"bytes":22,"hash":1}"#,
+            r#"{"id":"2","kind":"image","w":1920,"h":1080,"app":"Blender","time":0,"pinned":false,"text":"","long":false,"chars":0,"files":[],"bytes":512,"hash":2}"#,
+            r#"{"id":"3","kind":"files","files":["D:\\Renders\\a.mov","D:\\Renders\\b.mov"],"app":"Explorer","time":0,"pinned":false,"text":"","long":false,"chars":0,"w":0,"h":0,"bytes":0,"hash":3}"#,
+            r#"{"id":"4","kind":"text","text":"https://example.com","app":"Google Chrome","pinned":true,"time":0,"long":false,"chars":19,"files":[],"w":0,"h":0,"bytes":19,"hash":4}"#,
         ];
         store::parse(&lines.join("\n")).unwrap()
     }

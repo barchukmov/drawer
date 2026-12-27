@@ -114,7 +114,12 @@ pub fn ocr() -> SettingPage {
         secret_field("API key", |s| &s.vision_key, |s, v| s.vision_key = Secret(v)),
         text_field("Languages", "Detected automatically", |s| s.vision_langs.clone(), |s, v| s.vision_langs = v),
         number_field("Monthly limit", 1_000_000., |s| s.vision_limit as u64, |s, v| s.vision_limit = v as u32),
-        SettingItem::new("Used this month", SettingField::render(|_, _, cx| div().text_sm().child(format!("{} / {}", crate::ocr::used_this_month(), cfg(cx).vision_limit)))),
+        SettingItem::new("Used this month", SettingField::render(|_, _, cx| {
+            div().text_sm().child(match crate::ocr::used_this_month() {
+                Ok(n) => format!("{n} / {}", cfg(cx).vision_limit),
+                Err(_) => "Usage unavailable".into(),
+            })
+        })),
     ])])
 }
 

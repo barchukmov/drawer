@@ -1,9 +1,9 @@
 //! Drawer's own text files: read, and changed, in one way.
 //!
-//! Only a missing file is "nothing there". One that can't be read is an
-//! error, and is never written over. Several processes may change a file, so
-//! an edit has it to itself from the read to the replace, and others see
-//! either the old text or all of the new.
+//! Only a missing file is "nothing there". One that can't be read is never
+//! written over. An explicit reset can move it aside as a backup. Several
+//! processes may change a file, so an edit has it to itself from the read
+//! to the replace, and others see either the old text or all of the new.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -65,12 +65,45 @@ pub fn read(path: &Path) -> Result<Option<String>, StorageError> {
 /// `change` can't edit the same file again: it would wait for itself.
 pub fn edit(path: &Path, change: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), StorageError> {
     let failed = |error| StorageError::Write { path: path.into(), error };
-    // Not the file itself, as that's another one after each edit.
-    let lock = File::options().write(true).create(true).truncate(false).open(beside(path, "lock")).map_err(failed)?;
-    lock.lock().map_err(failed)?;
+    let _lock = lock(path).map_err(failed)?;
     let old = patiently(|| text(path)).map_err(|error| StorageError::Read { path: path.into(), error })?;
     let new = change(old.as_deref()).map_err(StorageError::Refused)?;
     replace(path, &new).map_err(failed)
+}
+
+// Not the file itself, as that's another one after each edit.
+fn lock(path: &Path) -> io::Result<File> {
+    let lock = File::options().write(true).create(true).truncate(false).open(beside(path, "lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// For an explicit reset only. Check again under the edit lock. If the
+/// file can't be read or parsed, moving it aside gives us both a backup
+/// and the same fresh start as on first run, in a single rename.
+pub fn reset(path: &Path, damaged: impl FnOnce(&str) -> bool) -> Result<Option<PathBuf>, StorageError> {
+    let failed = |error| StorageError::Write { path: path.into(), error };
+    let _lock = lock(path).map_err(failed)?;
+    match patiently(|| text(path)) {
+        Ok(None) => Ok(None),
+        Ok(Some(t)) if !damaged(&t) => replace(path, "").map(|()| None).map_err(failed),
+        _ => {
+            if !fs::symlink_metadata(path).map_err(failed)?.is_file() {
+                return Err(StorageError::Refused(format!("{} is not a regular file.", path.display())));
+            }
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".damaged-{stamp}"));
+            let backup = PathBuf::from(name);
+            // Reserve the name so a previous backup can never be replaced.
+            drop(File::create_new(&backup).map_err(failed)?);
+            if let Err(e) = patiently(|| fs::rename(path, &backup)) {
+                let _ = fs::remove_file(&backup);
+                return Err(failed(e));
+            }
+            Ok(Some(backup))
+        }
+    }
 }
 
 fn text(path: &Path) -> io::Result<Option<String>> {
@@ -81,8 +114,8 @@ fn text(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// The file's lock or temporary file. Builds before this one, which may be
-/// running, know them by these names: `drawer.ini.lock`, but
+/// The file's lock or legacy temporary file. Builds before this one, which
+/// may be running, know them by these names: `drawer.ini.lock`, but
 /// `drawer-history.lock` for `drawer-history.tsv`.
 fn beside(path: &Path, what: &str) -> PathBuf {
     if path.extension().is_some_and(|e| e == "ini") {
@@ -92,12 +125,33 @@ fn beside(path: &Path, what: &str) -> PathBuf {
     }
 }
 
-/// Only what was entirely written, just now, takes the file's place. A
-/// temporary file left by a crash is emptied first; if it can't be, that's
-/// the end of it.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+/// Legacy settings, ranks and recent searches share our lock. Bias and
+/// usage used no temp. Clipboard and dictation both used history.tmp
+/// without locking, so never let those writers open our pending file.
+fn temporary(path: &Path) -> io::Result<(PathBuf, File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if path.extension().is_some_and(|e| e == "jsonl") {
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_extension(format!("tmp.{}-{n}", std::process::id()));
+            match File::create_new(&tmp) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue, // PID reused after a crash
+                result => return result.map(|file| (tmp, file)),
+            }
+        }
+    }
     let tmp = beside(path, "tmp");
-    let mut file = File::create(&tmp)?;
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    File::create_new(&tmp).map(|file| (tmp, file))
+}
+
+/// Only what was entirely written, just now, takes the file's place.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let (tmp, mut file) = temporary(path)?;
     let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
     drop(file);
     let done = written.and_then(|()| patiently(|| fs::rename(&tmp, path)));
@@ -232,6 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn histories_never_share_a_temp_with_old_or_crashed_writers() {
+        let t = Temp::new("history");
+        let path = t.0.join("history.jsonl");
+        let legacy = t.0.join("history.tmp");
+        fs::write(&legacy, "old writer").unwrap();
+        let (stale, file) = temporary(&path).unwrap();
+        drop(file);
+        fs::write(&stale, "interrupted").unwrap();
+        let _held = hold(&legacy);
+        put(&path, "ours").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"ours");
+        assert_eq!(fs::read(legacy).unwrap(), b"old writer");
+        assert_eq!(fs::read(stale).unwrap(), b"interrupted");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 4); // history, lock and the two leftovers
+    }
+
+    #[test]
     fn what_a_crash_left_is_never_published() {
         let t = Temp::new("stale");
         let tmp = beside(&t.file(), "tmp");
@@ -289,7 +360,7 @@ mod tests {
         assert_eq!(fs::read(t.file()).unwrap(), b"new");
     }
 
-    /// A build from before this module, and one after, must meet at these.
+    /// Shared lock names and the temporary names used by earlier versions.
     #[test]
     fn lock_files_keep_their_names() {
         for (file, lock, tmp) in [

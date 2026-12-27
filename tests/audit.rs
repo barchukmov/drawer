@@ -71,10 +71,11 @@ fn failed_write_does_not_publish_old_temp() {
     let (dir, mut s, _) = fixture("write");
     let tmp = dir.0.join("history.tmp");
     fs::write(&tmp, "stale").unwrap();
+    // Hold the destination against replacement, even by a uniquely named temp.
     let _lock = fs::OpenOptions::new()
         .read(true)
-        .share_mode(1 | 4)
-        .open(&tmp)
+        .share_mode(1)
+        .open(store::list_path(&dir.0))
         .unwrap();
     let result = s.clear();
     assert_ne!(
@@ -82,6 +83,7 @@ fn failed_write_does_not_publish_old_temp() {
         "stale"
     );
     assert!(result.is_err());
+    assert_eq!(store::read(&dir.0).unwrap().len(), 1);
 }
 
 #[test]

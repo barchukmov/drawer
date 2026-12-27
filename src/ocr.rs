@@ -42,25 +42,45 @@ fn legacy_usage(path: &std::path::Path) -> Result<String, String> {
     Ok(old.unwrap_or_default())
 }
 
-/// The calls counted in `month`. None yet is 0; a count that isn't a number
-/// is an error, as it would start again from there.
+/// Check the whole file before trusting any count. Even a line without
+/// an equals sign could have been this month's counter.
 fn calls_in(text: &str, month: &str) -> Result<u32, String> {
-    match text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == month) {
-        Some((_, n)) => n.trim().parse().map_err(|_| format!("The number of Vision calls in {month} can't be read from the usage file.")),
-        None => Ok(0),
+    let mut seen = std::collections::HashSet::new();
+    let mut used = 0;
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        let damaged = || format!("The Vision usage file is damaged at line {}. Expected one YYYY-MM=count per month.", i + 1);
+        let (key, count) = line.split_once('=').ok_or_else(damaged)?;
+        let (key, count) = (key.trim(), count.trim());
+        let (year, m) = key.split_once('-').ok_or_else(damaged)?;
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if year.len() != 4 || !digits(year) || m.len() != 2 || !digits(m) || !("01"..="12").contains(&m) || !digits(count) {
+            return Err(damaged());
+        }
+        if !seen.insert(key) {
+            return Err(format!("The Vision usage file is damaged. A month is listed twice at line {}.", i + 1));
+        }
+        let n = count.parse::<u32>().map_err(|_| damaged())?;
+        if key == month {
+            used = n;
+        }
     }
+    Ok(used)
 }
 
-/// Vision calls made this month, from the local counter. To show: 0 if it
-/// can't be read.
-pub fn used_this_month() -> u32 {
-    let path = usage_path();
-    let text = match crate::base::storage::read(&path) {
-        Ok(Some(text)) => Ok(text),
-        Ok(None) => legacy_usage(&path),
-        Err(e) => Err(e.to_string()),
+pub fn used_this_month() -> Result<u32, String> {
+    used_at(&usage_path(), &this_month())
+}
+
+fn used_at(path: &std::path::Path, month: &str) -> Result<u32, String> {
+    let text = match crate::base::storage::read(path).map_err(|e| e.about("the count of Vision calls"))? {
+        Some(text) => text,
+        None => legacy_usage(path)?,
     };
-    text.and_then(|t| calls_in(&t, &this_month())).unwrap_or(0)
+    calls_in(&text, month)
 }
 
 /// Counts one Vision call against the monthly cap, or refuses past it. A
@@ -135,6 +155,33 @@ mod tests {
         let err = vision(&png, &s).unwrap_err();
         println!("{err}");
         assert!(err.contains("API key not valid"), "{err}");
+    }
+
+    #[test]
+    fn damaged_usage_is_unavailable_and_never_rewritten() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("drawer-usage-damaged-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("drawer-usage.ini");
+        let legacy = dir.join("langswap-usage.ini");
+        let month = "2026-12";
+        assert_eq!(used_at(&path, month), Ok(0));
+        assert_eq!(calls_in(" ; comment\r\n\r\n 2026-12 = 12 \r\n", month), Ok(12));
+        for bad in [
+            "2026-12=1\n2026-12=1000", "2026-12", "2026-12=1\n2026-11=2\n 2026-11 = 3",
+            "2026-12=1\n2026-11=x", "2026-13=1", "2026-00=0", "2026-1=1", "x026-01=1",
+            "2026-12=", "2026-12=+1", "2026-12=4294967296", "2026-12=1=2",
+        ] {
+            for file in [&legacy, &path] {
+                fs::write(file, bad).unwrap();
+                assert!(used_at(&path, month).is_err());
+                assert!(reserve_at(&path, month, 1000).unwrap_err().contains("damaged"));
+                assert_eq!(fs::read_to_string(file).unwrap(), bad);
+                fs::remove_file(file).unwrap();
+                assert!(!path.exists());
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
