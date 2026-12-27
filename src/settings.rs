@@ -1,14 +1,15 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
+use crate::base::messages::{SendResult, ToTray};
 use crate::base::storage;
-use crate::bindings::{self, Binding, Where};
+use crate::bindings::{self, Binding, Where, OLD_EVERYTHING};
 use crate::programs;
 use crate::saved_texts::{self, SavedText};
 use crate::spotlight::bias::Saved;
 use crate::spotlight::keys;
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// A global shortcut: RegisterHotKey MOD_* flags + virtual key. vk 0 = off.
@@ -93,70 +94,206 @@ const NEW_ACTIONS: [&str; 3] = ["clipboard", "screenshot", "dictate"];
 /// The same for the windows' own keys (`spotlight::keys`).
 const NEW_KEYS: [&str; 2] = ["search:copy-url", "clipboard:save"];
 
-#[derive(Clone, Debug)]
-pub struct Settings {
-    /// They're the user's: read from the file, or there's no file yet. If not,
-    /// they stand in for ones that couldn't be read, and nothing may be
-    /// deleted because of them.
-    pub loaded_ok: bool,
-    /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
-    pub bindings: Vec<Binding>,
-    /// The search bar's own (`spotlight::keys`), only while it's open.
-    pub search_bindings: Vec<Binding>,
-    /// The clipboard history's own, only in its window.
-    pub clip_bindings: Vec<Binding>,
-    /// The dictations' own.
-    pub dictation_bindings: Vec<Binding>,
-    /// Keep what's copied, for the clipboard history.
-    pub clip_history: bool,
-    /// Copies kept, besides the pinned.
-    pub clip_keep: u32,
-    /// Texts to copy by name, in the user's order.
-    pub saved_texts: Vec<SavedText>,
-    /// Clean up what's dictated before pasting it.
-    pub dictation_clean: bool,
-    /// Dictations kept, with their recordings.
-    pub dictation_keep: u32,
-    /// parakeet.dll and the model for it; empty = where FluidVoice has them
-    /// (`dictation::engine::paths`).
-    pub speech_dll: String,
-    pub speech_model: String,
-    /// How long to wait for the app to put the selection on the clipboard.
-    pub copy_ms: u64,
-    /// Max wait for the app to pick up our text before pasting.
-    pub ready_ms: u64,
-    /// Wait after Ctrl+V before the user's clipboard is restored, for apps
-    /// that fetched our text before the paste. Other apps signal their read.
-    pub post_ms: u64,
+/// What a line's value is to its setting.
+enum Read<T> {
+    Set(T),
+    /// Not a value it can have: the setting stays as it was.
+    Keep,
+    /// The same, but the setting limits what's kept, so nothing may be deleted
+    /// until it can be read (`Settings::loaded_ok`).
+    Unsure,
+}
 
-    pub vision_key: Secret,
-    /// Comma-separated Vision language hints, e.g. "en,iw". Empty = auto-detect.
-    pub vision_langs: String,
-    /// Local cap on Vision calls per calendar month (1,000 are free).
-    pub vision_limit: u32,
+/// How a setting's value is read from the file, and written to it.
+struct Codec<T> {
+    read: fn(&str) -> Read<T>,
+    print: fn(&T) -> String,
+}
 
-    pub engine: Engine,
-    /// llama.cpp's llama-server.exe, downloaded separately.
-    pub llama_server: String,
-    /// GGUF model; defaults to FluidVoice's Fluid-1.1 Pico.
-    pub fluid_model: String,
-    pub fluid_port: u16,
-    /// Stop llama-server after this many idle minutes (0 = never).
-    pub fluid_idle_min: u32,
-    pub gemini_key: Secret,
-    pub gemini_model: String,
-    pub anthropic_key: Secret,
-    pub anthropic_model: String,
+impl<T> Codec<T> {
+    fn new(read: fn(&str) -> Read<T>, print: fn(&T) -> String) -> Self {
+        Codec { read, print }
+    }
+}
 
-    /// Paths of the programs in `programs`; empty = Drawer looks for them.
-    pub everything_exe: String,
-    pub seven_zip: String,
-    pub zed_exe: String,
-    pub ffmpeg_exe: String,
-    pub yt_dlp_exe: String,
-    pub node_exe: String,
-    /// Shortcuts that are off while a program is focused.
-    pub shortcuts_off: Vec<OffRule>,
+fn flag() -> Codec<bool> {
+    Codec::new(|v| Read::Set(v == "1"), |on| (*on as u8).to_string())
+}
+
+fn number<T: std::str::FromStr + ToString>() -> Codec<T> {
+    Codec::new(|v| v.parse().map_or(Read::Keep, Read::Set), T::to_string)
+}
+
+/// A number of things to keep.
+fn limit() -> Codec<u32> {
+    Codec::new(|v| v.parse().map_or(Read::Unsure, Read::Set), u32::to_string)
+}
+
+fn text() -> Codec<String> {
+    text_as(|v| Read::Set(v.into()))
+}
+
+/// For what can't be nothing.
+fn some_text() -> Codec<String> {
+    text_as(|v| if v.is_empty() { Read::Keep } else { Read::Set(v.into()) })
+}
+
+fn text_as(read: fn(&str) -> Read<String>) -> Codec<String> {
+    Codec::new(read, String::clone)
+}
+
+fn secret() -> Codec<Secret> {
+    Codec::new(|v| Read::Set(Secret(v.into())), |s| s.0.clone())
+}
+
+fn engine() -> Codec<Engine> {
+    Codec::new(|v| Engine::parse(v).map_or(Read::Keep, Read::Set), |e| e.name().into())
+}
+
+/// A setting with one line in the file, as `parse` and `to_text` see it.
+struct Value<S> {
+    key: &'static str,
+    /// The lines above it in the file.
+    above: &'static str,
+    /// Whether the value is known now.
+    read: fn(&mut S, &str) -> bool,
+    print: fn(&S) -> String,
+}
+
+/// Declares the settings. Each of the `values` is declared here and nowhere
+/// else: its field, its default, its key in the file, how it's read and
+/// written, and what to say above it. They're saved in this order. `others`
+/// have more than a line each; `parse` and `to_text` know them by name.
+macro_rules! settings {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident;
+        others { $($(#[$other_doc:meta])* $other:ident: $other_type:ty = $other_default:expr;)* }
+        values { $($(#[$doc:meta])* $field:ident: $type:ty = $default:expr, $key:literal as $codec:expr $(, above $above:literal)?;)* }
+    ) => {
+        $(#[$meta])*
+        pub struct $name {
+            $($(#[$other_doc])* pub $other: $other_type,)*
+            $($(#[$doc])* pub $field: $type,)*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                $name { $($other: $other_default,)* $($field: $default,)* }
+            }
+        }
+
+        impl $name {
+            const VALUES: &'static [Value<$name>] = &[$(Value {
+                key: $key,
+                above: concat!($($above)?),
+                read: |s, v| {
+                    let codec: Codec<$type> = $codec;
+                    match (codec.read)(v) {
+                        Read::Set(value) => s.$field = value,
+                        Read::Keep => {}
+                        Read::Unsure => return false,
+                    }
+                    true
+                },
+                print: |s| {
+                    let codec: Codec<$type> = $codec;
+                    (codec.print)(&s.$field)
+                },
+            }),*];
+        }
+    };
+}
+
+settings! {
+    #[derive(Clone, Debug)]
+    pub struct Settings;
+
+    others {
+        /// They're the user's: read from the file, or there's no file yet. If not,
+        /// they stand in for ones that couldn't be read, and nothing may be
+        /// deleted because of them.
+        loaded_ok: bool = false;
+        /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
+        bindings: Vec<Binding> = bindings::migrate(&HashMap::new(), &programs::default_everything().to_string_lossy());
+        /// The search bar's own (`spotlight::keys`), only while it's open.
+        search_bindings: Vec<Binding> = keys::defaults(keys::SEARCH);
+        /// The clipboard history's own, only in its window.
+        clip_bindings: Vec<Binding> = keys::defaults(keys::CLIPBOARD);
+        /// The dictations' own.
+        dictation_bindings: Vec<Binding> = keys::defaults(keys::DICTATION);
+        /// Texts to copy by name, in the user's order.
+        saved_texts: Vec<SavedText> = Vec::new();
+        /// Shortcuts that are off while a program is focused.
+        shortcuts_off: Vec<OffRule> = OffRule::from_terminal_skip("AfterFX.exe");
+        /// What this version doesn't know, for the one that does.
+        unknown: Unknown = Unknown::default();
+    }
+
+    values {
+        /// How long to wait for the app to put the selection on the clipboard.
+        copy_ms: u64 = 400, "copy_ms" as number();
+        /// Max wait for the app to pick up our text before pasting.
+        ready_ms: u64 = 400, "ready_ms" as number();
+        /// Wait after Ctrl+V before the user's clipboard is restored, for apps
+        /// that fetched our text before the paste. Other apps signal their read.
+        post_ms: u64 = 300, "post_ms" as number();
+
+        vision_key: Secret = Secret::default(), "vision_key" as secret(),
+            above "\n; OCR + text cleanup. API keys are stored here in plain text: keep this file private.\n";
+        /// Comma-separated Vision language hints, e.g. "en,iw". Empty = auto-detect.
+        vision_langs: String = "en,iw".into(), "vision_langs" as text(),
+            above "; language hints, comma-separated (en, iw = Hebrew); empty = auto-detect\n";
+        /// Local cap on Vision calls per calendar month (1,000 are free).
+        vision_limit: u32 = 1000, "vision_limit" as number();
+        engine: Engine = Engine::Auto, "cleanup_engine" as engine(), above "; auto | fluid | cloud\n";
+        /// llama.cpp's llama-server.exe, downloaded separately.
+        llama_server: String = String::new(), "llama_server" as text();
+        /// GGUF model; defaults to FluidVoice's Fluid-1.1 Pico.
+        fluid_model: String = String::new(), "fluid_model" as text_as(|v| Read::Set(programs::saved_path(v, default_model_path().as_ref())));
+        fluid_port: u16 = 47611, "fluid_port" as number();
+        /// Stop llama-server after this many idle minutes (0 = never).
+        fluid_idle_min: u32 = 15, "fluid_idle_minutes" as number();
+        gemini_key: Secret = Secret::default(), "gemini_key" as secret();
+        // TODO: gemini-2.5-flash is retired. The owner will choose what replaces it.
+        gemini_model: String = "gemini-2.5-flash".into(), "gemini_model" as some_text();
+        anthropic_key: Secret = Secret::default(), "anthropic_key" as secret();
+        anthropic_model: String = "claude-haiku-5-5".into(), "anthropic_model" as some_text();
+
+        /// Paths of the programs in `programs`; empty = Drawer looks for them.
+        everything_exe: String = String::new(), "everything_exe" as text_as(|v| Read::Set(programs::saved_path(v, &programs::default_everything()))),
+            above "\n; Programs. Empty paths: Drawer looks for them.\n";
+        seven_zip: String = String::new(), "seven_zip" as text_as(|v| Read::Set(programs::saved_path(v, &programs::default_seven_zip())));
+        zed_exe: String = String::new(), "zed_exe" as text_as(|v| Read::Set(programs::saved_path(v, &programs::default_zed())));
+        ffmpeg_exe: String = String::new(), "ffmpeg_exe" as text();
+        yt_dlp_exe: String = String::new(), "yt_dlp_exe" as text();
+        node_exe: String = String::new(), "node_exe" as text();
+
+        /// Keep what's copied, for the clipboard history.
+        clip_history: bool = true, "clipboard_history" as flag(), above "\n; Clipboard history\n";
+        /// Copies kept, besides the pinned.
+        clip_keep: u32 = 500, "clipboard_keep" as number();
+
+        /// Clean up what's dictated before pasting it.
+        dictation_clean: bool = true, "dictation_cleanup" as flag(), above "\n; Dictation. Empty paths: where FluidVoice has them.\n";
+        /// Dictations kept, with their recordings.
+        dictation_keep: u32 = 200, "dictation_keep" as limit();
+        /// parakeet.dll and the model for it; empty = where FluidVoice has them
+        /// (`dictation::engine::paths`).
+        speech_dll: String = String::new(), "speech_engine" as text();
+        speech_model: String = String::new(), "speech_model" as text();
+    }
+}
+
+/// Lines this version can't read, whole and in order: a newer one's settings,
+/// say. Debug output only counts them, as there's no knowing what they hold.
+#[derive(Clone, Default)]
+pub struct Unknown(Vec<String>);
+
+impl std::fmt::Debug for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "<{} lines>", self.0.len())
+    }
 }
 
 impl Settings {
@@ -211,47 +348,6 @@ pub fn default_model_path() -> String {
     format!("{base}\\FluidVoice\\FluidIntelligence\\Models\\fluid-1.1-pico-q4_k_m.gguf")
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            loaded_ok: false,
-            bindings: bindings::migrate(&HashMap::new(), &programs::default_everything().to_string_lossy()),
-            search_bindings: keys::defaults(keys::SEARCH),
-            clip_bindings: keys::defaults(keys::CLIPBOARD),
-            dictation_bindings: keys::defaults(keys::DICTATION),
-            clip_history: true,
-            clip_keep: 500,
-            saved_texts: Vec::new(),
-            dictation_clean: true,
-            dictation_keep: 200,
-            speech_dll: String::new(),
-            speech_model: String::new(),
-            copy_ms: 400,
-            ready_ms: 400,
-            post_ms: 300,
-            vision_key: Secret::default(),
-            vision_langs: "en,iw".into(),
-            vision_limit: 1000,
-            engine: Engine::Auto,
-            llama_server: String::new(),
-            fluid_model: String::new(),
-            fluid_port: 47611,
-            fluid_idle_min: 15,
-            gemini_key: Secret::default(),
-            gemini_model: "gemini-2.5-flash".into(),
-            anthropic_key: Secret::default(),
-            anthropic_model: "claude-haiku-5-5".into(),
-            everything_exe: String::new(),
-            seven_zip: String::new(),
-            zed_exe: String::new(),
-            ffmpeg_exe: String::new(),
-            yt_dlp_exe: String::new(),
-            node_exe: String::new(),
-            shortcuts_off: OffRule::from_terminal_skip("AfterFX.exe"),
-        }
-    }
-}
-
 static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
 
 pub fn get() -> Settings {
@@ -264,7 +360,31 @@ pub fn set(s: Settings) {
 
 /// Without a drawer.ini, the settings are langswap's (drawer's old name).
 fn read_at(path: &Path) -> Result<Settings, String> {
-    from_file(storage::read(path).map_err(|e| e.to_string())?.as_deref(), path)
+    let mut s = from_file(storage::read(path).map_err(|e| e.to_string())?.as_deref(), path)?;
+    if !place_everything(&mut s, None) {
+        place_everything(&mut s, Some(&programs::find_everything()));
+    }
+    Ok(s)
+}
+
+/// Opening Everything was an action once; now it's a program, known by its
+/// path. `parse` leaves the action where it finds it, as looking for the
+/// program can take long: this puts the program there. False if where that is
+/// has to be `found` first.
+fn place_everything(s: &mut Settings, found: Option<&Path>) -> bool {
+    let old = |id: &str| id == OLD_EVERYTHING;
+    if !s.bindings.iter().any(|b| old(&b.item.id)) && !s.shortcuts_off.iter().any(|r| old(&r.item)) {
+        return true;
+    }
+    let Some(path) = programs::chosen_everything(s).or_else(|| found.map(Path::to_path_buf)) else { return false };
+    let everything = bindings::everything(&path.to_string_lossy());
+    for b in s.bindings.iter_mut().filter(|b| old(&b.item.id)) {
+        b.item = everything.clone();
+    }
+    for r in s.shortcuts_off.iter_mut().filter(|r| old(&r.item)) {
+        r.item = everything.id.clone();
+    }
+    true
 }
 
 /// `text` is what's in the file at `path`, None if there is none.
@@ -283,7 +403,7 @@ fn from_file(text: Option<&str>, path: &Path) -> Result<Settings, String> {
     }
 }
 
-fn path() -> Result<std::path::PathBuf, String> {
+fn path() -> Result<PathBuf, String> {
     std::env::current_exe().map(|p| p.with_file_name("drawer.ini")).map_err(|e| e.to_string())
 }
 
@@ -308,26 +428,78 @@ fn or_defaults(read: Result<Settings, String>) -> Settings {
     })
 }
 
-/// Changes the settings as they are on disk now, and saves them. Returns them
-/// with what `change` did.
+/// How the tray is told, given once as each process starts.
+static TELL: OnceLock<fn(&ToTray) -> SendResult> = OnceLock::new();
+
+pub fn tell_with(tell: fn(&ToTray) -> SendResult) {
+    let _ = TELL.set(tell);
+}
+
+/// The only place that tells the tray.
+fn tell(message: &ToTray) -> SendResult {
+    TELL.get().map_or(SendResult::NotRunning, |tell| tell(message))
+}
+
+/// Changes the settings as they are on disk now, saves them, and has the tray
+/// apply them. Returns them with what `change` did.
 pub fn edit<T>(change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
-    edit_at(&path()?, change)
+    edit_confirmed(|_| false, change).map(|(s, result, _)| (s, result))
 }
 
-fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
-    let mut done = None;
-    storage::edit(path, |old| {
-        let mut s = from_file(old, path)?;
-        let result = change(&mut s)?;
-        let text = to_text(&s);
-        done = Some((s, result));
-        Ok(text)
+/// As `edit`. If `confirm` says so of the saved settings, the tray is also
+/// asked whether it now records copies, or not, as they say, and its answer is
+/// the last of what's returned. They're saved whatever it is.
+pub fn edit_confirmed<T>(confirm: impl FnOnce(&Settings) -> bool, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T, Option<SendResult>), String> {
+    edit_and_tell(&path()?, confirm, change, |s, message| {
+        // In this process at once, even if the tray can't read them just now.
+        set(s.clone());
+        tell(message)
     })
-    .map_err(|e| e.to_string())?;
-    Ok(done.expect("a saved edit has a result"))
 }
 
-/// Settings from drawer.ini's text; defaults for what it doesn't say.
+fn edit_and_tell<T>(
+    path: &Path,
+    confirm: impl FnOnce(&Settings) -> bool,
+    change: impl FnOnce(&mut Settings) -> Result<T, String>,
+    tell: impl FnOnce(&Settings, &ToTray) -> SendResult,
+) -> Result<(Settings, T, Option<SendResult>), String> {
+    let (s, result) = edit_at(path, change, programs::find_everything)?;
+    let expect_capture = confirm(&s).then_some(s.clip_history);
+    let answer = tell(&s, &ToTray::SettingsChanged { expect_capture });
+    Ok((s, result, expect_capture.map(|_| answer)))
+}
+
+/// `look` finds Everything, for a file from when opening it was an action.
+/// That can take long, and others may want the file meanwhile: it's let go,
+/// and read again after.
+fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>, look: impl FnOnce() -> PathBuf) -> Result<(Settings, T), String> {
+    let (mut change, mut look) = (Some(change), Some(look));
+    let mut everything = None;
+    loop {
+        let (mut done, mut missing) = (None, false);
+        let saved = storage::edit(path, |old| {
+            let mut s = from_file(old, path)?;
+            if !place_everything(&mut s, everything.as_deref()) {
+                missing = true;
+                return Err("Everything is still to be found.".into());
+            }
+            let result = change.take().expect("changed once")(&mut s)?;
+            let text = to_text(&s);
+            done = Some((s, result));
+            Ok(text)
+        });
+        if missing && everything.is_none() {
+            everything = look.take().map(|look| look());
+            continue;
+        }
+        saved.map_err(|e| e.to_string())?;
+        return Ok(done.expect("a saved edit has a result"));
+    }
+}
+
+/// Settings from drawer.ini's text; defaults for what it doesn't say. Looks at
+/// nothing but the text, so opening Everything may still be an action in them
+/// (`place_everything`).
 fn parse(text: &str) -> Settings {
     let mut s = Settings { loaded_ok: true, ..Settings::default() };
     let mut found = Vec::new();
@@ -342,8 +514,12 @@ fn parse(text: &str) -> Settings {
     let mut clip_saved = false;
     let mut off = Vec::new();
     let mut off_saved = false;
-    for line in text.lines().filter(|l| !l.trim_start().starts_with(';')) {
-        let Some((k, v)) = line.split_once('=') else { continue };
+    // An editor may have put a byte order mark first.
+    for line in text.trim_start_matches('\u{feff}').lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with(';')) {
+        let Some((k, v)) = line.split_once('=') else {
+            s.unknown.0.push(line.into());
+            continue;
+        };
         let v = v.trim();
         match k.trim() {
             bindings::KEY => found.extend(bindings::parse(v)),
@@ -356,46 +532,19 @@ fn parse(text: &str) -> Settings {
             // Not checked yet: `upgrade` knows the ones from before.
             "clipboard_shortcut" => clip.extend(bindings::parse(v)),
             "clipboard_shortcuts_saved" => clip_saved = true,
-            "clipboard_history" => s.clip_history = v == "1",
-            "clipboard_keep" => s.clip_keep = v.parse().unwrap_or(s.clip_keep),
             saved_texts::KEY => s.saved_texts.extend(saved_texts::parse(v)),
             saved_texts::ITEM_KEY => s.saved_texts.extend(saved_texts::parse_item(v)),
-            "dictation_cleanup" => s.dictation_clean = v == "1",
-            "dictation_keep" => match v.parse() {
-                Ok(n) => s.dictation_keep = n,
-                Err(_) => s.loaded_ok = false, // there is a limit, but which?
-            },
-            "speech_engine" => s.speech_dll = v.into(),
-            "speech_model" => s.speech_model = v.into(),
-            k if k.ends_with("_hotkey") => {
-                legacy.insert(k.to_string(), v.to_string());
-            }
-            "copy_ms" => s.copy_ms = v.parse().unwrap_or(s.copy_ms),
-            "ready_ms" => s.ready_ms = v.parse().unwrap_or(s.ready_ms),
-            "post_ms" => s.post_ms = v.parse().unwrap_or(s.post_ms),
-            "vision_key" => s.vision_key = Secret(v.into()),
-            "vision_langs" => s.vision_langs = v.into(),
-            "vision_limit" => s.vision_limit = v.parse().unwrap_or(s.vision_limit),
-            "cleanup_engine" => s.engine = Engine::parse(v).unwrap_or(s.engine),
-            "llama_server" => s.llama_server = v.into(),
-            "fluid_model" => s.fluid_model = programs::saved_path(v, default_model_path().as_ref()),
-            "fluid_port" => s.fluid_port = v.parse().unwrap_or(s.fluid_port),
-            "fluid_idle_minutes" => s.fluid_idle_min = v.parse().unwrap_or(s.fluid_idle_min),
-            "gemini_key" => s.gemini_key = Secret(v.into()),
-            "gemini_model" if !v.is_empty() => s.gemini_model = v.into(),
-            "anthropic_key" => s.anthropic_key = Secret(v.into()),
-            "anthropic_model" if !v.is_empty() => s.anthropic_model = v.into(),
-            "zed_exe" => s.zed_exe = programs::saved_path(v, &programs::default_zed()),
-            "everything_exe" => s.everything_exe = programs::saved_path(v, &programs::default_everything()),
-            "seven_zip" => s.seven_zip = programs::saved_path(v, &programs::default_seven_zip()),
-            "ffmpeg_exe" => s.ffmpeg_exe = v.into(),
-            "yt_dlp_exe" => s.yt_dlp_exe = v.into(),
-            "node_exe" => s.node_exe = v.into(),
             "shortcut_off" => off.extend(OffRule::parse(v)),
             "shortcuts_off_saved" => off_saved = true,
             // before rules for any shortcut, only the terminal one had them
             "terminal_skip" => s.shortcuts_off = OffRule::from_terminal_skip(v),
-            _ => {}
+            k if bindings::is_legacy_key(k) => {
+                legacy.insert(k.to_string(), v.to_string());
+            }
+            k => match Settings::VALUES.iter().find(|x| x.key == k) {
+                Some(value) => s.loaded_ok &= (value.read)(&mut s, v),
+                None => s.unknown.0.push(line.into()),
+            },
         }
     }
     if off_saved || !off.is_empty() {
@@ -404,7 +553,7 @@ fn parse(text: &str) -> Settings {
     if search_saved {
         s.search_bindings = search;
     }
-    s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, &programs::everything_path(&s).to_string_lossy()) };
+    s.bindings = if migrated || !found.is_empty() { found } else { bindings::migrate(&legacy, OLD_EVERYTHING) };
     if clip_saved {
         s.clip_bindings = keys::upgrade(clip).into_iter().filter(|b| keys::exists(&b.item)).collect();
         // The first of the new ones, from before they were noted.
@@ -434,24 +583,18 @@ fn parse(text: &str) -> Settings {
             _ => {}
         }
     }
-    let everything = bindings::everything(&programs::everything_path(&s).to_string_lossy());
-    for b in s.bindings.iter_mut().filter(|b| b.item.id == bindings::OLD_EVERYTHING) {
-        b.item = everything.clone();
-    }
-    for r in s.shortcuts_off.iter_mut().filter(|r| r.item == bindings::OLD_EVERYTHING) {
-        r.item = everything.id.clone();
-    }
     s
 }
 
 fn to_text(s: &Settings) -> String {
-    let text = format!(
-        "; drawer settings\n\
-         copy_ms={}\n\
-         ready_ms={}\n\
-         post_ms={}\n",
-        s.copy_ms, s.ready_ms, s.post_ms
-    );
+    let mut text = String::from("; drawer settings\n");
+    for value in Settings::VALUES {
+        text += &format!("{}{}={}\n", value.above, value.key, (value.print)(s));
+    }
+    text += "\n; To copy by name: saved_text=<name><TAB><text>, or saved_item=<JSON> if it's more than a line\n";
+    for t in &s.saved_texts {
+        text += &(saved_texts::line(t) + "\n");
+    }
     let mut shortcuts = String::from(
         "\n; Shortcuts, one per line: shortcut=<modifiers>,<virtual key><TAB><source><TAB><item id><TAB><title>\n\
          ; modifiers: 1 Alt, 2 Ctrl, 4 Shift, 8 Win. The source is actions, apps or everything (files and folders).\n",
@@ -479,36 +622,14 @@ fn to_text(s: &Settings) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
         shortcuts += &format!("shortcut_off={}\t{}\n", clean(&r.exe), clean(&r.item));
     }
+    text += &shortcuts;
+    if !s.unknown.0.is_empty() {
+        text += "\n; Not known to the Drawer that saved this, and kept for one that knows it\n";
+        for line in &s.unknown.0 {
+            text += &format!("{line}\n");
+        }
+    }
     text
-        + "\n; OCR + text cleanup. API keys are stored here in plain text: keep this file private.\n"
-        + &format!(
-            "vision_key={}\n\
-             ; language hints, comma-separated (en, iw = Hebrew); empty = auto-detect\n\
-             vision_langs={}\n\
-             vision_limit={}\n\
-             ; auto | fluid | cloud\n\
-             cleanup_engine={}\n\
-             llama_server={}\n\
-             fluid_model={}\n\
-             fluid_port={}\n\
-             fluid_idle_minutes={}\n\
-             gemini_key={}\n\
-             gemini_model={}\n\
-             anthropic_key={}\n\
-             anthropic_model={}\n",
-            s.vision_key.0, s.vision_langs, s.vision_limit, s.engine.name(), s.llama_server, s.fluid_model,
-            s.fluid_port, s.fluid_idle_min, s.gemini_key.0, s.gemini_model, s.anthropic_key.0, s.anthropic_model
-        )
-        + "\n; Programs. Empty paths: Drawer looks for them.\n"
-        + &format!(
-            "everything_exe={}\nseven_zip={}\nzed_exe={}\nffmpeg_exe={}\nyt_dlp_exe={}\nnode_exe={}\nclipboard_history={}\nclipboard_keep={}\n",
-            s.everything_exe, s.seven_zip, s.zed_exe, s.ffmpeg_exe, s.yt_dlp_exe, s.node_exe, s.clip_history as u8, s.clip_keep
-        )
-        + "\n; To copy by name: saved_text=<name><TAB><text>, or saved_item=<JSON> if it's more than a line\n"
-        + &s.saved_texts.iter().map(|t| saved_texts::line(t) + "\n").collect::<String>()
-        + "\n; Dictation. Empty paths: where FluidVoice has them.\n"
-        + &format!("dictation_cleanup={}\ndictation_keep={}\nspeech_engine={}\nspeech_model={}\n", s.dictation_clean as u8, s.dictation_keep, s.speech_dll, s.speech_model)
-        + &shortcuts
 }
 
 /// "Ctrl+Shift+F10"
@@ -539,7 +660,163 @@ pub fn describe(h: Hotkey) -> String {
 mod tests {
     use super::*;
     use crate::actions;
+    use std::cell::{Cell, RefCell};
     use std::fs;
+
+    /// As settings are read from a file: whole, with Everything's place.
+    fn parse(text: &str) -> Settings {
+        let mut s = super::parse(text);
+        if !place_everything(&mut s, None) {
+            place_everything(&mut s, Some(&programs::find_everything()));
+        }
+        s
+    }
+
+    fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
+        super::edit_at(path, change, programs::find_everything)
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("drawer-settings-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir.join("drawer.ini")
+    }
+
+    fn is_locked(path: &Path) -> bool {
+        fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("ini.lock")).unwrap().try_lock().is_err()
+    }
+
+    /// A setting that takes one declaration, and nothing else, to be read and written.
+    #[test]
+    fn one_declaration_makes_a_setting() {
+        settings! {
+            pub struct Probe;
+            others {}
+            values {
+                /// Only here.
+                only_here: u32 = 7, "only_here" as number(), above "; a note\n";
+            }
+        }
+        let mut s = Probe::default();
+        let [value] = Probe::VALUES else { panic!("one value") };
+        assert_eq!((s.only_here, value.key, value.above), (7, "only_here", "; a note\n"));
+        assert!((value.read)(&mut s, "8") && (value.read)(&mut s, "x"));
+        assert_eq!((s.only_here, (value.print)(&s)), (8, "8".into()));
+    }
+
+    #[test]
+    fn values_read_as_they_always_did() {
+        let mut keys: Vec<&str> = Settings::VALUES.iter().map(|v| v.key).collect();
+        assert_eq!(keys.len(), 27);
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 27);
+        // A number that isn't one leaves the last good one; only "1" is on; a
+        // model is never nothing; an engine's name is in any case.
+        let s = super::parse("copy_ms=500\ncopy_ms=soon\n vision_limit = 7 \nfluid_port=70000\nclipboard_history=true\ndictation_cleanup=1\ngemini_model=\nanthropic_model=m\ncleanup_engine=CLOUD\ncleanup_engine=x\nvision_key=a=b\nvision_langs=\n");
+        assert_eq!((s.copy_ms, s.vision_limit, s.fluid_port, s.clip_history, s.dictation_clean), (500, 7, 47611, false, true));
+        assert_eq!((s.gemini_model.as_str(), s.anthropic_model.as_str(), s.engine), ("gemini-2.5-flash", "m", Engine::Cloud));
+        assert_eq!((s.vision_key.0.as_str(), s.vision_langs.as_str()), ("a=b", ""));
+        assert!(s.loaded_ok && s.unknown.0.is_empty());
+        let again = super::parse(&to_text(&s));
+        for v in Settings::VALUES {
+            assert_eq!((v.print)(&again), (v.print)(&s), "{}", v.key);
+        }
+    }
+
+    #[test]
+    fn what_a_newer_version_saved_stays() {
+        let path = temp("unknown");
+        let lines = ["theme=dark = very", "rule=1", "rule=1", "  rule = 2\t", "zoom_hotkey=3,90", "not a setting", "RULE=\u{5e9}"];
+        let known = "clean_hotkey=3,81\r\ngemini_model=\r\nvision_limit=x\r\nshortcut=junk\r\n";
+        fs::write(&path, format!("\u{feff}; drawer settings\r\n\r\n{}\r\n{known}{}\r\n", lines[..4].join("\r\n"), lines[4..].join("\r\n"))).unwrap();
+        for _ in 0..2 {
+            let (s, ()) = super::edit_at(&path, |s| Ok(s.clip_keep += 1), || "e.exe".into()).unwrap();
+            assert_eq!(s.unknown.0, lines);
+            let text = fs::read_to_string(&path).unwrap();
+            // Each once, and in order; what was known isn't there again.
+            assert!(text.ends_with(&format!("\n{}\n", lines.join("\n"))), "{text}");
+            assert!(!text.contains("clean_hotkey") && text.matches("gemini_model=").count() == 1 && !text.contains("junk"));
+            assert_eq!(hotkey_of(&s, "clean-selection"), Some(Hotkey { mods: CTRL_ALT, vk: 'Q' as u32 }));
+        }
+        assert_eq!(read_at(&path).unwrap().clip_keep, 502);
+        // In no log, whatever it is.
+        let shown = format!("{:?}", read_at(&path).unwrap());
+        assert!(shown.contains("<7 lines>") && !shown.contains("dark") && !shown.contains("not a setting"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn reading_the_text_looks_for_no_program() {
+        // Found or not, the text alone says the same.
+        for text in ["", "everything_hotkey=3,71\n", "shortcut=3,71\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\n", "everything_hotkey=3,71\neverything_exe=D:\\e.exe\n"] {
+            let s = super::parse(text);
+            assert!(s.shortcut_of(OLD_EVERYTHING).is_some(), "{text}");
+        }
+        // With a path set, there's nothing to look for.
+        let mut s = super::parse("everything_hotkey=3,71\neverything_exe=D:\\e.exe\n");
+        assert!(place_everything(&mut s, None) && s.shortcut_of(r"D:\e.exe").is_some());
+
+        // In an edit, it's looked for once, while others may have the file.
+        let path = temp("everything");
+        fs::write(&path, "everything_hotkey=3,71\nshortcut_off=game.exe\taction:everything\n").unwrap();
+        let (looked, changed) = (Cell::new(0), Cell::new(0));
+        let edit = || {
+            let change = |s: &mut Settings| {
+                changed.set(changed.get() + 1);
+                assert!(is_locked(&path));
+                Ok(s.shortcut_of(r"E:\found.exe").map(|h| h.vk))
+            };
+            super::edit_at(&path, change, || {
+                looked.set(looked.get() + 1);
+                assert!(!is_locked(&path));
+                r"E:\found.exe".into()
+            })
+        };
+        for n in 1..3 {
+            let (s, vk) = edit().unwrap();
+            assert_eq!((vk, looked.get(), changed.get()), (Some('G' as u32), 1, n));
+            assert!(is_off(&s.shortcuts_off, "game.exe", r"E:\found.exe"));
+        }
+        assert!(!fs::read_to_string(&path).unwrap().contains(OLD_EVERYTHING));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_a_saved_edit_tells_the_tray() {
+        let path = temp("tell");
+        fs::write(&path, "shortcuts_saved=1\nclipboard_history=1\n").unwrap();
+        let told = RefCell::new(Vec::new());
+        let edit = |confirm: bool, answer: SendResult, change: fn(&mut Settings) -> Result<(), String>| {
+            edit_and_tell(&path, |_| confirm, change, |s, message| {
+                assert!(!is_locked(&path)); // it reads the file at once
+                assert_eq!(read_at(&path).unwrap().clip_history, s.clip_history);
+                told.borrow_mut().push(message.clone());
+                answer
+            })
+            .map(|(s, (), answer)| (s.clip_history, answer))
+        };
+        let changed = |expect_capture| ToTray::SettingsChanged { expect_capture };
+        // Without an answer to wait for, there's none to report.
+        assert_eq!(edit(false, SendResult::NotRunning, |s| Ok(s.clip_keep = 9)), Ok((true, None)));
+        assert_eq!(told.take(), [changed(None)]);
+        // Saved, whether or not the tray went along.
+        for (answer, on) in [(SendResult::Accepted, false), (SendResult::Refused, true), (SendResult::NotRunning, false)] {
+            assert_eq!(edit(true, answer, |s| Ok(s.clip_history = !s.clip_history)), Ok((on, Some(answer))));
+            assert_eq!(read_at(&path).unwrap().clip_history, on);
+            assert_eq!(told.take(), [changed(Some(on))]);
+        }
+        // Refused, not written, or not read: nothing to tell.
+        assert!(edit(true, SendResult::Accepted, |_| Err("Taken.".into())).is_err());
+        use std::os::windows::fs::OpenOptionsExt;
+        let hold = fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        assert!(edit(true, SendResult::Accepted, |_| Ok(())).is_err());
+        drop(hold);
+        fs::write(&path, [0xff]).unwrap();
+        assert!(edit(true, SendResult::Accepted, |_| Ok(())).is_err());
+        assert!(told.take().is_empty());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn settings_transactions_preserve_other_edits_and_reject_unreadable_files() {

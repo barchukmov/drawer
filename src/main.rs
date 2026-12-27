@@ -804,6 +804,7 @@ pub fn find_running() -> HWND {
 fn main() {
     log::init();
     log::catch_panics();
+    settings::tell_with(settings_ui::tell);
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // The speech engine, the admin-launch helper and its setup: no window, no

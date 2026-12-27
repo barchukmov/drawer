@@ -233,16 +233,13 @@ pub fn run(hwnd: HWND, interactive: bool) {
             return;
         }
     }
-    match settings::edit(|s| {
+    if let Err(e) = settings::edit(|s| {
         (s.copy_ms, s.ready_ms, s.post_ms) = (new.copy_ms, new.ready_ms, new.post_ms);
         Ok(())
     }) {
-        Ok((saved, ())) => settings::set(saved),
-        Err(e) => {
-            log!("saving settings failed: {e}");
-            if interactive {
-                message(&e, MB_OK | MB_ICONWARNING);
-            }
+        log!("saving settings failed: {e}");
+        if interactive {
+            message(&e, MB_OK | MB_ICONWARNING);
         }
     }
 }

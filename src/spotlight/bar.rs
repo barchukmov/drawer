@@ -756,7 +756,6 @@ impl Bar {
                         (None, _) => format!("{} has no shortcut now.", item.title),
                     });
                     self.read_shortcuts();
-                    crate::tell_tray(crate::WM_RELOAD_SETTINGS, 0);
                 }
                 Err(e) => self.errors = vec![e],
             }

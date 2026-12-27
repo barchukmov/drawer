@@ -46,6 +46,14 @@ pub fn format(b: &Binding) -> String {
     format!("{},{}\t{}\t{}\t{}", b.hotkey.mods, b.hotkey.vk, clean(&b.item.source), clean(&b.item.id), clean(&b.item.title))
 }
 
+/// Opening Everything had one of the old keys too.
+const EVERYTHING_KEY: &str = "everything_hotkey";
+
+/// Whether it's one of the keys from before bindings, which `migrate` knows.
+pub fn is_legacy_key(key: &str) -> bool {
+    key == EVERYTHING_KEY || actions::ALL.iter().any(|a| a.legacy.is_some_and(|l| l.0 == key))
+}
+
 /// The bindings an ini from before bindings meant: each action's old key,
 /// or its default when the key is missing. A key set to vk 0 was turned
 /// off and stays off. `legacy` maps ini keys to their values.
@@ -54,11 +62,12 @@ pub fn migrate(legacy: &HashMap<String, String>, everything_exe: &str) -> Vec<Bi
         let hotkey = legacy.get(key).and_then(|v| parse_hotkey(v)).unwrap_or(default);
         (hotkey.vk != 0).then_some(Binding { hotkey, item })
     };
-    let find_files = ("everything_hotkey", Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 });
+    let find_files = (EVERYTHING_KEY, Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 });
     actions::ALL.iter().filter_map(|a| binding(a.legacy?, actions::saved(a))).chain(binding(find_files, everything(everything_exe))).collect()
 }
 
-/// Opening Everything was an action once; it's a program like any other.
+/// Opening Everything was an action once; it's a program like any other. Until
+/// its path is known, settings just read have this in its place.
 pub const OLD_EVERYTHING: &str = "action:everything";
 
 /// The Everything program as a bindable item.

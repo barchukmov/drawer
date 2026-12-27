@@ -288,7 +288,6 @@ impl Clipboard {
             let result = saved.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok((settings, ())) => {
-                    crate::tell_tray(crate::WM_RELOAD_SETTINGS, 0);
                     crate::settings_ui::changed(settings, cx);
                     cx.notify();
                 }

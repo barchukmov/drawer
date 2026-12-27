@@ -202,11 +202,10 @@ fn import_copyq() -> Result<(), String> {
     let found = items.len();
     let (n, kept) = with(true, move |s| Ok((s.import(items, "CopyQ")?, s.unpinned())))?;
     if kept > crate::settings::get().clip_keep as usize {
-        let (cfg, ()) = crate::settings::edit(|cfg| {
+        crate::settings::edit(|cfg| {
             cfg.clip_keep = cfg.clip_keep.max(kept.div_ceil(100) as u32 * 100);
             Ok(())
         })?;
-        crate::settings::set(cfg);
     }
     crate::log!("clipboard: {n} of CopyQ's {found} copies brought over");
     ui::notify(&format!("Brought over {n} copies from CopyQ"), Toast::Info);

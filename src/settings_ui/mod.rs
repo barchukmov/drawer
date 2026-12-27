@@ -18,9 +18,9 @@ mod texts;
 mod title_bar;
 mod tools;
 
+use crate::base::messages::{SendResult, ToTray};
 use crate::settings::{self, Settings};
 use crate::spotlight::control::Page;
-use crate::tell_tray;
 use gpui_kit::component::{
     setting::{SelectIndex, Settings as SettingsPanel, SettingsState},
     v_flex, ActiveTheme as _, Theme,
@@ -34,31 +34,38 @@ fn cfg(cx: &App) -> &Settings {
     &cx.global::<Current>().0
 }
 
-// A privacy switch needs acknowledgment from the capturing process. Other
-// changes (including every keystroke in a text field) can reload asynchronously.
-fn confirm_capture(enabled: bool) -> Option<String> {
+/// How a saved change of the settings reaches the tray, in every process
+/// (`settings::tell_with`). A privacy switch needs acknowledgment from the
+/// capturing process: it's accepted if copies are recorded as expected. Other
+/// changes (including every keystroke in a text field) reload asynchronously.
+/// The tray's own changes don't go through a message: it would be to itself.
+pub fn tell(message: &ToTray) -> SendResult {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let &ToTray::SettingsChanged { expect_capture } = message else { return SendResult::Refused };
     let tray = crate::find_running();
-    let mut reply = 0;
-    let sent = !tray.is_null() && unsafe {
-        SendMessageTimeoutW(tray, crate::WM_RELOAD_SETTINGS, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut reply)
-    } != 0;
-    if sent && reply == 1 + enabled as usize {
-        None
-    } else {
-        Some("Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into())
+    if tray.is_null() {
+        return SendResult::NotRunning;
     }
+    let accepted = unsafe {
+        if GetWindowThreadProcessId(tray, std::ptr::null_mut()) == GetCurrentThreadId() {
+            crate::reload_settings(tray) && expect_capture.is_none_or(|on| settings::get().clip_history == on)
+        } else if let Some(on) = expect_capture {
+            let mut reply = 0;
+            SendMessageTimeoutW(tray, crate::WM_RELOAD_SETTINGS, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut reply) != 0 && reply == 1 + on as usize
+        } else {
+            PostMessageW(tray, crate::WM_RELOAD_SETTINGS, 0, 0) != 0
+        }
+    };
+    if accepted { SendResult::Accepted } else { SendResult::Refused }
 }
 
 fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Option<T> {
-    let result = match settings::edit(change) {
-        Ok((settings, value)) => {
-            let warning = if settings.clip_history != cfg(cx).clip_history || cx.global::<Current>().1.is_some() {
-                confirm_capture(settings.clip_history)
-            } else {
-                tell_tray(crate::WM_RELOAD_SETTINGS, 0);
-                None
-            };
+    let (recorded, warned) = (cfg(cx).clip_history, cx.global::<Current>().1.is_some());
+    let result = match settings::edit_confirmed(|s| warned || s.clip_history != recorded, change) {
+        Ok((settings, value, capture)) => {
+            let unconfirmed = capture.is_some_and(|answer| answer != SendResult::Accepted);
+            let warning = unconfirmed.then(|| "Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into());
             cx.set_global(Current(settings, warning));
             Some(value)
         }
