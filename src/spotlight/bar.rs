@@ -12,7 +12,7 @@ use super::preview::{self, Content, Preview};
 use super::watch::Watch;
 use super::sources::everything::FileHit;
 use crate::actions::{Action, How};
-use crate::base::messages::{to_tray, Recorder, ToTray};
+use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, NOT_APPLIED, STILL_PAUSED};
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::jobs::{record_open, record_pick};
 use crate::settings::{describe, Hotkey};
@@ -276,6 +276,7 @@ impl Bar {
         self.notice = None;
         self.enter = None;
         self.finish_recording(None, false, window, cx);
+        self.errors.retain(|e| e != STILL_PAUSED); // not by the next time it opens
         if let Some(Naming { query, .. }) = self.naming.take() {
             self.input.update(cx, |s, cx| s.set_value(query, window, cx));
         }
@@ -725,6 +726,7 @@ impl Bar {
         self.errors.clear();
         self.notice = None;
         window.focus(&self.focus, cx);
+        mark_recording(super::find(), true);
         to_tray(&ToTray::PauseHotkeys(Some(Recorder::Search)));
         cx.notify();
     }
@@ -757,13 +759,14 @@ impl Bar {
                         (None, _) => format!("{} has no shortcut now.", item.title),
                     });
                     self.read_shortcuts();
-                    to_tray(&ToTray::SettingsChanged { expect_capture: None });
+                    self.errors.extend(to_tray(&ToTray::SettingsChanged { expect_capture: None }).or_warn(NOT_APPLIED));
                 }
                 Err(e) => self.errors = vec![e],
             }
         }
         // After the reload, so the tray registers the new set.
-        to_tray(&ToTray::PauseHotkeys(None));
+        mark_recording(super::find(), false);
+        self.errors.extend(to_tray(&ToTray::PauseHotkeys(None)).or_warn(STILL_PAUSED));
         self.input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }

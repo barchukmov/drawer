@@ -10,7 +10,7 @@ use crate::bindings::{self, Binding, Recorded, Where};
 use crate::icons::icon;
 use crate::settings::{self, Hotkey, OffRule};
 use crate::spotlight::bias::Saved;
-use crate::spotlight::keys;
+use crate::spotlight::{find_titled, keys};
 use gpui_kit::component::{
     button::Button,
     h_flex,
@@ -59,6 +59,7 @@ fn record(item: Saved, window: &mut Window, cx: &mut App) {
     let r = cx.global_mut::<Recorder>();
     let focus = r.focus.clone();
     if r.item.replace(item).is_none() {
+        messages::mark_recording(find_titled(crate::SETTINGS_TITLE), true);
         to_tray(&ToTray::PauseHotkeys(Some(messages::Recorder::Settings)));
     }
     window.focus(&focus, cx);
@@ -71,14 +72,18 @@ pub fn stop(window: &mut Window, cx: &mut App) {
         return;
     }
     let focus = r.focus.clone();
-    to_tray(&ToTray::PauseHotkeys(None));
+    messages::mark_recording(find_titled(crate::SETTINGS_TITLE), false);
+    if let Some(warning) = to_tray(&ToTray::PauseHotkeys(None)).or_warn(messages::STILL_PAUSED) {
+        window.push_notification(Notification::warning(warning), cx);
+    }
     if focus.is_focused(window) {
         window.blur(cx);
     }
     window.refresh();
 }
 
-/// The window is gone, maybe mid-recording.
+/// The window is gone, maybe mid-recording. If the tray doesn't take this, it
+/// sees by itself that the window is gone.
 pub fn window_closed(cx: &mut App) {
     if cx.remove_global::<Recorder>().item.is_some() {
         to_tray(&ToTray::PauseHotkeys(None));

@@ -51,7 +51,7 @@ pub enum ToTray {
         expect_capture: Option<bool>,
     },
     Quit,
-    /// The search window exists and can be asked for things.
+    /// The search window exists, and takes what it's asked from now on.
     WindowReady,
     /// As a click on the tray icon does.
     OpenSettings,
@@ -70,12 +70,14 @@ impl ToTray {
     fn wait_ms(&self) -> u32 {
         match self {
             ToTray::SettingsChanged { .. } => 1000, // the switch in Settings waits for it
-            _ => WAIT_MS,
+            _ => TO_TRAY_MS,
         }
     }
 }
 
-const WAIT_MS: u32 = 2000;
+const TO_TRAY_MS: u32 = 2000;
+/// Short: the tray's thread waits, and with it every shortcut and copy.
+const TO_WINDOW_MS: u32 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardVerb {
@@ -162,6 +164,37 @@ impl SendResult {
             SendResult::NotRunning => Err("Drawer isn't running, so it can't do that.".into()),
         }
     }
+
+    /// `warning`, for the user, unless the tray took it: what was asked for
+    /// may not happen then, and nothing asks again.
+    pub fn or_warn(self, warning: &str) -> Option<String> {
+        (self != SendResult::Accepted).then(|| warning.into())
+    }
+}
+
+/// When the tray didn't take a `SettingsChanged`.
+pub const NOT_APPLIED: &str = "Saved, but Drawer hasn't applied it yet";
+/// When the tray didn't take a `PauseHotkeys(None)`.
+pub const STILL_PAUSED: &str = "Shortcuts are still paused";
+
+const RECORDING: PCWSTR = w!("DrawerRecording");
+
+/// Marks the window `h` while it records a shortcut. The tray looks for that
+/// while its shortcuts are paused, so they come back even if it never hears
+/// that the recording ended.
+pub fn mark_recording(h: HWND, recording: bool) {
+    unsafe {
+        if recording {
+            SetPropW(h, RECORDING, 1 as _);
+        } else {
+            RemovePropW(h, RECORDING);
+        }
+    }
+}
+
+/// Whether the window `h`, of any process, shows and records a shortcut.
+pub fn is_recording(h: HWND) -> bool {
+    unsafe { IsWindowVisible(h) != 0 && !GetPropW(h, RECORDING).is_null() }
 }
 
 /// The tray's window, if it's running.
@@ -177,7 +210,7 @@ pub fn to_tray(message: &ToTray) -> SendResult {
 /// Asks the GPUI process, from the tray's.
 pub fn to_window(message: &ToWindow) -> SendResult {
     let window = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), WINDOW_CLASS, null()) };
-    send(window, message, message.lends_foreground(), WAIT_MS)
+    send(window, message, message.lends_foreground(), TO_WINDOW_MS)
 }
 
 fn send(to: HWND, message: &impl Serialize, lend_foreground: bool, wait_ms: u32) -> SendResult {
@@ -325,6 +358,41 @@ mod tests {
         assert_eq!(SendResult::Accepted.or_refused("no"), Ok(()));
         assert_eq!(SendResult::Refused.or_refused("no"), Err("no".into()));
         assert!(SendResult::NotRunning.or_refused("no").unwrap_err().contains("isn't running"));
+    }
+
+    #[test]
+    fn only_what_the_tray_took_goes_without_a_warning() {
+        for warning in [NOT_APPLIED, STILL_PAUSED] {
+            assert_eq!(SendResult::Accepted.or_warn(warning), None);
+            for answer in [SendResult::Refused, SendResult::NotRunning] {
+                assert_eq!(answer.or_warn(warning).as_deref(), Some(warning));
+            }
+        }
+    }
+
+    #[test]
+    fn the_tray_waits_shorter_than_the_windows_do() {
+        assert_eq!((TO_WINDOW_MS, TO_TRAY_MS), (500, 2000));
+        for m in every_to_tray() {
+            assert_eq!(m.wait_ms(), if matches!(m, ToTray::SettingsChanged { .. }) { 1000 } else { TO_TRAY_MS }, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_records_while_it_is_marked_and_shown() {
+        // Shown as far as Windows says, but of no size and off the screen.
+        let h = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), null(), WS_POPUP | WS_VISIBLE, -9000, -9000, 0, 0, null_mut(), null_mut(), null_mut(), null()) };
+        assert!(!h.is_null() && !is_recording(h));
+        mark_recording(h, true);
+        assert!(is_recording(h));
+        unsafe { ShowWindow(h, SW_HIDE) };
+        assert!(!is_recording(h));
+        unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        assert!(is_recording(h));
+        mark_recording(h, false);
+        assert!(!is_recording(h));
+        unsafe { DestroyWindow(h) };
+        assert!(!is_recording(h) && !is_recording(null_mut()));
     }
 
     fn read(tag: usize, bytes: &[u8]) -> Option<ToTray> {
