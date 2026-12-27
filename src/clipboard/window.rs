@@ -180,7 +180,7 @@ impl Clipboard {
                 self.error = None;
                 self.place(was, cx);
             }
-            Err(e) => self.fail(format!("Could not read clipboard history: {e}"), cx),
+            Err(e) => self.fail("reading the history", format!("Could not read clipboard history: {e}"), cx),
         }
     }
 
@@ -271,7 +271,7 @@ impl Clipboard {
         let Some((e, _)) = self.naming.clone() else { return };
         let typed = self.input.read(cx).value().to_string();
         if let Err(e) = texts::check_name(&crate::settings::load().saved_texts, &typed, None) {
-            return self.fail(e, cx);
+            return self.fail("naming a saved item", e, cx);
         }
         self.stop_naming(window, cx);
         let saved = cx.background_spawn(async move {
@@ -292,7 +292,7 @@ impl Clipboard {
                     crate::settings_ui::changed(settings, cx);
                     cx.notify();
                 }
-                Err(e) => this.fail(e, cx),
+                Err(e) => this.fail("saving an item", e, cx),
             });
         })
         .detach();
@@ -343,13 +343,12 @@ impl Clipboard {
             Ok(()) => {
                 self.input.update(cx, |s, cx| s.focus(window, cx));
             }
-            Err(e) => self.fail(e, cx),
+            Err(e) => self.fail("asking the tray", e, cx),
         }
     }
 
-    fn fail(&mut self, e: String, cx: &mut Context<Self>) {
-        crate::log!("clipboard window: {e}");
-        self.show_error(e, cx);
+    fn fail(&mut self, what: &str, e: String, cx: &mut Context<Self>) {
+        self.show_error(failed(what, e), cx);
     }
 
     fn show_error(&mut self, e: String, cx: &mut Context<Self>) {
@@ -406,7 +405,7 @@ impl Clipboard {
             window.prevent_default(); // the query box keeps the focus
             let (files, this) = (files.clone(), this.clone());
             crate::drag::press(ev.position, move || files.to_vec(), move |e, cx| {
-                let _ = this.update(cx, |this, cx| this.fail(e, cx));
+                let _ = this.update(cx, |this, cx| this.fail("dragging files", e, cx));
             });
         }
     }
@@ -566,6 +565,13 @@ fn opener(e: &Entry) -> Option<impl FnOnce() -> LaunchOutcome + Send + 'static> 
     })
 }
 
+/// An error, to show. It may name a saved item or a copied file, so the log
+/// gets only what it was that failed.
+fn failed(what: &str, e: String) -> String {
+    crate::log!("clipboard window: {what} failed");
+    e
+}
+
 fn hide() {
     crate::spotlight::hide();
 }
@@ -633,7 +639,7 @@ impl Render for Clipboard {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{dragged, file_name, is_code, matching, title, Entry, Filter};
+    use super::{dragged, failed, file_name, is_code, matching, title, Entry, Filter};
     use crate::clipboard::store;
 
     fn entries() -> Vec<Entry> {
@@ -656,6 +662,23 @@ mod tests {
         assert_eq!(matching(&all, Filter::Text, ""), [0]);
         assert_eq!(matching(&all, Filter::Links, ""), [3]);
         assert_eq!(matching(&all, Filter::Pinned, "hello"), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn errors_are_shown_but_their_text_is_not_logged() {
+        use crate::saved_texts::{check_name, SavedText};
+        crate::log::init();
+        let (what, name) = (format!("test {}", std::process::id()), format!("Quiet item {}", std::process::id()));
+        let taken = check_name(&[SavedText::plain(&name, "x")], &name, None).unwrap_err();
+        assert!(taken.contains(&name));
+        let gone = format!(r"C:\Quiet folder {}\a.txt is gone.", std::process::id());
+        for e in [taken, gone] {
+            assert_eq!(failed(&what, e.clone()), e);
+        }
+        let log = std::env::current_exe().unwrap().with_file_name("drawer.log");
+        let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+        assert!(log.contains(&format!("clipboard window: {what} failed")));
+        assert!(!log.contains("Quiet item") && !log.contains("Quiet folder"));
     }
 
     #[test]

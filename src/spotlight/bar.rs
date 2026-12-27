@@ -682,7 +682,7 @@ impl Bar {
                 let current = match bias::load() {
                     Ok(b) => b.nicks_of(&item.id).next().unwrap_or_default().to_string(),
                     Err(e) => {
-                        crate::log!("search bias: {e}");
+                        crate::log!("spotlight: could not read the nicknames");
                         return self.show_error(e, cx);
                     }
                 };
@@ -706,7 +706,7 @@ impl Bar {
                 self.rerank(cx);
             }
             Err(e) => {
-                crate::log!("spotlight: {e}"); // from the files, which name no item
+                crate::log!("spotlight: {action:?} failed");
                 self.show_error(e, cx);
             }
         }
@@ -736,7 +736,7 @@ impl Bar {
         if change {
             if let Some(h) = hotkey {
                 if let Err(e) = bindings::check_free(h) {
-                    crate::log!("spotlight: {e}");
+                    crate::log!("spotlight: that shortcut is another app's");
                     self.recording = Some(item); // try another combination
                     return self.show_error(e, cx);
                 }
@@ -788,7 +788,7 @@ impl Bar {
         match result {
             Ok(()) => self.rerank(cx),
             Err(e) => {
-                crate::log!("search bias: {e}");
+                crate::log!("spotlight: could not save a nickname");
                 self.show_error(e, cx);
             }
         }

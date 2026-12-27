@@ -189,7 +189,7 @@ fn follow_focus(hwnd: HWND) {
         };
         REGISTERED.with_borrow_mut(|state| state[i] = now);
         if now != was {
-            log!("{exe} focused: {} ({}) is {now:?}", settings::describe(b.hotkey), b.item.title);
+            log!("{exe} focused: {} is {now:?}", settings::describe(b.hotkey));
         }
     }
 }
@@ -502,6 +502,17 @@ mod input_tests {
     }
 
     #[test]
+    fn logged_settings_name_nothing() {
+        let mut s = settings::Settings::default();
+        s.saved_texts.push(saved_texts::SavedText::plain("Secret plans", "hush"));
+        let item = spotlight::bias::Saved { source: saved_texts::SOURCE.into(), id: saved_texts::item_id("Secret plans"), title: "Secret plans".into() };
+        s.bind(settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: VK_F9 as u32 }, item).unwrap();
+        assert!(format!("{s:?}").contains("Secret plans")); // so never logged as it is
+        let logged = counts(&s);
+        assert!(logged.ends_with("1 saved items") && !logged.contains("Secret") && !logged.contains("hush"), "{logged}");
+    }
+
+    #[test]
     fn missing_target_stops_before_any_clipboard_or_keyboard_action() {
         let none = std::ptr::null_mut();
         let c = actions::Ctx { hwnd: none, target: none, vk: 0 };
@@ -749,6 +760,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// The settings, for the log: only how many there are of what has a name, as
+/// the names are the user's.
+fn counts(s: &settings::Settings) -> String {
+    format!("{} shortcuts, {} off in some programs, {} saved items", s.bindings.len(), s.shortcuts_off.len(), s.saved_texts.len())
+}
+
 /// Loads drawer.ini again and applies it (shortcuts, tray tooltip).
 pub fn reload_settings(hwnd: HWND) -> bool {
     let s = match settings::try_load() {
@@ -759,7 +776,7 @@ pub fn reload_settings(hwnd: HWND) -> bool {
             return false;
         }
     };
-    log!("settings reloaded: {s:?}");
+    log!("settings reloaded: {}", counts(&s));
     spotlight::prepare_shortcuts(&s.bindings);
     settings::set(s);
     if let Err(e) = register_hotkeys(hwnd) {

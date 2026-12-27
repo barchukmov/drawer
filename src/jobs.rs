@@ -67,9 +67,7 @@ pub fn run(action: &'static Action, ctx: &Ctx, picked: Option<String>) {
         ui::set_busy(None); // else the busy icon is another job's
     }
     if let Err(e) = result {
-        let e = cleanup::redact(&e, &settings::get());
-        log!("{} failed after {} ms: {e}", action.id, t.elapsed().as_millis());
-        ui::notify(&e, Kind::Error);
+        ui::notify(&failed(action.id, t, &e), Kind::Error);
     }
 }
 
@@ -87,8 +85,8 @@ pub fn record_pick(query: &str, id: &str) {
     recent::remember(query);
 }
 
-/// A launch's error, fit to show. It may name a file, a link or a saved item,
-/// so the log gets only what failed and after how long.
+/// An action's or a launch's error, fit to show. It may name a file, a link or
+/// a saved item, so the log gets only what failed and after how long.
 fn failed(what: &str, since: Instant, e: &str) -> String {
     log!("{what} failed after {} ms", since.elapsed().as_millis());
     cleanup::redact(e, &settings::get())
@@ -325,6 +323,19 @@ mod tests {
         let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
         assert!(log.contains(&format!("{what} failed after ")));
         assert!(!log.contains("Secret plans"));
+    }
+
+    /// The same for a job, whose error may name a program's path.
+    #[test]
+    fn a_failed_job_s_text_is_not_logged() {
+        crate::log::init();
+        let what = format!("test job {}", std::process::id());
+        let error = format!(r"Cleanup model not found: C:\Hidden folder {}\a.gguf.", std::process::id());
+        assert_eq!(failed(&what, Instant::now(), &error), error);
+        let log = std::env::current_exe().unwrap().with_file_name("drawer.log");
+        let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+        assert!(log.contains(&format!("{what} failed after ")));
+        assert!(!log.contains("Hidden folder"));
     }
 
     #[test]
