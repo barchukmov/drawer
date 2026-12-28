@@ -260,12 +260,24 @@ pub fn set_busy(text: Option<&str>) {
 
 pub use crate::base::notices::Kind;
 use crate::base::notices::{Button, HeldId, Problem, TaskId};
-use crate::tasks::Snapshot;
+use crate::tasks::{self, News, Snapshot};
 use crate::core::held;
 
 /// A result or error. A line break ends the title.
 pub fn notify(message: impl Into<Problem>, kind: Kind) {
     crate::toast::show(message, kind);
+}
+
+/// WM_TASK. Only an explicit request can replace another toast with progress.
+pub fn show_task_news() {
+    for item in tasks::take_news() {
+        match item {
+            News::Progress { snapshot, reveal } => crate::toast::task(&snapshot, reveal),
+            News::Canceled => notify("Canceled", Kind::Hint),
+            News::End(Ok(f)) => crate::toast::done(&f.text, f.button),
+            News::End(Err(e)) => notify(e, Kind::Error),
+        }
+    }
 }
 
 /// A step of a job in progress: tray icon turns orange and the toast says it.
@@ -358,7 +370,7 @@ unsafe fn build_menu(rows: &[Row], picks: &mut Vec<Pick>) -> HMENU {
 fn show_menu(hwnd: HWND) {
     // Tasks and results come and go while it's open: a choice is for one that
     // was listed.
-    let rows = menu_rows(crate::tasks::running(), held::list());
+    let rows = menu_rows(tasks::running(), held::list());
     let mut picks = Vec::new();
     let picked = unsafe {
         let menu = build_menu(&rows, &mut picks);
@@ -452,7 +464,7 @@ impl Button {
 
 pub fn activate(button: Button) {
     match button {
-        Button::CancelTask(id) => crate::tasks::cancel(id),
+        Button::CancelTask(id) => tasks::cancel(id),
         Button::Settings(page) => show_settings(Some(page)),
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),

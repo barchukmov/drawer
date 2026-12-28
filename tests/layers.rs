@@ -209,8 +209,6 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("spotlight::sources", "spotlight::sources::texts", 1),
     ("spotlight::sources::everything", "tools", 2),
     ("spotlight::sources::texts", "icons", 1),
-    ("tasks", "toast", 4),
-    ("tasks", "ui", 5),
     ("tools", "main", 1),
     ("tools", "spotlight", 1),
     ("update", "ui", 2),
