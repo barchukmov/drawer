@@ -44,7 +44,7 @@ const STEPS: &[(&str, &[&str])] = &[
 ];
 
 /// Not of a search, though written as one of its steps.
-const NOT_A_SEARCH: &[(&str, &str)] = &[("engine::", "dictation"), ("engine::", "programs.rs"), ("engine::", "cleanup.rs"), ("engine::", "main.rs"), ("engine::", "tray/window.rs")];
+const NOT_A_SEARCH: &[(&str, &str)] = &[("engine::", "dictation"), ("engine::", "main.rs"), ("engine::", "tray/window.rs")];
 
 /// Files for tests alone.
 const FOR_TESTS: &[&str] = &["search/fake.rs", "spotlight/sources/open_only.rs"];

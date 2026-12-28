@@ -1133,6 +1133,13 @@ mod tests {
                 assert!(!code(page).contains(reads), "{reads}");
             }
         }
+        // The settings are read and saved there too, and what else a row shows is
+        // looked up on a worker.
+        for page in [include_str!("../settings_ui/mod.rs"), include_str!("../settings_ui/shortcuts.rs"), include_str!("../settings_ui/tools.rs"), include_str!("../settings_ui/fields.rs")] {
+            for reads in ["settings::load", "try_load(", "edit_confirmed(", "settings::edit(", "startup::enabled(", "elevate::status(", "crate::log::write"] {
+                assert!(!code(page).contains(reads), "{reads}");
+            }
+        }
         // The History reads the shortcuts on a worker, and only uses them here.
         let history = code(include_str!("../ui/history/pane.rs"));
         assert!(!history.contains("read_shortcuts(") && !history.contains("try_load(") && !history.contains("bias::"));
