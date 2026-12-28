@@ -119,8 +119,10 @@ fn fetch(run: Command, task: &Task) -> Result<PathBuf, Problem> {
         }
         ControlFlow::Continue(())
     };
+    // One job owns the entire tree. Let Helper capture the processes to wait
+    // on before killing them. A second job terminated by tasks::cancel can
+    // otherwise empty the first while descendants still hold file handles.
     let out = Helper::from_command(run)
-        .on_spawn(&|child| task.own(child))
         .on_line(Stream::Stdout, progress)
         .run(&|| task.canceled())
         .map_err(|e| media::unfinished(e, "yt-dlp"))?;
