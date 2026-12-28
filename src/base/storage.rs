@@ -258,7 +258,7 @@ fn write(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     cut::at(Step::Created)?;
     cut::half_written(file, bytes)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    cut::sync(file)
 }
 
 /// Where a save can be cut off.
@@ -284,6 +284,9 @@ mod cut {
     pub fn half_written(_: &mut File, _: &[u8]) -> io::Result<()> {
         Ok(())
     }
+    pub fn sync(file: &File) -> io::Result<()> {
+        file.sync_all()
+    }
 }
 
 /// For tests, here and of what's built on this: cuts off this thread's next
@@ -307,6 +310,17 @@ pub(crate) mod cut {
     thread_local! {
         static NEXT: Cell<Option<(Step, How)>> = const { Cell::new(None) };
         static AFTER: Cell<Option<(usize, How)>> = const { Cell::new(None) };
+        static UNSYNCED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// This thread doesn't wait for the disk any more. No test sees the
+    /// difference, but one that saves thousands of times takes minutes.
+    pub fn dont_sync() {
+        UNSYNCED.set(true);
+    }
+
+    pub fn sync(file: &File) -> io::Result<()> {
+        if UNSYNCED.get() { Ok(()) } else { file.sync_all() }
     }
 
     pub fn next(step: Step, how: How) {

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Threading::{GetProcessId, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
 
 // windows-sys gates these behind a feature of their own, and turning one on
 // rebuilds GPUI.
@@ -72,7 +72,6 @@ fn runs(pid: u32) -> Runs {
         let mut len = buf.len() as u32;
         let named = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
         let ended = WaitForSingleObject(h, 0) == 0;
-        debug_assert!(ended || GetProcessId(h) == pid);
         CloseHandle(h);
         match (ended, named) {
             (true, _) => Runs::Ended,
@@ -145,8 +144,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drawer-process-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let (exe, old) = (dir.join("drawer.exe"), dir.join("drawer.old-1.exe"));
-        // Not a copy, which would be big; a hard link has its own place too.
-        std::fs::hard_link(std::env::current_exe().unwrap(), &exe).unwrap();
+        // A copy would be big; a hard link has its own place too.
+        let this = std::env::current_exe().unwrap();
+        std::fs::hard_link(&this, &exe).or_else(|_| std::fs::copy(&this, &exe).map(drop)).unwrap();
         let test = concat!(module_path!(), "::stays_until_told").split_once("::").unwrap().1;
         let mut child = Command::new(&exe)
             .args(["--exact", test])

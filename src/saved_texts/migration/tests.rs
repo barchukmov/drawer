@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::LazyLock;
 
 /// In the order they're put in place.
 const FOUR: [&str; 4] = [INDEX, BIAS, HISTORY, INI];
@@ -61,8 +63,11 @@ fn live(root: &Path) -> Tree {
     all
 }
 
+/// A folder of its own: tests run side by side.
 fn copy(from: &Tree, name: &str) -> Temp {
-    let t = folder(name);
+    cut::dont_sync(); // but the one in another process does
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let t = folder(&format!("{name}-{}", MADE.fetch_add(1, Relaxed)));
     for (f, bytes) in from {
         let to = t.0.join(f);
         fs::create_dir_all(to.parent().unwrap()).unwrap();
@@ -104,7 +109,12 @@ fn by_order(root: &Path) -> Tree {
 
 /// Every kind of item and reference, and the same words where they mean nothing.
 fn everything() -> Tree {
-    let t = folder("move-fixture");
+    static ONCE: LazyLock<Tree> = LazyLock::new(make_everything);
+    ONCE.clone()
+}
+
+fn make_everything() -> Tree {
+    let t = copy(&Tree::new(), "move-fixture");
     let saved = t.0.join(SAVED);
     let kept = |name: &str, new| {
         let (text, copy) = store::made(clips::write_to(new, saved.clone()).unwrap());
@@ -143,11 +153,14 @@ fn everything() -> Tree {
 }
 
 /// What an uninterrupted move of that comes to.
-fn moved(before: &Tree) -> Tree {
-    let t = copy(before, "move-whole");
-    let Outcome::Moved(m) = run(&t.0) else { panic!() };
-    assert_eq!((m.items, m.missing), (8, 3));
-    by_order(&t.0)
+fn moved() -> Tree {
+    static ONCE: LazyLock<Tree> = LazyLock::new(|| {
+        let t = copy(&everything(), "move-whole");
+        let Outcome::Moved(m) = run(&t.0) else { panic!() };
+        assert_eq!((m.items, m.missing), (8, 3));
+        by_order(&t.0)
+    });
+    ONCE.clone()
 }
 
 fn kind(o: Outcome) -> &'static str {
@@ -223,68 +236,83 @@ fn everything_moves_and_what_points_at_it_follows() {
     assert!(tree(root) == now);
 }
 
+/// Calls `one` for each step it can be cut off at, in both ways, until it says
+/// there was no such step. Some at a time, each on a thread of its own, as
+/// that's what `cut` goes by.
+fn every_step(one: impl Fn(How, usize) -> bool + Sync) {
+    const AT_ONCE: usize = 4;
+    let one = &one;
+    std::thread::scope(|s| {
+        for how in [How::Kill, How::Error] {
+            for from in 0..AT_ONCE {
+                s.spawn(move || (from..).step_by(AT_ONCE).take_while(|step| one(how, *step)).count());
+            }
+        }
+    });
+}
+
 /// Cuts it off at every step there is, in two ways, and once more while it goes
 /// on. Whatever was reached, the next start comes to the same files.
 #[test]
 fn cut_off_anywhere_it_comes_to_the_same() {
     let before = everything();
-    let whole = moved(&before);
+    let whole = moved();
     let four = |all: &Tree| FOUR.map(|f| all.get(f).cloned());
     let old = four(&before);
     let ids = |root: &Path| store::read(&root.join(SAVED)).unwrap().map(|all| all.into_iter().map(|t| t.id).collect::<Vec<_>>());
-    for how in [How::Kill, How::Error] {
-        let mut begun = 0;
-        for step in 0.. {
-            let t = copy(&before, "move-cut");
-            let root = &t.0;
-            cut::after(step, how);
-            let first = start(root);
-            if cut::not_reached() {
-                assert!(matches!(first, Some(Outcome::Moved(_))));
-                assert!(step > 60 && begun > 15, "{step} {begun}");
-                break;
-            }
-            let at = format!("{how:?} at {step}");
-            assert!(matches!(first, None | Some(Outcome::Blocked { .. })), "{at}: {first:?}");
-            let journal = mover(root).journal().unwrap();
-            let done = journal.as_ref().is_some_and(|j| j.state == State::Done);
-            assert_eq!(writable(root), done, "{at}");
-            // They go in order, and each is whole.
-            let now = four(&live(root));
-            let new = now.iter().zip(&old).take_while(|(now, old)| now != old).count();
-            assert!(now[new..] == old[new..] && (new == 0 || journal.is_some()), "{at}");
-            let first_backup = journal.as_ref().map(|j| {
-                begun += 1;
-                let name = j.backup.clone().unwrap();
-                assert!(Backup::open(root, &name).unwrap().set().unwrap().ini == old[3], "{at}");
-                (tree(&root.join(FOLDER).join(&name)), name)
-            });
-            let seen = ids(root);
-            // Who only reads gets all of it, whatever there is so far.
-            let view = mover(root).view().unwrap();
-            assert_eq!(view.is_some(), journal.is_some() && !done, "{at}");
-
-            cut::after(step * 7 % 50, how);
-            start(root);
-            cut::not_reached();
-            let last = run(root);
-            assert!(matches!(last, Outcome::Moved(_) | Outcome::Done), "{at}: {last:?}");
-            assert!(by_order(root) == whole, "{at}");
-            assert!(seen.is_none() || seen == ids(root), "{at}");
-            if let Some(v) = view {
-                let now = live(root);
-                assert!(v.files.ini.as_ref() == now.get(INI) && v.files.bias.as_ref() == now.get(BIAS) && v.files.history.as_ref() == now.get(HISTORY), "{at}");
-                assert_eq!(Some(v.items.iter().map(|t| t.id.clone()).collect()), ids(root), "{at}");
-            }
-            if let Some((was, name)) = first_backup {
-                assert!(tree(&root.join(FOLDER).join(&name)) == was, "{at}");
-                assert_eq!(mover(root).journal().unwrap().unwrap().backup, Some(name), "{at}");
-            }
-            assert!(writable(root));
-            let now = tree(root);
-            assert!(matches!(run(root), Outcome::Done) && tree(root) == now, "{at}");
+    let begun = AtomicUsize::new(0);
+    every_step(|how, step| {
+        let t = copy(&before, "move-cut");
+        let root = &t.0;
+        cut::after(step, how);
+        let first = start(root);
+        if cut::not_reached() {
+            assert!(matches!(first, Some(Outcome::Moved(_))));
+            assert!(step > 60, "{step}");
+            return false;
         }
-    }
+        let at = format!("{how:?} at {step}");
+        assert!(matches!(first, None | Some(Outcome::Blocked { .. })), "{at}: {first:?}");
+        let journal = mover(root).journal().unwrap();
+        let done = journal.as_ref().is_some_and(|j| j.state == State::Done);
+        assert_eq!(writable(root), done, "{at}");
+        // They go in order, and each is whole.
+        let now = four(&live(root));
+        let new = now.iter().zip(&old).take_while(|(now, old)| now != old).count();
+        assert!(now[new..] == old[new..] && (new == 0 || journal.is_some()), "{at}");
+        let first_backup = journal.as_ref().map(|j| {
+            begun.fetch_add(1, Relaxed);
+            let name = j.backup.clone().unwrap();
+            assert!(Backup::open(root, &name).unwrap().set().unwrap().ini == old[3], "{at}");
+            (tree(&root.join(FOLDER).join(&name)), name)
+        });
+        let seen = ids(root);
+        // Who only reads gets all of it, whatever there is so far.
+        let view = mover(root).view().unwrap();
+        assert_eq!(view.is_some(), journal.is_some() && !done, "{at}");
+
+        cut::after(step * 7 % 50, how);
+        start(root);
+        cut::not_reached();
+        let last = run(root);
+        assert!(matches!(last, Outcome::Moved(_) | Outcome::Done), "{at}: {last:?}");
+        assert!(by_order(root) == whole, "{at}");
+        assert!(seen.is_none() || seen == ids(root), "{at}");
+        if let Some(v) = view {
+            let now = live(root);
+            assert!(v.files.ini.as_ref() == now.get(INI) && v.files.bias.as_ref() == now.get(BIAS) && v.files.history.as_ref() == now.get(HISTORY), "{at}");
+            assert_eq!(Some(v.items.iter().map(|t| t.id.clone()).collect()), ids(root), "{at}");
+        }
+        if let Some((was, name)) = first_backup {
+            assert!(tree(&root.join(FOLDER).join(&name)) == was, "{at}");
+            assert_eq!(mover(root).journal().unwrap().unwrap().backup, Some(name), "{at}");
+        }
+        assert!(writable(root));
+        let now = tree(root);
+        assert!(matches!(run(root), Outcome::Done) && tree(root) == now, "{at}");
+        true
+    });
+    assert!(begun.into_inner() > 30);
 }
 
 const CHILD: &str = "DRAWER_MOVE_CHILD";
@@ -303,7 +331,7 @@ fn moves_in_another_process() {
 fn a_process_that_ends_leaves_nothing_in_the_way() {
     use std::os::windows::process::CommandExt as _;
     let before = everything();
-    let whole = moved(&before);
+    let whole = moved();
     let test = concat!(module_path!(), "::moves_in_another_process").split_once("::").unwrap().1;
     for step in (3..).step_by(9) {
         let t = copy(&before, "move-ended");
@@ -410,23 +438,30 @@ fn files_that_are_not_there_stay_so() {
     assert!(!writable(&t.0) && matches!(run(&t.0), Outcome::Done) && live(&t.0) == now && writable(&t.0));
 }
 
-/// Moves until the first `n` files are in place, and stops there.
-fn part_moved(before: &Tree, n: usize) -> Temp {
-    for step in 0.. {
-        let t = copy(before, "move-part");
-        cut::after(step, How::Kill);
-        assert!(start(&t.0).is_none());
-        if mover(&t.0).journal().unwrap().is_some_and(|j| j.published.len() == n) {
-            return t;
+/// `everything` moved until its first `n` files are in place, and stopped there.
+fn part_moved(n: usize) -> Temp {
+    static ONCE: LazyLock<Vec<Tree>> = LazyLock::new(|| {
+        let mut parts = Vec::new();
+        for step in 0.. {
+            let t = copy(&everything(), "move-part");
+            cut::after(step, How::Kill);
+            assert!(start(&t.0).is_none());
+            if mover(&t.0).journal().unwrap().is_some_and(|j| j.published.len() == parts.len()) {
+                parts.push(tree(&t.0));
+                if parts.len() == 5 {
+                    break;
+                }
+            }
         }
-    }
-    unreachable!()
+        parts
+    });
+    copy(&ONCE[n], "move-part-of")
 }
 
 #[test]
 fn nobody_else_can_be_writing() {
     let before = everything();
-    let whole = moved(&before);
+    let whole = moved();
     let t = copy(&before, "move-alone");
     let root = &t.0;
     let unchanged = || assert!(live(root) == before && mover(root).journal().unwrap().is_none());
@@ -481,9 +516,8 @@ fn who_waited_gets_the_new_files() {
 
 #[test]
 fn until_it_is_done_nobody_writes_but_all_can_read() {
-    let before = everything();
     for n in 0..=4 {
-        let t = part_moved(&before, n);
+        let t = part_moved(n);
         let now = tree(&t.0);
         // Also not a build that wouldn't begin it.
         for file in FOUR.map(|f| t.0.join(f)) {
@@ -505,10 +539,9 @@ fn until_it_is_done_nobody_writes_but_all_can_read() {
 
 #[test]
 fn a_file_that_cannot_be_replaced_waits_for_the_next_start() {
-    let before = everything();
-    let whole = moved(&before);
+    let whole = moved();
     for (n, file) in [(1, BIAS), (2, HISTORY), (3, INI)] {
-        let t = part_moved(&before, n);
+        let t = part_moved(n);
         let held = File::options().read(true).share_mode(1).open(t.0.join(file)).unwrap(); // others may read it
         let o = run(&t.0);
         assert_eq!(button(&o), Some(Button::RestoreSaved));
@@ -523,11 +556,11 @@ fn a_file_that_cannot_be_replaced_waits_for_the_next_start() {
 #[test]
 fn what_someone_else_wrote_is_not_written_over() {
     let before = everything();
-    let whole = moved(&before);
+    let whole = moved();
     let view = before.keys().find(|f| f.ends_with(".view.png")).unwrap();
     for n in 0..=4 {
         for (i, file) in FOUR.into_iter().chain([&**view]).enumerate() {
-            let t = part_moved(&before, n);
+            let t = part_moved(n);
             fs::write(t.0.join(file), "theirs").unwrap();
             let now = live(&t.0);
             assert_eq!(kind(run(&t.0)), "files changed meanwhile", "{file} after {n}");
@@ -543,7 +576,7 @@ fn what_someone_else_wrote_is_not_written_over() {
         }
     }
     // A file that's only gone comes back.
-    let t = part_moved(&before, 1);
+    let t = part_moved(1);
     fs::remove_file(t.0.join(view)).unwrap();
     assert!(matches!(run(&t.0), Outcome::Moved(_)) && by_order(&t.0) == whole);
 }
@@ -553,7 +586,7 @@ fn a_damaged_backup_or_journal_stops_everything() {
     let before = everything();
     for n in [0, 2, 4] {
         for file in ["manifest.json", INI, HISTORY] {
-            let t = part_moved(&before, n);
+            let t = part_moved(n);
             let kept = t.0.join(FOLDER).join(&backups(&t.0)[0]).join(file);
             let bytes = fs::read(&kept).unwrap();
             for bad in [None, Some(&bytes[..bytes.len() - 1])] {
@@ -570,7 +603,7 @@ fn a_damaged_backup_or_journal_stops_everything() {
             fs::write(&kept, bytes).unwrap();
             assert!(matches!(run(&t.0), Outcome::Moved(_)));
         }
-        let t = part_moved(&before, n);
+        let t = part_moved(n);
         let journal = t.0.join(gate::JOURNAL);
         let good = fs::read(&journal).unwrap();
         let held = File::options().read(true).share_mode(0).open(&journal).unwrap();
@@ -600,7 +633,7 @@ fn a_damaged_backup_or_journal_stops_everything() {
 #[test]
 fn the_backup_goes_back() {
     let before = everything();
-    let whole = moved(&before);
+    let whole = moved();
     // From the end of the move with changes since, and from the middle of it.
     let done = copy(&before, "move-back-from");
     assert!(matches!(run(&done.0), Outcome::Moved(_)));
@@ -609,48 +642,46 @@ fn the_backup_goes_back() {
     s.remove(image.as_str()).outcome.whole().unwrap();
     s.save(store::Name::Typed("since".into()), store::What::Copied(formatted("later"))).outcome.whole().unwrap();
     fs::write(done.0.join(HISTORY), "1\t\tsince\n").unwrap();
-    for (at_end, from) in [(true, done), (false, part_moved(&before, 2))] {
+    for (at_end, from) in [(true, done), (false, part_moved(2))] {
         let (later, first) = (live(&from.0), backups(&from.0)[0].clone());
         let (from, original) = (tree(&from.0), tree(&from.0.join(FOLDER).join(&first)));
-        for how in [How::Kill, How::Error] {
-            for step in 0.. {
-                let t = copy(&from, "move-back");
-                let root = &t.0;
-                cut::after(step, how);
-                let result = restore(root);
-                let reached = !cut::not_reached();
-                let at = format!("{at_end}, {how:?} at {step}");
-                assert_eq!(matches!(result, Some(Ok(()))), !reached, "{at}");
-                // A start goes on with it, also of a build that moves nothing,
-                // and so does asking for it again.
-                match mover(root).journal().unwrap().unwrap().state {
-                    State::Restored => {}
-                    State::Restoring if step % 3 < 2 => assert!(matches!(mover(root).run(step % 3 == 0, || true), Outcome::Restored), "{at}"),
-                    _ => mover(root).restore().unwrap(),
-                }
-                let mut now = live(root);
-                assert!(!now.contains_key(INDEX));
-                now.retain(|f, _| before.contains_key(f) || !later.contains_key(f)); // files of newer items stay
-                assert!(now == before, "{at}");
-                // An old build can write them again, and one that moves them not.
-                assert!(!writable(root) && storage::edit(&root.join(INI), |_| Err("reached".into())).unwrap_err().to_string() == "reached");
-                assert!(matches!(mover(root).run(false, || panic!()), Outcome::Off));
-                assert!(tree(&root.join(FOLDER).join(&first)) == original, "{at}");
-                // What the user had meanwhile.
-                let kept = backups(root).iter().filter(|b| b.contains("before restoring")).filter_map(|b| Backup::open(root, b).ok()).last().unwrap();
-                assert!(kept.attachments().chain(FOUR).all(|f| kept.get(f).unwrap().as_ref() == later.get(f)), "{at}");
-                assert_eq!(kept.attachments().count(), later.keys().filter(|f| f.starts_with(SAVED) && *f != INDEX).count());
-                if !reached {
-                    assert!(step > 30, "{step}");
-                    // And it can all be done again.
-                    assert!(matches!(run(root), Outcome::Moved(_)));
-                    let mut again = by_order(root);
-                    again.retain(|f, _| whole.contains_key(f));
-                    assert!(again == whole && backups(root).len() == 3);
-                    break;
-                }
+        every_step(|how, step| {
+            let t = copy(&from, "move-back");
+            let root = &t.0;
+            cut::after(step, how);
+            let result = restore(root);
+            let reached = !cut::not_reached();
+            let at = format!("{at_end}, {how:?} at {step}");
+            assert_eq!(matches!(result, Some(Ok(()))), !reached, "{at}");
+            // A start goes on with it, also of a build that moves nothing,
+            // and so does asking for it again.
+            match mover(root).journal().unwrap().unwrap().state {
+                State::Restored => {}
+                State::Restoring if step % 3 < 2 => assert!(matches!(mover(root).run(step % 3 == 0, || true), Outcome::Restored), "{at}"),
+                _ => mover(root).restore().unwrap(),
             }
-        }
+            let mut now = live(root);
+            assert!(!now.contains_key(INDEX));
+            now.retain(|f, _| before.contains_key(f) || !later.contains_key(f)); // files of newer items stay
+            assert!(now == before, "{at}");
+            // An old build can write them again, and one that moves them not.
+            assert!(!writable(root) && storage::edit(&root.join(INI), |_| Err("reached".into())).unwrap_err().to_string() == "reached");
+            assert!(matches!(mover(root).run(false, || panic!()), Outcome::Off));
+            assert!(tree(&root.join(FOLDER).join(&first)) == original, "{at}");
+            // What the user had meanwhile.
+            let kept = backups(root).iter().filter(|b| b.contains("before restoring")).filter_map(|b| Backup::open(root, b).ok()).last().unwrap();
+            assert!(kept.attachments().chain(FOUR).all(|f| kept.get(f).unwrap().as_ref() == later.get(f)), "{at}");
+            assert_eq!(kept.attachments().count(), later.keys().filter(|f| f.starts_with(SAVED) && *f != INDEX).count());
+            if !reached {
+                assert!(step > 30, "{step}");
+                // And it can all be done again.
+                assert!(matches!(run(root), Outcome::Moved(_)));
+                let mut again = by_order(root);
+                again.retain(|f, _| whole.contains_key(f));
+                assert!(again == whole && backups(root).len() == 3);
+            }
+            reached
+        });
     }
     let t = copy(&before, "move-back-none");
     assert_eq!(mover(&t.0).restore().unwrap_err().kind, "nothing to restore");
@@ -689,7 +720,7 @@ fn the_gate_has_the_same_words() {
 /// The log gets what happened, and nothing of what it happened to.
 #[test]
 fn the_log_names_nothing() {
-    let t = part_moved(&everything(), 2);
+    let t = part_moved(2);
     fs::write(t.0.join(INI), "hush").unwrap();
     let blocked = run(&t.0);
     let nowhere = mover(&t.0.join(INI).join("hush")).lock().err().unwrap(); // in a file
