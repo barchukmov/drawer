@@ -388,6 +388,10 @@ pub fn run(show: Option<Mode>) {
             is_resizable: false,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
+            // Every size it's given is drawn at once (`super::glide`). Without the
+            // focus, or saving power, GPUI would leave out some of those frames.
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
             ..Default::default()
         };
         let opening = open_window(options, cx, move |window, cx| {

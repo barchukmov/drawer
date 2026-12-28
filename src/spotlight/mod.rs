@@ -319,6 +319,80 @@ fn between(a: [i32; 4], b: [i32; 4], t: f32) -> [i32; 4] {
     std::array::from_fn(|i| a[i] + ((b[i] - a[i]) as f32 * t).round() as i32)
 }
 
+/// What a change of size is done to: the window, or a test's.
+trait Resized {
+    fn is_visible(&self) -> bool;
+    /// Ready at the start of the screen's next frame.
+    async fn next_frame(&self);
+    /// How far it is by now, 0 to 1.
+    fn progress(&self) -> f32;
+    fn place(&self, to: [i32; 4]);
+    /// Draws what's in it, at the size it has now, before this returns.
+    fn draw(&self);
+}
+
+/// Goes `from` one rectangle `to` the other, or there at once if it's hidden.
+///
+/// The window is transparent: its outline and rounded corners are only drawn, so
+/// they're where they belong once there's a frame of that size. Each size is drawn
+/// in the same step, not when Windows gets to it: a paint waits for all that was
+/// sent to the thread, and as the window opens or switches that's what was read
+/// for it. The window would be ahead of its corners meanwhile, and cut them off.
+async fn resize(window: &impl Resized, from: [i32; 4], to: [i32; 4]) {
+    loop {
+        if !window.is_visible() {
+            return window.place(to);
+        }
+        window.next_frame().await;
+        let t = window.progress().min(1.);
+        window.place(between(from, to, t));
+        window.draw();
+        if t >= 1. {
+            return;
+        }
+    }
+}
+
+struct Gliding {
+    h: HWND,
+    since: std::time::Instant,
+    ex: gpui_kit::BackgroundExecutor,
+}
+
+impl Resized for Gliding {
+    fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.h) != 0 }
+    }
+
+    async fn next_frame(&self) {
+        self.ex
+            .spawn(async {
+                if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+            })
+            .await;
+    }
+
+    fn progress(&self) -> f32 {
+        self.since.elapsed().as_secs_f32() / GLIDE
+    }
+
+    fn place(&self, [x, y, w, height]: [i32; 4]) {
+        unsafe { SetWindowPos(self.h, std::ptr::null_mut(), x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    fn draw(&self) {
+        draw_now(self.h);
+    }
+}
+
+/// Has GPUI draw the window before this returns, if it changed. Nothing happens to
+/// a hidden one. As WM_SIZE, WM_PAINT takes the app: not from inside a GPUI update.
+fn draw_now(h: HWND) {
+    unsafe { RedrawWindow(h, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_UPDATENOW) };
+}
+
 /// Gives the window a logical `size` over a few frames, its top edge where it
 /// is and centred; at once if it's hidden. Dropping the future
 /// stops it. SetWindowPos sends WM_SIZE: not from inside a GPUI update.
@@ -327,7 +401,6 @@ pub async fn glide(size: (f32, f32), ex: gpui_kit::BackgroundExecutor) {
     if h.is_null() {
         return;
     }
-    let place = |[x, y, w, height]: [i32; 4]| unsafe { SetWindowPos(h, std::ptr::null_mut(), x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE) };
     let (from, to) = unsafe {
         let r = window_rect(h);
         let (dpi, frame) = (GetDpiForWindow(h), frame_of(h));
@@ -335,27 +408,8 @@ pub async fn glide(size: (f32, f32), ex: gpui_kit::BackgroundExecutor) {
         let work = work_area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
         ([r.left, r.top, r.right - r.left, r.bottom - r.top], [centred(work, w), r.top.min(work.bottom - height).max(work.top), w, height])
     };
-    if from == to {
-        return;
-    }
-    let start = std::time::Instant::now();
-    loop {
-        if unsafe { IsWindowVisible(h) } == 0 {
-            place(to);
-            return;
-        }
-        // Once per frame of the screen.
-        ex.spawn(async {
-            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
-                std::thread::sleep(std::time::Duration::from_millis(8));
-            }
-        })
-        .await;
-        let t = (start.elapsed().as_secs_f32() / GLIDE).min(1.);
-        place(between(from, to, t));
-        if t >= 1. {
-            return;
-        }
+    if from != to {
+        resize(&Gliding { h, since: std::time::Instant::now(), ex }, from, to).await;
     }
 }
 
@@ -383,6 +437,7 @@ pub fn show(h: HWND, size: (f32, f32)) {
         let x = centred(work, w);
         let y = y.min(work.bottom - height).max(work.top); // a tall one on a low screen
         SetWindowPos(h, HWND_TOPMOST, x, y, w, height, SWP_SHOWWINDOW);
+        draw_now(h); // else it has the frame of when it closed until the focus came
         BringWindowToTop(h);
         SetForegroundWindow(h);
     }
@@ -508,6 +563,69 @@ mod tests {
         assert_eq!((between(a, b, 0.), between(a, b, 1.)), (a, b));
         let steps: Vec<i32> = (0..=5).map(|i| between(a, b, i as f32 / 5.)[2]).collect();
         assert!(steps.is_sorted() && steps[1] - steps[0] > steps[5] - steps[4], "{steps:?}");
+    }
+
+    /// What was done to a window, in order. It gets there in four frames, and is
+    /// hidden after `shown` of them.
+    struct Steps {
+        done: std::cell::RefCell<Vec<Step>>,
+        frames: std::cell::Cell<u32>,
+        shown: u32,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Step {
+        /// Whatever else the thread has to do comes in here, and so does the screen.
+        Frame,
+        Place([i32; 4]),
+        Draw,
+    }
+
+    impl Resized for Steps {
+        fn is_visible(&self) -> bool {
+            self.frames.get() < self.shown
+        }
+
+        async fn next_frame(&self) {
+            self.frames.set(self.frames.get() + 1);
+            self.done.borrow_mut().push(Step::Frame);
+        }
+
+        fn progress(&self) -> f32 {
+            self.frames.get() as f32 / 4.
+        }
+
+        fn place(&self, to: [i32; 4]) {
+            self.done.borrow_mut().push(Step::Place(to));
+        }
+
+        fn draw(&self) {
+            self.done.borrow_mut().push(Step::Draw);
+        }
+    }
+
+    fn steps(from: [i32; 4], to: [i32; 4], shown: u32) -> Vec<Step> {
+        let window = Steps { done: Default::default(), frames: Default::default(), shown };
+        futures::executor::block_on(resize(&window, from, to));
+        window.done.into_inner()
+    }
+
+    /// The corners are drawn, the window isn't: neither is ever a frame ahead.
+    #[test]
+    fn every_size_is_drawn_before_the_next_frame() {
+        let (bar, history) = ([620, 200, 680, 58], [570, 200, 780, 520]);
+        for (from, to) in [(bar, history), (history, bar)] {
+            let want: Vec<Step> = (1..=4).flat_map(|i| [Step::Frame, Step::Place(between(from, to, i as f32 / 4.)), Step::Draw]).collect();
+            assert_eq!(steps(from, to, u32::MAX), want);
+            assert_eq!(want[10], Step::Place(to));
+        }
+    }
+
+    #[test]
+    fn a_window_that_hides_meanwhile_gets_its_size_at_once() {
+        let (from, to) = ([620, 200, 680, 58], [570, 200, 780, 520]);
+        assert_eq!(steps(from, to, 0), [Step::Place(to)]);
+        assert_eq!(steps(from, to, 1), [Step::Frame, Step::Place(between(from, to, 0.25)), Step::Draw, Step::Place(to)]);
     }
 
     #[test]
