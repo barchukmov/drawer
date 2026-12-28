@@ -783,3 +783,90 @@ fn a_refusal_in_the_log_quotes_nothing() {
         assert!(why.about(&Notes::NAMES).contains("secret") && !format!("{why:?}").contains("secret"));
     }
 }
+
+/// An entry whose files have a stem of their own, or that has none.
+#[derive(Clone, Debug, PartialEq)]
+struct Sheet {
+    id: String,
+    stem: Option<String>,
+}
+
+impl Record for Sheet {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn stem(&self) -> Option<&str> {
+        self.stem.as_deref()
+    }
+    fn to_json(&self) -> Value {
+        json!({"id": self.id, "stem": self.stem})
+    }
+    fn from_json(v: &Value, _: &Path) -> Option<Sheet> {
+        let stem = v.get("stem")?;
+        Some(Sheet { id: v["id"].as_str()?.into(), stem: if stem.is_null() { None } else { Some(stem.as_str()?.into()) } })
+    }
+}
+
+/// As the saved items', and with files that are set aside.
+struct Sheets<const ASIDE: bool>;
+
+impl<const ASIDE: bool> Policy for Sheets<ASIDE> {
+    type Record = Sheet;
+    const NAMES: Names = Names { one: "sheet", all: "the sheets" };
+    const FILES: &'static [&'static str] = &["txt"];
+    const REMOVAL: Removal = if ASIDE { Removal::SetAside } else { Removal::AfterSave };
+}
+
+#[test]
+fn files_go_when_the_last_entry_with_their_stem_does() {
+    fn write<const ASIDE: bool>(tx: &mut Tx<Sheets<ASIDE>>) -> Result<String, Refusal> {
+        let stem = tx.new_id();
+        tx.write_file(&stem, "txt", stem.as_bytes())?;
+        Ok(stem)
+    }
+    /// Another file for an entry.
+    fn swap<const ASIDE: bool>(c: &mut Collection<Sheets<ASIDE>>, id: &str) -> Result<String, Refusal> {
+        let change = c.edit(|tx| {
+            let stem = write(tx)?;
+            tx.update(id, |s| s.stem = Some(stem.clone()))?;
+            Ok(stem)
+        });
+        change.outcome.whole()
+    }
+    fn check<const ASIDE: bool>() {
+        let t = temp(&format!("stems-{ASIDE}"));
+        let mut c = open(&t, Sheets::<ASIDE>);
+        let there = |stem: &str| fs::read_to_string(t.0.join(format!("{stem}.txt"))).is_ok_and(|text| text == stem);
+        let both = c.edit(|tx| {
+            let stem = write(tx)?;
+            for id in ["1-1", "2-2"] {
+                tx.insert_last(Sheet { id: id.into(), stem: Some(stem.clone()) })?;
+            }
+            Ok(stem)
+        });
+        let first = both.outcome.whole().unwrap();
+        // The other one still has it.
+        let second = swap(&mut c, "1-1").unwrap();
+        assert!(there(&first) && there(&second));
+        // Refused, and cut off: both have what they had.
+        cut::next(Step::Synced, cut::How::Error);
+        assert!(swap(&mut c, "1-1").is_err());
+        assert_eq!((there(&first), there(&second), names(&t.0).len()), (true, true, 3));
+        killed(Step::Synced, || drop(swap(&mut c, "1-1")));
+        drop(c);
+        let mut c = open(&t, Sheets::<ASIDE>);
+        assert!(there(&first) && there(&second));
+        c.update("1-1", |s| s.stem = None).outcome.whole().unwrap();
+        assert_eq!((there(&first), there(&second)), (true, false));
+        c.remove("2-2").outcome.whole().unwrap();
+        assert!(!there(&first));
+        // One without files has none that could go, whatever its id is.
+        fs::write(t.0.join("1-1.txt"), "not its").unwrap();
+        c.remove("1-1").outcome.whole().unwrap();
+        assert!(t.0.join("1-1.txt").exists());
+        // A stem names files too.
+        assert!(!c.add(Sheet { id: "3-3".into(), stem: Some(r"..\x".into()) }, None).outcome.saved());
+    }
+    check::<false>();
+    check::<true>();
+}

@@ -102,6 +102,8 @@ const LAYERS: &[(&str, Layer)] = &[
     ("spotlight::sources::everything", Search),
 
     ("saved_texts", Collections),
+    ("saved_texts::legacy", Collections),
+    ("saved_texts::store", Collections),
     ("clipboard::store", Collections),
     ("clipboard::hash", Collections),
     ("dictation::store", Collections),

@@ -33,7 +33,7 @@ impl<R: Record> Rows<R> {
         let row: Value = serde_json::from_str(line).ok()?;
         let record = R::from_json(&row, dir)?;
         let id = record.id();
-        if !is_id(id) || !ids.insert(id.into()) {
+        if !is_id(id) || !record.stem().is_none_or(is_id) || !ids.insert(id.into()) {
             return None;
         }
         let known = record.to_json();
@@ -64,6 +64,11 @@ impl<R: Record> Rows<R> {
 
     pub fn get(&self, id: &str) -> Option<&R> {
         self.records.iter().find(|r| r.id() == id)
+    }
+
+    /// Whether the files with this stem are an entry's.
+    pub fn holds(&self, stem: &str) -> bool {
+        self.records.iter().any(|r| r.stem() == Some(stem))
     }
 }
 
