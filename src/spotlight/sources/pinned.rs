@@ -31,7 +31,9 @@ impl Pinned {
     }
 
     fn resolve(&self, saved: &ItemRef) -> Option<Item> {
-        if let Some((item, at)) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|c| c.get(&saved.id)) {
+        // Saved items are at hand, and Settings may just have changed one.
+        let kept = saved.source != crate::saved_texts::SOURCE;
+        if let Some((item, at)) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|c| c.get(&saved.id)).filter(|_| kept) {
             if at.elapsed() < FRESH {
                 return Some(item.clone());
             }
@@ -70,5 +72,23 @@ impl Source for Pinned {
     fn activate(&self, _item: &Item, _how: Activation) -> LaunchOutcome {
         // Items keep their own source's name, so this is never asked.
         LaunchOutcome::Failed("Pinned items open through their own source.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::registry::Registry;
+    use crate::saved_texts::{item, SavedText};
+    use crate::spotlight::links;
+    use crate::spotlight::sources::texts::Texts;
+
+    #[test]
+    fn a_saved_item_is_as_it_is_now() {
+        let r: &'static Registry = Box::leak(Box::default());
+        let found = |text: &str| Pinned::new(vec![Arc::new(Texts(vec![SavedText::plain("pinned test", text)], r))]).resolve(&item("pinned test")).unwrap();
+        assert!(links::of(&found("https://a.b")).is_some());
+        let now = found("hunter2");
+        assert!(now.cached && links::of(&now).is_none());
     }
 }

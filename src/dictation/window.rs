@@ -9,7 +9,7 @@ use crate::core::refs::Place;
 use crate::core::registry;
 use crate::icons::{bundled, icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
-use crate::spotlight::keys::{self, key, Can, Row};
+use crate::spotlight::keys::{self, key, Asks, Can, Row};
 use crate::spotlight::views::{ago, key_hint};
 use crate::{actions, bindings};
 use futures::channel::oneshot;
@@ -185,6 +185,9 @@ pub static ROWS: [Row<Target>; 5] = [
         offer: |t| (!t.working()).then(|| t.asks(Do::Remove, After::Changed)),
     },
 ];
+
+/// All that's offered here but Play asks the tray.
+static ASKS: Asks = Asks::new();
 
 fn offers(t: &Target) -> Vec<Offer> {
     keys::offers(registry::shared(), &ROWS, t)
@@ -403,7 +406,7 @@ impl Dictation {
             cx.notify();
         }
         let session = crate::spotlight::session();
-        let done = keys::work(&meta, work);
+        let done = ASKS.work(&meta, work);
         cx.spawn(async move |this, cx| {
             let result = done.await;
             if !session.is_current() {

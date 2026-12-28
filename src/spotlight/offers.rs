@@ -100,7 +100,7 @@ pub static ROWS: [Row<Target>; 11] = [
             let (address, title, read) = (links::of(&t.item)?, t.item.title.clone(), t.read);
             // The tray copies it, as it does everything.
             Some(Can::work(move || {
-                let (what, which) = address.copying(&title, read)?;
+                let (what, which) = address.copying(&title, read, saved_now)?;
                 crate::clipboard::ask(what, &which)?;
                 Ok(After::Hide)
             }))
