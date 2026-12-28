@@ -879,6 +879,12 @@ fn main() {
         return;
     }
 
+    // Before anything reads the settings, or can write a file.
+    let moved = saved_texts::migration::at_startup(|dir| platform::process::wait_until_alone(dir, std::time::Duration::from_secs(10), spotlight::close));
+    if matches!(moved, saved_texts::migration::Outcome::Elsewhere) {
+        return;
+    }
+
     unsafe {
         use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, ICC_HOTKEY_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
         use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE};
@@ -927,6 +933,9 @@ fn main() {
         } else if background {
             // At sign-in; started by hand, Settings opens instead.
             toast::show("Drawer Available", toast::Kind::News);
+        }
+        if let Some((text, kind)) = moved.notice() {
+            ui::notify(text, kind);
         }
         if open_settings {
             ui::open_settings();

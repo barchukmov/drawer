@@ -8,6 +8,10 @@ drawer-history.tmp
 drawer-history.lock
 drawer-bias.tmp
 drawer-bias.lock
+drawer-migration.json
+drawer-migration.lock
+drawer-migration.tmp
+/drawer-backup/
 drawer-searches.txt
 drawer-searches.tmp
 drawer-searches.lock

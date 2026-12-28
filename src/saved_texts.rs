@@ -8,14 +8,17 @@
 //! `clipboard\saved`, written once by whoever saves it.
 //!
 //! They're about to be a collection with ids of their own: `store` has it, and
-//! `legacy` reads what's here for the move. Neither is used yet.
+//! `legacy` reads what's here for the move, which is `migration`. That's off
+//! until nothing here is used any more.
 
 pub mod legacy;
+pub mod migration;
 pub mod store;
 
 pub use self::store::{dir, Kept};
+use crate::base::storage;
 use crate::clipboard::store::{self as clips, Copied, Entry};
-use crate::collections::Record as _;
+use crate::collections::{Policy as _, Record as _};
 use crate::core::content::Content;
 use crate::core::refs::ItemRef;
 use crate::settings::{Secret, Settings};
@@ -65,18 +68,31 @@ impl SavedText {
 
 /// Keeps an entry of the history. Copies files, so not for the UI thread.
 pub fn keep(e: &Entry) -> Result<(Secret, Option<Kept>), String> {
-    clips::copy_to(e, &clips::dir(), dir()).map(store::made)
+    writing(|| clips::copy_to(e, &clips::dir(), dir()).map(store::made))
 }
 
 /// Keeps something just copied, or dropped.
 pub fn keep_new(copied: Copied) -> Result<(Secret, Option<Kept>), String> {
-    clips::write_to(copied, dir()).map(store::made)
+    writing(|| clips::write_to(copied, dir()).map(store::made))
+}
+
+/// Writes or deletes files of items, but not while those are being moved.
+fn writing<T>(write: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::fs::create_dir_all(dir()).map_err(|e| format!("Could not create the saved items' folder: {e}"))?;
+    let _ours = storage::enter(&dir().join(store::Saved::LIST)).map_err(|e| e.about("the saved item"))?;
+    write()
 }
 
 /// Deletes the files of one that's no longer in the settings.
 pub fn discard(copy: Option<Kept>) {
     if let Some(copy) = copy {
-        std::thread::spawn(move || clips::delete_from(&copy.0, &dir()));
+        std::thread::spawn(move || {
+            // If that's refused, a file is left that nobody needs.
+            let _ = writing(|| {
+                clips::delete_from(&copy.0, &dir());
+                Ok(())
+            });
+        });
     }
 }
 

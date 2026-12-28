@@ -254,6 +254,12 @@ pub fn run(show: Option<Mode>) {
     if !super::find().is_null() {
         return; // already running
     }
+    // The tray starts this once the files are moved. Before, some could be the
+    // new ones and some the old.
+    if crate::base::gate::here().is_ok_and(|dir| crate::base::gate::busy(&dir)) {
+        crate::log!("search window: the saved items are being moved, so not now");
+        return;
+    }
     crate::settings::set(crate::settings::load());
     // Read the installed apps now, so they're ready by the first search.
     super::sources::apps::prewarm();

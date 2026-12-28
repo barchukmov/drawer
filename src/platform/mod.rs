@@ -5,6 +5,7 @@ pub mod com;
 pub mod fake;
 pub mod images;
 pub mod png;
+pub mod process;
 pub mod shell;
 pub mod wait;
 pub mod window;

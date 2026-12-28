@@ -30,6 +30,8 @@ pub enum Button {
     ShowFile(PathBuf),
     CancelTask(TaskId),
     CopyHeld(HeldId),
+    /// The files as they were before the saved items were moved.
+    RestoreSaved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

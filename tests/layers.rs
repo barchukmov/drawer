@@ -103,6 +103,7 @@ const LAYERS: &[(&str, Layer)] = &[
 
     ("saved_texts", Collections),
     ("saved_texts::legacy", Collections),
+    ("saved_texts::migration::**", Collections),
     ("saved_texts::store", Collections),
     ("clipboard::store", Collections),
     ("clipboard::hash", Collections),

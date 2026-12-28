@@ -211,7 +211,8 @@ impl<P: Policy> Collection<P> {
         let mut written = saved.is_ok();
         match saved {
             Ok(()) => wanted = None,
-            Err(StorageError::Refused(_)) => {}
+            Err(StorageError::Refused(why)) if why.is_empty() => {} // `refused` says why
+            Err(StorageError::Refused(why)) => refused = Some(why.into()), // nobody may write it now
             Err(e) => {
                 refresh |= matches!(e, StorageError::Read { .. });
                 refused = Some(self.unread(e));
