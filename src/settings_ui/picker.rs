@@ -4,24 +4,20 @@
 use super::fields::pick_path;
 use crate::core::refs::ItemRef;
 use crate::icons::icon;
-use crate::search::engine;
-use crate::search::rank::{Ranked, Relevance};
-use crate::search::registry::Sources;
-use crate::spotlight::sources;
-use crate::spotlight::view::Views;
+use crate::base::notices::Problem;
+use crate::core::commands::After;
+use crate::search::rank::Ranked;
+use crate::search::session::{Eligible, Session, Step};
 use crate::spotlight::views;
 use crate::ui::list::{Change, List, Owner, Policy};
+use crate::ui::searching::{bottom, Bottom, Searcher};
 use gpui_kit::component::{button::Button, h_flex, input::Input, notification::Notification, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 const LIMIT: usize = 50;
-/// Of the results, from the best down, to see whether they're still there.
-const LOOKED_UP: usize = 3 * LIMIT;
 
 type Done<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
@@ -51,7 +47,16 @@ pub(super) trait Choices: Sized + 'static {
     fn search(picker: &mut Picker<Self>, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>);
     fn row(&self, item: &Self::Row, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement;
     fn selected(&mut self) {}
-    fn confirm(&mut self, _list: &List<Self::Row>, _window: &mut Window, _cx: &mut App) {}
+    /// Enter, or a click on a row.
+    fn confirm(_picker: &mut Picker<Self>, _window: &mut Window, _cx: &mut Context<Picker<Self>>) {}
+    /// What's under the rows: `warning` is why some may be missing.
+    fn bottom(_picker: &Picker<Self>, warning: Option<String>, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        warning.map(|e| message(e, cx).into_any_element())
+    }
+}
+
+fn message(warning: String, cx: &App) -> Div {
+    crate::spotlight::chrome::message("triangle-alert", warning, cx)
 }
 
 impl<D: Choices> Owner for Picker<D> {
@@ -80,7 +85,7 @@ impl<D: Choices> Owner for Picker<D> {
     }
 
     fn clicked(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.choices.confirm(&self.list, window, cx);
+        D::confirm(self, window, cx);
     }
 }
 
@@ -88,11 +93,12 @@ impl<D: Choices> Render for Picker<D> {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let input = Input::new(&self.list.input).prefix(icon("search").text_color(cx.theme().muted_foreground)).cleanable(true).p_0().appearance(false);
         let rows = self.list.view("choices", "search", D::EMPTY, cx);
+        let bottom = D::bottom(self, self.list.warning().map(String::from), cx);
         v_flex()
             .size_full()
             .child(div().px_2().border_b_1().border_color(cx.theme().border).child(input))
             .child(div().flex_1().min_h_0().child(rows))
-            .children(self.list.warning().map(|e| crate::spotlight::chrome::message("triangle-alert", e.to_owned(), cx)))
+            .children(bottom)
     }
 }
 
@@ -118,7 +124,7 @@ pub(super) fn open<D: Choices>(
                 "escape" => {}
                 "enter" => {
                     cx.stop_propagation();
-                    picker.choices.confirm(&picker.list, window, cx);
+                    D::confirm(picker, window, cx);
                 }
                 key => picker.navigate(key, window, cx),
             });
@@ -145,51 +151,52 @@ pub(super) fn open<D: Choices>(
 
 /// Opens the item picker. It offers what the search bar finds, as long as
 /// its id passes `accept` and its source can bring it back by id (the tray
-/// opens saved items that way).
+/// opens saved items that way). It's the same search as the bar's (`Session`),
+/// and helps a source that couldn't answer the same way.
 pub fn pick_item(accept: fn(&str) -> bool, window: &mut Window, cx: &mut App, done: impl Fn(ItemRef, &mut Window, &mut App) + 'static) {
-    let items = Items { views: views::standard(), accept, stale: false, enter: false, cancel: Arc::default(), done: Rc::new(done) };
+    let items = Items { session: Session::new(LIMIT, Eligible::Lasting(accept)), done: Rc::new(done) };
     open(items, vec![], "Search apps, files and folders", None, window, cx);
 }
 
 struct Items {
-    views: Views,
-    accept: fn(&str) -> bool,
-    /// The rows are still for the query before the one in the box.
-    stale: bool,
-    /// Enter was pressed meanwhile: pick the top result once it's there.
-    enter: bool,
-    cancel: Arc<AtomicBool>,
+    session: Session<()>,
     done: Done<ItemRef>,
 }
 
-impl Drop for Items {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
+impl Searcher for Picker<Items> {
+    type Press = ();
 
-/// The best of what the sources answered so far that can be picked. Reads
-/// the disk (`resolve`): off the UI thread.
-fn best(text: &str, answered: &engine::Answers, all: &Sources, accept: fn(&str) -> bool, cancel: &AtomicBool) -> engine::Outcome {
-    let looked = Cell::new(0);
-    let outcome = engine::merge(text, answered.iter().flatten(), all, &Relevance, LIMIT, |i| {
-        // Many may be gone, or on a drive that's slow to say so.
-        if cancel.load(Ordering::Relaxed) || looked.get() >= LOOKED_UP || !accept(&i.id) {
-            return false;
+    fn session(&mut self) -> &mut Session<()> {
+        &mut self.choices.session
+    }
+
+    fn step(&mut self, Step { show, act }: Step<()>, window: &mut Window, cx: &mut Context<Self>) {
+        let session = &self.choices.session;
+        if let Some(show) = show {
+            let change = if show.fresh { Change::Reset(None) } else { Change::Refresh };
+            self.list.results(show.rows, &session.says(), change);
         }
-        looked.set(looked.get() + 1);
-        all.is_lasting(i)
-    });
-    if !outcome.errors.is_empty() {
-        crate::log!("settings picker: {} search errors", outcome.errors.len());
+        let searching = session.is_searching();
+        self.list.input.update(cx, |input, cx| input.set_loading(searching, window, cx));
+        cx.notify();
+        if act.is_none() {
+            return;
+        }
+        match self.list.current() {
+            Some(item) => finish(ItemRef { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() }, &self.choices.done, window, cx),
+            None => _ = self.mend(window, cx), // as the bar's
+        }
     }
-    outcome
-}
 
-impl Items {
-    fn pick(&self, item: &Ranked, window: &mut Window, cx: &mut App) {
-        let saved = ItemRef { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
-        finish(saved, &self.done, window, cx);
+    fn mended(&mut self, result: Result<After, Problem>, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(After::Stay) => {}
+            Ok(_) => {
+                let query = self.choices.session.query().to_string();
+                self.search = self.find(query, window, cx);
+            }
+            Err(e) => window.push_notification(Notification::error(crate::base::redact::text(&e.text)), cx),
+        }
     }
 }
 
@@ -202,77 +209,34 @@ impl Choices for Items {
     }
 
     fn search(picker: &mut Picker<Self>, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let d = &mut picker.choices;
-        d.cancel.store(true, Ordering::Relaxed);
-        picker.search = None;
-        let cancel = Arc::new(AtomicBool::new(false));
-        d.cancel = cancel.clone();
-        d.enter = false;
-        let text = query.to_string();
-        d.stale = !text.is_empty();
-        picker.list.follow();
-        picker.list.input.update(cx, |input, cx| input.set_loading(d.stale, window, cx));
-        if text.is_empty() {
-            picker.list.replace(vec![], Change::Reset(None));
-            return;
+        picker.search = picker.find(query.to_string(), window, cx);
+        if picker.choices.session.is_stale() {
+            picker.list.follow();
         }
-        let accept = d.accept;
-        picker.search = Some(cx.spawn_in(window, async move |list, cx| {
-            let bg = cx.background_executor().clone();
-            let all = bg.spawn(async { sources::all(&crate::settings::load()) }).await;
-            let mut search = engine::Search::new(all.clone(), text.clone(), engine::candidates(LIMIT), cancel.clone(), bg.clone());
-            // As in the bar: shown together, once every source has something.
-            while let Some(p) = search.next().await {
-                if !p.show {
-                    continue;
-                }
-                let (all, text, answers, cancel_look) = (all.clone(), text.clone(), search.answers.clone(), cancel.clone());
-                let (outcome, sure) = bg
-                    .spawn(async move {
-                        let outcome = best(&text, &answers, &all, accept, &cancel_look);
-                        let sure = engine::sure(&outcome.items);
-                        (outcome, sure)
-                    })
-                    .await;
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if outcome.items.is_empty() && !p.done {
-                    continue; // keep the rows until there are others
-                }
-                let _ = list.update_in(cx, |picker, window, cx| {
-                    let d = &mut picker.choices;
-                    let change = if std::mem::take(&mut d.stale) { Change::Reset(None) } else { Change::Refresh };
-                    let errors = outcome.says();
-                    picker.list.results(outcome.items, &errors, change);
-                    if p.done {
-                        picker.list.input.update(cx, |input, cx| input.set_loading(false, window, cx));
-                    }
-                    cx.notify();
-                    if (p.done || sure) && std::mem::take(&mut d.enter) {
-                        if let Some(item) = picker.list.current() {
-                            d.pick(item, window, cx);
-                        }
-                    }
-                });
-            }
-        }));
+        picker.list.input.update(cx, |input, cx| input.set_loading(picker.choices.session.is_searching(), window, cx));
     }
 
     fn row(&self, item: &Ranked, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement {
-        row.child(h_flex().w_full().child(self.views.get(item.kind).row(item, cx))).into_any_element()
+        row.child(h_flex().w_full().child(views::row(item, cx))).into_any_element()
     }
 
     fn selected(&mut self) {
-        self.enter = false;
+        self.session.chose();
     }
 
-    fn confirm(&mut self, list: &List<Ranked>, window: &mut Window, cx: &mut App) {
-        if self.stale && !list.moved() {
-            self.enter = true;
-        } else if let Some(item) = list.current() {
-            self.pick(item, window, cx);
+    fn confirm(picker: &mut Picker<Self>, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let step = picker.choices.session.enter((), picker.list.moved());
+        picker.step(step, window, cx);
+    }
+
+    fn bottom(picker: &Picker<Self>, warning: Option<String>, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        let Bottom { says, fix, .. } = bottom(&picker.choices.session, None, warning, false);
+        if says.is_none() && fix.is_none() {
+            return None;
         }
+        // Without rows, the list itself has the warning.
+        let says = says.map(|e| message(e, cx).flex_1().min_w_0());
+        Some(h_flex().w_full().justify_center().children(says).children(fix.map(|fix| picker.fix_button(fix, cx))).into_any_element())
     }
 }
 
@@ -329,9 +293,9 @@ impl Choices for Programs {
         row.h(px(36.)).child(content).into_any_element()
     }
 
-    fn confirm(&mut self, list: &List<String>, window: &mut Window, cx: &mut App) {
-        if let Some(name) = list.current() {
-            finish(name.clone(), &self.done, window, cx);
+    fn confirm(picker: &mut Picker<Self>, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if let Some(name) = picker.list.current() {
+            finish(name.clone(), &picker.choices.done, window, cx);
         }
     }
 }
@@ -375,34 +339,7 @@ fn window_owners() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{best, programs, views, AtomicBool, Choices, Items, Rc, Sources, LOOKED_UP};
-    use crate::search::fake::{item, Fake};
-    use crate::search::item::Item;
-
-    #[test]
-    fn moving_the_selection_cancels_enter_while_results_are_pending() {
-        let mut items = Items {
-            views: views::standard(),
-            accept: |_| true,
-            stale: true,
-            enter: true,
-            cancel: Default::default(),
-            done: Rc::new(|_, _, _| unreachable!()),
-        };
-        items.selected();
-        assert!(!items.enter);
-        assert!(items.stale);
-    }
-
-    /// All that were found are gone, but the last: it isn't looked for that far,
-    /// nor at all once the search is another.
-    #[test]
-    fn only_so_many_are_looked_up() {
-        let found = |n: usize| -> Vec<Item> { (0..n).map(|i| Item { source_rank: i, ..item("s", &format!("a{i:03}")) }).collect() };
-        let there = |n: usize| found(n).pop().unwrap();
-        let run = |n: usize, cancel: bool| best("a", &vec![Some(Ok(found(n)))], &Sources::new([Fake::new("s").has(vec![there(n)]).source()]), |_| true, &AtomicBool::new(cancel)).items.len();
-        assert_eq!((run(LOOKED_UP, false), run(LOOKED_UP + 1, false), run(LOOKED_UP, true)), (1, 0, 0));
-    }
+    use super::programs;
 
     #[test]
     fn programs_are_offered_once() {

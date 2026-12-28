@@ -135,7 +135,7 @@ mod tests {
     use std::sync::Arc;
 
     fn app(title: &str, rank: usize) -> Ranked {
-        let mut it = Item::new("apps", "app", format!("shell:AppsFolder\\{title}"), title.into(), String::new(), rank, Arc::new(()));
+        let mut it = Item::new("apps", format!("shell:AppsFolder\\{title}"), title.into(), String::new(), rank, Arc::new(()));
         it.boost = 15.; // what the apps source sets
         Ranked::new(it, Weight::Launch)
     }
@@ -143,7 +143,7 @@ mod tests {
     /// A file as the Everything source would boost it.
     fn file(path: &str, run_count: u32, rank: usize) -> Ranked {
         let title = path.rsplit('\\').next().unwrap().to_string();
-        let mut it = Item::new("files", "file", path.into(), title, String::new(), rank, Arc::new(()));
+        let mut it = Item::new("files", path.into(), title, String::new(), rank, Arc::new(()));
         let depth = path.matches('\\').count() as f32;
         it.boost = -0.5 * (depth + 1.) + (4. * (1. + run_count as f32).ln()).min(12.);
         it.into()
@@ -197,7 +197,7 @@ mod tests {
     }
 
     fn item(title: &str, boost: f32, rank: usize) -> Ranked {
-        let mut it = Item::new("t", "t", format!("test-only\\{title}\\{rank}"), title.into(), String::new(), rank, Arc::new(()));
+        let mut it = Item::new("t", format!("test-only\\{title}\\{rank}"), title.into(), String::new(), rank, Arc::new(()));
         it.boost = boost;
         it.into()
     }

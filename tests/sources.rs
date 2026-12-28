@@ -19,8 +19,6 @@ const OWNERS: &[&str] = &["spotlight/sources/", "features/saved.rs", "features/s
 const USERS: &[(&str, &str)] = &[
     // Convert lists files of its own, from Everything.
     ("spotlight/convert.rs", "everything"),
-    // The app list is read as the search window's process starts.
-    ("spotlight/shell.rs", "apps"),
 ];
 
 fn is_name(c: char) -> bool {

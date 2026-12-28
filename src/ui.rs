@@ -2,6 +2,7 @@
 
 pub(crate) mod history;
 pub(crate) mod list;
+pub(crate) mod searching;
 
 use crate::settings;
 use std::cell::Cell;

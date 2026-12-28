@@ -1,9 +1,10 @@
 //! The search window's Search mode: the query box and, under it, the
 //! results; the window is only as tall as they need. A selected text or image
-//! file is previewed beside them (`preview`). It only wires the layers together: `engine`
-//! (sources + ranker) finds and orders, `views` draw, `chrome` frames.
+//! file is previewed beside them (`preview`). It only wires the layers together:
+//! `search::session` finds, orders and says when Enter opens, `edits` reads and
+//! writes the user's files, `views` draw, `chrome` frames.
 
-use super::bias::{self, Bias};
+use super::bias::Bias;
 use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
 use super::preview::{self, Content, Preview};
 use super::watch::Watch;
@@ -11,27 +12,22 @@ use crate::base::notices::Problem;
 use crate::core::commands::{Act, After, Meta, Offer};
 use crate::core::refs::Place;
 use crate::core::registry;
-use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, NOT_APPLIED, STILL_PAUSED};
+use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, STILL_PAUSED};
 use crate::bindings::{self, Binding, Recorded, Where};
-use crate::jobs::record_pick;
 use crate::settings::{describe, Hotkey};
+use super::edits::{self, Bound, NotBound, Ready};
 use super::keys;
 use crate::ui::list::{Change, List, Owner, Policy};
+use crate::ui::searching::{bottom, Bottom, Searcher};
 use super::names::NameBox;
-use super::offers::{self, name_box, saved, Target};
-use crate::features::saved::still_there;
-use crate::saved_texts::now as saved_now;
-use crate::search::engine;
+use super::offers::{self, saved, Target};
 use crate::search::item::Item;
-use crate::search::rank::{Ranked, Ranker, Relevance};
-use crate::search::registry::Sources;
+use crate::search::rank::Ranked;
+use crate::search::session::{self, Eligible, Session, Show, Step};
 use crate::search::source::{ADMIN, OPEN, REVEAL};
-use super::view::Views;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,34 +54,20 @@ pub(crate) fn height(rows: usize, footer: bool) -> f32 {
     h
 }
 
-/// A nickname being typed.
-struct Naming {
-    name: NameBox,
-    /// The query to go back to.
-    query: String,
+/// A shortcut being recorded.
+struct Recording {
+    item: Item,
+    /// The keys were pressed, and it's being saved.
+    saving: bool,
 }
 
 pub(crate) struct Bar {
     list: List<Ranked, Target>,
-    ranker: Arc<dyn Ranker>,
-    views: Views,
-    /// Those of the last search: they opened, and offer what can be done with,
-    /// the results.
-    sources: Sources,
-    errors: Vec<String>,
-    /// What would help a source that couldn't answer, as a button.
-    fix: Option<Offer>,
-    /// The query the shown results are for.
-    shown_for: String,
-    /// Some sources haven't answered yet.
-    pending: bool,
-    /// Results for the query in the box, waiting for the slower sources.
-    held: Option<engine::Outcome>,
-    /// Enter (or another key that opens) was pressed before the results for the
-    /// query were shown: its command.
-    enter: Option<Arc<Meta>>,
-    cancel: Arc<AtomicBool>,
+    /// The query, what was found for it, and an Enter pressed too early for that:
+    /// its command. While a name is typed the query isn't in the box.
+    session: Session<Arc<Meta>>,
     _search: Option<Task<()>>,
+    errors: Vec<String>,
     /// An item is being opened on a launch thread.
     launching: bool,
     /// The panel beside the results, when it's open.
@@ -98,18 +80,24 @@ pub(crate) struct Bar {
     /// The file being read for it.
     looking: Option<preview::Key>,
     _look: Option<Task<()>>,
-    naming: Option<Naming>,
-    /// The bias the rows are drawn with. Read when they come or it changes, never
-    /// while drawing: that may read the file.
+    /// A nickname is typed in the query box.
+    naming: Option<NameBox>,
+    /// The bias the rows are drawn with, a pin that's being saved included. It
+    /// comes with them, as reading it may take the disk.
     shown: Arc<Bias>,
-    /// Recording a shortcut for this item. The keys go to `focus`
-    /// (the window), not the query box.
-    recording: Option<Item>,
+    /// The changes being saved: until then `shown` knows better than the file.
+    saving: usize,
+    /// Orders the rows again.
+    _rank: Option<Task<()>>,
+    /// The keys go to `focus` (the window), not the query box.
+    recording: Option<Recording>,
     focus: FocusHandle,
     /// The shortcuts, read again whenever the bar shows.
     bindings: Vec<Binding>,
     /// A line about what just happened (a shortcut set or moved).
     notice: Option<String>,
+    /// The recent searches, newest first, as they were when the bar opened.
+    recent: Vec<String>,
     /// Going through recent searches with Up and Down, as in a shell.
     browsing: Option<Recall>,
     /// Where browsing was left without typing since: Up goes on from there.
@@ -132,19 +120,12 @@ impl Bar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let list = List::new(Policy::Follow, |i: &Ranked| &i.id, "Search apps, files and folders", window, cx);
         list.focus(window, cx);
-        let mut bar = Bar {
+        keys::set_current(crate::settings::get().window_bindings());
+        Bar {
             list,
-            ranker: Arc::new(Relevance),
-            views: super::views::standard(),
-            sources: Sources::default(),
-            errors: Vec::new(),
-            fix: None,
-            shown_for: String::new(),
-            pending: false,
-            held: None,
-            enter: None,
-            cancel: Arc::new(AtomicBool::new(false)),
+            session: Session::new(LIMIT, Eligible::All),
             _search: None,
+            errors: Vec::new(),
             launching: false,
             preview: None,
             watch: cx.new(|_| Watch::new(false)),
@@ -152,17 +133,19 @@ impl Bar {
             looking: None,
             _look: None,
             naming: None,
-            shown: bias::current(),
+            shown: Arc::default(),
+            saving: 0,
+            _rank: None,
             recording: None,
             focus: cx.focus_handle(),
-            bindings: Vec::new(),
+            // The process has just read them. They're read again as it opens.
+            bindings: crate::settings::get().bindings,
             notice: None,
+            recent: Vec::new(),
             browsing: None,
             left: None,
             pointer: None,
-        };
-        bar.read_shortcuts();
-        bar
+        }
     }
 
     /// The window opened in this mode, or switched to it.
@@ -170,14 +153,22 @@ impl Bar {
         (self.browsing, self.left) = (None, None);
         self.pointer = None;
         self.list.hover(None);
-        self.read_shortcuts();
+        let read = edits::opened();
+        cx.spawn(async move |this, cx| {
+            let Some(read) = read.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                (this.bindings, this.recent) = (read.bindings, read.recent);
+                cx.notify();
+            });
+        })
+        .detach();
         self.list.input.update(cx, |s, cx| {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
-        self.shown = bias::current(); // Settings may have changed it
         self.look(true, cx); // it may have been edited since
-        // So may the results: a saved item was renamed in Settings, say.
+        // So may the results, and their pins: a saved item was renamed in
+        // Settings, say.
         self.search(window, cx);
         cx.notify();
     }
@@ -193,16 +184,10 @@ impl Bar {
         (self.browsing, self.left) = (None, None);
         self.launching = false;
         self.notice = None;
-        self.enter = None;
-        self.finish_recording(None, false, window, cx);
+        self.session.close();
+        self.stop_recording(window, cx);
         self.errors.retain(|e| e != STILL_PAUSED); // not by the next time it opens
-        if let Some(Naming { query, .. }) = self.naming.take() {
-            self.list.input.update(cx, |s, cx| s.set_value(query, window, cx));
-        }
-    }
-
-    fn read_shortcuts(&mut self) {
-        self.bindings = super::read_shortcuts();
+        self.stop_naming(window, cx);
     }
 
     fn query(&self, cx: &App) -> String {
@@ -216,7 +201,7 @@ impl Bar {
             if !up || ctrl || self.list.index().unwrap_or(0) > 0 {
                 return false;
             }
-            let recent = super::recent::list();
+            let recent = &self.recent;
             let r = match self.left.take() {
                 Some(r) if r.at + 1 < recent.len() => Recall { at: r.at + 1, text: recent[r.at + 1].clone(), draft: r.draft },
                 Some(r) => r, // the oldest already
@@ -235,7 +220,7 @@ impl Bar {
             }
             return !up;
         }
-        let recent = super::recent::list();
+        let recent = &self.recent;
         if up {
             match recent.get(r.at + 1) {
                 Some(text) => (r.at, r.text) = (r.at + 1, text.clone()),
@@ -272,101 +257,28 @@ impl Bar {
         }
     }
 
+    /// Searches for what's in the box.
     fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Stop the search in flight; its results would be stale.
-        self.cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = cancel.clone();
-        self.held = None;
-        self.enter = None;
-        let text = self.query(cx);
-        if text != self.shown_for {
+        self._search = self.find(self.query(cx), window, cx);
+        if self.session.is_stale() {
             self.list.follow();
             self.notice = None;
         }
-        if text.trim().is_empty() {
-            self._search = None;
-            self.show(text, engine::Outcome::empty(), false, cx);
-            return;
-        }
-        let ranker = self.ranker.clone();
-        self._search = Some(cx.spawn_in(window, async move |this, cx| {
-            // The saved items and the settings are read afresh.
-            let sources = cx.background_executor().spawn(async { super::sources::all(&crate::settings::load()) }).await;
-            let _ = this.update(cx, |this, _| this.sources = sources.clone());
-            let mut search = engine::Search::new(sources.clone(), text.clone(), engine::candidates(LIMIT), cancel, cx.background_executor().clone());
-            while let Some(p) = search.next().await {
-                if !p.show && !p.quick {
-                    continue;
-                }
-                let outcome = engine::merge(&text, search.answers.iter().flatten(), &sources, ranker.as_ref(), LIMIT, |_| true);
-                let q = text.clone();
-                let _ = this.update_in(cx, |this, window, cx| this.arrived(q, outcome, p, window, cx));
-            }
-        }));
     }
 
-    /// Results came in: shows them, or holds them until the slower sources
-    /// answer. Enter pressed meanwhile opens the top one once it's certain.
-    fn arrived(&mut self, query: String, outcome: engine::Outcome, p: engine::Progress, window: &mut Window, cx: &mut Context<Self>) {
-        if query != self.query(cx) {
-            return;
+    fn show(&mut self, Show { rows, fresh, bias, again }: Show, cx: &mut Context<Self>) {
+        if fresh {
+            self.notice = None;
         }
-        if p.replaces(&outcome) {
-            self.held = None;
-            self.show(query, outcome, !p.done, cx);
-            if p.done || engine::sure(self.list.all()) {
-                if let Some(command) = self.enter.take() {
-                    self.act(&command, window, cx);
-                }
-            }
-        } else {
-            self.held = Some(outcome);
-            self.open_held(window, cx);
-        }
-    }
-
-    /// Opens the top held result if Enter was pressed and it's plainly what
-    /// was typed.
-    fn open_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.query(cx);
-        if !self.held.as_ref().is_some_and(|o| engine::sure(&o.items)) {
-            return;
-        }
-        let Some(command) = self.enter.take() else { return };
-        if let Some(outcome) = self.held.take() {
-            self.show(query, outcome, true, cx);
-            self.act(&command, window, cx);
-        }
-    }
-
-    /// Enter: the rows shown may still be for the query before this one, so
-    /// then it waits for the right ones.
-    fn enter(&mut self, command: Arc<Meta>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.query(cx) == self.shown_for {
-            self.act(&command, window, cx);
-        } else {
-            self.enter = Some(command);
-            self.open_held(window, cx);
-        }
-    }
-
-    fn show(&mut self, query: String, outcome: engine::Outcome, pending: bool, cx: &mut Context<Self>) {
-        // A newer query may have finished first.
-        if query != self.query(cx) {
-            return;
-        }
-        if !outcome.errors.is_empty() {
-            crate::log!("spotlight: {} search errors", outcome.errors.len());
-        }
-        let errors = outcome.says();
-        self.fix = outcome.fix().cloned();
-        let change = if query == self.shown_for { Change::Refresh } else { Change::Reset(None) };
-        self.list.results(outcome.items, &errors, change);
-        self.shown = bias::current(); // they're ordered by it
+        self.list.results(rows, &self.session.says(), if fresh { Change::Reset(None) } else { Change::Refresh });
         self.errors.clear();
-        self.shown_for = query;
-        self.pending = pending;
+        if self.saving == 0 && !again {
+            self.shown = bias;
+        }
+        self._rank = None; // it was of other rows
+        if again {
+            self.rerank(cx);
+        }
         self.look(false, cx);
         cx.notify();
     }
@@ -379,7 +291,7 @@ impl Bar {
     /// What's looked at may have changed: opens, changes or closes the preview.
     /// `again`: also if it's of this file already.
     fn look(&mut self, again: bool, cx: &mut Context<Self>) {
-        let hit = self.looked_at().and_then(|i| self.sources.preview(i)).filter(preview::could);
+        let hit = self.looked_at().and_then(|i| self.session.sources().preview(i)).filter(preview::could);
         let Some((key, size)) = hit.map(|h| (preview::key(&h), h.size)) else {
             self.looking = None;
             self._look = None;
@@ -445,12 +357,16 @@ impl Bar {
     }
 
     fn no_results(&self) -> bool {
-        self.list.all().is_empty() && self.list.read_error().is_none() && self.errors.is_empty() && self.notice.is_none() && !self.pending && !self.shown_for.trim().is_empty()
+        self.list.all().is_empty() && self.list.read_error().is_none() && self.errors.is_empty() && self.notice.is_none() && self.session.is_all()
+    }
+
+    fn target(&self, item: Item) -> Target {
+        Target::new(item, self.shown.clone(), self.session.sources())
     }
 
     /// What can be done with it now.
     fn offers(&self, target: &Target) -> Vec<Offer> {
-        offers::offers(registry::shared(), &self.sources, target, &self.shown_for)
+        offers::offers(registry::shared(), self.session.sources(), target, self.session.shown_for())
     }
 
     /// A key, or a click that stands for one: does this to the selected result,
@@ -462,7 +378,7 @@ impl Bar {
             }
             return;
         };
-        let target = Target::new(row.item, self.shown.clone(), &self.sources);
+        let target = self.target(row.item);
         let offer = keys::by_key(&self.offers(&target), command);
         self.perform(offer, target, window, cx);
     }
@@ -485,26 +401,24 @@ impl Bar {
             _ if self.launching => {} // Enter again while the first is still opening
             // This window's other modes: no need to ask the tray.
             Act::Switch(mode) => {
-                record_pick(&self.shown_for, &target.item.id);
+                edits::picked(self.session.shown_for().into(), target.item.id);
                 super::shell::switch_to(mode, window, cx);
             }
             Act::Work(work) => {
                 self.launching = true;
-                let session = super::session();
-                let (query, item) = (self.shown_for.clone(), saved(&target.item));
+                let opening = super::session();
+                // The rows may still be for another query than the box has.
+                let (typed, query, item) = (self.session.query().to_string(), self.session.shown_for().to_string(), saved(&target.item));
                 let id = item.id.clone();
-                let done = keys::work(&meta, Arc::new(move || {
-                    still_there(&item, saved_now)?;
-                    work()
-                }));
+                let done = keys::work(&meta, edits::if_there(item, work));
                 cx.spawn_in(window, async move |this, cx| {
                     let result = done.await;
                     if counts(&result) {
-                        // Also if the session has ended: it's still this query's.
-                        record_pick(&query, &id);
+                        // Also if the window has closed: it's still this query's.
+                        edits::picked(query, id);
                     }
-                    if session.is_current() {
-                        let _ = this.update(cx, |this, cx| this.worked(&query, result, cx));
+                    if opening.is_current() {
+                        let _ = this.update(cx, |this, cx| this.worked(&typed, result, cx));
                     }
                 })
                 .detach();
@@ -514,7 +428,7 @@ impl Bar {
 
     fn worked(&mut self, query: &str, result: Result<After, Problem>, cx: &mut Context<Self>) {
         self.launching = false;
-        if self.query(cx) != query {
+        if self.session.query() != query {
             return; // The user is already typing another search.
         }
         match next(result) {
@@ -531,97 +445,82 @@ impl Bar {
         }
     }
 
-    /// Does what would help the source that couldn't answer (start its program,
-    /// say), and then searches again. The results that are there stay in use.
-    fn mend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.list.focus(window, cx);
-        let Some(fix) = self.fix.take() else { return };
-        let Act::Work(work) = fix.act.clone() else { return };
-        self.errors.clear();
-        self.notice = Some("One moment…".into());
-        cx.notify();
-        let (done, session) = (keys::work(&fix.meta, work), super::session());
-        cx.spawn_in(window, async move |this, cx| {
-            let result = done.await;
-            if !session.is_current() {
-                return; // it searches when it opens
-            }
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.notice = None;
-                match next(result) {
-                    Next::Refresh | Next::Hide => return this.search(window, cx),
-                    Next::Stay => {}
-                    Next::Say(why) => this.show_error(why, cx),
-                }
-                this.fix = Some(fix); // to try again
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// What's known of the results is another: a pin, a nickname, a rank.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.errors.clear();
-        // The same keys again undo it, even before it's drawn.
-        self.shown = bias::current();
+        self.session.changed();
         self.rerank(cx);
     }
 
     /// Orders the shown results again (after the bias changed), keeping the
     /// selection on the same item.
     fn rerank(&mut self, cx: &mut Context<Self>) {
-        self.list.reorder(|items| self.ranker.rank(&self.shown_for, items));
-        self.look(false, cx);
-        cx.notify();
+        let (query, rows) = (self.session.shown_for().to_string(), self.list.all().to_vec());
+        let done = cx.background_executor().spawn(async move { session::ranked(&query, rows) });
+        // Dropped if there are other rows before it's done.
+        self._rank = Some(cx.spawn(async move |this, cx| {
+            let (rows, bias) = done.await;
+            let _ = this.update(cx, |this, cx| {
+                this.list.reorder(|all| *all = rows);
+                if this.saving == 0 {
+                    this.shown = bias;
+                }
+                this.look(false, cx);
+                cx.notify();
+            });
+        }));
     }
 
-    /// What needs this window, or is done at once ([`Act::Host`]).
+    /// What needs this window, or changes the user's files ([`Act::Host`]).
     fn host(&mut self, id: &str, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        let item = saved(&target.item);
-        self.select(&item.id, cx);
-        if let Err(e) = still_there(&item, saved_now) {
-            crate::log!("spotlight: a saved item isn't there any more");
-            return self.show_error(e, cx);
+        let row = target.item.id.clone();
+        self.select(&row, cx);
+        if id == offers::CONVERT {
+            if let Some(file) = target.file {
+                super::shell::convert_file(file.path, window, cx);
+            }
+            return;
         }
-        let done = match id {
-            offers::CONVERT => {
-                if let Some(file) = target.file {
-                    super::shell::convert_file(file.path, window, cx);
+        // Shown at once, and the same keys again undo it, however long the disk
+        // takes. If it can't be saved, it's as the file says again.
+        let mut shown = (*self.shown).clone();
+        if offers::flip(&mut shown, id, &target).is_ok() {
+            self.shown = Arc::new(shown);
+            cx.notify();
+        }
+        let edits = ![offers::SHORTCUT, offers::NICKNAME].contains(&id); // these come after more keys
+        self.saving += usize::from(edits);
+        let (opening, typed) = (super::session(), self.session.query().to_string());
+        let done = edits::host(id.to_string(), target, self.session.sources().clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let ready = done.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving -= usize::from(edits);
+                // The box is only taken over if the user still means that row.
+                let same = opening.is_current() && this.session.query() == typed && this.list.current().is_some_and(|r| r.id == row);
+                let free = this.naming.is_none() && this.recording.is_none();
+                match ready {
+                    Ok(Ready::Record(item)) if same && free => this.start_recording(item, window, cx),
+                    Ok(Ready::Name(name)) if same && free => this.start_naming(name, window, cx),
+                    Ok(Ready::Record(_) | Ready::Name(_)) => {}
+                    Ok(Ready::Changed) => this.changed(cx),
+                    Err(e) => {
+                        if edits {
+                            this.changed(cx); // it isn't as it was shown
+                        }
+                        this.show_error(e, cx);
+                    }
                 }
-                return;
-            }
-            offers::SHORTCUT => return self.start_recording(target.item, window, cx),
-            offers::NICKNAME => return self.start_naming(&target.item, window, cx),
-            offers::RESET => super::history::reset(&item.id),
-            // Asked again in the edit: nothing removed it before then either.
-            _ => bias::try_update(|b| {
-                still_there(&item, saved_now)?;
-                offers::flip(b, id, &target)
-            }),
-        };
-        match done {
-            Ok(()) => self.changed(cx),
-            Err(e) => {
-                crate::log!("spotlight: a change to a result's place failed");
-                self.show_error(e, cx);
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// The query box takes the nickname; Enter saves, Esc cancels.
-    fn start_naming(&mut self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
-        // From the file: the box can't be empty just because the nicknames
-        // couldn't be read.
-        let name = match bias::load() {
-            Ok(b) => name_box(item, &b),
-            Err(e) => {
-                crate::log!("spotlight: could not read the nicknames");
-                return self.show_error(e, cx);
-            }
-        };
+    fn start_naming(&mut self, name: NameBox, window: &mut Window, cx: &mut Context<Self>) {
         let current = name.nick().to_string();
-        self.naming = Some(Naming { name, query: self.query(cx) });
+        self.session.chose(); // Enter is for the name now
+        self.naming = Some(name);
         self.list.input.update(cx, |s, cx| {
             s.set_value(current, window, cx);
             s.focus(window, cx);
@@ -633,12 +532,8 @@ impl Bar {
     /// Starts recording a shortcut for `item`: the next key combination is
     /// its shortcut. The tray's shortcuts pause meanwhile, so it reaches us.
     fn start_recording(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
-        // Only items the tray can find again by id can be opened by a shortcut.
-        if !self.sources.is_lasting(&item) {
-            crate::log!("spotlight: not an item a shortcut can open");
-            return self.show_error(format!("{} can't have a shortcut.", item.title), cx);
-        }
-        self.recording = Some(item);
+        self.session.chose();
+        self.recording = Some(Recording { item, saving: false });
         self.errors.clear();
         self.notice = None;
         window.focus(&self.focus, cx);
@@ -647,43 +542,47 @@ impl Bar {
         cx.notify();
     }
 
-    /// Ends recording. `change`: set the item's shortcut to `hotkey`, or
-    /// remove it (None). A combination another item had moves to this one.
-    fn finish_recording(&mut self, hotkey: Option<Hotkey>, change: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.recording.take() else { return };
-        if change {
-            if let Some(h) = hotkey {
-                if let Err(e) = bindings::check_free(h) {
-                    crate::log!("spotlight: that shortcut is another app's");
-                    self.recording = Some(item); // try another combination
-                    return self.show_error(e, cx);
-                }
-            }
-            let saved = saved(&item);
-            match crate::settings::edit_confirmed(|_| false, |s| {
-                still_there(&saved, saved_now)?;
-                match hotkey {
-                    Some(h) => s.bind(h, saved),
-                    None => {
-                        s.unbind(&saved);
-                        Ok(Vec::new())
+    /// Sets the item's shortcut to `hotkey`, or removes it (None), and ends
+    /// recording once that's saved.
+    fn record(&mut self, hotkey: Option<Hotkey>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(recording) = &mut self.recording else { return };
+        recording.saving = true;
+        let id = recording.item.id.clone();
+        let done = edits::bind(recording.item.clone(), hotkey);
+        cx.spawn_in(window, async move |this, cx| {
+            let bound = done.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Else the window closed meanwhile.
+                let waiting = this.recording.as_mut().filter(|r| r.saving && r.item.id == id);
+                match bound {
+                    Err(NotBound::Taken(e)) => {
+                        let Some(recording) = waiting else { return };
+                        recording.saving = false; // try another combination
+                        return this.show_error(e, cx);
+                    }
+                    Err(NotBound::Failed(e)) => this.errors = vec![crate::base::redact::text(&e)],
+                    Ok(Bound { notice, warning, bindings }) => {
+                        this.bindings = bindings;
+                        if waiting.is_some() {
+                            this.notice = Some(notice);
+                        }
+                        this.errors = warning.into_iter().collect();
                     }
                 }
-            }) {
-                Ok((_, taken, told)) => {
-                    self.errors.clear();
-                    self.notice = Some(match hotkey {
-                        Some(h) if !taken.is_empty() => format!("{} now opens {} (it was for {}).", describe(h), item.title, crate::settings::titles(&taken)),
-                        Some(h) => format!("{} now opens {}.", describe(h), item.title),
-                        None => format!("{} has no shortcut now.", item.title),
-                    });
-                    self.read_shortcuts();
-                    self.errors.extend(told.or_warn(NOT_APPLIED));
+                // After the reload, so the tray registers the new set.
+                if this.recording.as_ref().is_some_and(|r| r.saving && r.item.id == id) {
+                    this.stop_recording(window, cx);
                 }
-                Err(e) => self.errors = vec![crate::base::redact::text(&e)],
-            }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stop_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording.take().is_none() {
+            return;
         }
-        // After the reload, so the tray registers the new set.
         mark_recording(super::find(), false);
         self.errors.extend(to_tray(&ToTray::PauseHotkeys(None)).or_warn(STILL_PAUSED));
         self.list.input.update(cx, |s, cx| s.focus(window, cx));
@@ -696,34 +595,39 @@ impl Bar {
         cx.notify();
     }
 
-    /// Ends nickname typing: saves it (if `save`) and brings the query back.
-    fn finish_naming(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Naming { mut name, query }) = self.naming.take() else { return };
-        let (typed, item) = (self.query(cx), name.item().clone());
-        let save_it = |edit: super::names::Edit| {
-            bias::try_update(|b| {
-                still_there(&item, saved_now)?; // it may have been removed while typing
-                edit(b)
-            })
-        };
-        let result = if save { name.save(&typed, save_it) } else { Ok(()) };
+    /// Ends nickname typing: the query is back in the box. What was typed instead,
+    /// if a name was.
+    fn stop_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(NameBox, String)> {
+        let name = self.naming.take()?;
+        let (typed, query) = (self.query(cx), self.session.query().to_string());
         self.list.input.update(cx, |s, cx| s.set_value(query, window, cx));
-        match result {
-            Ok(()) => {
-                self.shown = bias::current();
-                self.rerank(cx);
-            }
-            Err(e) => {
-                crate::log!("spotlight: could not save a nickname");
-                self.show_error(e.to_string(), cx);
-            }
-        }
+        cx.notify();
+        Some((name, typed))
     }
 
-    /// One of the bar's keys was pressed: those that open wait for the results.
+    fn save_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((name, typed)) = self.stop_naming(window, cx) else { return };
+        self.saving += 1;
+        let done = edits::name(name, typed);
+        cx.spawn(async move |this, cx| {
+            let saved = done.await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving -= 1;
+                this.changed(cx);
+                if let Err(e) = saved {
+                    this.show_error(e, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// One of the bar's keys was pressed: those that open wait for the results, if
+    /// the rows are still for the query before this one.
     fn run(&mut self, command: Arc<Meta>, window: &mut Window, cx: &mut Context<Self>) {
         if [OPEN, REVEAL, ADMIN].contains(&command.id.as_str()) {
-            self.enter(command, window, cx);
+            let step = self.session.enter(command, self.list.moved());
+            self.step(step, window, cx);
         } else {
             self.act(&command, window, cx);
         }
@@ -731,13 +635,16 @@ impl Bar {
 
     pub(crate) fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ks.modifiers;
-        if self.recording.is_some() {
+        if let Some(recording) = &self.recording {
             cx.stop_propagation();
+            if recording.saving {
+                return;
+            }
             match bindings::record(&ks.key, m.control, m.alt, m.shift, m.platform, Where::Anywhere) {
                 Recorded::Wait => {}
-                Recorded::Cancel => self.finish_recording(None, false, window, cx),
-                Recorded::Clear => self.finish_recording(None, true, window, cx),
-                Recorded::Set(h) => self.finish_recording(Some(h), true, window, cx),
+                Recorded::Cancel => self.stop_recording(window, cx),
+                Recorded::Clear => self.record(None, window, cx),
+                Recorded::Set(h) => self.record(Some(h), window, cx),
                 Recorded::Refused(why) => {
                     crate::log!("spotlight: shortcut refused");
                     self.show_error(why.into(), cx);
@@ -747,8 +654,8 @@ impl Bar {
         }
         if self.naming.is_some() {
             match ks.key.as_str() {
-                "enter" => self.finish_naming(true, window, cx),
-                "escape" => self.finish_naming(false, window, cx),
+                "enter" => self.save_name(window, cx),
+                "escape" => drop(self.stop_naming(window, cx)),
                 _ => return,
             }
             cx.stop_propagation();
@@ -782,7 +689,7 @@ impl Bar {
     /// The same result as it is by now, with what the user saw of it.
     fn now(&self, target: &Target) -> Option<Target> {
         let row = self.list.all().iter().find(|i| i.id == target.item.id && i.source == target.item.source)?;
-        Some(Target { item: row.item.clone(), file: self.sources.preview(row), ..target.clone() })
+        Some(Target { item: row.item.clone(), file: self.session.sources().preview(row), ..target.clone() })
     }
 
     /// At the end of a row: its shortcut if it has one, the pin, and the menu
@@ -874,7 +781,7 @@ impl Bar {
     fn footer(&self, cx: &mut Context<Self>) -> Div {
         use super::views::key_hint;
         let say = |text: &'static str| h_flex().child(text);
-        let mut hints: Vec<Div> = if self.naming.is_some() {
+        let hints: Vec<Div> = if self.naming.is_some() {
             vec![say("Enter saves · Esc cancels")]
         } else if self.recording.is_some() {
             vec![say("Press the keys · Backspace removes · Esc cancels")]
@@ -882,25 +789,48 @@ impl Bar {
             vec![]
         } else {
             // Only what this result has.
-            let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&Target::new(i.item.clone(), self.shown.clone(), &self.sources)));
+            let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&self.target(i.item.clone())));
             [(OPEN, "Open"), (REVEAL, "Show in folder"), (ADMIN, "As admin"), (offers::PIN, "Pin"), (offers::NICKNAME, "Nickname")]
                 .into_iter()
                 .filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id))
                 .filter_map(|(c, what)| key_hint(c, what, cx))
                 .collect()
         };
-        if let Some(fix) = self.fix.as_ref().filter(|_| self.naming.is_none() && self.recording.is_none()) {
-            let button = Button::new("fix").xsmall().outline().label(fix.label().to_string()).tooltip(fix.meta.subtitle.clone());
-            hints.insert(0, h_flex().flex_shrink_0().child(button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.mend(window, cx)))));
-        }
         // In a narrow bar with no results only the footer is drawn.
         let warning = if self.panel { self.list.warning() } else { self.list.read_error() };
         let said = if !self.errors.is_empty() {
             Some(self.errors.join(" · "))
         } else {
-            self.notice.as_deref().map(crate::base::redact::text).or_else(|| warning.map(str::to_string))
+            self.notice.as_deref().map(crate::base::redact::text)
         };
-        chrome::footer(said.as_deref(), hints, cx)
+        let Bottom { says, hints: keys, fix } = bottom(&self.session, said, warning.map(str::to_string), self.naming.is_some() || self.recording.is_some());
+        let fix = fix.map(|fix| self.fix_button(fix, cx));
+        chrome::footer(says.as_deref(), if keys { hints } else { vec![] }, cx).children(fix)
+    }
+}
+
+impl Searcher for Bar {
+    type Press = Arc<Meta>;
+
+    fn session(&mut self) -> &mut Session<Arc<Meta>> {
+        &mut self.session
+    }
+
+    fn step(&mut self, Step { show, act }: Step<Arc<Meta>>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(show) = show {
+            self.show(show, cx);
+        }
+        if let Some(command) = act {
+            self.act(&command, window, cx);
+        }
+    }
+
+    fn mended(&mut self, result: Result<After, Problem>, window: &mut Window, cx: &mut Context<Self>) {
+        match next(result) {
+            Next::Refresh | Next::Hide => self.search(window, cx),
+            Next::Stay => {}
+            Next::Say(why) => self.show_error(why, cx),
+        }
     }
 }
 
@@ -924,12 +854,12 @@ impl Owner for Bar {
     }
 
     fn selected(&mut self, cx: &mut Context<Self>) {
-        self.enter = None;
+        self.session.chose();
         self.look(false, cx);
     }
 
     fn menu(&self) -> Option<(Target, Vec<Offer>)> {
-        let target = Target::new(self.list.current()?.item.clone(), self.shown.clone(), &self.sources);
+        let target = self.target(self.list.current()?.item.clone());
         let offers = self.offers(&target);
         Some((target, offers))
     }
@@ -956,7 +886,7 @@ impl Owner for Bar {
     fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.list.rows().get(ix) else { return div().into_any_element() };
         let controls = self.bias_controls(ix, item, &self.shown, self.list.index() == Some(ix), cx);
-        let content = self.views.get(item.kind).row(item, cx);
+        let content = super::views::row(item, cx);
         let id = item.id.clone();
         let drag_id = id.clone();
         row.group(ROW_GROUP)
@@ -972,7 +902,7 @@ impl Owner for Bar {
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 window.prevent_default(); // Keep the query focused after a cancelled drag.
                 let Some(item) = this.list.rows().find(&drag_id).cloned() else { return };
-                let (this, sources) = (cx.weak_entity(), this.sources.clone());
+                let (this, sources) = (cx.weak_entity(), this.session.sources().clone());
                 crate::drag::press(ev.position, move || sources.files(&item), move |e, cx| {
                     crate::log!("spotlight: could not drag a result");
                     let _ = this.update(cx, |this, cx| this.show_error(e, cx));
@@ -992,8 +922,8 @@ impl Render for Bar {
         let theme = cx.theme();
         let chip = |text: String, bg: Hsla| div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(bg).text_sm().child(text).into_any_element();
         let (icon, extras) = match (&self.recording, &self.naming) {
-            (Some(item), _) => ("keyboard", vec![chip(format!("Shortcut for {}", item.title), theme.primary.opacity(0.18))]),
-            (None, Some(Naming { name, .. })) => ("tag", vec![chip(format!("Nickname for {}", name.item().title), theme.secondary)]),
+            (Some(Recording { item, .. }), _) => ("keyboard", vec![chip(format!("Shortcut for {}", item.title), theme.primary.opacity(0.18))]),
+            (None, Some(name)) => ("tag", vec![chip(format!("Nickname for {}", name.item().title), theme.secondary)]),
             _ => ("search", vec![]),
         };
         chrome::frame(cx)
@@ -1003,7 +933,7 @@ impl Render for Bar {
                 let side = match &self.preview {
                     Some(p) => Some(self.preview_panel(p, cx).into_any_element()),
                     // Nothing to preview: what it is, at least.
-                    None => self.looked_at().map(|i| h_flex().size_full().p_8().items_center().child(self.views.get(i.kind).row(i, cx)).into_any_element()),
+                    None => self.looked_at().map(|i| h_flex().size_full().p_8().items_center().child(super::views::row(i, cx)).into_any_element()),
                 };
                 d.child(chrome::line(cx)).child(if self.panel { chrome::body(list, side, cx) } else { div().flex_1().min_h_0().child(list) })
             })
@@ -1047,9 +977,10 @@ fn next(result: Result<After, Problem>) -> Next {
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::offers::offers;
-    use super::{chosen, counts, height, next, After, Bias, Item, Next, Sources, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::{chosen, counts, height, next, After, Bias, Item, Next, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
     use crate::core::registry::Registry;
     use crate::saved_texts::tests::now_with;
+    use crate::search::registry::Sources;
     use crate::search::source::Source;
     use crate::features::saved::search::Texts;
     use std::sync::Arc;
@@ -1089,16 +1020,22 @@ mod tests {
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
     }
 
-    /// `bias::current` may look at the file, and read it.
+    /// These may wait for a disk. The rows and the pins they're drawn with come
+    /// from a worker (`search::session`), and the rest from `edits`.
     #[test]
-    fn drawing_never_looks_at_the_bias_file() {
-        let bar = include_str!("bar.rs").split("mod tests {").next().unwrap();
+    fn the_window_s_thread_never_reads_a_file() {
+        let code = |source: &'static str| source.split("mod tests {").next().unwrap();
+        let bar = code(include_str!("bar.rs")).replace("use super::bias::Bias;", ""); // what a pin is, not the file
+        for reads in ["bias::", "history::", "recent::", "still_there(", "is_lasting(", "resolve(", "read_shortcuts(", "load(&", "try_load(", "edit_confirmed(", "check_free(", "record_pick("] {
+            assert!(!bar.contains(reads), "{reads}");
+        }
+        for reads in ["bias::", "is_lasting(", "resolve(", "sources::all("] {
+            assert!(!code(include_str!("../settings_ui/picker.rs")).contains(reads), "{reads}");
+            assert!(!code(include_str!("../ui/searching.rs")).contains(reads), "{reads}");
+        }
         let list = include_str!("../ui/list.rs");
-        for (source, drawn) in [
-            (bar, "fn render("), (bar, "fn row("), (bar, "fn bias_controls("), (bar, "fn footer("),
-            (list, "fn view<"), (list, "fn draw("), (list, "fn menu_layer<"),
-        ] {
-            let body = source.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
+        for drawn in ["fn view<", "fn draw(", "fn menu_layer<"] {
+            let body = list.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
             assert!(!body.contains("bias::"), "{drawn}");
         }
     }

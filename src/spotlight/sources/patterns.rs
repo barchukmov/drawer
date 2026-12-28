@@ -5,7 +5,7 @@ use crate::platform::shell::LaunchOutcome;
 use crate::core::commands::{Act, After, Command, Offer};
 use crate::core::registry::Registry;
 use crate::patterns;
-use crate::search::item::{Icon, Item, Query, ACTION};
+use crate::search::item::{Icon, Item, Query};
 use crate::search::source::{only_open, only_opens, Activation, Answer, Source, Weight};
 use crate::spotlight::links;
 use std::sync::atomic::AtomicBool;
@@ -18,8 +18,8 @@ pub struct Patterns<'a>(pub &'a Registry);
 
 fn item((c, text): (Command, String)) -> Item {
     let m = &c.meta;
-    let mut it = Item::new(patterns::SOURCE, ACTION, patterns::item_id(m, &text), m.title.clone(), m.subtitle.clone(), 0, Arc::new(()));
-    it.icon = Some(Icon::Sign(m.icon.clone()));
+    let mut it = Item::new(patterns::SOURCE, patterns::item_id(m, &text), m.title.clone(), m.subtitle.clone(), 0, Arc::new(()));
+    it.icon = Some(Icon::Own(m.icon.clone()));
     it.boost = BOOST;
     it
 }
@@ -81,7 +81,7 @@ mod tests {
         patterns::register(&r);
         let sources = Sources::new([Fake::new(patterns::SOURCE).weight(Weight::Exact).source()]);
         let found = Patterns(&r).search(&Query { text: link.into(), candidates: 9 }, &AtomicBool::new(false));
-        let file = Item::new("everything", "file", r"C:\a.url".into(), link.into(), String::new(), 0, Arc::new(()));
+        let file = Item::new("everything", r"C:\a.url".into(), link.into(), String::new(), 0, Arc::new(()));
         let out = engine::merge(link, &[Ok(vec![file]), found], &sources, &Relevance, 9, |_| true);
         assert_eq!((out.items.len(), out.items[0].title.as_str()), (2, "Download video"));
         assert!(engine::sure(&out.items));
@@ -89,7 +89,7 @@ mod tests {
         let (it, offers) = (&out.items[0].item, Patterns(&r).offers(&out.items[0], link).unwrap());
         assert_eq!(offers.iter().map(|o| o.meta.id.as_str()).collect::<Vec<_>>(), [OPEN, COPY_URL]);
         assert!(offers.iter().all(|o| matches!(o.act, Act::Work(_))));
-        assert!(it.icon == Some(Icon::Sign("download".into())) && Patterns(&r).files(it).is_empty() && Patterns(&r).preview(it).is_none());
+        assert!(it.icon == Some(Icon::Own("download".into())) && Patterns(&r).files(it).is_empty() && Patterns(&r).preview(it).is_none());
         for how in [Activation::Reveal, Activation::Admin] {
             assert!(matches!(Patterns(&r).activate(it, how), LaunchOutcome::Failed(_)));
         }
