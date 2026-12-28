@@ -861,6 +861,8 @@ fn a_failed_save_is_told_to_who_asked_and_to_no_window() {
     assert_eq!((ask(Do::Remove, &id), count(w, &news)), (Some(None), 1));
 }
 
+/// Only where a panic unwinds, as in tests. In a release build it ends the
+/// process, and who asked with it, so this says nothing about that.
 #[test]
 fn who_asked_hears_also_if_the_thread_ends() {
     let t = temp("stopped");

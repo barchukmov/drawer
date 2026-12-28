@@ -155,13 +155,20 @@ pub enum ToWindow {
     /// On one of its pages, or as it is.
     Settings(Option<Page>),
     /// Read it again, if it shows. Hearing it once too often does no harm.
+    /// Written as the list's name alone: see [`List`].
+    #[serde(untagged)]
     Changed(List),
 }
 
-/// The lists that the tray writes and the windows show.
+/// The lists that the tray writes and the windows show. Their names in a
+/// message are whole messages of builds from before [`ToWindow::Changed`],
+/// with the same [`TAG`]: a window of one still runs while drawer updates
+/// itself, and would show an old list if it didn't know them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum List {
+    #[serde(rename = "ClipboardChanged")]
     Clipboard,
+    #[serde(rename = "DictationsChanged")]
     Dictations,
 }
 
@@ -388,13 +395,43 @@ mod tests {
         }
     }
 
-    /// A build that's being replaced writes a request the same way.
+    /// A build that's being replaced writes `json` for `message`, and reads it.
+    fn as_ever<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(message: T, json: &str) {
+        assert_eq!(String::from_utf8(encode(&message).unwrap()).unwrap(), json);
+        assert_eq!(decode(json.as_bytes()), Some(message));
+    }
+
     #[test]
     fn a_request_is_written_as_ever() {
-        let sent = br#"{"Clipboard":{"what":"Pin","id":"1-1"}}"#;
-        let request = ToTray::Clipboard(Request { what: ClipboardVerb::Pin, id: "1-1".into() });
-        assert_eq!((encode(&request).as_deref(), decode(sent)), (Some(&sent[..]), Some(request)));
-        assert_eq!(decode(br#"{"Dictation":{"what":"Clear","id":""}}"#), Some(ToTray::Dictation(Request { what: DictationVerb::Clear, id: String::new() })));
+        use {ClipboardVerb as C, DictationVerb as D};
+        for (what, json) in [
+            (C::Copy, r#""Copy""#),
+            (C::CopyPlain, r#""CopyPlain""#),
+            (C::ReadImage, r#""ReadImage""#),
+            (C::Pin, r#""Pin""#),
+            (C::Unpin, r#""Unpin""#),
+            (C::Remove, r#""Remove""#),
+            (C::Clear, r#""Clear""#),
+            (C::ImportCopyq, r#""ImportCopyq""#),
+            (C::CopySaved, r#""CopySaved""#),
+            (C::CopyUrl, r#""CopyUrl""#),
+            (C::Step("x".into()), r#"{"Step":"x"}"#),
+            (C::StepSaved("x".into()), r#"{"StepSaved":"x"}"#),
+        ] {
+            as_ever(ToTray::Clipboard(Request { what, id: "1-1".into() }), &format!(r#"{{"Clipboard":{{"what":{json},"id":"1-1"}}}}"#));
+        }
+        for (what, json) in [(D::Copy, "Copy"), (D::CopyRaw, "CopyRaw"), (D::Again, "Again"), (D::Remove, "Remove"), (D::Clear, "Clear")] {
+            as_ever(ToTray::Dictation(Request { what, id: String::new() }), &format!(r#"{{"Dictation":{{"what":"{json}","id":""}}}}"#));
+        }
+    }
+
+    #[test]
+    fn news_for_a_window_is_written_as_ever() {
+        as_ever(ToWindow::Changed(List::Clipboard), r#""ClipboardChanged""#);
+        as_ever(ToWindow::Changed(List::Dictations), r#""DictationsChanged""#);
+        as_ever(ToWindow::Toggle(Mode::Clipboard), r#"{"Toggle":"Clipboard"}"#);
+        as_ever(ToWindow::Settings(None), r#"{"Settings":null}"#);
+        as_ever(ToWindow::Settings(Some(Page::Ocr)), r#"{"Settings":"Ocr"}"#);
     }
 
     #[test]
@@ -402,7 +439,7 @@ mod tests {
         for bad in [&b""[..], b"zed", b"3", b"{}", b"\xff", br#""Nope""#, br#""Quit" "Quit""#, br#"{"Run":{}}"#, br#"{"Run":{"command":"zed","args":[]}}"#, br#"{"Clipboard":{"what":"Burn","id":""}}"#, br#"{"Clipboard":{"what":"Clear"}}"#, br#"{"Dictation":{"what":"Clear","id":"","x":1}}"#, br#"{"PauseHotkeys":1}"#] {
             assert_eq!(decode::<ToTray>(bad), None, "{}", String::from_utf8_lossy(bad));
         }
-        for bad in [&b""[..], br#"{"Toggle":"Nope"}"#, br#"{"Settings":3}"#, br#"{"Changed":"Nope"}"#, br#""Quit""#] {
+        for bad in [&b""[..], br#"{"Toggle":"Nope"}"#, br#"{"Settings":3}"#, br#"{"Changed":"ClipboardChanged"}"#, br#""Clipboard""#, br#""Quit""#] {
             assert_eq!(decode::<ToWindow>(bad), None, "{}", String::from_utf8_lossy(bad));
         }
     }

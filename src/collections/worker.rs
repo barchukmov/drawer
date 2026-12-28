@@ -110,7 +110,8 @@ impl<P: Policy> Worker<P> {
 impl<P: Handles> Worker<P> {
     /// From a window's message, which waits: it only checks and queues.
     /// `done` hears on the collection's thread how it went, to show the user a
-    /// [`problem`](Outcome::problem); also if the thread ends before it's done.
+    /// [`problem`](Outcome::problem); also if the thread ends before it's done,
+    /// where a panic unwinds (see [`Told`]).
     /// An error here means it won't be done, and `done` hears nothing.
     pub fn ask(&self, request: Request<P::Verb>, done: impl FnOnce(Outcome<()>) + Send + 'static) -> Result<(), Refusal> {
         if !valid::<P>(&request) {
@@ -136,7 +137,10 @@ impl<P: Handles> Worker<P> {
     }
 }
 
-/// Who hears how a request went. Was it accepted, they hear it.
+/// Who hears how a request went. Was it accepted, they hear it: at the latest
+/// as this is dropped, when a panic unwinds the collection's thread. Release
+/// builds abort instead (`panic` in Cargo.toml), which ends the whole tray:
+/// there nobody is left to tell, nor to show it.
 struct Told<F: FnOnce(Outcome<()>)> {
     done: Option<F>,
     accepted: Arc<AtomicBool>,
