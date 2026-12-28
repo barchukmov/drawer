@@ -1,10 +1,10 @@
 //! The spotlight bar: a floating search box, like macOS Spotlight.
 //!
 //! What finds and orders the results is `crate::search`; the sources it has are
-//! listed in `sources`. Here is what's seen of it: a [`view::ItemView`] draws an
-//! item's row (`view`, `views/`), picked by `Item::kind`. `bar` is the Search
-//! mode of the search window (`shell`), whose others are the History
-//! (`ui::history`) and Convert; `chrome` is the look they share.
+//! listed in `sources`. Here is what's seen of it: `views` draws a result's row.
+//! `bar` is the Search mode of the search window (`shell`), whose others are the
+//! History (`ui::history`) and Convert; `chrome` is the look they share. What the
+//! bar needs of the disk is in `edits`.
 //!
 //! Search and Settings share one GPUI process
 //! (`drawer.exe --spotlight`), so GPUI never shares a thread with the tray's
@@ -18,6 +18,7 @@ pub(crate) mod chrome;
 pub(crate) mod control;
 pub mod convert;
 mod documents;
+mod edits;
 mod watch;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
@@ -30,7 +31,6 @@ pub(crate) mod preview;
 pub(crate) mod recent;
 pub(crate) mod shell;
 pub(crate) mod sources;
-pub(crate) mod view;
 pub(crate) mod views;
 
 pub use shell::{run, session};
@@ -242,9 +242,26 @@ pub fn prepare_shortcuts(bindings: &[crate::bindings::Binding]) {
 /// In the bar's process, when one of its windows shows: reads its keys
 /// again. Returns the shortcuts that work anywhere.
 pub fn read_shortcuts() -> Vec<crate::bindings::Binding> {
-    match crate::settings::try_load() {
-        Ok(s) => crate::settings::set(s),
-        Err(_) => crate::log!("could not reload settings"), // the last ones that could be read stay
+    let since = crate::settings::turn();
+    use_shortcuts(since, load_shortcuts())
+}
+
+/// The first half of [`read_shortcuts`], for any thread. None if they couldn't
+/// be read.
+pub fn load_shortcuts() -> Option<crate::settings::Settings> {
+    crate::settings::try_load().map_err(|_| crate::log!("could not reload settings")).ok()
+}
+
+/// The other half, which reads no file. `since`: the
+/// [`turn`](crate::settings::turn) as reading them began. The History does this on
+/// the thread with the windows and the bar on its own (`edits`): one at a time, or
+/// the keys of the older settings could be set last.
+pub fn use_shortcuts(since: u64, read: Option<crate::settings::Settings>) -> Vec<crate::bindings::Binding> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    // If they couldn't be read, the last ones that could stay.
+    if let Some(s) = read {
+        crate::settings::set_read(s, since);
     }
     let s = crate::settings::get();
     keys::set_current(s.window_bindings());

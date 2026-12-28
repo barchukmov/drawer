@@ -215,7 +215,6 @@ mod tests {
     use crate::saved_texts::tests::now_with;
     use crate::saved_texts::{Now, SOURCE};
     use crate::features::saved::search::Texts;
-    use crate::search::item::ACTION;
     use crate::platform::shell::LaunchOutcome;
     use crate::spotlight::keys::tests::{commands, ids, keys_agree};
     use crate::search::source::{Activation, Source as _};
@@ -379,7 +378,7 @@ mod tests {
 
         // As the bar does it, in the edit itself.
         let dir = Fixture::new("renamed");
-        let item = |of: &ItemRef| Item::new(SOURCE, ACTION, of.id.clone(), of.title.clone(), String::new(), 0, Arc::new(()));
+        let item = |of: &ItemRef| Item::new(SOURCE, of.id.clone(), of.title.clone(), String::new(), 0, Arc::new(()));
         let flipped = |stale: &Target, id| {
             dir.try_update::<String>(|b| {
                 still_there(&saved(&stale.item), list)?;

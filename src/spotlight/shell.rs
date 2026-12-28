@@ -4,8 +4,8 @@
 //! holds them, shows one, gives it the keys and tells it when the window opens
 //! and closes ([`Pane`]).
 //!
-//! A [`Mode`] is what the window is asked to show. Two are for the History, each
-//! with a filter of its own: they're from when it was two windows.
+//! A [`Mode`] is what the window is asked to show. Two are for the History: all
+//! of it, or only the dictations in it.
 //!
 //! Switching redraws the same window, so nothing blinks: no window hides while
 //! another one shows.
@@ -139,7 +139,7 @@ impl<P: Pane> AnyPane for Entity<P> {
 /// have gone to another `filter` of the History since it opened.
 fn is_shown(on: Mode, filter: Filter, mode: Mode) -> bool {
     match on {
-        Mode::Clipboard | Mode::Dictation => filter.shows(mode),
+        Mode::History | Mode::Dictations => filter.shows(mode),
         Mode::Search | Mode::Convert => on == mode,
     }
 }
@@ -226,7 +226,7 @@ impl Shell {
     fn pane(&self) -> Box<dyn AnyPane> {
         match self.mode {
             Mode::Search => Box::new(self.search.clone()),
-            Mode::Clipboard | Mode::Dictation => Box::new(self.history.clone()),
+            Mode::History | Mode::Dictations => Box::new(self.history.clone()),
             Mode::Convert => Box::new(self.convert.clone()),
         }
     }
@@ -309,7 +309,7 @@ impl Shell {
         self.switch(mode, window, cx);
         if !shown {
             self.fitting = None; // it shows at its size
-            if matches!(mode, Mode::Clipboard | Mode::Dictation) {
+            if matches!(mode, Mode::History | Mode::Dictations) {
                 self.history.update(cx, |h, cx| h.start(mode, window, cx)); // and with its filter
             }
         }
@@ -333,7 +333,7 @@ async fn say_ready<P: std::future::Future<Output = ()>>(mut tell: impl FnMut() -
     }
 }
 
-/// `drawer.exe --spotlight [--show | --show-clipboard | --show-dictation]`:
+/// `drawer.exe --spotlight [--show | --show-history | --show-dictations | --show-convert]`:
 /// runs the search window, hidden unless a flag says which mode to show, until the tray
 /// closes it.
 pub fn run(show: Option<Mode>) {
@@ -347,8 +347,8 @@ pub fn run(show: Option<Mode>) {
         return;
     }
     crate::settings::set(crate::settings::load());
-    // Read the installed apps now, so they're ready by the first search.
-    super::sources::apps::prewarm();
+    // What takes long to read (the installed apps) is ready by the first search.
+    super::sources::registered().prepare_search();
     let mode = show.unwrap_or(Mode::Search);
     application().with_assets(crate::icons::Assets).run(move |cx| {
         init(cx);
@@ -365,7 +365,7 @@ pub fn run(show: Option<Mode>) {
         super::watch_focus();
         let (w, h) = match mode {
             Mode::Search => (bar::WIDTH, bar::height(0, false)),
-            Mode::Clipboard | Mode::Dictation => (WIDTH, HEIGHT),
+            Mode::History | Mode::Dictations => (WIDTH, HEIGHT),
             Mode::Convert => (WIDTH, convert::HEIGHT),
         };
         let start = size(px(w), px(h));
@@ -442,21 +442,22 @@ mod tests {
     use super::{is_shown, say_ready, Filter, Mode, SendResult};
     use std::cell::Cell;
 
-    /// Ctrl+Alt+V and the dictations' shortcut, while the window shows.
+    /// The History's shortcut and that of its dictations, while the window shows.
     #[test]
     fn a_shortcut_hides_the_window_only_if_it_shows_that() {
         use Mode::*;
         for (on, filter, hides) in [
-            (Search, Filter::Copies, vec![Search]),
+            (Search, Filter::All, vec![Search]),
             (Convert, Filter::Dictations, vec![Convert]),
             // As they open.
-            (Clipboard, Filter::of(Clipboard), vec![Clipboard]),
-            (Dictation, Filter::of(Dictation), vec![Dictation]),
+            (History, Filter::All, vec![History]),
+            (Dictations, Filter::Dictations, vec![Dictations]),
             // The user went to another filter meanwhile.
-            (Clipboard, Filter::Dictations, vec![Dictation]),
-            (Dictation, Filter::Images, vec![Clipboard]),
-            (Dictation, Filter::All, vec![Clipboard]),
+            (History, Filter::Dictations, vec![Dictations]),
+            (Dictations, Filter::Images, vec![History]),
+            (Dictations, Filter::All, vec![History]),
         ] {
+            assert!(on != History || Filter::of(on) == Filter::All);
             let now: Vec<Mode> = Mode::ALL.into_iter().filter(|m| is_shown(on, filter, *m)).collect();
             assert_eq!(now, hides, "{on:?} {filter:?}");
         }

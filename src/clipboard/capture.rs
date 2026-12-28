@@ -190,7 +190,7 @@ fn description(exe: &str) -> Option<String> {
 }
 
 /// What's on the clipboard, for the history, and as what Drawer put it there if
-/// it did. None if one of Drawer's histories has it already. That's looked up
+/// it did. None if the History has it already. That's looked up
 /// with the clipboard open, so it's about what is read, whatever was there when
 /// its change was noticed.
 pub(super) fn to_keep(hwnd: HWND) -> Option<(Copied, Option<clip::Record>)> {

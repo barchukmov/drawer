@@ -44,6 +44,8 @@ impl fmt::Debug for SourceName {
 pub enum Icon {
     /// A Lucide icon by its name. One that isn't bundled gets another.
     Sign(String),
+    /// The same, tinted: of something Drawer does itself.
+    Own(String),
     /// What Windows has for this: a path, or `shell:AppsFolder\...`. An image
     /// file is shown itself.
     Shell(String),
@@ -81,8 +83,6 @@ impl Evidence {
 pub struct Item {
     /// The source that made it, which also opens it.
     pub source: SourceName,
-    /// Which view draws it. [`PLAIN`] needs none of its own.
-    pub kind: &'static str,
     /// Unique across all sources, and the same in every search (the full path,
     /// say), as picks, pins, nicknames and shortcuts go by it.
     pub id: String,
@@ -104,15 +104,10 @@ pub struct Item {
     pub data: Arc<dyn Any + Send + Sync>,
 }
 
-/// The kind of an item with nothing more to it than its icon and two lines.
-pub const PLAIN: &str = "plain";
-/// Something Drawer does itself: its sign is tinted.
-pub const ACTION: &str = "action";
-
 impl Item {
     /// An item with no icon, evidence or boost yet.
-    pub fn new(source: impl Into<SourceName>, kind: &'static str, id: String, title: String, subtitle: String, source_rank: usize, data: Arc<dyn Any + Send + Sync>) -> Item {
-        Item { source: source.into(), kind, id, title, subtitle, detail: String::new(), icon: None, evidence: Evidence::default(), source_rank, boost: 0., cached: false, data }
+    pub fn new(source: impl Into<SourceName>, id: String, title: String, subtitle: String, source_rank: usize, data: Arc<dyn Any + Send + Sync>) -> Item {
+        Item { source: source.into(), id, title, subtitle, detail: String::new(), icon: None, evidence: Evidence::default(), source_rank, boost: 0., cached: false, data }
     }
 
     pub fn data<T: 'static>(&self) -> Option<&T> {

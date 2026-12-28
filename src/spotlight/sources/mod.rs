@@ -25,6 +25,7 @@ fn register(r: &Registry) {
     #[cfg(test)]
     r.register(|_| Arc::new(open_only::OpenOnly::default()));
     r.before_shortcuts(apps::NAME, apps::prewarm_for_shortcuts);
+    r.before_search(apps::prewarm);
 }
 
 /// This process's list. One registered later is in the next search.
@@ -41,6 +42,12 @@ pub fn registered() -> &'static Registry {
 /// Reads those, so it's for a worker thread.
 pub fn all(s: &Settings) -> Sources {
     with_pinned(registered().open(s))
+}
+
+/// The sources for a search that begins now, whatever changed in the files since
+/// the last one. For a worker thread, too.
+pub fn now() -> Sources {
+    all(&crate::settings::load())
 }
 
 /// And first the pinned and nicknamed items, straight from the bias list.

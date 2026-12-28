@@ -48,7 +48,7 @@ Start with Windows** turns starting at sign-in on or off.
 | `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
 | `Alt+Space` | Search window: apps, files, folders and Drawer's actions |
-| `Ctrl+Alt+V` | Search window, on the [History](#history), with what you copied |
+| `Ctrl+Alt+V` | Search window, on the [History](#history): what you copied and dictated |
 
 Search, the History (what you copied and what you dictated) and converting are the three modes of one window, with a
 preview of the selected item beside the list; in search that's for texts, images, PDFs, Photoshop,
@@ -56,11 +56,10 @@ Illustrator and Blender files, Word, PowerPoint and Excel (what they say), and v
 which play when you click them.
 A click opens a search result; the arrow keys, or the mouse over them, preview without opening.
 Each shortcut opens its mode, switches to it if another is showing, and closes the window if it
-shows that already. Copies and dictations each have a shortcut into the History, which opens it with
-only those: from one to the other it changes the filter. Searching for *Clipboard history* or
-*Dictation history* gets you there too (the dictations have no shortcut until you give them one). The window closes the Start menu
+shows that already. Searching for *History* gets you there too, and *Dictations in History* opens it on
+the dictations (that has no shortcut until you give it one). The window closes the Start menu
 if that's open, and is gone as soon as another window has the focus. Each mode's own keys (Enter opens
-or copies, Ctrl+P keeps a copy, and so on) work only while it shows.
+or copies, Ctrl+P keeps what's selected in the History, and so on) work only while it shows.
 
 Drag a file or folder out of the results, or files and images out of the History, into
 Explorer, a web page or any other app. It's a copy or a link: the original stays where it is.
@@ -93,7 +92,7 @@ Use both controls to clear both records.
 ## Saved items
 
 For what you copy again and again: an address, a link, a reply, a logo. Type a name (*notes*, say)
-and the text in the empty row of **Settings → Clipboard → Saved items**; Shift+Enter starts a new line.
+and the text in the empty row of **Settings → History → Saved items**; Shift+Enter starts a new line.
 For an image or files, paste or drop them where the text goes. It's saved as you type, and
 another empty row comes below it. In the History, `Ctrl+S` saves the selected copy, a text
 with its formatting (until you edit it). Then search for the name and press Enter: it's on the
@@ -168,32 +167,44 @@ never written to the log; keep the ini private.
 
 ## History
 
-What you copied and what you dictated are in one list, newest first. The filters above it, or
-Tab, show one kind: copies, text, links, files, images, dictations, text read from the screen, or what
-you kept. Typing searches in the one that's chosen. Keeping one means that it stays, whatever the limit
-and also when you clear the list: `Ctrl+P` does that for a copy and `Ctrl+K` for a dictation (there `Ctrl+P` plays the
-recording). Copies and dictations are still two lists on the disk, each with its own limit and its own Clear in Settings; if one can't
-be read the window says so, and goes on with the other.
+What you copied and what you dictated are in one list, newest first; `Ctrl+Alt+V` opens it. The filters
+above it, or Tab, show one kind: text, links, files, images, dictations, text read from the screen, or what
+you kept. Typing searches in the one that's chosen.
+
+| Key | Does |
+| --- | --- |
+| Enter | Copies it |
+| `Shift+Enter` | Copies it as plain text (of an image, the text in it, read with OCR); of a dictation, the text as it was heard |
+| `Ctrl+P` | Keeps it, or lets it go again: what's kept stays, whatever the limit and also when you clear the History |
+| `Ctrl+Space` | Plays a dictation's recording, or stops it |
+| Delete | Removes it |
+
+If you changed a shortcut it stays as you made it.
+
+**Settings → History** turns off remembering what you copy, sets how many copies (500) and dictations (200)
+to keep, and clears it, all but what you kept. If part of it can't be read the window says so, and goes on
+with the rest. It stays on this PC, **unencrypted**, in `clipboard\` and `dictation\` next to `drawer.exe`.
 
 ### What you copied
 
-Drawer keeps what you copy: text (with its formatting), links, colours, files and images.
-`Ctrl+Alt+V` opens the History with only the copies; Enter copies,
-and Shift+Enter copies as plain text (for an image, the text in it, read with OCR). `Ctrl+E` copies a text
+Drawer keeps what you copy: text (with its formatting), links, colours, files and images. `Ctrl+E` copies a text
 cleaned up (see *Text cleanup*) and leaves the entry as it is; if it goes to a cloud service, the window says so first. It never
 pastes: that's Ctrl+V, where you want it.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
-borrows the clipboard for. The history stays on this PC, unencrypted, in `clipboard\`
-next to `drawer.exe`; Settings → Clipboard turns it off, sets how many copies to keep
-(500 by default; images up to 1 GB in all) and clears it. Copies you keep are never dropped.
+borrows the clipboard for. Images take up to 1 GB in all.
+
+### What you dictated
+
+Each [dictation](#dictation) has its raw and its cleaned-up text and its recording, to copy, play or
+transcribe again.
 
 ## Dictation
 
 Press `Ctrl+Alt+D`, talk, and press it again; or hold it while you talk and let go. Esc
-cancels: nothing is pasted, but the recording is in the dictation history, where *Transcribe again*
+cancels: nothing is pasted, but the recording is in the [History](#history), where *Transcribe again*
 turns it into text. The recording is turned into text on this PC, cleaned up like any other text
 (see *Text cleanup*), pasted into the window you're in when you stop, and left on the
-clipboard. It's in the dictation history; only if it couldn't be saved there is it in the clipboard history. If you've gone to another window
+clipboard. In the History it's there once, as a dictation; only if that couldn't be saved is it there as a copy. If you've gone to another window
 by the time it's ready, it's only copied; and if you copied something else after you stopped talking, that stays on the
 clipboard. If the clean-up fails you get the text as it was heard.
 A dictation can be up to 10 minutes long.
@@ -209,10 +220,7 @@ after the same idle time as the cleanup model.
 **Languages:** English and other European languages. **Not Hebrew**: the model has no Hebrew letters at all,
 so Hebrew speech comes out as nothing or as nonsense in another alphabet.
 
-**The dictation history** (search for *Dictation history*, or choose *Dictations* in the [History](#history)) keeps each dictation's
-raw and cleaned-up text and its recording, to copy, play or transcribe again. The recordings and texts
-stay on this PC, **unencrypted**, in `dictation\` next to `drawer.exe`. Settings → Dictation sets
-how many to keep (200) and clears them; `Ctrl+K` keeps one whatever the limit, also when they're cleared. Sound never leaves the PC; but if the cleanup engine is
+**Sound** never leaves the PC; but if the cleanup engine is
 set to the cloud, the *text* is sent to Gemini or Claude like any text you clean up. Turn off *Clean up
 dictated text*, or choose *Local model only*, to keep that here too.
 
@@ -245,9 +253,9 @@ A result never replaces something you copied after asking for it. If it couldn't
 **Copy** button, and right-clicking the tray icon offers the last five such results until you copy or
 forget them. They're kept in memory only, and Drawer doesn't restart for an update while there are any.
 
-If history cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
+If the copies cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
 Back up the folder before repairing a damaged `history.jsonl`. Unreferenced attachments
-can remain after an interrupted write. The dictation history works the same way: a damaged
+can remain after an interrupted write. The dictations work the same way: a damaged
 `dictation\history.jsonl` is left alone, with its recordings, until you repair or move it. If it
 goes missing while Drawer runs, nothing more is kept until you put it back or restart Drawer, which
 then lists the recordings again, without their texts and all marked as kept, so none is deleted.

@@ -7,9 +7,8 @@ use super::{cfg, picker};
 use crate::icons::icon;
 use crate::saved_texts::SavedId;
 use crate::spotlight::history::{self, Picked};
-use crate::search::item::{Item, PLAIN};
+use crate::search::item::Item;
 use crate::search::rank::Ranked;
-use crate::spotlight::view::Views;
 use crate::spotlight::{sources, views};
 use crate::ui::list::Change;
 use gpui_kit::component::{button::Button, h_flex, notification::Notification, ActiveTheme as _, WindowExt as _};
@@ -34,7 +33,7 @@ fn gone(id: &str) -> Item {
         Some(_) => "Removed saved item",
         None => id.rsplit(['\\', ':']).find(|p| !p.is_empty()).unwrap_or(id),
     };
-    Item::new("", PLAIN, id.into(), title.into(), "Not found".into(), 0, Arc::new(()))
+    Item::new("", id.into(), title.into(), "Not found".into(), 0, Arc::new(()))
 }
 
 /// Opens the popup. What the items are is looked up off the UI thread.
@@ -54,7 +53,7 @@ pub fn show(window: &mut Window, cx: &mut App) {
             let (all, damaged) = look.await;
             let _ = cx.update(|window, cx| {
                 let footer = (damaged || !all.is_empty()).then(|| Rc::new(reset_all) as Rc<dyn Fn() -> Button>);
-                let ranking = Ranking { views: views::standard() };
+                let ranking = Ranking;
                 let picker = picker::open(ranking, all, "Search the ranking", footer, window, cx);
                 if damaged {
                     picker.update(cx, |p, cx| {
@@ -79,9 +78,7 @@ fn reset_all() -> Button {
     })
 }
 
-struct Ranking {
-    views: Views,
-}
+struct Ranking;
 
 fn matches(e: &Entry, q: &str) -> bool {
     e.item.title.to_lowercase().contains(q) || e.picked.queries.iter().any(|t| t.contains(q))
@@ -125,7 +122,7 @@ impl Choices for Ranking {
             .gap_3()
             .items_center()
             .child(small().w_5().text_right().child(e.place.to_string()))
-            .child(h_flex().flex_1().min_w_0().child(self.views.get(e.item.kind).row(&e.item, cx)))
+            .child(h_flex().flex_1().min_w_0().child(views::row(&e.item, cx)))
             .child(small().max_w(px(140.)).truncate().child(typed))
             .child(small().w_8().text_right().child(format!("{}×", e.picked.times)))
             .child(reset);

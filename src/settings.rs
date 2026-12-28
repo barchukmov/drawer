@@ -98,6 +98,37 @@ pub trait Commands: Sync {
     fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding>;
     /// The new id of a command that was renamed.
     fn renamed(&self, id: &str) -> Option<&'static str>;
+    /// Commands whose default key changed: the key each had, and the one it has.
+    fn rekeyed(&self) -> Vec<Rekeyed>;
+}
+
+/// The default key of a command changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rekeyed {
+    pub id: &'static str,
+    pub old: Hotkey,
+    pub new: Hotkey,
+}
+
+impl Rekeyed {
+    /// What `shortcuts_known` says of a file whose keys are from after the
+    /// change: the old key is the user's choice there. An older Drawer keeps it,
+    /// as it does the id of a command that it doesn't know.
+    fn mark(&self) -> String {
+        format!("rekeyed:{}", self.id)
+    }
+
+    /// Gives it the new key where it has the old one, which nobody chose. The
+    /// user may have given the new one to something else, which then keeps it:
+    /// this one stays on the old key, or has none if that is `wanted` for another.
+    fn apply(&self, list: &mut Vec<Binding>, anywhere: &[Binding], wanted: bool) {
+        let Some(at) = list.iter().position(|b| b.item.id == self.id && b.hotkey == self.old) else { return };
+        if !anywhere.iter().chain(list.iter()).any(|b| b.hotkey == self.new) {
+            list[at].hotkey = self.new;
+        } else if wanted {
+            list.remove(at);
+        }
+    }
 }
 
 /// Until there are any, and in tests.
@@ -119,6 +150,10 @@ impl Commands for NoCommands {
     fn renamed(&self, _: &str) -> Option<&'static str> {
         None
     }
+
+    fn rekeyed(&self) -> Vec<Rekeyed> {
+        Vec::new()
+    }
 }
 
 /// The commands, given once as each process starts, before it reads settings.
@@ -134,9 +169,11 @@ fn commands() -> &'static dyn Commands {
 
 const PLACES: [Place; 4] = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation];
 
-/// The commands that have had their default key now, as `shortcuts_known` has them.
+/// The commands that have had their default key now, as `shortcuts_known` has
+/// them, and those that have had their new one.
 fn late_ids(commands: &dyn Commands) -> impl Iterator<Item = String> + use<'_> {
-    PLACES.into_iter().flat_map(|p| commands.late(p)).map(|b| bindings::known_as(&b.item.id).to_string())
+    let late = PLACES.into_iter().flat_map(|p| commands.late(p)).map(|b| bindings::known_as(&b.item.id).to_string());
+    late.chain(commands.rekeyed().into_iter().map(|r| r.mark()))
 }
 
 /// How a setting's value is read from the file, and written to it.
@@ -245,9 +282,10 @@ settings! {
         bindings: Vec<Binding> = bindings::migrate(&HashMap::new(), commands().defaults(Place::Anywhere), &programs::default_everything().to_string_lossy());
         /// The search bar's own, only while it's open.
         search_bindings: Vec<Binding> = commands().defaults(Place::Search);
-        /// The clipboard history's own, only in its window.
+        /// The History's, on a copy. Apart from those on a dictation, as the
+        /// file always had them: the same keys may be for another thing there.
         clip_bindings: Vec<Binding> = commands().defaults(Place::Clipboard);
-        /// The dictations' own.
+        /// The History's, on a dictation.
         dictation_bindings: Vec<Binding> = commands().defaults(Place::Dictation);
         /// The commands (by `bindings::known_as`) whose default key the user got
         /// already, and may have removed. Also of commands that aren't here now.
@@ -299,8 +337,8 @@ settings! {
         yt_dlp_exe: String = String::new(), "yt_dlp_exe" as text();
         node_exe: String = String::new(), "node_exe" as text();
 
-        /// Keep what's copied, for the clipboard history.
-        clip_history: bool = true, "clipboard_history" as flag(), above "\n; Clipboard history\n";
+        /// Keep what's copied, for the History.
+        clip_history: bool = true, "clipboard_history" as flag(), above "\n; History: what's copied\n";
         /// Copies kept, besides the pinned.
         clip_keep: u32 = 500, "clipboard_keep" as number();
 
@@ -369,7 +407,7 @@ impl Settings {
         self.known("dictation_keep").then_some(self.dictation_keep as usize)
     }
 
-    /// How many copies the clipboard history keeps, besides the pinned; None
+    /// How many copies the History keeps, besides the kept; None
     /// if that isn't known.
     pub fn clipboard_limit(&self) -> Option<usize> {
         self.known("clipboard_keep").then_some(self.clip_keep as usize)
@@ -394,7 +432,7 @@ impl Settings {
     /// than one if it was used in several of our windows, and works anywhere
     /// now. A key of one of our windows can't take one that works anywhere:
     /// that one would go off in the window too. It leaves the other windows
-    /// theirs, also those of the two histories, where the row decides.
+    /// theirs, also the History's on its other kind of row.
     pub fn bind(&mut self, hotkey: Hotkey, item: ItemRef) -> Result<Vec<ItemRef>, String> {
         if Place::of(&item.source) != Place::Anywhere {
             if let Some(b) = self.bindings.iter().find(|b| b.hotkey == hotkey) {
@@ -419,15 +457,45 @@ pub fn default_model_path() -> String {
     format!("{base}\\FluidVoice\\FluidIntelligence\\Models\\fluid-1.1-pico-q4_k_m.gguf")
 }
 
-static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
+/// What this process goes by, and how often that was set.
+#[derive(Default)]
+struct Current {
+    settings: Option<Settings>,
+    turn: u64,
+}
+
+impl Current {
+    fn set(&mut self, s: Settings) {
+        crate::base::redact::set([&s.vision_key.0, &s.gemini_key.0, &s.anthropic_key.0]);
+        (self.settings, self.turn) = (Some(s), self.turn + 1);
+    }
+
+    fn set_read(&mut self, s: Settings, since: u64) {
+        if self.turn == since {
+            self.set(s);
+        }
+    }
+}
+
+static CURRENT: Mutex<Current> = Mutex::new(Current { settings: None, turn: 0 });
 
 pub fn get() -> Settings {
-    CURRENT.lock().unwrap().clone().unwrap_or_default()
+    CURRENT.lock().unwrap().settings.clone().unwrap_or_default()
 }
 
 pub fn set(s: Settings) {
-    crate::base::redact::set([&s.vision_key.0, &s.gemini_key.0, &s.anthropic_key.0]);
-    *CURRENT.lock().unwrap() = Some(s);
+    CURRENT.lock().unwrap().set(s);
+}
+
+/// To take before the file is read on another thread: see [`set_read`].
+pub fn turn() -> u64 {
+    CURRENT.lock().unwrap().turn
+}
+
+/// Sets what was read from the file, unless they were set `since` that began:
+/// the user may have changed one meanwhile, which `s` doesn't have.
+pub fn set_read(s: Settings, since: u64) {
+    CURRENT.lock().unwrap().set_read(s, since);
 }
 
 /// Without a drawer.ini, the settings are langswap's (drawer's old name).
@@ -693,6 +761,10 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             continue;
         }
         *list = commands.upgrade(read);
+        let rekeyed = commands.rekeyed();
+        for r in rekeyed.iter().filter(|r| !known.contains(&r.mark())) {
+            r.apply(list, &s.bindings, rekeyed.iter().any(|other| other.new == r.old));
+        }
         // Keys newer than the file too, as for the ones below.
         for b in commands.late(place).into_iter().filter(is_new) {
             if !s.bindings.iter().chain(list.iter()).any(|x| x.hotkey == b.hotkey || x.item.id == b.item.id) {
@@ -746,11 +818,11 @@ pub(crate) fn to_text(s: &Settings) -> String {
     for b in &s.search_bindings {
         shortcuts += &format!("; {}\nsearch_shortcut={}\n", describe(b.hotkey), bindings::format(b));
     }
-    shortcuts += "\n; The clipboard history's own shortcuts\nclipboard_shortcuts_saved=1\n";
+    shortcuts += "\n; The History's shortcuts on a copy\nclipboard_shortcuts_saved=1\n";
     for b in &s.clip_bindings {
         shortcuts += &format!("; {}\nclipboard_shortcut={}\n", describe(b.hotkey), bindings::format(b));
     }
-    shortcuts += "\n; The dictations' own shortcuts\ndictation_shortcuts_saved=1\n";
+    shortcuts += "\n; The History's shortcuts on a dictation\ndictation_shortcuts_saved=1\n";
     for b in &s.dictation_bindings {
         shortcuts += &format!("; {}\ndictation_shortcut={}\n", describe(b.hotkey), bindings::format(b));
     }
@@ -773,13 +845,17 @@ pub(crate) fn to_text(s: &Settings) -> String {
     text
 }
 
-/// "Pin", or "Pin, Keep and Play the recording".
+/// "Pin", or "Pin, Keep and Play the recording". Each name once: Keep is one
+/// thing to the user, and two commands.
 pub fn titles(items: &[ItemRef]) -> String {
-    let (last, others) = items.split_last().map_or(("", items), |(last, others)| (last.title.as_str(), others));
-    if others.is_empty() {
-        return last.into();
+    let mut names: Vec<&str> = Vec::new();
+    for i in items {
+        if !names.contains(&i.title.as_str()) {
+            names.push(&i.title);
+        }
     }
-    format!("{} and {last}", others.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "))
+    let last = names.pop().unwrap_or_default();
+    if names.is_empty() { last.into() } else { format!("{} and {last}", names.join(", ")) }
 }
 
 /// "Ctrl+Shift+F10"
@@ -830,6 +906,28 @@ mod tests {
 
     fn is_locked(path: &Path) -> bool {
         fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("ini.lock")).unwrap().try_lock().is_err()
+    }
+
+    /// A window opens and reads the file on another thread, while the user
+    /// changes a setting on its own.
+    #[test]
+    fn what_was_read_does_not_undo_a_change_made_meanwhile() {
+        let with = |keep: u32| Settings { clip_keep: keep, ..Settings::default() };
+        let mut now = Current::default();
+        let has = |now: &Current| now.settings.as_ref().map(|s| s.clip_keep);
+        let since = now.turn;
+        now.set_read(with(100), since);
+        assert_eq!(has(&now), Some(100));
+
+        let (first, second) = (now.turn, now.turn);
+        now.set(with(200));
+        now.set_read(with(100), first);
+        assert_eq!(has(&now), Some(200));
+        // Nor does one that began before another read did.
+        let third = now.turn;
+        now.set_read(with(300), third);
+        now.set_read(with(100), second);
+        assert_eq!(has(&now), Some(300));
     }
 
     /// A setting that takes one declaration, and nothing else, to be read and written.

@@ -1,4 +1,4 @@
-//! Clipboard history: everything copied, to find and copy again.
+//! What's copied: noticed, kept as the History's copies, and copied again.
 //!
 //! - `capture` notices copies, on a thread of the tray's process;
 //! - `store` is the list and its files (`picture` scales the images, `hash` tells what was copied before);
@@ -14,10 +14,9 @@ mod imports;
 pub mod picture;
 pub mod store;
 
-use crate::actions::Ctx;
 use crate::clip::Made;
 pub use crate::base::messages::ClipboardVerb as Do;
-use crate::base::messages::{changed, to_tray, List, Mode, Request, ToTray, MAX_WAITING, WM_CLIPBOARD_ASKED};
+use crate::base::messages::{changed, to_tray, List, Request, ToTray, MAX_WAITING, WM_CLIPBOARD_ASKED};
 use crate::base::notices::{Kind as Toast, Problem};
 use crate::collections::{is_id, Change, Outcome, Owned, Policy as _, Refusal, Reply, Worker};
 use crate::core::content::{web_address, Body, Content, Origin};
@@ -27,7 +26,7 @@ use crate::core::steps;
 use crate::core::text::{Stage, TextStep};
 use crate::platform::wait::{background, receive};
 use crate::saved_texts::{self, SavedId, SavedItem};
-use crate::{settings, spotlight, ui};
+use crate::{settings, ui};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -36,9 +35,6 @@ use std::time::Duration;
 use store::{Copied, Copies, Edit, Store};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
-
-/// Starts the search window's process showing the clipboard history.
-pub const SHOW: &str = "--show-clipboard";
 
 // One owner serializes capture and user edits; the tray never holds a store
 // lock or does disk work inside a synchronous window message.
@@ -368,12 +364,6 @@ fn raised(cfg: &settings::Settings, count: usize) -> Option<u32> {
     cfg.clipboard_limit().filter(|limit| count > *limit).map(|_| u32::try_from(count.div_ceil(100) * 100).unwrap_or(u32::MAX))
 }
 
-/// The action: shows the History on what was copied, or hides it if it shows
-/// that already.
-pub fn toggle(_: &Ctx) -> Result<(), String> {
-    spotlight::toggle_mode(Mode::Clipboard)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,7 +450,7 @@ mod tests {
         };
         let held = std::fs::File::options().read(true).share_mode(1).open(t.0.join("history.jsonl")).unwrap();
         for what in [Edit::Pin, Edit::Remove] {
-            assert!(ask(what).unwrap().starts_with("Could not save the clipboard history"));
+            assert!(ask(what).unwrap().starts_with("Could not save the copies"));
         }
         w.read(|_| Ok(())).wait().whole().unwrap();
         assert!(told.try_recv().is_err() && store::read(&t.0).unwrap() == before);
@@ -485,7 +475,7 @@ mod tests {
 
     #[test]
     fn an_import_that_fails_leaves_the_list_as_it_was() {
-        let t = Temp(std::env::temp_dir().join(format!("drawer-test-clip-import-{}", std::process::id())));
+        let t = Temp(std::env::temp_dir().join(format!("drawer-test-bring-over-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&t.0);
         let history = Owned::new();
         history.open(t.0.clone(), Copies, || {}).unwrap().wait().whole().unwrap();

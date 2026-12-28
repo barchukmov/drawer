@@ -233,7 +233,7 @@ pub enum Record {
     History,
     /// The same, and the history says what it is.
     Made(Made),
-    /// Other programs only: it's from one of Drawer's histories already.
+    /// Other programs only: it's in Drawer's History already.
     Kept,
     /// Nobody: marked for other clipboard managers, too.
     Private,

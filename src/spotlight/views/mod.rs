@@ -1,16 +1,8 @@
-//! The views the bar knows. An item says all there is to its row (`search::item`),
-//! so any source's looks right without one of its own. Register a view for a new
-//! item kind here.
+//! How a result looks: the row's content, whatever it is of and whichever window
+//! has it. The window draws the frame (selection, hover). An item says all there
+//! is to its row (`search::item`), so any source's looks right.
 
-mod action;
 mod file;
-mod plain;
-
-use super::view::Views;
-
-pub fn standard() -> Views {
-    Views::new(plain::Plain).with(crate::search::item::ACTION, action::Action)
-}
 
 pub(crate) use crate::core::content::size_text;
 pub(crate) use crate::icons::icon;
@@ -42,9 +34,8 @@ fn two_lines(item: &crate::search::rank::Ranked, cx: &gpui_kit::App) -> gpui_kit
         .when(!subtitle.is_empty(), |d| d.child(div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(subtitle.clone())))
 }
 
-/// A row's content: its icon, the two lines and its detail. `sign` draws an icon
-/// that's one of ours.
-fn row(item: &crate::search::rank::Ranked, cx: &gpui_kit::App, sign: impl FnOnce(gpui_kit::component::Icon) -> gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+/// A row's content: its icon, the two lines and its detail.
+pub fn row(item: &crate::search::rank::Ranked, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     use gpui_kit::component::{h_flex, ActiveTheme as _};
     use gpui_kit::prelude::FluentBuilder as _;
     use gpui_kit::*;
@@ -54,7 +45,7 @@ fn row(item: &crate::search::rank::Ranked, cx: &gpui_kit::App, sign: impl FnOnce
         .gap_3()
         .items_center()
         // Without an icon there's no room kept for one.
-        .children(lead(item, cx, sign))
+        .children(lead(item, cx))
         .child(two_lines(item, cx))
         .when(!item.detail.is_empty(), |d| d.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(item.detail.clone())))
         .into_any_element()
@@ -62,8 +53,9 @@ fn row(item: &crate::search::rank::Ranked, cx: &gpui_kit::App, sign: impl FnOnce
 
 /// The row's leading icon: the item's nickname icon if it has one, else the
 /// item's, in the same box either way so titles line up.
-fn lead(item: &crate::search::rank::Ranked, cx: &gpui_kit::App, sign: impl FnOnce(gpui_kit::component::Icon) -> gpui_kit::AnyElement) -> Option<gpui_kit::AnyElement> {
+fn lead(item: &crate::search::rank::Ranked, cx: &gpui_kit::App) -> Option<gpui_kit::AnyElement> {
     use crate::search::item::Icon;
+    use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::*;
     let size = px(24.);
     let windows = |of: &str| Some(crate::icons::nick_icon(of, size, cx));
@@ -73,7 +65,12 @@ fn lead(item: &crate::search::rank::Ranked, cx: &gpui_kit::App, sign: impl FnOnc
         (None, Some(Icon::File { path, .. })) if item.named => return windows(&path.to_string_lossy()),
         (None, Some(Icon::File { path, is_dir, modified })) => file::sign(path, *is_dir, *modified, cx),
         (None, Some(Icon::Image(image))) => img(image.clone()).size(size).into_any_element(),
-        (None, Some(Icon::Sign(name))) => sign(icon(crate::icons::bundled(name))),
+        (None, Some(Icon::Sign(name))) => icon(crate::icons::bundled(name)).size(px(18.)).text_color(cx.theme().muted_foreground).into_any_element(),
+        (None, Some(Icon::Own(name))) => {
+            let sign = icon(crate::icons::bundled(name)).size(px(16.)).text_color(cx.theme().primary);
+            let tint = cx.theme().primary.opacity(0.14);
+            div().size(size).flex().items_center().justify_center().rounded(px(6.)).bg(tint).child(sign).into_any_element()
+        }
         (None, None) => return None,
     };
     Some(div().size(size).flex_shrink_0().flex().items_center().justify_center().child(own).into_any_element())

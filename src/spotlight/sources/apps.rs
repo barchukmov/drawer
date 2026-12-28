@@ -12,7 +12,7 @@
 
 use crate::platform::shell::{self, LaunchOutcome};
 use crate::platform::{com::{Com, ComApartment}, images, wide};
-use crate::search::item::{Evidence, Icon, Item, Query, PLAIN};
+use crate::search::item::{Evidence, Icon, Item, Query};
 use crate::search::source::{elevates, only_opens, opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
 use crate::spotlight::links;
@@ -240,7 +240,7 @@ impl Source for Apps<'_> {
 /// what Windows calls it, says nothing to anyone.
 fn app_item(app: &Entry) -> Item {
     let hit = AppHit { parsing: app.parsing.clone(), target: app.target.clone(), package_dir: app.package_dir.clone(), store: app.store() };
-    let mut it = Item::new(NAME, PLAIN, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), String::new(), 0, Arc::new(hit));
+    let mut it = Item::new(NAME, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), String::new(), 0, Arc::new(hit));
     // Its own comes with a later search, if it isn't read yet.
     it.icon = Some(icon(&app.parsing).map_or_else(|| Icon::Sign("app-window".into()), Icon::Image));
     it
@@ -436,7 +436,7 @@ mod tests {
             let it = sample(target, store);
             assert_eq!(Apps(&r).offers(&it, "").unwrap().iter().map(|o| o.meta.id.clone()).collect::<Vec<_>>(), want, "{target:?}");
             assert!(Apps(&r).files(&it).is_empty() && Apps(&r).preview(&it).is_none());
-            assert_eq!((&it.icon, it.kind), (&Some(Icon::Sign("app-window".into())), PLAIN)); // until its own is read
+            assert_eq!(it.icon, Some(Icon::Sign("app-window".into()))); // until its own is read
         }
         // What another source made isn't an app.
         assert!(Apps(&r).offers(&crate::search::fake::item(NAME, "x"), "").unwrap().is_empty());

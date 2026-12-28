@@ -2,6 +2,7 @@
 
 pub(crate) mod history;
 pub(crate) mod list;
+pub(crate) mod searching;
 
 use crate::settings;
 use std::cell::Cell;
@@ -274,7 +275,8 @@ pub fn show_task_news() {
     for item in tasks::take_news() {
         match item {
             News::Progress { snapshot, reveal } => crate::toast::task(&snapshot, reveal),
-            News::Canceled => notify("Canceled", Kind::Hint),
+            News::Canceled(Some(hint)) => notify(format!("Canceled\n{hint}"), Kind::Hint),
+            News::Canceled(None) => notify("Canceled", Kind::Hint),
             News::End(Ok(f)) => crate::toast::done(&f.text, f.button),
             News::End(Err(e)) => notify(e, Kind::Error),
         }

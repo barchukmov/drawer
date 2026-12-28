@@ -306,8 +306,8 @@ pub(crate) mod tests {
     /// it's shown and never logged.
     #[test]
     fn no_editor_logs_a_name() {
-        let editors = [include_str!("bar.rs"), include_str!("../settings_ui/search.rs"), include_str!("../settings_ui/texts.rs"), include_str!("bias.rs"), include_str!("names.rs")];
-        let logged: Vec<&str> = editors.iter().flat_map(|s| s.split(concat!("log", "!(")).skip(1)).map(|l| &l[..l.find(");").unwrap()]).collect();
+        let editors = [include_str!("bar.rs"), include_str!("edits.rs"), include_str!("../settings_ui/search.rs"), include_str!("../settings_ui/texts.rs"), include_str!("bias.rs"), include_str!("names.rs")];
+        let logged: Vec<&str> = editors.iter().flat_map(|s| s.split(concat!("log", "!(")).skip(1)).map(|l| &l[..l.find(");").unwrap_or(l.len())]).collect();
         assert!(logged.len() > 10, "{}", logged.len());
         for line in logged {
             for private in ["{e", ", e", "&e", "title", "typed", "nick}", "name}", "result}"] {

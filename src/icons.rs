@@ -33,7 +33,7 @@ gpui_kit::assets::icon_assets!(
         Shield,
         ListOrdered,
         Tag,
-        // clipboard history
+        // History
         Bookmark,
         ClipboardList,
         Link,
@@ -265,8 +265,6 @@ mod tests {
             include_str!("spotlight/sources/apps.rs"),
             include_str!("features/saved/search.rs"),
             include_str!("spotlight/views/file.rs"),
-            include_str!("spotlight/views/plain.rs"),
-            include_str!("spotlight/views/action.rs"),
         ];
         // Literals that happen to be icon names but aren't used as icons.
         let not_icons = ["clipboard", "cloud", "expand", "files", "grip", "image", "lock", "mail", "space", "terminal"];

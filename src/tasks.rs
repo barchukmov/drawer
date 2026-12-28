@@ -9,7 +9,7 @@ use crate::log;
 use std::os::windows::io::AsRawHandle as _;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
@@ -25,7 +25,7 @@ pub struct Finished {
 pub enum News {
     /// Only a new request (including a duplicate) can reclaim the toast.
     Progress { snapshot: Snapshot, reveal: bool },
-    Canceled,
+    Canceled(Option<&'static str>),
     End(Result<Finished, Problem>),
 }
 
@@ -33,7 +33,14 @@ pub enum News {
 /// Drawer, too.
 struct Stop {
     asked: AtomicBool,
+    hint: OnceLock<&'static str>,
     job: isize,
+}
+
+impl Stop {
+    fn new() -> Self {
+        Self { asked: AtomicBool::new(false), hint: OnceLock::new(), job: crate::platform::new_job() as isize }
+    }
 }
 
 impl Drop for Stop {
@@ -109,7 +116,7 @@ impl Registry {
         } else {
             self.last += 1;
             let latest = Snapshot::new(TaskId(self.last), &format!("{title}\nStarting"));
-            let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
+            let stop = Arc::new(Stop::new());
             self.active.push(Record { key, latest: latest.clone(), stop: stop.clone() });
             (latest, Some(stop))
         };
@@ -156,7 +163,7 @@ impl Registry {
             self.pending.push(News::End(result));
         } else if !self.active.iter().any(|other| other.key == r.key) {
             // A restarted task keeps its toast while the old worker exits.
-            self.pending.push(News::Canceled);
+            self.pending.push(News::Canceled(r.stop.hint.get().copied()));
         }
     }
 }
@@ -179,7 +186,12 @@ impl Task {
 
     #[cfg(test)]
     pub fn alone() -> Task {
-        Task { id: TaskId(u64::MAX - 1), tray: 0, stop: Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize }) }
+        Task { id: TaskId(u64::MAX - 1), tray: 0, stop: Arc::new(Stop::new()) }
+    }
+
+    /// Optional detail below "Canceled", once the worker has stopped.
+    pub fn cancel_hint(&self, hint: &'static str) {
+        let _ = self.stop.hint.set(hint);
     }
 
     /// Takes a program the task started: Cancel ends it.
@@ -349,7 +361,7 @@ mod tests {
         assert_eq!(tasks.snapshots(), [menu[0].clone()]);
         assert!(!tasks.step(Snapshot::new(b, "90%")));
         tasks.finish(b, finished());
-        assert!(matches!(tasks.pending.pop(), Some(News::Canceled)));
+        assert!(matches!(tasks.pending.pop(), Some(News::Canceled(None))));
         let (c, _) = tasks.enter("list b".into(), "C");
         assert_ne!(b, c);
         assert!(tasks.cancel(menu[1].id()).is_none());
@@ -360,6 +372,26 @@ mod tests {
         // A stale menu cannot turn an already finished result into "Canceled".
         assert!(tasks.cancel(a).is_none());
         assert!(matches!(&tasks.pending[..], [News::End(Ok(f)), News::End(Err(e))] if f.text == "Done" && e.text == "No"));
+    }
+
+    #[test]
+    fn cancel_hint_belongs_to_one_worker_and_never_replaces_a_restart() {
+        let mut tasks = Registry::new();
+        for restart in [false, true] {
+            let (id, stop) = tasks.enter("download".into(), "Downloading");
+            let task = Task { id, tray: 0, stop: stop.unwrap() };
+            task.cancel_hint("Kept");
+            tasks.cancel(id);
+            if restart {
+                tasks.enter("download".into(), "Restarted");
+            }
+            tasks.finish(id, Err("Stopped".into()));
+            if restart {
+                assert!(matches!(&tasks.pending[..], [News::Progress { reveal: true, .. }]));
+            } else {
+                assert!(matches!(tasks.pending.pop(), Some(News::Canceled(Some("Kept")))));
+            }
+        }
     }
 
     #[test]

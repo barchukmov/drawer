@@ -6,7 +6,6 @@
 use super::chrome::{self, LIST_PAD, PAGE};
 use super::preview::{self, Content};
 use super::sources::everything;
-use super::view::Views;
 use super::watch::{Form, Watch, EDIT_AREA};
 use crate::convert::{Format, Goal, Job, Kind, Size};
 use crate::converting::{ask_tray, Request};
@@ -169,7 +168,6 @@ fn megabytes(n: u64) -> String {
 
 pub(crate) struct Convert {
     input: Entity<InputState>,
-    views: Views,
     /// The ticked ones that aren't among the found, then the found.
     items: Vec<Item>,
     /// In the order they were ticked, which is a combined PDF's.
@@ -219,7 +217,6 @@ impl Convert {
         });
         Convert {
             input,
-            views: super::views::standard(),
             items: Vec::new(),
             ticked: Vec::new(),
             filter: Filter::All,
@@ -538,7 +535,7 @@ impl Convert {
         let row = chrome::row(ix == self.selected, cx)
             .id(ix)
             .child(tick)
-            .child(self.views.get(item.kind).row(&item.clone().into(), cx))
+            .child(super::views::row(&item.clone().into(), cx))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 match ev.modifiers() {
                     m if m.control => this.tick(ix, cx),
