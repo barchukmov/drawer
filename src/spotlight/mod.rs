@@ -423,7 +423,7 @@ pub async fn appear(size: (f32, f32), ex: gpui_kit::BackgroundExecutor) {
     }
     APPEARING.set(false);
     if hide_unless_focused(h) {
-        crate::log!("search window: Windows didn't give it the focus, so it's hidden");
+        edits::log("search window: Windows didn't give it the focus, so it's hidden");
     }
 }
 
@@ -447,7 +447,7 @@ pub fn watch_focus() {
         }
     }
     if !on_foreground_change(moved) {
-        crate::log!("search window: can't follow the focus");
+        edits::log("search window: can't follow the focus");
     }
 }
 

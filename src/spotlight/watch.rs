@@ -136,7 +136,7 @@ pub struct Watch {
     still: Option<Arc<RenderImage>>,
     /// What ffprobe says; none yet, or an error.
     info: Option<Result<Info, String>>,
-    /// Resolved off the window thread, alongside the probe for this file.
+    /// Where ffmpeg is, looked up on a worker thread as the file is probed.
     ffmpeg: Option<PathBuf>,
     player: Option<Player>,
     frame: Option<Arc<RenderImage>>,
@@ -151,6 +151,7 @@ pub struct Watch {
     _probe: Option<Task<()>>,
     _news: Option<Task<()>>,
     _seek: Option<Task<()>>,
+    /// Counts the seeks, also those that were called off.
     seek_generation: u64,
 }
 
@@ -293,7 +294,10 @@ impl Watch {
 
     /// Plays, or pauses.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
-        self.cancel_seek();
+        if self.stop_seek() {
+            cx.notify();
+            return; // it played
+        }
         let (from, to) = self.range();
         let outside = self.at < from - 0.05 || to > 0. && self.at >= to - 0.05;
         match &self.player {
@@ -305,11 +309,11 @@ impl Watch {
     }
 
     pub fn pause(&mut self, cx: &mut Context<Self>) {
-        self.cancel_seek();
+        self.stop_seek();
         if let Some(p) = &self.player {
             p.pause(true);
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn play(&mut self, from: f64, cx: &mut Context<Self>) {
@@ -370,11 +374,24 @@ impl Watch {
         cx.notify();
     }
 
-    fn cancel_seek(&mut self) {
-        self._seek = None;
+    /// Whether there was one to come.
+    fn cancel_seek(&mut self) -> bool {
         self.seek_generation = self.seek_generation.wrapping_add(1);
+        self._seek.take().is_some()
     }
 
+    /// Calls off a seek to come, but keeps its place to play from next time: the
+    /// player is still at the one before, so it goes. Whether that one played.
+    fn stop_seek(&mut self) -> bool {
+        if !self.cancel_seek() {
+            return false;
+        }
+        let played = self.playing();
+        (self.player, self._news) = (None, None);
+        played
+    }
+
+    /// Whether a seek in this file is still the last one.
     fn current_seek(&self, file: &PathBuf, generation: u64) -> bool {
         self.file() == Some(file) && self.seek_generation == generation
     }
@@ -645,6 +662,26 @@ mod tests {
         assert!(!watch.current_seek(&first, generation));
         watch.file = Some("second.mp4".into());
         assert!(!watch.current_seek(&first, watch.seek_generation));
+    }
+
+    #[test]
+    fn a_seek_that_is_called_off_leaves_its_place() {
+        let mut watch = super::Watch::new(true);
+        assert!(!watch.stop_seek());
+        (watch.at, watch._seek) = (7., Some(gpui_kit::Task::ready(())));
+        let generation = watch.seek_generation;
+        assert!(!watch.stop_seek()); // nothing played
+        assert_eq!((watch.at, watch._seek.is_none(), watch.player.is_none()), (7., true, true));
+        assert_ne!(watch.seek_generation, generation);
+    }
+
+    /// Looking for ffmpeg reads the settings and the disk.
+    #[test]
+    fn ffmpeg_is_looked_for_on_a_worker_thread() {
+        let code = include_str!("watch.rs").split("mod tests {").next().unwrap();
+        assert_eq!(code.matches(".locate()").count(), 1);
+        assert!(code.contains("background_executor().spawn(async { crate::programs::FFMPEG.locate()"));
+        assert!(!code.contains("log!("));
     }
 
     #[test]

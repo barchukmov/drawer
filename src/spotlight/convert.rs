@@ -25,8 +25,7 @@ use crate::ui::searching::{bottom, Bottom, Searcher};
 use crate::{media, pdf};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
-use gpui_kit::gpui_base::Disableable as _;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
@@ -144,16 +143,21 @@ struct Files {
     /// In the order they were ticked, which is a combined PDF's.
     ticked: Vec<File>,
     cursor: Cursor<PathBuf>,
+    /// Counts the changes of which files are listed, and in which order.
     order: u64,
+    /// Whether a range can begin at the selected file: the user chose it, or it
+    /// was the first to begin with, and the order hasn't changed since.
     anchored: bool,
     /// A supplied batch had no usable files. Browsing alone can't replace it.
     rejected: bool,
 }
 
+/// What a click on a file is for.
 #[derive(Clone, Copy)]
 enum Click {
     Select,
     Tick,
+    /// Ticks all from the selected one, if the order is still this one.
     Range(u64),
 }
 
@@ -162,6 +166,8 @@ impl Files {
         Files { all: Vec::new(), ticked: Vec::new(), cursor: Cursor::new(Policy::Stay), order: 0, anchored: false, rejected: false }
     }
 
+    /// Lists nothing, and forgets what it was found for: an Enter then waits for
+    /// what's found next.
     fn clear(&mut self, session: &mut Session<()>) {
         // An empty search clears the displayed question and advances the session
         // id, so a late answer or repair can't belong to the next browse.
@@ -184,9 +190,12 @@ impl Files {
         self.cursor.reset(self.all.iter().map(|f| f.path.clone()), was.as_ref());
     }
 
-    fn results(&mut self, found: Vec<File>, queued_enter: bool) {
+    /// As [`show`](Files::show). An Enter that waited for the answer to another
+    /// question (`fresh`) is for its first file. For the same one it's for the file
+    /// that was selected as it was pressed.
+    fn results(&mut self, found: Vec<File>, fresh: bool, queued_enter: bool) {
         self.show(found);
-        if queued_enter {
+        if fresh && queued_enter {
             self.start_over();
         }
     }
@@ -211,6 +220,7 @@ impl Files {
         self.cursor.selected()
     }
 
+    /// The file to show beside the list.
     fn preview(&self) -> Option<&PathBuf> {
         self.selected().filter(|_| !self.rejected)
     }
@@ -221,6 +231,7 @@ impl Files {
         self.cursor.follow();
     }
 
+    /// The user goes to a file. False if there's none, and nothing changed.
     fn choose(&mut self, to: impl FnOnce(&mut Files) -> bool) -> bool {
         if !to(self) {
             return false;
@@ -230,6 +241,8 @@ impl Files {
         true
     }
 
+    /// By its path: other files may be listed by now than when it was drawn. One
+    /// that's gone can't be clicked.
     fn click(&mut self, path: &Path, click: Click) -> bool {
         let Some(ix) = self.all.iter().position(|f| f.path == path) else { return false };
         match click {
@@ -284,35 +297,53 @@ impl Files {
     }
 }
 
+/// How far the tray is with being asked for what was chosen.
+#[derive(Default)]
+struct Submission {
+    /// Of the last one.
+    id: u64,
+    state: Sent,
+}
+
 #[derive(Default, PartialEq)]
-enum Submission {
+enum Sent {
     #[default]
-    Ready,
+    Not,
+    /// Asked, no answer yet.
     Sending,
-    Submitted,
+    /// It took them.
+    Taken,
 }
 
 impl Submission {
+    fn is_ready(&self) -> bool {
+        self.state == Sent::Not
+    }
+
+    /// The window opens. Whether it starts over, rather than going on with what
+    /// was chosen: not with files that the tray has, or may have by now.
     fn reopen(&mut self, left: Option<Instant>, given: bool) -> bool {
-        // A worker may still be sending when the user leaves. Its batch must
-        // not become the default again while its outcome is unknown.
-        let previous = std::mem::take(self);
-        given || previous != Self::Ready || left.is_none_or(|t| t.elapsed() > KEPT)
+        let before = std::mem::take(&mut self.state);
+        given || before != Sent::Not || left.is_none_or(|t| t.elapsed() > KEPT)
     }
 
-    fn start(&mut self) -> bool {
-        if *self != Self::Ready {
-            return false;
+    /// None while there's one already.
+    fn start(&mut self) -> Option<u64> {
+        if !self.is_ready() {
+            return None;
         }
-        *self = Self::Sending;
-        true
+        self.id += 1;
+        self.state = Sent::Sending;
+        Some(self.id)
     }
 
-    fn finish(&mut self, current: bool, success: bool) -> bool {
-        if !current || *self != Self::Sending {
+    /// The tray answered. Whether that still matters: not once the window opened
+    /// again. It does after it closed, for how it opens next.
+    fn finish(&mut self, id: u64, taken: bool) -> bool {
+        if self.state != Sent::Sending || self.id != id {
             return false;
         }
-        *self = if success { Self::Submitted } else { Self::Ready };
+        self.state = if taken { Sent::Taken } else { Sent::Not };
         true
     }
 }
@@ -405,10 +436,13 @@ pub(crate) struct Convert {
     given: Option<Vec<PathBuf>>,
     left: Option<Instant>,
     submission: Submission,
+    /// Why the tray didn't take the files, if the window had closed by then.
+    refused: Option<String>,
     error: Option<String>,
     _find: Option<Task<()>>,
     /// Reads what there's to know of the files it was given.
     _read: Option<Task<()>>,
+    /// The file that's shown or about to be, and what loads it.
     looking: Option<(PathBuf, Task<()>)>,
     _subs: Vec<Subscription>,
 }
@@ -449,7 +483,8 @@ impl Convert {
             count: None,
             given: None,
             left: None,
-            submission: Submission::Ready,
+            submission: Submission::default(),
+            refused: None,
             error: None,
             _find: None,
             _read: None,
@@ -472,10 +507,11 @@ impl Convert {
 
     pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let given = self.given.take();
+        self.error = self.refused.take();
         if self.submission.reopen(self.left, given.is_some()) {
             self.reset(window, cx);
+            self.error = None; // it was about other files
         }
-        self.error = None;
         if let Some(files) = given {
             self.begin(files, cx);
         }
@@ -546,7 +582,7 @@ impl Convert {
         let found: Vec<File> = rows.into_iter().filter_map(|row| File::found(row, sources)).collect();
         // Those there already are as good, if this time they couldn't be asked for.
         if fresh || !found.is_empty() || self.session.says().is_empty() {
-            self.files.results(found, queued_enter);
+            self.files.results(found, fresh, queued_enter);
             self.reveal();
             self.look(cx);
         }
@@ -581,13 +617,14 @@ impl Convert {
             self.looking = None;
             return self.watch.update(cx, |w, cx| w.clear(cx));
         };
-        // This key includes the settling and loading stages. The watch can still
-        // show A while a task for B is waiting, even after moving back to A.
+        // By what's about to show, not by what shows: that one may be back at A
+        // while B is still to come.
         if self.looking.as_ref().is_some_and(|(pending, _)| pending == &path) {
             return;
         }
         self.looking = None;
         if self.watch.read(cx).file() != Some(&path) {
+            // At once: a crop or a trim would be for the file before.
             self.watch.update(cx, |w, cx| w.clear(cx));
         }
         let is = what(&path);
@@ -748,7 +785,7 @@ impl Convert {
     /// Enter, which may come before the files that were typed for: then it waits,
     /// unless the user chose what's there. `number`: that's typed for what shows.
     fn enter(&mut self, number: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.files.rejected || self.submission != Submission::Ready {
+        if self.files.rejected || !self.submission.is_ready() {
             return;
         }
         // The session knows nothing of the ticked files, so it can't be asked.
@@ -761,7 +798,7 @@ impl Convert {
     }
 
     fn go(&mut self, cx: &mut Context<Self>) {
-        if self.files.rejected || self.submission != Submission::Ready {
+        if self.files.rejected || !self.submission.is_ready() {
             return;
         }
         self.session.chose();
@@ -773,26 +810,26 @@ impl Convert {
                 return;
             }
         };
-        if !self.submission.start() {
-            return;
-        }
+        let Some(id) = self.submission.start() else { return };
         let opening = super::shell::session();
+        // The tray may take a while to answer.
         let sent = cx.background_executor().spawn(async move { ask_tray(&request) });
         cx.spawn(async move |this, cx| {
-            let result = sent.await;
+            let sent = sent.await;
             let _ = this.update(cx, |this, cx| {
-                if !this.submission.finish(opening.is_current(), result.is_ok()) {
+                if !this.submission.finish(id, sent.is_ok()) {
                     return;
                 }
-                match result {
-                    Ok(()) => super::hide(),
-                    Err(e) => {
-                        this.error = Some(redact::text(&e));
-                        cx.notify();
-                    }
+                match sent.map_err(|e| redact::text(&e)) {
+                    Ok(()) if opening.is_current() => super::hide(),
+                    Ok(()) => {}
+                    Err(e) if opening.is_current() => this.error = Some(e),
+                    Err(e) => this.refused = Some(e),
                 }
+                cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -823,7 +860,8 @@ impl Convert {
         let path = file.path.clone();
         let order = self.files.order;
         let row = chrome::row(self.files.cursor.index() == Some(ix), cx)
-            .id(ix)
+            // By its path: a press on one file and a release on another isn't a click.
+            .id(ElementId::Path(file.path.as_path().into()))
             .child(tick)
             .child(super::views::row(&file.row, cx))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -862,8 +900,8 @@ impl Convert {
         let sizes = [("Original", Size::Same), ("2160", Size::Short(2160)), ("1440", Size::Short(1440)), ("1080", Size::Short(1080)), ("720", Size::Short(720)), ("480", Size::Short(480))];
         let exact = matches!(now.size, Size::Exact(..));
         rows.push(line("Size", sizes.map(|(name, size)| set("size", name, Choice { size, ..now }, cx)).into_iter().chain([field(&boxes.width, "×", exact, cx), field(&boxes.height, "px", exact, cx)])));
-        let Some(file) = self.watch.read(cx).file().cloned() else { return rows };
-        let form = self.watch.read(cx).edit().form;
+        let Some(file) = self.files.preview().cloned() else { return rows };
+        let form = self.watch.read(cx).edit_of(&file).form;
         let forms = [("Off", Form::Whole), ("Free", Form::Free), ("1:1", Form::Ratio(1, 1)), ("16:9", Form::Ratio(16, 9)), ("9:16", Form::Ratio(9, 16)), ("4:3", Form::Ratio(4, 3)), ("4:5", Form::Ratio(4, 5))];
         rows.push(line("Crop", forms.map(|(name, to)| {
             let file = file.clone();
@@ -906,7 +944,11 @@ impl Convert {
             }
         };
         let info = self.watch.read(cx).info().map(|i| i.line()).unwrap_or_default();
-        let button = does.map(|what| Button::new("convert").primary().small().label(what).disabled(self.submission != Submission::Ready).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(cx))));
+        let button = does.map(|what| Button::new("convert").primary().small().label(what).disabled(!self.submission.is_ready()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if this.files.targets() == files {
+                this.go(cx); // for the files it was drawn for
+            }
+        })));
         let panel = v_flex()
             .size_full()
             .p_3()
@@ -1024,10 +1066,11 @@ impl Render for Convert {
 #[cfg(test)]
 pub mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{kinds, megabytes, takes, together, what, Click, File, Files, Filter, Kind, Submission, What, FILTERS};
+    use super::{kinds, megabytes, takes, together, what, Click, File, Files, Filter, Kind, Submission, What, FILTERS, KEPT};
     use crate::search::fake::Fake;
     use crate::search::registry::Sources;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     /// Pictures of the mode in a window off the screen, that never gets the
     /// focus. SHOTS is where to; FILES the files to show, split by `|`.
@@ -1204,10 +1247,17 @@ pub mod tests {
     fn queued_enter_previews_the_same_file_it_submits() {
         let mut f = Files::new();
         f.show(found(&["a"]));
-        f.results(found(&["b", "a"]), true);
+        f.results(found(&["b", "a"]), true, true);
         assert_eq!(f.preview(), f.targets().first());
         assert_eq!(selected(&f), "b");
         assert!(!f.is_chosen());
+        // The same question again: it was pressed for the one that's selected.
+        f.choose(|f| f.click(Path::new("a"), Click::Select));
+        f.results(found(&["new", "b", "a"]), false, true);
+        assert_eq!((selected(&f), f.targets()), ("a", vec![PathBuf::from("a")]));
+        // Without an Enter it stays where it is.
+        f.results(found(&["c", "a"]), true, false);
+        assert_eq!(selected(&f), "a");
     }
 
     #[test]
@@ -1259,30 +1309,43 @@ pub mod tests {
     }
 
     #[test]
-    fn success_survives_deactivation_and_is_consumed_once() {
-        let mut submission = Submission::Ready;
-        assert!(submission.start());
-        assert!(!submission.start());
-        assert!(submission.finish(true, true));
-        assert!(!submission.start());
-        let left = Some(std::time::Instant::now());
-        assert!(submission.reopen(left, false));
-        assert!(!submission.reopen(left, false));
-        assert!(submission.reopen(left.map(|now| now - super::KEPT - std::time::Duration::from_secs(1)), false));
+    fn files_the_tray_took_are_not_there_again() {
+        let now = Some(Instant::now());
+        let mut s = Submission::default();
+        let id = s.start().unwrap();
+        assert!(s.start().is_none()); // a second Enter
+        assert!(s.finish(id, true) && s.start().is_none());
+        assert!(s.reopen(now, false)); // it closed since, which set `left`
+        // Only once, and as ever after that.
+        assert!(s.is_ready() && !s.reopen(now, false));
+        assert!(s.reopen(now, true) && s.reopen(None, false));
+        assert!(s.reopen(Instant::now().checked_sub(KEPT + Duration::from_secs(1)), false));
     }
 
     #[test]
-    fn an_old_reply_cannot_finish_a_new_submission_and_failures_allow_retry() {
-        let mut submission = Submission::Ready;
-        assert!(submission.start());
-        assert!(submission.reopen(Some(std::time::Instant::now()), false));
-        assert!(submission.start());
-        for success in [true, false] {
-            assert!(!submission.finish(false, success));
-            assert!(!submission.start());
+    fn files_the_tray_refused_can_be_sent_again() {
+        let now = Some(Instant::now());
+        let mut s = Submission::default();
+        let id = s.start().unwrap();
+        assert!(s.finish(id, false) && s.is_ready());
+        // Also if the window closed meanwhile: they're still ticked.
+        let id = s.start().unwrap();
+        assert!(s.finish(id, false) && !s.reopen(now, false));
+    }
+
+    #[test]
+    fn a_late_answer_is_not_for_the_next_opening() {
+        let mut s = Submission::default();
+        let old = s.start().unwrap();
+        assert!(s.reopen(Some(Instant::now()), false)); // no answer yet: the tray may have them
+        for taken in [true, false] {
+            assert!(!s.finish(old, taken) && s.is_ready());
         }
-        assert!(submission.finish(true, false));
-        assert!(submission.start());
+        let new = s.start().unwrap();
+        for taken in [true, false] {
+            assert!(!s.finish(old, taken) && !s.is_ready());
+        }
+        assert!(s.finish(new, true));
     }
 
     #[test]
@@ -1379,5 +1442,8 @@ pub mod tests {
             assert_eq!(code.matches(reads).count(), at, "{reads}");
         }
         assert!(code.contains("background_executor().spawn(async move { files.into_iter().map(|f| File::read("));
+        // Nor does it wait for the tray.
+        assert_eq!(code.matches("ask_tray(").count(), 1);
+        assert!(code.contains("background_executor().spawn(async move { ask_tray(&request) })"));
     }
 }

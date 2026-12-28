@@ -262,7 +262,7 @@ impl Shell {
             return;
         }
         let from = self.mode;
-        cx.background_executor().spawn(async move { crate::log!("search window: {from:?} → {mode:?}") }).detach();
+        super::edits::later(move || crate::log!("search window: {from:?} → {mode:?}"));
         self.pane().closed(window, cx);
         self.mode = mode;
         if active {
@@ -311,7 +311,7 @@ impl Shell {
         let h = super::find();
         let shown = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) } != 0 && window.is_window_active();
         let current = shown.then_some(self.mode);
-        cx.background_executor().spawn(async move { crate::log!("search window asked for {mode:?}: showing {current:?}") }).detach();
+        super::edits::later(move || crate::log!("search window asked for {mode:?}: showing {current:?}"));
         if shown && self.shows(mode, cx) {
             super::hide();
             return false;
@@ -401,8 +401,8 @@ pub fn run(show: Option<Mode>) {
         });
         cx.spawn(async move |cx| {
             // A request before the window is there would be dropped below.
-            if opening.await.is_err() {
-                super::edits::log("search window: could not open");
+            if let Err(e) = opening.await {
+                super::edits::later(move || crate::log!("search window: could not open: {e:#}"));
                 return;
             }
             if show.is_some() {
@@ -420,6 +420,7 @@ pub fn run(show: Option<Mode>) {
                     }
                 }
             }
+            // On a worker: the tray may take a while to answer. The requests wait.
             let timer = cx.background_executor().clone();
             cx.background_executor().spawn(async move {
                 say_ready(|| to_tray(&ToTray::WindowReady), || timer.timer(Duration::from_secs(1))).await;
@@ -486,6 +487,19 @@ mod tests {
             futures::executor::block_on(say_ready(tell, pause));
             assert_eq!((told.get(), paused.get()), (answers.len(), pauses), "{answers:?}");
         }
+    }
+
+    /// Reads the code: the window's thread waits for no tray and no log file.
+    /// The one line that's written at once is from before there's a window.
+    #[test]
+    fn telling_the_tray_and_the_log_is_for_other_threads() {
+        let code = include_str!("shell.rs").split("mod tests {").next().unwrap();
+        let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(code.matches("to_tray(").count(), 1);
+        let ready = code.find("to_tray(").unwrap();
+        assert!(code[..ready].trim_end().ends_with("background_executor().spawn(async move { say_ready(||"));
+        let direct = code.matches("log!(").count() - code.matches("edits::later(move || crate::log!(").count();
+        assert_eq!(direct, 1);
     }
 
     /// Reads the code: the tray sends what the user asked for as soon as it
