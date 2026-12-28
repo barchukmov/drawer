@@ -294,23 +294,10 @@ fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: 
     Ok(deliver(hwnd, delivery::Request { what: step.words.result, content, to: To::Copy, since, history }).notice(format!("Text copied\n{done}")))
 }
 
-/// Brings CopyQ's history over on a thread of its own: CopyQ takes its time, and
-/// the clipboard isn't used. False if it won't be done.
+/// Brings CopyQ's history over. False if it won't be done.
 fn start_import(tray: HWND, history: Worker<Copies>) -> bool {
-    /// Given back however the import ends.
-    struct Count;
-    impl Drop for Count {
-        fn drop(&mut self) {
-            IMPORTS.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    // One after another: they'd share a folder.
-    static TURN: Mutex<()> = Mutex::new(());
-    let (waiting, count) = (IMPORTS.fetch_add(1, Ordering::SeqCst), Count);
     let tray = tray as usize;
-    let import = move || {
-        let _count = count;
-        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    aside(move || {
         let (text, kind) = match import_copyq(&history) {
             Ok(n) => (format!("Brought over {n} copies from CopyQ"), Toast::Info),
             Err(e) => {
@@ -319,8 +306,27 @@ fn start_import(tray: HWND, history: Worker<Copies>) -> bool {
             }
         };
         tell(tray as HWND, text, kind);
+    })
+}
+
+/// Runs an import on a thread of its own: CopyQ takes its time, and the
+/// clipboard isn't used. One after another, as they share a folder.
+fn aside(import: impl FnOnce() + Send + 'static) -> bool {
+    /// Given back however the import ends, or if it never begins.
+    struct Count;
+    impl Drop for Count {
+        fn drop(&mut self) {
+            IMPORTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    static TURN: Mutex<()> = Mutex::new(());
+    let (waiting, count) = (IMPORTS.fetch_add(1, Ordering::SeqCst), Count);
+    let run = move || {
+        let _count = count;
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        import();
     };
-    waiting < MAX_WAITING && std::thread::Builder::new().name("import".into()).spawn(import).is_ok()
+    waiting < MAX_WAITING && std::thread::Builder::new().name("import".into()).spawn(run).is_ok()
 }
 
 /// Whether CopyQ's history is being brought over, so not the moment to restart
@@ -475,6 +481,35 @@ mod tests {
         assert!(!queue(here, copy("more")));
         assert_eq!(next_request().unwrap().request.id, "0");
         assert!(queue(here, copy("more")));
+    }
+
+    /// They take no place among what waits for the clipboard, and the tray only
+    /// quits, or restarts for an update, once they're done.
+    #[test]
+    fn imports_run_one_after_another_beside_the_jobs() {
+        use std::sync::mpsc::channel;
+        let (tell, told) = channel();
+        let gates: Vec<_> = (0..MAX_WAITING).map(|i| {
+            let (open, gate) = channel::<()>();
+            let tell = tell.clone();
+            assert!(aside(move || {
+                tell.send(format!("begins {i}")).unwrap();
+                let _ = gate.recv();
+                tell.send(format!("ends {i}")).unwrap();
+            }));
+            open
+        }).collect();
+        assert!(!aside(|| panic!("one too many")));
+        assert!(importing() && next_request().is_none());
+        drop(gates);
+        finish_imports();
+        assert!(!importing());
+        let told: Vec<String> = told.try_iter().collect();
+        assert_eq!(told.len(), 2 * MAX_WAITING);
+        // In whatever order, but never two at once.
+        assert!(told.chunks(2).all(|c| c[0].strip_prefix("begins") == c[1].strip_prefix("ends")), "{told:?}");
+        assert!(aside(|| {}));
+        finish_imports();
     }
 
     // What a command on an entry or a saved item leaves on the clipboard.

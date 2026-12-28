@@ -171,7 +171,7 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("clip", "log", 3),
     ("clipboard", "jobs", 1),
     ("clipboard", "spotlight", 2),
-    ("clipboard", "ui", 5),
+    ("clipboard", "ui", 4),
     ("clipboard::capture", "clipboard", 2),
     ("clipboard::capture", "clipboard::store", 1),
     ("clipboard::capture", "log", 5),
