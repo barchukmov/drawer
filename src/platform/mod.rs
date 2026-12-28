@@ -5,6 +5,7 @@ pub mod com;
 pub mod fake;
 pub mod images;
 pub mod png;
+pub mod process;
 pub mod shell;
 pub mod wait;
 pub mod window;
@@ -12,8 +13,7 @@ pub mod window;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::JobObjects::*;
+pub use process::{new_job, NtResumeProcess};
 
 /// NUL-terminated UTF-16, preserving even unpaired surrogates in native paths.
 pub fn wide<S: AsRef<OsStr> + ?Sized>(s: &S) -> Vec<u16> {
@@ -29,25 +29,6 @@ pub fn wide_path(path: &Path) -> Vec<u16> {
         wide(&extended)
     } else {
         wide(path)
-    }
-}
-
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    /// Lets a program started with CREATE_SUSPENDED run.
-    pub fn NtResumeProcess(process: HANDLE) -> i32;
-}
-
-/// A job object: closed, or gone with Drawer, it ends the programs in it.
-pub fn new_job() -> HANDLE {
-    unsafe {
-        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if !h.is_null() {
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32);
-        }
-        h
     }
 }
 
