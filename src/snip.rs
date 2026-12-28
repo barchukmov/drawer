@@ -564,7 +564,7 @@ unsafe fn crop(src: HDC, r: RECT) -> Result<Vec<u8>, String> {
 pub fn select(abort: impl Fn() -> bool) -> Result<Option<Snip>, String> {
     unsafe {
         // Keep a leftover toast out of the capture.
-        crate::toast::hide();
+        crate::base::show::hide();
         pump_for(30);
         let shot = capture().ok_or("Could not capture the screen")?;
         let (x, y, w, h) = (shot.x, shot.y, shot.w, shot.h);

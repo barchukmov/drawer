@@ -6,6 +6,7 @@
 //! tray writes here; the window reads the list and asks the tray for changes.
 
 use super::hash::{self, Hash};
+pub use super::picture::Copied;
 use super::picture::Picture;
 use crate::collections::{self, is_id, About, Change, Collection, Handles, Names, Policy, Record, Refusal, Tx};
 use crate::core::content::{read_optional, Body, Content, ImageRef, Origin, Text};
@@ -152,13 +153,6 @@ fn placed(mut body: Body, file: impl Fn(&str) -> PathBuf) -> Body {
         Body::Files(_) => {}
     }
     body
-}
-
-/// Something copied, as it came off the clipboard.
-pub enum Copied {
-    Text { text: String, html: Option<Vec<u8>>, rtf: Option<Vec<u8>> },
-    Files(Vec<String>),
-    Image { png: Vec<u8>, picture: Picture },
 }
 
 /// What a file is, and what's in it.

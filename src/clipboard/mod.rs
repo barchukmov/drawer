@@ -18,6 +18,7 @@ use crate::clip::Made;
 pub use crate::base::messages::ClipboardVerb as Do;
 use crate::base::messages::{changed, to_tray, List, Request, ToTray, MAX_WAITING, WM_CLIPBOARD_ASKED};
 use crate::base::notices::{Kind as Toast, Problem};
+use crate::base::show;
 use crate::collections::{is_id, Change, Outcome, Owned, Policy as _, Refusal, Reply, Worker};
 use crate::core::content::{web_address, Body, Content, Origin};
 use crate::core::delivery::{self, deliver, Baseline, Record, To, Why};
@@ -26,7 +27,7 @@ use crate::core::steps;
 use crate::core::text::{Stage, TextStep};
 use crate::platform::wait::{background, receive};
 use crate::saved_texts::{self, SavedId, SavedItem};
-use crate::{settings, ui};
+use crate::{features::read_text, settings};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -50,6 +51,19 @@ const QUIT_MS: u64 = 10_000;
 thread_local! {
     /// What needs the clipboard, on the tray's thread, oldest first.
     static REQUESTS: RefCell<VecDeque<Waiting>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// In the tray, once: from here on, what's copied is kept.
+pub fn start() {
+    capture::start(capture::Keeper {
+        open: || open_store().inspect_err(|why| crate::log!("could not open the copies: {why:?}")).is_ok(),
+        wants: || settings::get().clip_history,
+        keep: |copied, ours, app| {
+            if let Err(why) = record(copied, ours, app) {
+                crate::log!("could not save clipboard entry: {why:?}");
+            }
+        },
+    });
 }
 
 /// Waits until it's open. If it can't be, what's asked of it later says why.
@@ -146,7 +160,7 @@ pub(crate) fn tell(tray: HWND, text: String, kind: Toast) {
 pub fn show_news() -> bool {
     let news = std::mem::take(&mut *NEWS.lock().unwrap_or_else(|p| p.into_inner()));
     let any = !news.is_empty();
-    news.into_iter().for_each(|(text, kind)| ui::notify(text, kind));
+    news.into_iter().for_each(|(text, kind)| show::notify(text, kind));
     any
 }
 
@@ -197,7 +211,7 @@ pub fn next_request() -> Option<Waiting> {
 /// In the tray: does what waited here. It uses the clipboard, so one at a time
 /// with the other jobs that do.
 pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting) -> Result<(), Problem> {
-    let say = |stage: Stage| ui::progress(stage.says());
+    let say = |stage: Stage| show::progress(stage.says());
     let notice = match what {
         Do::Pin | Do::Unpin | Do::Remove | Do::Clear | Do::ImportCopyq => return Err("That can't be done now.".into()), // it never waits here
         Do::Copy | Do::CopyPlain | Do::ReadImage => copy(hwnd, what, id, since)?,
@@ -215,7 +229,7 @@ pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting
         Do::StepSaved(step) => Some(step_on(hwnd, step_of(&step)?, saved(&id)?.content(), true, since, &say)?),
     };
     if let Some((notice, kind)) = notice {
-        ui::notify(notice, kind);
+        show::notify(notice, kind);
     }
     Ok(())
 }
@@ -239,7 +253,7 @@ fn copy(hwnd: HWND, what: Do, id: String, since: Baseline) -> Result<Option<(Pro
     })?;
     let formats = match formats {
         Output::Formats(formats) => formats,
-        Output::Ocr(png) => return crate::jobs::ocr_png(hwnd, png, None, since).map(|()| None),
+        Output::Ocr(png) => return read_text::ocr_png(hwnd, png, None, since).map(|()| None),
     };
     let notice = unless_copied(delivery::copy(hwnd, "Clipboard entry", formats, true, since, Record::Kept));
     if notice.is_none() {

@@ -136,7 +136,7 @@ pub mod tests {
     /// The actions, and Enter.
     pub fn commands() -> Registry {
         let r = Registry::default();
-        actions::register(&r);
+        actions::tests::register(&r);
         let open = Meta { id: OPEN.into(), title: "Open".into(), subtitle: String::new(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search };
         r.register(Command { meta: Arc::new(open), late: false, does: Does::Offered }).unwrap();
         r

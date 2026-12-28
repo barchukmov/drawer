@@ -1,22 +1,23 @@
-//! The hotkey jobs besides the layout swap: text steps on the selection, OCR
-//! and opening things. The first two run on the UI thread; their slow network
+//! The hotkey jobs besides the layout swap: text steps on the selection, the
+//! snip and opening things. The first two run on the UI thread; their slow network
 //! and model work goes to a worker thread while messages keep flowing, and
 //! what comes of it to the user through `core::delivery`. Opening something waits for other programs (Explorer, a UAC
 //! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
 use crate::base::messages::WM_LAUNCH_FAILED;
-use crate::base::notices::{Button, Problem};
+use crate::base::notices::Problem;
 use crate::platform::shell::LaunchOutcome;
 use crate::core::commands::{Ctx, Global, How, Run};
 use crate::core::content::{Content, Origin};
-use crate::core::delivery::{self, deliver, Baseline, Outcome, Record, Request, To, Why};
+use crate::core::delivery::{self, deliver, Baseline, Outcome, Record, Request, To};
 use crate::core::text::{Change, Stage, TextStep};
 use crate::core::{selection, steps};
 use crate::settings;
 use crate::spotlight::{history, recent};
 use crate::ui::{self, Kind};
-use crate::platform::wait::{background, pump_for};
+use crate::platform::wait::pump_for;
 use crate::tray::exclusive;
+use crate::features::read_text;
 use crate::{clip, log, ocr, programs, tools};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -240,52 +241,13 @@ fn snip_ocr(hwnd: HWND, clean: Option<&TextStep>) -> Result<(), Problem> {
     let since = Baseline::now();
     ocr::require_key(&settings::get())?;
     let Some(shot) = snip("Select a region…")? else { return Ok(()) };
-    ocr_png(hwnd, shot.png()?, clean, since)
-}
-
-/// Reads the text in an image, puts it on the clipboard and says so. `clean`:
-/// what's done to it before. `since`: when the user asked.
-pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: Option<&TextStep>, since: Baseline) -> Result<(), Problem> {
-    ui::progress("Reading text…");
-    let cfg = settings::get();
-    let (notice, kind) = copy_read(hwnd, move || ocr::vision(&png, &cfg), clean, since, &show)?;
-    ui::notify(notice, kind);
-    Ok(())
-}
-
-/// [`ocr_png`], with what `read` recognises. Returns what to say.
-fn copy_read(hwnd: HWND, read: impl FnOnce() -> Result<String, Problem> + Send + 'static, clean: Option<&TextStep>, since: Baseline, say: &dyn Fn(Stage)) -> Result<(Problem, Kind), Problem> {
-    let raw = background(read)?;
-    if raw.is_empty() {
-        return Ok(("No text found in image".into(), Kind::Hint));
-    }
-    log!("OCR: {} chars", raw.chars().count());
-    let copy = |what, text, origin| deliver(hwnd, Request { what, content: Content::plain(text, origin), to: To::Copy, since, history: Record::History });
-    let copy_raw = |raw| copy("Text from the screen", raw, Origin::Screen);
-    let Some(step) = clean else { return Ok(copy_raw(raw).notice("Text copied")) };
-    let (run, text) = (step.run.clone(), raw.clone());
-    match steps::on_worker(say, move |x| run(&text, x)) {
-        Ok(Change::Unchanged) => Ok(copy_raw(raw).notice(format!("Text copied\n{}", step.words.unchanged))),
-        Ok(Change::Changed(new)) => Ok(copy(step.words.result, new, Origin::Cleaned).notice(format!("Text copied\n{}", step.words.done))),
-        Err(e) => Err(raw_fallback(e, copy_raw(raw))),
-    }
-}
-
-/// The text as it was read went out instead: like this.
-fn raw_fallback(error: Problem, raw: Outcome) -> Problem {
-    match raw {
-        Outcome::Copied(Why::CopyRequested) => error.followed_by("The raw text was copied."),
-        // One button only: the error's own becomes words.
-        Outcome::Held(id, _) => Problem::new(error.to_string(), Button::CopyHeld(id)).followed_by("The raw text is ready to copy."),
-        _ => error.followed_by("Failed to copy the raw text."),
-    }
+    read_text::ocr_png(hwnd, shot.png()?, clean, since)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::base::messages::Page;
     use crate::core::held;
     use crate::core::steps::tests::{cleans_to, cut_off, CUT_OFF};
     use crate::platform::fake::{self, EDITOR, OTHER, TRAY};
@@ -376,64 +338,6 @@ mod tests {
         assert_eq!(select("ONE", shout).unwrap().0.text, "Loud already\nNothing was changed");
         assert!(select("fail", shout).is_err());
         assert_eq!(pastes(), 1);
-    }
-
-    // The text in an image.
-
-    /// The recogniser reads this.
-    fn read(text: &'static str, clean: Option<&TextStep>, since: Baseline) -> Result<(Problem, Kind), Problem> {
-        copy_read(TRAY, move || Ok(text.into()), clean, since, &|_| {})
-    }
-
-    #[test]
-    fn a_read_text_is_copied_as_read_or_cleaned() {
-        for (step, copied, says) in [
-            (None, "um one\r\ntwo", "Text copied"),
-            (Some(cleans_to("um one\ntwo")), "um one\r\ntwo", "Text copied\nAlready clean"),
-            (Some(cleans_to("One\ntwo.")), "One\r\ntwo.", "Text copied\nCleaned up"),
-        ] {
-            mine();
-            let (notice, kind) = read("um one\r\ntwo", step.as_ref(), Baseline::now()).unwrap();
-            assert_eq!((notice.text.as_str(), kind), (says, Kind::Info));
-            assert_eq!((fake::text().as_deref(), pastes()), (Some(copied), 0));
-        }
-    }
-
-    #[test]
-    fn a_read_text_that_cannot_be_cleaned_is_copied_raw() {
-        mine();
-        let e = read("um one", Some(&cut_off()), Baseline::now()).unwrap_err();
-        assert_eq!(e.text, format!("{CUT_OFF}. The raw text was copied."));
-        assert_eq!(fake::text().as_deref(), Some("um one"));
-        // Something else was copied meanwhile: then it's kept for its button.
-        let since = Baseline::now();
-        let had = mine();
-        let e = read("um one", Some(&cut_off()), since).unwrap_err();
-        assert!(e.text.ends_with("The raw text is ready to copy."), "{e}");
-        assert_eq!(fake::on_clipboard(), had);
-        let Some(Button::CopyHeld(id)) = e.button else { panic!() };
-        held::copy(TRAY, id, Baseline::now()).unwrap();
-        assert_eq!(fake::text().as_deref(), Some("um one"));
-    }
-
-    #[test]
-    fn an_image_that_cannot_be_read_leaves_the_clipboard() {
-        let had = mine();
-        assert_eq!(copy_read(TRAY, || Err("HTTP 500".into()), None, Baseline::now(), &|_| {}), Err("HTTP 500".into()));
-        assert_eq!(read("", None, Baseline::now()).unwrap(), ("No text found in image".into(), Kind::Hint));
-        assert_eq!(fake::on_clipboard(), had);
-    }
-
-    #[test]
-    fn the_raw_text_s_fate_keeps_the_error_s_guidance() {
-        let e = || Problem::new("No key.", Button::Settings(Page::Refinement));
-        let copied = raw_fallback(e(), Outcome::Copied(Why::CopyRequested));
-        assert_eq!((copied.button, copied.text.as_str()), (e().button, "No key. The raw text was copied."));
-        let failed = raw_fallback(e(), Outcome::Failed("x".into()));
-        assert_eq!((failed.button, failed.text.as_str()), (e().button, "No key. Failed to copy the raw text."));
-        let id = crate::base::notices::HeldId(7);
-        let held = raw_fallback(e(), Outcome::Held(id, Why::NewerCopy));
-        assert_eq!((held.button, held.text.as_str()), (Some(Button::CopyHeld(id)), "No key. See Settings → Text refinement. The raw text is ready to copy."));
     }
 
     /// A launch's error may name a saved item: the user sees it, the log doesn't.

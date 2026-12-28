@@ -2,11 +2,11 @@
 //! with its own window: a program can take its time to hand over what it
 //! put on the clipboard, and the shortcuts mustn't wait for that.
 
-use super::picture::Picture;
-use super::store::Copied;
+use super::picture::{Copied, Picture};
 use crate::clip;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows_sys::Win32::System::DataExchange::*;
@@ -28,6 +28,19 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The window that hears of copies, once there's one.
 static WATCH: AtomicIsize = AtomicIsize::new(0);
 
+/// Who keeps the copies. All of it is called on this thread.
+pub struct Keeper {
+    /// Once, before any copy is noticed. False: it can't keep any.
+    pub open: fn() -> bool,
+    /// Whether copies are to be kept now. Asked before one is read.
+    pub wants: fn() -> bool,
+    /// A copy, as what Drawer put it there if it did, and else what the program
+    /// that copied it calls itself.
+    pub keep: fn(Copied, Option<clip::Record>, &dyn Fn() -> String),
+}
+
+static KEEPER: OnceLock<Keeper> = OnceLock::new();
+
 thread_local! {
     /// A copy that isn't Drawer borrowing the clipboard, not read yet.
     static FRESH: Cell<bool> = const { Cell::new(false) };
@@ -35,10 +48,12 @@ thread_local! {
     static FROM: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-pub fn start() {
+/// Once.
+pub fn start(keeper: Keeper) {
+    let keeper = KEEPER.get_or_init(|| keeper);
     let spawned = std::thread::Builder::new().name("clipboard".into()).spawn(|| unsafe {
-        if let Err(why) = super::open_store() {
-            crate::log!("not watching the clipboard: {why:?}");
+        if !(keeper.open)() {
+            crate::log!("not watching the clipboard");
             return;
         }
         let class = crate::platform::wide("DrawerClipboardWatch");
@@ -108,12 +123,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let from = if fresh { FROM.take() } else { source_exe() };
-            if crate::settings::get().clip_history {
+            if let Some(keeper) = KEEPER.get().filter(|k| (k.wants)()) {
                 // Reading may take a while, and Drawer have quit meanwhile.
                 if let Some((copied, ours)) = to_keep(hwnd).filter(|_| !stopped()) {
-                    if let Err(why) = super::record(copied, ours, || app_name(&from)) {
-                        crate::log!("could not save clipboard entry: {why:?}");
-                    }
+                    (keeper.keep)(copied, ours, &|| app_name(&from));
                 }
             }
             0

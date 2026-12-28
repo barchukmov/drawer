@@ -1567,7 +1567,7 @@ mod tests {
     // With the real ffmpeg: cargo test --release -- --ignored
 
     fn tool(name: &str) -> PathBuf {
-        crate::tools::find_tool(name).unwrap()
+        crate::platform::find::find_tool(name).unwrap()
     }
 
     /// That tool, to run without a console window.

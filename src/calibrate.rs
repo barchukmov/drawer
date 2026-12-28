@@ -68,7 +68,7 @@ fn read_line(cx: &mut Ctx) -> Result<Option<String>, String> {
         return Err("could not select the line".into());
     }
     pump_for(30);
-    let c = crate::actions::Ctx { hwnd: cx.hwnd, target: cx.fg, vk: 0 };
+    let c = crate::core::commands::Ctx { hwnd: cx.hwnd, target: cx.fg, vk: 0 };
     let t = Instant::now();
     let copied = selection::copy_timed(&c, 1000).map_err(|e| {
         if let Some(Button::CopyHeld(id)) = e.button {

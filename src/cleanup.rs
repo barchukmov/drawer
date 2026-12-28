@@ -344,22 +344,6 @@ pub fn healthy(cfg: &Settings) -> bool {
     http::request("GET", &format!("{}/health", base_url(cfg)), &[], None, (500, 1500)).is_ok_and(|r| r.status == 200)
 }
 
-/// The GGUF model to serve when none is chosen: FluidVoice's, else the first
-/// `.gguf` in a `models` folder next to drawer.exe (where the installer puts one).
-pub fn own_model() -> Option<std::path::PathBuf> {
-    let theirs = std::path::PathBuf::from(crate::settings::default_model_path());
-    if theirs.is_file() {
-        return Some(theirs);
-    }
-    let dir = std::env::current_exe().ok()?.with_file_name("models");
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && !crate::dictation::engine::is_speech_model(p))
-        .min()
-}
-
 /// Processes in it end with drawer, however that ends.
 pub fn job() -> HANDLE {
     let mut j = JOB.lock().unwrap();

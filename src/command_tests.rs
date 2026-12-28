@@ -53,6 +53,15 @@ fn the_registry_has_every_command() {
     assert_eq!(bindings::FILES, crate::spotlight::sources::everything::NAME);
 }
 
+#[test]
+fn every_command_has_a_bundled_icon() {
+    use gpui_kit::AssetSource as _;
+    for c in commands().all().iter().filter(|c| !matches!(c.does, Does::Offered)) {
+        let path = format!("icons/{}.svg", c.meta.icon);
+        assert!(matches!(crate::icons::Assets.load(&path), Ok(Some(_))), "{} uses {}, not bundled", c.meta.id, c.meta.icon);
+    }
+}
+
 // ------------------------------------------------------ registered later ----
 
 /// Like one an add-on would bring, with a default key, counting its runs.

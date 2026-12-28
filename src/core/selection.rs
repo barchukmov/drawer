@@ -2,7 +2,7 @@
 //! Ctrl+C, on a clipboard that's the user's again before this returns.
 
 use super::held;
-use crate::actions::Ctx;
+use crate::core::commands::Ctx;
 use crate::base::notices::{Button, Problem};
 use crate::platform::wait::{pump_for, pump_until};
 use crate::platform::window::in_front;

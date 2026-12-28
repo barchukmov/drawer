@@ -11,16 +11,16 @@
 use super::mic::{self, Mic};
 use super::store::{self, Dictations, Entry, State, Store};
 use super::{engine, wav, HISTORY};
-use crate::actions::{self, Ctx};
-use crate::base::{messages::WM_DICTATION, notices::{Button, Problem}, redact};
+use crate::actions;
+use crate::base::{messages::WM_DICTATION, notices::{Button, Kind, Problem}, redact, show};
 use crate::collections::{self, Policy as _, Refusal};
+use crate::core::commands::Ctx;
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, Target, To, Why};
 use crate::core::steps;
 use crate::core::text::{Cancel, Change, Stage, StepContext, TextStep};
 use crate::platform::window::process_name;
 use crate::settings::{self, Settings};
-use crate::ui::{self, Kind};
 use crate::{cleanup, log};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -259,7 +259,7 @@ fn finish(hwnd: HWND, live: Live, target: HWND) {
     IN_WORK.set(IN_WORK.get() + 1);
     if let Err(e) = give(Job::New { mic: live.mic, target: Target { window: target as isize, key: live.vk }, app, since }) {
         IN_WORK.set(IN_WORK.get() - 1);
-        ui::notify(&e, Kind::Error);
+        show::notify(&e, Kind::Error);
     }
     show_status();
     wake(hwnd); // a text that waited for the key to be let go
@@ -281,7 +281,7 @@ pub fn on_escape(hwnd: HWND, busy: bool) {
         if give(Job::Cancelled { mic: live.mic, app }).is_err() {
             log!("dictation: could not queue canceled recording");
         }
-        ui::notify("Dictation cancelled", Kind::Hint);
+        show::notify("Dictation cancelled", Kind::Hint);
         settle(hwnd, busy);
         wake(hwnd);
     }
@@ -323,10 +323,10 @@ fn status() -> Option<String> {
 fn show_status() {
     if let Some(since) = LIVE.with_borrow(|l| l.as_ref().map(|l| l.since)) {
         let stop = shortcut().map_or("Dictate again".into(), settings::describe);
-        return ui::listening(&format!("Listening\n{stop} to finish, Esc to cancel"), since);
+        return show::listening(&format!("Listening\n{stop} to finish, Esc to cancel"), since);
     }
     if let Some(s) = status() {
-        ui::progress(&s);
+        show::progress(&s);
     }
 }
 
@@ -335,10 +335,10 @@ fn show_status() {
 fn settle(hwnd: HWND, busy: bool) {
     match status() {
         Some(s) => {
-            ui::set_busy(Some(&s));
+            show::set_busy(Some(&s));
             unsafe { SetTimer(hwnd, TIMER_STATUS, STATUS_MS, None) };
         }
-        None if !busy => ui::set_busy(None),
+        None if !busy => show::set_busy(None),
         None => {}
     }
 }
@@ -366,7 +366,7 @@ pub fn on_events(hwnd: HWND, busy: bool) -> bool {
             }
             Event::Copy(picked) => OUT.with_borrow_mut(|o| o.push_back(Out::Copy(picked))),
             Event::Failed(e) => {
-                ui::notify(&e, Kind::Error);
+                show::notify(&e, Kind::Error);
                 settle(hwnd, busy);
             }
             Event::Finished(r) => {
@@ -374,7 +374,7 @@ pub fn on_events(hwnd: HWND, busy: bool) -> bool {
                 match r {
                     Ok(heard) => OUT.with_borrow_mut(|o| o.push_back(Out::Paste(heard))),
                     Err((why, kind)) => {
-                        ui::notify(why, kind);
+                        show::notify(why, kind);
                         settle(hwnd, busy);
                     }
                 }
@@ -425,11 +425,11 @@ pub fn deliver(hwnd: HWND) {
             Out::Paste(heard) => Some(paste(hwnd, heard)),
         };
         if let Some((text, kind)) = said {
-            ui::notify(text, kind);
+            show::notify(text, kind);
         }
     }
     if status().is_none() {
-        ui::set_busy(None);
+        show::set_busy(None);
     }
 }
 

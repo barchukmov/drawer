@@ -46,18 +46,7 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-/// The search window's title; the tray finds the window by it.
-pub const TITLE: &str = "Drawer Spotlight";
-
-/// The bar's window, if its process is running.
-pub fn find() -> HWND {
-    find_titled(TITLE)
-}
-
-pub fn find_titled(title: &str) -> HWND {
-    let title = wide(title);
-    unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
-}
+pub use crate::base::messages::{find_titled, search_window as find, SEARCH_TITLE as TITLE};
 
 /// The process being started, until it says that it takes requests, and the
 /// last thing asked for meanwhile.

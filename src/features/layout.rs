@@ -5,7 +5,7 @@
 //! On that stand the two shortcuts that retype a selection as another
 //! keyboard would have ([`run`]), and then switch the keyboard to it.
 
-use crate::actions::Ctx;
+use crate::core::commands::Ctx;
 use crate::base::notices::Problem;
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, To};

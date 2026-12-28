@@ -2,7 +2,7 @@
 //! its items out, and they go after ours, as older copies.
 
 use super::picture::Picture;
-use super::store::Copied;
+use super::picture::Copied;
 use crate::core::content::read_optional;
 use crate::media;
 use crate::platform::process::Helper;

@@ -128,7 +128,7 @@ pub fn run(start: Start) {
     }
     hotkeys::watch_focus(hwnd);
     spotlight::prewarm();
-    clipboard::capture::start();
+    clipboard::start();
     dictation::open_store();
     log!("drawer started");
     if start.updated {

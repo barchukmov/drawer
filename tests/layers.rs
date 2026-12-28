@@ -58,6 +58,8 @@ const LAYERS: &[(&str, Layer)] = &[
     // The directories of the target layout.
     ("platform::**", Platform),
     ("base::**", Base),
+    // What's below it logs too, and so what a log leaves out goes with that.
+    ("base::redact", Platform),
     ("core::**", Core),
     // The list of text steps: it names the features that do them.
     ("core::steps", Features),
@@ -69,6 +71,7 @@ const LAYERS: &[(&str, Layer)] = &[
 
     // Today's modules, by where they are headed.
     ("http", Platform),
+    ("log", Platform),
     ("clip", Platform),
     ("keys", Platform),
     ("elevate", Platform),
@@ -78,7 +81,6 @@ const LAYERS: &[(&str, Layer)] = &[
     ("clipboard::picture", Platform),
     ("dictation::mic", Platform),
 
-    ("log", Base),
     ("settings", Base),
     ("bindings", Base),
     ("tasks", Base),
@@ -162,34 +164,7 @@ const LAYERS: &[(&str, Layer)] = &[
 /// - Fewer passes; lower the count when you notice.
 /// - None fails: delete the entry.
 #[rustfmt::skip]
-const ALLOWED: &[(&str, &str, usize)] = &[
-    ("actions", "dictation", 1),
-    ("actions", "features::layout", 2),
-    ("actions", "icons", 1),
-    ("actions", "jobs", 10),
-    ("actions", "spotlight", 1),
-    ("clip", "log", 3),
-    ("clipboard", "jobs", 1),
-    ("clipboard", "ui", 4),
-    ("clipboard::capture", "clipboard", 2),
-    ("clipboard::capture", "clipboard::store", 1),
-    ("clipboard::capture", "log", 5),
-    ("clipboard::capture", "settings", 1),
-    ("dictation::mic", "dictation::wav", 1),
-    ("dictation::mic", "log", 3),
-    ("dictation::session", "ui", 12),
-    ("elevate", "log", 1),
-    ("elevate", "programs", 1),
-    ("elevate", "update", 1),
-    ("patterns", "icons", 1),
-    ("programs", "cleanup", 1),
-    ("programs", "dictation::engine", 2),
-    ("programs", "tools", 1),
-    ("snip", "toast", 1),
-    ("spotlight::sources::everything", "tools", 2),
-    ("tools", "spotlight", 1),
-    ("update", "ui", 2),
-];
+const ALLOWED: &[(&str, &str, usize)] = &[];
 
 #[test]
 fn imports_only_point_down() {

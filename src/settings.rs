@@ -1,6 +1,7 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
 use crate::base::messages::{SendResult, ToTray};
+use crate::base::models;
 use crate::base::refs::{ItemRef, Place};
 use crate::base::storage;
 use crate::bindings::{self, Binding, OLD_EVERYTHING};
@@ -318,7 +319,7 @@ settings! {
         /// llama.cpp's llama-server.exe, downloaded separately.
         llama_server: String = String::new(), "llama_server" as text();
         /// GGUF model; defaults to FluidVoice's Fluid-1.1 Pico.
-        fluid_model: String = String::new(), "fluid_model" as text_as(|v| Some(programs::saved_path(v, default_model_path().as_ref())));
+        fluid_model: String = String::new(), "fluid_model" as text_as(|v| Some(programs::saved_path(v, models::default_cleanup_model().as_ref())));
         fluid_port: u16 = 47611, "fluid_port" as number();
         /// Stop llama-server after this many idle minutes (0 = never).
         fluid_idle_min: u32 = 15, "fluid_idle_minutes" as number();
@@ -450,11 +451,6 @@ impl Settings {
     pub fn unbind(&mut self, item: &ItemRef) {
         bindings::remove(self.list_of(item), &item.id);
     }
-}
-
-pub fn default_model_path() -> String {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    format!("{base}\\FluidVoice\\FluidIntelligence\\Models\\fluid-1.1-pico-q4_k_m.gguf")
 }
 
 /// What this process goes by, and how often that was set.
@@ -1188,7 +1184,7 @@ mod tests {
     #[test]
     fn default_paths_were_never_chosen() {
         let zed = programs::default_zed();
-        let s = parse(&format!("zed_exe={}\nfluid_model={}\nseven_zip=D:\\7\\7zG.exe\nffmpeg_exe=D:\\f f\\ffmpeg.exe\n", zed.display(), default_model_path()));
+        let s = parse(&format!("zed_exe={}\nfluid_model={}\nseven_zip=D:\\7\\7zG.exe\nffmpeg_exe=D:\\f f\\ffmpeg.exe\n", zed.display(), models::default_cleanup_model()));
         assert!(s.zed_exe.is_empty() && s.fluid_model.is_empty() && s.everything_exe.is_empty());
         let again = parse(&to_text(&s));
         assert_eq!((again.seven_zip.as_str(), again.ffmpeg_exe.as_str(), again.zed_exe.as_str()), (r"D:\7\7zG.exe", r"D:\f f\ffmpeg.exe", ""));

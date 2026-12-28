@@ -8,12 +8,13 @@
 //! works whatever it runs as; and it starts the new copy *not* elevated, even
 //! from an elevated drawer, since an elevated one can't talk to Everything.
 
+use crate::base::{notices::Kind, show};
+use crate::elevate::is_elevated;
 use crate::platform::wide;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
 
@@ -122,7 +123,7 @@ pub fn check(hwnd: HWND) {
             let msg = format!("Couldn't update drawer: {e}");
             crate::log!("update failed (try {} of {TRIES})", tries + 1);
             if tries + 1 == TRIES {
-                crate::ui::notify(&msg, crate::ui::Kind::Error);
+                show::notify(&msg, Kind::Error);
             }
         }
     }
@@ -137,20 +138,6 @@ fn swap(src: &Path, cur: &Path) -> Result<PathBuf, String> {
         return Err(format!("can't copy {}: {e}", src.display()));
     }
     Ok(old)
-}
-
-pub fn is_elevated() -> bool {
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut len = 0u32;
-        let ok = GetTokenInformation(token, TokenElevation, (&mut e as *mut TOKEN_ELEVATION).cast(), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len);
-        CloseHandle(token);
-        ok != 0 && e.TokenIsElevated != 0
-    }
 }
 
 /// Starts `exe` as the signed-in user, not elevated. From an elevated

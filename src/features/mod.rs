@@ -2,4 +2,5 @@
 //! here, and so do the bridges between lists and search.
 
 pub mod layout;
+pub mod read_text;
 pub mod saved;

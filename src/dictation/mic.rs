@@ -3,7 +3,6 @@
 //! waveIn rather than WASAPI: it converts whatever the device gives to
 //! 16 kHz mono itself, and follows the default device.
 
-use super::wav::RATE;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -11,6 +10,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
+/// Samples a second: what the speech engine takes.
+pub const RATE: u32 = 16_000;
 /// Longer recordings stop here, and are turned into text.
 const LONGEST: Duration = Duration::from_secs(10 * 60);
 /// Recorded on after the stop: people let go on the last syllable.

@@ -3,6 +3,7 @@
 pub mod com;
 #[cfg(test)]
 pub mod fake;
+pub mod find;
 pub mod images;
 pub mod png;
 pub mod process;

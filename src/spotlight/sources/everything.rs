@@ -98,9 +98,9 @@ pub fn is_everything(path: &Path, configured: &str) -> bool {
 /// isn't running, or only in the notification area, and starting it (again)
 /// opens one.
 fn focus_window() -> bool {
-    let open = WINDOW_CLASSES.iter().find_map(|c| crate::tools::windows_of_class(c, true).first().copied());
+    let open = WINDOW_CLASSES.iter().find_map(|c| crate::platform::window::windows_of_class(c, true).first().copied());
     if let Some(h) = open {
-        crate::tools::activate(h);
+        crate::platform::window::activate(h);
     }
     open.is_some()
 }

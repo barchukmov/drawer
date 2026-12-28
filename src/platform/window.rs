@@ -1,7 +1,8 @@
 //! Other programs' windows: which is in front, and whose it is.
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, EnumWindows, GetClassNameW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE};
 
 #[cfg(test)]
 use super::fake::{front, pid_of as pid};
@@ -69,4 +70,48 @@ extern "system" {
 pub fn on_foreground_change(f: ForegroundChanged) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND;
     !unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), f, 0, 0, 0) }.is_null()
+}
+
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+struct EnumCtx {
+    class: String,
+    visible_only: bool,
+    out: Vec<HWND>,
+}
+
+unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = &mut *(lparam as *mut EnumCtx);
+    if ctx.visible_only && IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    if class_name(hwnd) == ctx.class {
+        ctx.out.push(hwnd);
+    }
+    1
+}
+
+/// The windows of this class, the highest first.
+pub fn windows_of_class(class: &str, visible_only: bool) -> Vec<HWND> {
+    let mut ctx = EnumCtx { class: class.to_string(), visible_only, out: Vec::new() };
+    unsafe { EnumWindows(Some(enum_cb), &mut ctx as *mut EnumCtx as LPARAM) };
+    ctx.out
+}
+
+/// Brings it to the front, if Windows lets us.
+pub fn activate(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
 }

@@ -7,9 +7,9 @@
 //! a path that's set is used as it is, so a wrong one is an error, never
 //! quietly something else.
 
-use crate::base::{messages::Page, notices::{Button, Problem}};
+use crate::base::{messages::Page, models, notices::{Button, Problem}};
 use crate::settings::{self, Settings};
-use crate::tools::find_tool;
+use crate::platform::find::find_tool;
 use std::path::{Path, PathBuf};
 
 pub struct Program {
@@ -103,7 +103,7 @@ pub static CLEANUP_MODEL: Program = Program {
     ext: "gguf",
     get: |s| &s.fluid_model,
     set: |s, v| s.fluid_model = v,
-    auto: crate::cleanup::own_model,
+    auto: models::cleanup_model,
     install: "Choose its .gguf file",
 };
 
@@ -113,7 +113,7 @@ pub static SPEECH_ENGINE: Program = Program {
     ext: "dll",
     get: |s| &s.speech_dll,
     set: |s, v| s.speech_dll = v,
-    auto: crate::dictation::engine::own_dll,
+    auto: models::speech_engine,
     install: "Install FluidVoice, or choose a parakeet.dll",
 };
 
@@ -123,7 +123,7 @@ pub static SPEECH_MODEL: Program = Program {
     ext: "gguf",
     get: |s| &s.speech_model,
     set: |s, v| s.speech_model = v,
-    auto: crate::dictation::engine::own_model,
+    auto: models::speech_model,
     install: "Get one in FluidVoice, or choose its .gguf file",
 };
 

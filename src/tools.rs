@@ -3,7 +3,7 @@
 //! Callers are on an STA thread with COM already initialized (`jobs::launch`),
 //! several at once when the user opens several things.
 
-use crate::platform::{shell::{self, LaunchOutcome}, wide};
+use crate::platform::{shell::{self, LaunchOutcome}, wide, window::{activate, class_name, windows_of_class}};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY};
 use windows_sys::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows_sys::Win32::System::Threading::{
@@ -21,9 +21,7 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, SHGetKnownFolderPath, SHGetPathFromIDListW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowExW, GetClassNameW,
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow, ASFW_ANY,
-    SW_RESTORE,
+    AllowSetForegroundWindow, FindWindowExW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible, ASFW_ANY,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -43,92 +41,10 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-/// A `Path` value from the registry, with `%VARS%` expanded.
-fn registry_path(root: windows_sys::Win32::System::Registry::HKEY, key: &str) -> String {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
-    let (key, name) = (wide(key), wide("Path"));
-    let mut buf = vec![0u16; 32 * 1024];
-    let mut n = (buf.len() * 2) as u32;
-    let ok = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, null_mut(), buf.as_mut_ptr().cast(), &mut n) } == 0;
-    if !ok {
-        return String::new();
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len])
-}
-
-/// Finds `name` (e.g. `es.exe`) the way a new terminal would: on our own
-/// PATH, then on the *current* user and system PATH read from the registry
-/// (a tool installed with winget after Drawer started isn't on our copy),
-/// then in winget's Links folder and its package folders. Links are resolved
-/// to the real file, so a tool's DLLs next to it still load.
-pub fn find_tool(name: &str) -> Option<std::path::PathBuf> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    let local = env("LOCALAPPDATA").unwrap_or_default();
-    let winget = Path::new(&local).join(r"Microsoft\WinGet");
-    let paths = [
-        std::env::var("PATH").unwrap_or_default(),
-        registry_path(HKEY_CURRENT_USER, "Environment"),
-        registry_path(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
-    ]
-    .join(";");
-    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&paths).collect();
-    dirs.push(winget.join("Links"));
-    if let Ok(pkgs) = std::fs::read_dir(winget.join("Packages")) {
-        dirs.extend(pkgs.flatten().map(|e| e.path()));
-    }
-    let found = dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())?;
-    // Scoop puts a small program there that only starts the real one, which
-    // then outlives it when it's stopped. The file beside it says where.
-    let real = std::fs::read_to_string(found.with_extension("shim")).ok().and_then(|s| s.lines().find_map(|l| Some(l.strip_prefix("path = ")?.trim().trim_matches('"').to_string())));
-    if let Some(real) = real.map(std::path::PathBuf::from).filter(|p| p.is_file()) {
-        return Some(real);
-    }
-    Some(match std::fs::canonicalize(&found) {
-        Ok(c) => {
-            let s = c.to_string_lossy().into_owned();
-            s.strip_prefix(r"\\?\").map(Into::into).unwrap_or(c)
-        }
-        Err(_) => found,
-    })
-}
-
 fn is_dir(path: &str) -> bool {
     let w = wide(path);
     let a = unsafe { GetFileAttributesW(w.as_ptr()) };
     a != u32::MAX && a & FILE_ATTRIBUTE_DIRECTORY != 0
-}
-
-fn class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
-    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    if n <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..n as usize])
-}
-
-struct EnumCtx {
-    class: String,
-    visible_only: bool,
-    out: Vec<HWND>,
-}
-
-unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-    let ctx = &mut *(lparam as *mut EnumCtx);
-    if ctx.visible_only && IsWindowVisible(hwnd) == 0 {
-        return 1;
-    }
-    if class_name(hwnd) == ctx.class {
-        ctx.out.push(hwnd);
-    }
-    1
-}
-
-pub(crate) fn windows_of_class(class: &str, visible_only: bool) -> Vec<HWND> {
-    let mut ctx = EnumCtx { class: class.to_string(), visible_only, out: Vec::new() };
-    unsafe { EnumWindows(Some(enum_cb), &mut ctx as *mut EnumCtx as LPARAM) };
-    ctx.out
 }
 
 /// Start a process via CreateProcessW; closes the handles right away.
@@ -156,16 +72,6 @@ fn spawn(cmdline: &str) -> bool {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         true
-    }
-}
-
-pub(crate) fn activate(hwnd: HWND) {
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
     }
 }
 
@@ -519,7 +425,7 @@ fn activate_new_window(class: &str, before: &[HWND], launched_from: HWND, secs: 
     // Picked in the search bar, the window Windows went to as the bar hid
     // counts too. Not the bar itself: in front now, the user is in it.
     let now = unsafe { GetForegroundWindow() };
-    let from = [launched_from, if now == crate::spotlight::find() { null_mut() } else { now }];
+    let from = [launched_from, if now == crate::base::messages::search_window() { null_mut() } else { now }];
     while Instant::now() < deadline {
         let new = {
             let mut claimed = CLAIMED.lock().unwrap_or_else(|p| p.into_inner());

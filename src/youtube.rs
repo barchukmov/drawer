@@ -362,7 +362,7 @@ mod tests {
     #[test]
     #[ignore = "offline integration with installed yt-dlp and ffmpeg"]
     fn video_only_remux_can_be_interrupted_and_retried() {
-        let (Some(yt), Some(ffmpeg)) = (crate::tools::find_tool("yt-dlp.exe"), crate::tools::find_tool("ffmpeg.exe")) else { return };
+        let (Some(yt), Some(ffmpeg)) = (crate::platform::find::find_tool("yt-dlp.exe"), crate::platform::find::find_tool("ffmpeg.exe")) else { return };
         let dir = folder();
         let clip = dir.join("sample.webm");
         let encode = Helper::new(&ffmpeg).args(["-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i", "color=s=64x64:d=10", "-c:v", "libvpx-vp9"])

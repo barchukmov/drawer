@@ -1,17 +1,16 @@
 //! Everything Drawer itself can do to the window in front, registered with the
 //! commands (`core::registry`) as each process starts. Shortcuts, the search bar
-//! and Settings go by the registry, never by this file.
+//! and Settings go by the registry, never by this file. Here is what each is
+//! called and how it runs; what it does is in `tray::actions`, above this.
 //!
 //! These run in the tray process, against the window in front, and so does any
 //! other global command. The search bar is another process, so it hands the tray
 //! the command's id ([`ask_tray`]); the tray looks it up before running it.
 
-use crate::base::messages::{to_tray, Mode, ToTray};
-use crate::core::commands::{self, Command, Does, Global, Meta};
-pub use crate::core::commands::{Ctx, How};
+use crate::base::messages::{to_tray, ToTray};
+use crate::core::commands::{Command, Does, Global, How, Meta, Run};
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
-use crate::platform::shell::LaunchOutcome;
 use crate::settings::Hotkey;
 use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -27,13 +26,25 @@ const MAX_QUERY: usize = 1000;
 pub const LAYOUT_SWAP: &str = "action:layout-swap";
 pub const DICTATE: &str = "action:dictate";
 
-/// What an action does.
-#[derive(Clone, Copy)]
-enum Run {
-    Job(fn(&Ctx) -> Result<(), crate::base::notices::Problem>),
-    /// For [`How::Launch`]: the user may also decline it, which is neither a
-    /// success nor an error.
-    Launch(fn(&Ctx) -> Result<LaunchOutcome, crate::base::notices::Problem>),
+/// One of these, for what does it (`tray::actions`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Do {
+    LayoutSwap,
+    CapsSwap,
+    CleanSelection,
+    Ocr,
+    OcrClean,
+    Screenshot,
+    Dictate,
+    Dictations,
+    Terminal,
+    SevenZip,
+    Zed,
+    ZoomRoom,
+    Convert,
+    SearchBar,
+    History,
+    Settings,
 }
 
 struct Action {
@@ -52,7 +63,7 @@ struct Action {
     late: bool,
     /// Offered in the search bar (toggling the bar from the bar isn't).
     in_bar: bool,
-    run: Run,
+    does: Do,
 }
 
 const fn hk(mods: u32, vk: u32) -> Hotkey {
@@ -73,7 +84,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_SHIFT, VK_F10 as u32)),
         late: false,
         in_bar: true,
-        run: Run::Job(|c| crate::features::layout::lang_swap(c).map_err(Into::into)),
+        does: Do::LayoutSwap,
     },
     Action {
         id: "caps-swap",
@@ -85,7 +96,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_SHIFT, VK_F11 as u32)),
         late: false,
         in_bar: true,
-        run: Run::Job(|c| crate::features::layout::caps_swap(c).map_err(Into::into)),
+        does: Do::CapsSwap,
     },
     Action {
         id: "clean-selection",
@@ -97,7 +108,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'C' as u32)),
         late: false,
         in_bar: true,
-        run: Run::Job(crate::jobs::clean),
+        does: Do::CleanSelection,
     },
     Action {
         id: "ocr",
@@ -109,7 +120,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'O' as u32)),
         late: false,
         in_bar: true,
-        run: Run::Job(crate::jobs::snip_text),
+        does: Do::Ocr,
     },
     Action {
         id: "ocr-clean",
@@ -121,7 +132,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'P' as u32)),
         late: false,
         in_bar: true,
-        run: Run::Job(crate::jobs::snip_text_clean),
+        does: Do::OcrClean,
     },
     Action {
         id: "screenshot",
@@ -133,7 +144,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'S' as u32)),
         late: true,
         in_bar: true,
-        run: Run::Job(crate::jobs::screenshot),
+        does: Do::Screenshot,
     },
     Action {
         id: "dictate",
@@ -145,7 +156,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'D' as u32)),
         late: true,
         in_bar: true,
-        run: Run::Job(crate::dictation::toggle),
+        does: Do::Dictate,
     },
     Action {
         id: "dictations",
@@ -157,7 +168,7 @@ static BUILT_IN: [Action; 16] = [
         key: None,
         late: false,
         in_bar: true,
-        run: Run::Job(|_| show(Mode::Dictations)),
+        does: Do::Dictations,
     },
     Action {
         id: "terminal",
@@ -169,7 +180,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'T' as u32)),
         late: false,
         in_bar: true,
-        run: Run::Launch(crate::jobs::terminal),
+        does: Do::Terminal,
     },
     Action {
         id: "7zip",
@@ -181,7 +192,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'X' as u32)),
         late: false,
         in_bar: true,
-        run: Run::Launch(crate::jobs::seven_zip),
+        does: Do::SevenZip,
     },
     Action {
         id: "zed",
@@ -193,7 +204,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'Z' as u32)),
         late: false,
         in_bar: true,
-        run: Run::Launch(crate::jobs::zed),
+        does: Do::Zed,
     },
     Action {
         id: "zoom-room",
@@ -205,7 +216,7 @@ static BUILT_IN: [Action; 16] = [
         key: None,
         late: false,
         in_bar: true,
-        run: Run::Launch(crate::jobs::zoom_room),
+        does: Do::ZoomRoom,
     },
     Action {
         id: "convert",
@@ -217,7 +228,7 @@ static BUILT_IN: [Action; 16] = [
         key: None,
         late: false,
         in_bar: true,
-        run: Run::Job(|_| show(Mode::Convert)),
+        does: Do::Convert,
     },
     Action {
         id: "search-bar",
@@ -229,7 +240,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(MOD_ALT, VK_SPACE as u32)),
         late: false,
         in_bar: false,
-        run: Run::Job(crate::jobs::search_bar),
+        does: Do::SearchBar,
     },
     Action {
         id: "clipboard",
@@ -241,7 +252,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_ALT, 'V' as u32)),
         late: true,
         in_bar: true,
-        run: Run::Job(|_| show(Mode::History)),
+        does: Do::History,
     },
     Action {
         id: "settings",
@@ -253,17 +264,12 @@ static BUILT_IN: [Action; 16] = [
         key: None,
         late: false,
         in_bar: true,
-        run: Run::Job(crate::jobs::open_settings),
+        does: Do::Settings,
     },
 ];
 
-/// Shows the search window in this mode, or hides it if it shows that already.
-fn show(mode: Mode) -> Result<(), crate::base::notices::Problem> {
-    Ok(crate::spotlight::toggle_mode(mode)?)
-}
-
-fn command(a: &Action) -> Command {
-    let meta = Meta {
+fn described(a: &Action) -> Meta {
+    Meta {
         id: format!("{PREFIX}{}", a.id),
         title: a.title.into(),
         subtitle: a.subtitle.into(),
@@ -271,18 +277,14 @@ fn command(a: &Action) -> Command {
         icon: a.icon.into(),
         default_key: a.key,
         place: Place::Anywhere,
-    };
-    let run = match a.run {
-        Run::Job(f) => commands::Run::Job(Arc::new(f)),
-        Run::Launch(f) => commands::Run::Launch(Arc::new(f)),
-    };
-    Command { meta: Arc::new(meta), late: a.late, does: Does::Global { how: a.how, in_bar: a.in_bar, run } }
+    }
 }
 
-/// As each process starts.
-pub fn register(to: &Registry) {
+/// As each process starts. `run` has what each does.
+pub fn register(to: &Registry, run: impl Fn(Do) -> Run) {
     for a in &BUILT_IN {
-        to.register(command(a)).unwrap_or_else(|e| crate::log!("{e}"));
+        let does = Does::Global { how: a.how, in_bar: a.in_bar, run: run(a.does) };
+        to.register(Command { meta: Arc::new(described(a)), late: a.late, does }).unwrap_or_else(|e| crate::log!("{e}"));
     }
 }
 
@@ -290,7 +292,7 @@ pub fn register(to: &Registry) {
 /// says.
 pub fn meta(id: &str) -> Option<Arc<Meta>> {
     let id = id.strip_prefix(PREFIX)?;
-    BUILT_IN.iter().find(|a| a.id == id).map(|a| command(a).meta)
+    BUILT_IN.iter().find(|a| a.id == id).map(|a| Arc::new(described(a)))
 }
 
 /// From the search bar's process: asks the tray to run a global command on the
@@ -320,9 +322,13 @@ pub fn asked(commands: &Registry, id: &str, picked: Option<String>) -> Option<As
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use gpui_kit::AssetSource as _;
+
+    /// Without what they do, for tests of what goes by the commands.
+    pub fn register(to: &Registry) {
+        super::register(to, |_| Run::Job(Arc::new(|_| Err("This one is only described".into()))));
+    }
 
     #[test]
     fn each_has_an_id_of_its_own() {
@@ -340,20 +346,9 @@ mod tests {
     }
 
     #[test]
-    fn every_action_has_a_bundled_icon() {
-        for a in &BUILT_IN {
-            let path = format!("icons/{}.svg", a.icon);
-            assert!(matches!(crate::icons::Assets.load(&path), Ok(Some(_))), "{} uses {}, not bundled", a.id, a.icon);
-        }
-    }
-
-    #[test]
     fn only_launches_run_on_their_own_thread() {
         let launches: Vec<&str> = BUILT_IN.iter().filter(|a| a.how == How::Launch).map(|a| a.id).collect();
         assert_eq!(launches, ["terminal", "7zip", "zed", "zoom-room"]);
-        for a in &BUILT_IN {
-            assert_eq!(matches!(a.run, Run::Launch(_)), a.how == How::Launch, "{}", a.id);
-        }
         // These show a window of ours; a cleanup must not hold them up.
         for id in ["search-bar", "clipboard", "settings"] {
             assert_eq!(BUILT_IN.iter().find(|a| a.id == id).unwrap().how, How::Instant);

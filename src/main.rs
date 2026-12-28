@@ -49,10 +49,6 @@ use base::messages::{self, to_tray, SendResult, ToTray};
 use core::registry::{self, Registry};
 use features::layout;
 
-// Settings' picker knows it by the crate's root, where it used to be. New code
-// names its own module.
-pub use crate::platform::window::process_name;
-
 /// From the command line: asks the Drawer that runs, if one does. Whether
 /// there was one.
 fn ask_running(message: ToTray) -> bool {
@@ -66,7 +62,7 @@ fn ask_running(message: ToTray) -> bool {
 /// Every command there is; each owner registers its own. Tests fill a list of
 /// their own with this.
 pub(crate) fn register_commands(to: &Registry) {
-    actions::register(to);
+    tray::actions::register(to);
     patterns::register(to);
     spotlight::keys::register(to);
 }
@@ -75,6 +71,7 @@ fn main() {
     log::init();
     log::catch_panics();
     settings::tell_with(settings_ui::tell);
+    ui::shows();
     // In every process, before any reads the settings: they hold the shortcuts,
     // and go by the commands there are.
     register_commands(registry::shared());

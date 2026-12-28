@@ -333,7 +333,7 @@ fn window_owners() -> Vec<String> {
     }
     let mut pids = BTreeSet::<u32>::new();
     unsafe { EnumWindows(Some(each), &mut pids as *mut _ as LPARAM) };
-    pids.into_iter().map(crate::process_name).collect()
+    pids.into_iter().map(crate::platform::window::process_name).collect()
 }
 
 #[cfg(test)]

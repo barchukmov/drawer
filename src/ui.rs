@@ -270,6 +270,11 @@ pub fn notify(message: impl Into<Problem>, kind: Kind) {
     crate::toast::show(message, kind);
 }
 
+/// As each process starts: what the features have to say goes to these.
+pub fn shows() {
+    crate::base::show::on(crate::base::show::Screen { notify: crate::toast::show, progress, listening, set_busy, hide: crate::toast::hide });
+}
+
 /// WM_TASK. Only an explicit request can replace another toast with progress.
 pub fn show_task_news() {
     for item in tasks::take_news() {

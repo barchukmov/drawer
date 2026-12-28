@@ -15,7 +15,10 @@ pub mod session;
 pub mod store;
 mod wav;
 
-use crate::actions::Ctx;
+// What's recorded is what the files and the engine take.
+const _: () = assert!(mic::RATE == wav::RATE);
+
+use crate::core::commands::Ctx;
 use crate::core::delivery::Baseline;
 pub use crate::base::messages::DictationVerb as Do;
 use crate::base::messages::{changed, to_tray, List, Request, ToTray};
@@ -109,7 +112,7 @@ fn text_of(s: &Store, id: &str, raw: bool) -> Result<String, Refusal> {
     if text.trim().is_empty() { Err("There's no text to copy.".into()) } else { Ok(text.clone()) }
 }
 
-/// The action: starts recording, or stops and turns it into text.
+/// The command: starts recording, or stops and turns it into text.
 pub fn toggle(c: &Ctx) -> Result<(), crate::base::notices::Problem> {
     session::toggle(c)
 }

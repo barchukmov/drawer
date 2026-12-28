@@ -721,7 +721,7 @@ mod tests {
     #[test]
     fn a_pinned_action_goes_by_its_title_now() {
         let r = Registry::default();
-        crate::actions::register(&r);
+        crate::actions::tests::register(&r);
         let item = |id: &str, title: &str| ItemRef { source: "actions".into(), id: id.into(), title: title.into() };
         let b = Bias { pinned: vec![item("action:clipboard", "Clipboard history"), item("action:gone", "Gone")], ..Bias::default() };
         let now = crate::saved_texts::tests::now_with(&[]);

@@ -26,6 +26,20 @@ pub const TRAY_CLASS: PCWSTR = w!("DrawerMsgWindow");
 /// The class of the GPUI process's message-only window.
 pub const WINDOW_CLASS: PCWSTR = w!("DrawerSpotlightControl");
 
+/// The search window's title; the tray finds the window by it.
+pub const SEARCH_TITLE: &str = "Drawer Spotlight";
+
+/// The search window, if its process is running.
+pub fn search_window() -> HWND {
+    find_titled(SEARCH_TITLE)
+}
+
+/// One of our windows, in whichever of our processes.
+pub fn find_titled(title: &str) -> HWND {
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    unsafe { FindWindowW(null(), title.as_ptr()) }
+}
+
 /// How many requests of other processes may wait in one queue.
 pub const MAX_WAITING: usize = 64;
 

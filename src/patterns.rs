@@ -115,13 +115,11 @@ fn to_run(commands: &Registry, id: &str, text: &str) -> Option<(Arc<Meta>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::AssetSource as _;
 
     #[test]
-    fn each_has_an_id_and_an_icon_of_its_own() {
+    fn each_has_an_id_of_its_own() {
         for (i, p) in BUILT_IN.iter().enumerate() {
             assert!(!p.id.contains([':', '\t']) && BUILT_IN[..i].iter().all(|q| q.id != p.id), "{}", p.id);
-            assert!(crate::icons::Assets.load(&format!("icons/{}.svg", p.icon)).unwrap().is_some(), "{}", p.icon);
         }
     }
 
@@ -150,7 +148,7 @@ mod tests {
     fn found_by_the_text_and_again_by_id() {
         let r = Registry::default();
         register(&r);
-        crate::actions::register(&r);
+        crate::actions::tests::register(&r);
         let (p, text) = matching(&r, "  youtu.be/jNQXAC9IVRw ").remove(0);
         let (again, same) = by_item_id(&r, &item_id(&p.meta, &text)).unwrap();
         assert_eq!((again.meta, &same), (p.meta, &text)); // tidied once, it stays so

@@ -14,6 +14,13 @@ pub struct Picture {
     pub rgba: Vec<u8>,
 }
 
+/// Something copied, as it came off the clipboard.
+pub enum Copied {
+    Text { text: String, html: Option<Vec<u8>>, rtf: Option<Vec<u8>> },
+    Files(Vec<String>),
+    Image { png: Vec<u8>, picture: Picture },
+}
+
 fn small_enough(w: u32, h: u32) -> bool {
     w > 0 && h > 0 && w as u64 * h as u64 <= MAX_PIXELS
 }

@@ -3,7 +3,7 @@
 //! first builds used, promises no such thing: this is what it was then, bit for
 //! bit, so what they saved still counts.
 
-use super::store::Copied;
+use super::picture::Copied;
 
 /// SipHash-1-3 without a key, of what `Copied::feed` gives it. Another way
 /// to do it needs another number here, and a new row then says so (`hash_v`).
