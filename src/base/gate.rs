@@ -14,10 +14,10 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Whether Drawer moves the saved items to a list of their own. Off for as long
-/// as anything still reads or writes them in drawer.ini. With it on, the files
-/// can't be written before the move is done.
-pub const ENABLED: bool = false;
+/// Whether Drawer moves the saved items to a list of their own. It's on since
+/// nothing else reads or writes them in drawer.ini. With it on, the files can't
+/// be written before the move is done.
+pub const ENABLED: bool = true;
 
 pub const JOURNAL: &str = "drawer-migration.json";
 const LOCK: &str = "drawer-migration.lock";
@@ -62,7 +62,13 @@ pub(super) fn check(path: &Path) -> Result<(), String> {
     allowed(path, required())
 }
 
-/// The same for a reset the user asked for. That's fine also before a move, as
+/// What to tell the user whose change to the saved items was refused, if it's as
+/// they aren't moved yet.
+pub fn closed() -> Option<String> {
+    check(&here().ok()?.join(INDEX)).err()
+}
+
+/// The same as [`check`] for a reset the user asked for. That's fine also before a move, as
 /// it's what mends a damaged file that keeps it from beginning.
 pub(super) fn check_reset(path: &Path) -> Result<(), String> {
     allowed(path, false)

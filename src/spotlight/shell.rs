@@ -277,6 +277,8 @@ pub fn run(show: Option<Mode>) {
         init(cx);
         cx.on_window_closed(|cx, id| {
             if cx.try_global::<Current>().is_some_and(|shell| shell.1.window_id() == id) {
+                // The last letters typed in Settings.
+                crate::features::saved::finish();
                 cx.quit();
             } else {
                 crate::settings_ui::closed(id, cx);

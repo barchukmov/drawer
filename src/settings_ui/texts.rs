@@ -4,12 +4,12 @@
 
 use super::rows::{chips, row, tool};
 use super::search::{name_input, problem_row, remove_nick, save_nick};
-use super::{cfg, commit, update};
-use crate::bindings::move_to;
 use crate::clipboard::{capture, store::Copied, window::lead};
 use crate::core::content::{Body, Content};
-use crate::saved_texts::{self as texts, Kept, SavedText};
-use crate::settings::Secret;
+use crate::collections::Refusal;
+use crate::features::saved::{self, Listed, Row, Stands};
+use crate::saved_texts::store::{check, Store};
+use crate::saved_texts::{Now, SavedId, SavedItem};
 use crate::spotlight::bias::{self, Bias};
 use crate::spotlight::names::NameBox;
 use gpui_kit::component::{
@@ -20,7 +20,7 @@ use gpui_kit::component::{
     v_flex, ActiveTheme as _, WindowExt as _,
 };
 use gpui_kit::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const TITLE: &str = "Saved items";
@@ -33,73 +33,109 @@ fn failed(e: String, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
 }
 
-/// Where the pins and nicknames are: the file, or a test's.
-trait List {
-    fn load(&self) -> Result<Bias, String>;
-    fn update(&self, f: &mut dyn FnMut(&mut Bias)) -> Result<(), String>;
+/// The items as the page shows them.
+#[derive(Default)]
+struct Shown {
+    now: Now,
+    /// Since which change ([`Listed`]).
+    turn: u64,
+    /// Why they can't be read. What's in `now` is from before.
+    unread: Option<String>,
+    /// Why the last change wasn't made.
+    unsaved: Option<String>,
+}
+impl Global for Shown {}
+
+fn shown(cx: &App) -> &Shown {
+    cx.global::<Shown>()
 }
 
-struct InFile;
+pub(super) fn init(cx: &mut App) {
+    cx.set_global(Shown::default());
+    load(cx);
+}
 
-impl List for InFile {
-    fn load(&self) -> Result<Bias, String> {
-        bias::load()
+pub(super) fn closed(cx: &mut App) {
+    cx.remove_global::<Shown>();
+    GO_ON.set(None);
+}
+
+/// What's wrong with them, for the top of the window.
+pub(super) fn problems(cx: &App) -> Vec<String> {
+    let s = shown(cx);
+    s.unread.iter().cloned().chain(s.unsaved.iter().map(|e| format!("Change not saved. {e}"))).collect()
+}
+
+/// The items to show, which may be of an older build while they can't be moved.
+pub(super) fn now(cx: &App) -> &Now {
+    &shown(cx).now
+}
+
+/// Reads them again: another start of Drawer may have moved them by now.
+pub(super) fn load(cx: &mut App) {
+    let look = cx.background_spawn(async { saved::look() });
+    cx.spawn(async move |cx| {
+        let (now, turn) = look.await;
+        cx.update(|cx| {
+            if !cx.has_global::<Shown>() || shown(cx).turn > turn {
+                return; // closed, or changed since
+            }
+            let s = cx.global_mut::<Shown>();
+            match now {
+                Ok(now) => (s.now, s.turn, s.unread) = (now, turn, None),
+                Err(e) => s.unread = Some(e),
+            }
+            super::retitle(cx);
+        });
+    })
+    .detach();
+}
+
+/// After a change, by any of this process's windows.
+pub(super) fn changed(listed: Option<Listed>, problem: Option<String>, cx: &mut App) {
+    if !cx.has_global::<Shown>() {
+        return;
     }
-
-    fn update(&self, f: &mut dyn FnMut(&mut Bias)) -> Result<(), String> {
-        bias::update(f)
+    let s = cx.global_mut::<Shown>();
+    s.unsaved = problem;
+    if let Some(new) = listed.filter(|l| l.turn > s.turn) {
+        (s.now, s.turn, s.unread) = (Now::listed(new.items), new.turn, None);
     }
+    super::retitle(cx);
 }
 
-/// Has `change` rename the saved item `old` to `to`, or remove it (None), and
-/// its pins and nicknames with it. They know it by its name: left behind,
-/// they'd be nobody's, or the next item's of that name. So they go first, and
-/// if they can't be read or saved, that's an error and nothing changes. `change`
-/// says whether the settings were saved; if not, the pins go back.
-fn change_item(list: &impl List, old: &str, to: Option<&str>, change: impl FnOnce() -> bool) -> Result<(), String> {
-    let (id, item) = (texts::item_id(old), to.map(texts::item));
-    if !list.load()?.refers_to(&id) {
-        change();
-        return Ok(());
-    }
-    let mut was = None;
-    list.update(&mut |b| {
-        let before = b.clone();
-        b.follow(&id, item.as_ref());
-        was = Some((before, b.clone()));
-    })?;
-    let Some((before, after)) = was.filter(|_| !change()) else { return Ok(()) };
-    list.update(&mut |b| put_back(b, &before, &after, old, to)).map_err(|e| format!("Its pins and nicknames could not be put back. {e}"))
+/// Changes them, after what was asked for before. `then` hears what became of
+/// it before the page shows it.
+fn change<T: Send + 'static>(
+    f: impl FnOnce(&mut Store) -> Result<T, Refusal> + Send + 'static,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl FnOnce(T, &mut Window, &mut App) + 'static,
+) {
+    let asked = saved::change(f);
+    let done = cx.background_spawn(async move { asked.wait() });
+    window
+        .spawn(cx, async move |cx| {
+            let (result, listed) = done.await;
+            let _ = cx.update(|window, cx| {
+                let problem = match result {
+                    Ok(value) => {
+                        then(value, window, cx);
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+                changed(listed, problem, cx);
+            });
+        })
+        .detach();
 }
 
-/// Undoes what [`change_item`] did to the list, and nothing else that was done
-/// to it since.
-fn put_back(b: &mut Bias, before: &Bias, after: &Bias, old: &str, to: Option<&str>) {
-    if b == after {
-        *b = before.clone();
-    } else if let Some(name) = to {
-        b.follow(&texts::item_id(name), Some(&texts::item(old)));
-    } else {
-        let id = texts::item_id(old);
-        b.pinned.extend(before.pinned.iter().filter(|s| s.id == id).cloned());
-        b.buried_items.extend(before.buried_items.iter().filter(|s| s.id == id).cloned());
-        b.nicks.extend(before.nicks.iter().filter(|n| n.item.id == id).cloned());
-    }
-}
-
-/// The item stays as it was, as its pins and nicknames couldn't follow.
-/// `what`: not done.
-fn refused(what: &str, e: String, window: &mut Window, cx: &mut App) {
-    crate::log!("a saved item was not {what}: its pins could not be saved");
-    failed(format!("Not {what}. {e}"), window, cx);
-}
-
-/// Which row is which. A row keeps its key when its text is renamed, and
-/// the empty one keeps it when it becomes a saved one, so the box being typed
-/// in stays the same box.
+/// Which row is which. The empty one keeps its key when it becomes a saved one,
+/// so the box being typed in stays the same box.
 #[derive(Default)]
 struct Keys {
-    saved: Vec<(String, u64)>,
+    saved: Vec<(SavedId, u64)>,
     draft: Option<u64>,
     last: u64,
     /// The row a nickname is being typed for.
@@ -112,19 +148,13 @@ impl Keys {
         self.last
     }
 
-    fn of(&mut self, name: &str) -> u64 {
-        if let Some((_, key)) = self.saved.iter().find(|(n, _)| n == name) {
+    fn of(&mut self, id: &SavedId) -> u64 {
+        if let Some((_, key)) = self.saved.iter().find(|(x, _)| x == id) {
             return *key;
         }
         let key = self.new_key();
-        self.saved.push((name.into(), key));
+        self.saved.push((id.clone(), key));
         key
-    }
-
-    /// The box for a new nickname of the item in this row, by the name it has
-    /// now: it may have been renamed since the box opened. None: it's gone.
-    fn name_box(&self, key: u64) -> Option<NameBox> {
-        self.saved.iter().find(|(_, k)| *k == key).map(|(name, _)| NameBox::new(texts::item(name), None))
     }
 
     fn draft(&mut self) -> u64 {
@@ -133,22 +163,13 @@ impl Keys {
         key
     }
 
-    /// The empty row is now this text's, and another takes its place.
-    fn draft_saved(&mut self, name: &str) {
-        let key = self.draft();
-        self.saved.retain(|(n, _)| n != name);
-        self.saved.push((name.into(), key));
-        self.draft = None;
-    }
-
-    fn renamed(&mut self, old: &str, name: &str) {
-        let key = self.of(old);
-        self.saved.retain(|(n, k)| n != name && *k != key);
-        self.saved.push((name.into(), key));
-    }
-
-    fn removed(&mut self, name: &str) {
-        self.saved.retain(|(n, _)| n != name);
+    /// The row is this item's. If it was the empty one, another takes its place.
+    fn is_now(&mut self, key: u64, id: &SavedId) {
+        self.saved.retain(|(x, _)| x != id);
+        self.saved.push((id.clone(), key));
+        if self.draft == Some(key) {
+            self.draft = None;
+        }
     }
 }
 
@@ -156,79 +177,75 @@ thread_local! {
     static KEYS: RefCell<Keys> = RefCell::default();
     /// The empty row's name box.
     static DRAFT: RefCell<Option<WeakEntity<InputState>>> = const { RefCell::new(None) };
+    /// The empty row where Enter was pressed just before it became a saved one:
+    /// the next empty row takes the focus.
+    static GO_ON: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 fn keys<R>(f: impl FnOnce(&mut Keys) -> R) -> R {
     KEYS.with_borrow_mut(f)
 }
 
-/// A row's two boxes, and the name its text is saved under (None: the empty
-/// row, not saved yet).
+/// A row's two boxes.
 #[derive(Clone)]
 struct Boxes {
+    key: u64,
     name: Entity<InputState>,
     text: Entity<TextareaState>,
+    row: Row,
+    /// The name it's saved under, as far as is known here. None: the empty row,
+    /// not saved yet.
     saved: Rc<RefCell<Option<String>>>,
     /// The name when its box got the focus, for Esc.
     before: Rc<RefCell<String>>,
 }
 
 impl Boxes {
-    /// Saves what's typed as it's typed. A name that can't be (yet) is left
-    /// for `left_name`.
-    fn changed(&self, cx: &mut App) {
-        let (typed, value) = (self.name.read(cx).value().to_string(), self.text.read(cx).value().replace("\r\n", "\n").trim().to_string());
-        let saved = self.saved.borrow().clone();
-        let list = &cfg(cx).saved_texts;
-        let checked = texts::check_name(list, &typed, saved.as_deref());
-        let Some(old) = saved else {
-            let Ok(name) = checked else { return };
-            if value.is_empty() {
+    /// Saves what's typed as it's typed. A name that can't be (yet) stays in the
+    /// box until it's left (`leaving`): then that's said, and it goes back.
+    fn changed(&self, leaving: bool, window: &mut Window, cx: &mut App) {
+        let (typed, text) = (self.name.read(cx).value().to_string(), self.text.read(cx).value().replace("\r\n", "\n").trim().to_string());
+        if leaving && (self.saved.borrow().as_ref() == Some(&typed) || self.row.is_untouched()) {
+            return; // all of it is saved, or on its way
+        }
+        // Nothing to say if it never had one.
+        let silent = typed.trim().is_empty() && self.before.borrow().trim().is_empty();
+        let (turn, save) = self.row.typed(typed, text);
+        let this = self.clone();
+        change(save, window, cx, move |stands, window, cx| {
+            let Some(Stands { item, bad_name }) = stands else { return };
+            if let Some((id, name)) = item {
+                this.is_now(&id, name);
+            }
+            if !leaving || !this.row.is_last(turn) {
                 return;
             }
-            let added = commit(cx, |s| {
-                let name = texts::check_name(&s.saved_texts, &name, None)?;
-                s.saved_texts.push(SavedText::plain(&name, &value));
-                Ok(name)
-            });
-            if let Some(name) = added {
-                self.now_saved(name);
+            if let Some(why) = bad_name.filter(|_| !silent) {
+                failed(why, window, cx);
             }
-            return;
+            let saved = this.saved.borrow().clone();
+            if let Some(name) = saved.filter(|_| !this.name.read(cx).focus_handle(cx).is_focused(window)) {
+                this.name.update(cx, |s, cx| s.set_value(name, window, cx));
+            }
+        });
+    }
+
+    /// Enter in the text: on to the next one, or back for the name this one needs.
+    fn go_on(&self, window: &mut Window, cx: &mut App) {
+        let (typed, text) = (self.name.read(cx).value().to_string(), self.text.read(cx).value().to_string());
+        let next = if self.saved.borrow().is_some() {
+            DRAFT.with_borrow(|d| d.as_ref().and_then(|d| d.upgrade()))
+        } else if !text.trim().is_empty() && check(&now(cx).items, &typed, None).is_ok() {
+            // Its last letter is being saved. The next row comes after that.
+            return GO_ON.set(Some(self.key));
+        } else {
+            None
         };
-        let Some(now) = list.iter().find(|t| t.name == old) else { return }; // just removed
-        if now.whole().is_none() && now.text.0.trim() != value {
-            // The formatting was of the text before.
-            let was = commit(cx, |s| {
-                let t = s.saved_texts.iter_mut().find(|t| t.name == old);
-                Ok(t.and_then(|t| {
-                    t.text = Secret(value);
-                    t.copy.take()
-                }))
-            });
-            texts::discard(was.flatten());
-        }
-        if let Some(name) = checked.ok().filter(|n| *n != old) {
-            // Refused: `left_name` says so, once and not at every letter.
-            let _ = self.rename(&old, &name, cx);
-        }
+        next.unwrap_or_else(|| self.name.clone()).update(cx, |s, cx| s.focus(window, cx));
     }
 
-    /// `name` is a checked one. An error if the old name stays because the pins
-    /// and nicknames couldn't follow.
-    fn rename(&self, old: &str, name: &str, cx: &mut App) -> Result<(), String> {
-        change_item(&InFile, old, Some(name), || {
-            let Some(name) = commit(cx, |s| texts::rename(s, old, name)) else { return false };
-            keys(|k| k.renamed(old, &name));
-            super::search::item_changed(&texts::item_id(old), Some(texts::item(&name)), cx);
-            *self.saved.borrow_mut() = Some(name);
-            true
-        })
-    }
-
-    /// The empty row is this one's now.
-    fn now_saved(&self, name: String) {
-        keys(|k| k.draft_saved(&name));
+    fn is_now(&self, id: &SavedId, name: String) {
+        keys(|k| k.is_now(self.key, id));
         *self.saved.borrow_mut() = Some(name);
     }
 
@@ -241,87 +258,36 @@ impl Boxes {
     /// typed, else one of their own, to type over.
     fn fill(&self, read: impl FnOnce() -> Option<Copied> + Send + 'static, window: &mut Window, cx: &mut App) {
         let this = self.clone();
-        let kept = cx.background_spawn(async move {
-            match read()? {
-                Copied::Text { .. } => None,
-                copied => Some(texts::keep_new(copied)),
-            }
-        });
+        let new = cx.background_spawn(async move { read().filter(|new| !matches!(new, Copied::Text { .. })) });
         window
             .spawn(cx, async move |cx| {
-                let kept = kept.await;
-                let _ = cx.update(|window, cx| match kept {
-                    Some(Ok((_, Some(copy)))) => this.filled(copy, window, cx),
-                    Some(Err(e)) => failed(e, window, cx),
-                    _ => {}
+                let new = new.await;
+                let _ = cx.update(|window, cx| {
+                    if let Some(new) = new.filter(|_| this.takes(cx)) {
+                        this.filled(new, window, cx);
+                    }
                 });
             })
             .detach();
     }
 
-    fn filled(&self, copy: Kept, window: &mut Window, cx: &mut App) {
-        let typed = self.name.read(cx).value().to_string();
-        let saved = self.saved.borrow().clone();
-        let mut spare = Some(copy.clone());
-        let done = if !self.takes(cx) {
-            None // typed meanwhile
-        } else if let Some(name) = &saved {
-            commit(cx, |s| {
-                let t = s.saved_texts.iter_mut().find(|t| t.name == *name).ok_or("That saved item is gone.")?;
-                t.text = Secret::default();
-                Ok((name.clone(), t.copy.replace(copy)))
-            })
-        } else {
-            commit(cx, |s| {
-                let list = &s.saved_texts;
-                let name = texts::check_name(list, &typed, None).unwrap_or_else(|_| texts::free_name(list, &own_name(&copy.0.content)));
-                s.saved_texts.push(SavedText { name: name.clone(), text: Secret::default(), copy: Some(copy) });
-                Ok((name, None))
-            })
-        };
-        if let Some((name, was)) = done {
-            spare = was;
-            if saved.is_none() {
-                self.now_saved(name.clone());
-                self.name.update(cx, |s, cx| {
+    fn filled(&self, new: Copied, window: &mut Window, cx: &mut App) {
+        let (this, typed) = (self.clone(), self.name.read(cx).value().to_string());
+        change(self.row.filled(typed.clone(), new), window, cx, move |done, window, cx| {
+            let Some((id, name)) = done else { return };
+            let was_new = this.saved.borrow().is_none();
+            this.is_now(&id, name.clone());
+            if this.name.read(cx).value() != typed.as_str() {
+                return this.changed(false, window, cx); // it has another name by now
+            }
+            if was_new {
+                this.name.update(cx, |s, cx| {
                     s.set_value(name, window, cx);
                     s.focus(window, cx);
                     s.select_all(window, cx);
                 });
             }
-        }
-        texts::discard(spare);
-    }
-
-    /// Done with the name: one that can't be is said, and goes back.
-    fn left_name(&self, window: &mut Window, cx: &mut App) {
-        let typed = self.name.read(cx).value().to_string();
-        let saved = self.saved.borrow().clone();
-        if saved.as_ref().is_some_and(|s| *s == typed || !cfg(cx).saved_texts.iter().any(|t| t.name == *s)) || (saved.is_none() && typed.trim().is_empty()) {
-            return; // nothing to say, or the row was removed
-        }
-        match (texts::check_name(&cfg(cx).saved_texts, &typed, saved.as_deref()), &saved) {
-            (Err(e), _) => failed(e, window, cx),
-            // It was refused while typing; the pins may follow by now.
-            (Ok(name), Some(old)) if name != *old => {
-                if let Err(e) = self.rename(old, &name, cx) {
-                    refused("renamed", e, window, cx);
-                }
-            }
-            _ => {}
-        }
-        let saved = self.saved.borrow().clone();
-        if let Some(saved) = saved {
-            self.name.update(cx, |s, cx| s.set_value(saved, window, cx));
-        }
-    }
-}
-
-/// What to call an image or files until the user does.
-fn own_name(c: &Content) -> String {
-    match c.body {
-        Body::Image(_) => "Image".into(),
-        _ => c.title(),
+        });
     }
 }
 
@@ -331,11 +297,14 @@ fn pasted(item: &ClipboardItem) -> bool {
     files || item.text().is_none_or(|t| t.trim().is_empty())
 }
 
-fn boxes(key: u64, t: Option<&SavedText>, window: &mut Window, cx: &mut App) -> Boxes {
+fn boxes(key: u64, t: Option<&SavedItem>, window: &mut Window, cx: &mut App) -> Boxes {
     let (name, text) = t.map(|t| (t.name.clone(), t.text.0.clone())).unwrap_or_default();
+    let id = t.map(|t| t.id.clone());
     let state = window.use_keyed_state(SharedString::from(format!("boxes-{key}")), cx, move |window, cx| {
-        let saved = Rc::new(RefCell::new((!name.is_empty()).then(|| name.clone())));
+        let saved = Rc::new(RefCell::new(id.is_some().then(|| name.clone())));
         let b = Boxes {
+            key,
+            row: Row::of(id),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(name)),
             // Enter goes on; Shift+Enter is a new line, and Tab leaves.
             text: cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, LINES).submit_on_enter(true).indent_with_tab(false).placeholder("Text, image or files").default_value(text)),
@@ -345,18 +314,17 @@ fn boxes(key: u64, t: Option<&SavedText>, window: &mut Window, cx: &mut App) -> 
         let (on_name, on_text) = (b.clone(), b.clone());
         let subs = [
             window.subscribe(&b.name, cx, move |input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => on_name.changed(cx),
+                InputEvent::Change => on_name.changed(false, window, cx),
                 InputEvent::Focus => *on_name.before.borrow_mut() = input.read(cx).value().to_string(),
-                InputEvent::Blur => on_name.left_name(window, cx),
+                InputEvent::Blur => on_name.changed(true, window, cx),
                 InputEvent::PressEnter { .. } => on_name.text.update(cx, |s, cx| s.focus(window, cx)),
             }),
             window.subscribe(&b.text, cx, move |_, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => on_text.changed(cx),
-                // On to the next one, or back for the name this one needs.
-                InputEvent::PressEnter { shift: false, .. } => {
-                    let next = on_text.saved.borrow().is_some().then(|| DRAFT.with_borrow(|d| d.as_ref().and_then(|d| d.upgrade()))).flatten();
-                    next.unwrap_or_else(|| on_text.name.clone()).update(cx, |s, cx| s.focus(window, cx));
+                InputEvent::Change => {
+                    GO_ON.set(None);
+                    on_text.changed(false, window, cx);
                 }
+                InputEvent::PressEnter { shift: false, .. } => on_text.go_on(window, cx),
                 _ => {}
             }),
         ];
@@ -366,7 +334,7 @@ fn boxes(key: u64, t: Option<&SavedText>, window: &mut Window, cx: &mut App) -> 
 }
 
 /// An image, files or a long text, in place of the text's box.
-fn shown(c: &Content, cx: &App) -> Div {
+fn drawn_content(c: &Content, cx: &App) -> Div {
     let theme = cx.theme();
     let content = match &c.body {
         Body::Image(i) => h_flex().child(img(i.view()).h(px(72.)).max_w(px(260.)).rounded(px(4.)).object_fit(ObjectFit::ScaleDown)),
@@ -384,17 +352,10 @@ fn drawn(b: &Boxes, whole: Option<&Content>, cx: &App) -> [Div; 2] {
         .pt(px(3.)) // level with the text's first line
         .flex_shrink_0()
         .on_action(move |_: &Escape, window, cx| {
+            // Leaving the box saves it, and says so if it can't go back. One that
+            // was the empty row's keeps its new name.
             let before = esc.before.borrow().clone();
-            let named = !before.trim().is_empty();
             esc.name.update(cx, |s, cx| s.set_value(before, window, cx));
-            esc.changed(cx);
-            if named {
-                esc.left_name(window, cx); // says so if it can't go back
-            }
-            // It was the empty row's: a saved text can't go back to no name.
-            if let Some(saved) = esc.saved.borrow().clone() {
-                esc.name.update(cx, |s, cx| s.set_value(saved, window, cx));
-            }
             window.blur(cx);
         })
         // A click elsewhere doesn't take the focus by itself.
@@ -408,7 +369,7 @@ fn drawn(b: &Boxes, whole: Option<&Content>, cx: &App) -> [Div; 2] {
     let ring = cx.theme().ring;
     let text = div().flex_1().min_w_0().rounded(cx.theme().radius);
     let text = match whole {
-        Some(c) => text.child(shown(c, cx)),
+        Some(c) => text.child(drawn_content(c, cx)),
         None => text
             .child(Textarea::new(&b.text).aria_label("Text").on_paste(move |item, window, cx| {
                 let takes = pasted(item) && paste.takes(cx);
@@ -428,12 +389,12 @@ fn drawn(b: &Boxes, whole: Option<&Content>, cx: &App) -> [Div; 2] {
 }
 
 /// The text's other names: nicknames, the same ones Settings → Search lists.
-fn other_names(key: u64, t: &SavedText, nicks: Vec<String>, window: &mut Window, cx: &mut App) -> Option<Div> {
+fn other_names(key: u64, t: &SavedItem, nicks: Vec<String>, window: &mut Window, cx: &mut App) -> Option<Div> {
     let naming = keys(|k| k.naming == Some(key));
     if nicks.is_empty() && !naming {
         return None;
     }
-    let item = texts::item(&t.name);
+    let (item, named) = (t.item_ref(), t.item_ref());
     let chips = chips(nicks, "Remove nickname", move |nick, w, cx| remove_nick(&item, nick, w, cx), cx);
     let done = move |window: &mut Window| {
         keys(|k| k.naming = None);
@@ -450,7 +411,7 @@ fn other_names(key: u64, t: &SavedText, nicks: Vec<String>, window: &mut Window,
                 if keys(|k| k.naming != Some(key)) {
                     return;
                 }
-                if keys(|k| k.name_box(key)).is_none_or(|mut name| save_nick(&mut name, &typed, window, cx)) {
+                if save_nick(&mut NameBox::new(named.clone(), None), &typed, window, cx) {
                     done(window);
                 }
             }),
@@ -467,35 +428,32 @@ fn add_nick(key: u64, window: &mut Window) {
     window.refresh();
 }
 
-fn text_row(i: usize, t: &SavedText, bias: &Bias) -> SettingItem {
+fn text_row(i: usize, t: &SavedItem, bias: &Bias) -> SettingItem {
     let t = t.clone();
-    let key = keys(|k| k.of(&t.name));
-    let nicks: Vec<String> = bias.nicks_of(&texts::item_id(&t.name)).map(String::from).collect();
+    let key = keys(|k| k.of(&t.id));
+    let nicks: Vec<String> = bias.nicks_of(&t.id.to_ref()).map(String::from).collect();
     let keywords: Vec<String> = [TITLE.to_string(), t.name.clone()].into_iter().chain(nicks.clone()).collect();
     SettingItem::render(move |_, window, cx| {
         let b = boxes(key, Some(&t), window, cx);
         let more = tool("add-nick", "tag", "Add nickname").on_click(move |_, window, _| {
             add_nick(key, window);
         });
-        let gone = t.name.clone();
+        let gone = t.id.clone();
         let remove = tool("remove", "x", "Remove").on_click(move |_, window, cx| {
-            let removed = change_item(&InFile, &gone, None, || {
-                let Some(copy) = commit(cx, |s| Ok(texts::remove(s, &gone))) else { return false };
-                texts::discard(copy);
-                keys(|k| k.removed(&gone));
-                super::search::item_changed(&texts::item_id(&gone), None, cx);
-                true
-            });
-            if let Err(e) = removed {
-                refused("removed", e, window, cx);
-            }
+            let id = gone.clone();
+            change(move |s| s.remove(id.as_str()).outcome.whole(), window, cx, |_, _, _| {});
         });
         let line = h_flex().w_full().gap_2().items_start().children(drawn(&b, t.whole().map(|e| &e.content), cx)).child(h_flex().h(LINE).gap_2().child(more).child(remove));
         let content = v_flex().flex_1().min_w_0().gap_2().child(line).children(other_names(key, &t, nicks.clone(), window, cx));
-        row(TITLE, Some(i), &t.name, |from, to, _, cx| update(cx, |s| move_to(&mut s.saved_texts, from, to)), content, cx)
+        row(TITLE, Some(i), &t.name, moved, content, cx)
     })
     .id(SharedString::from(format!("text-{key}")))
     .keywords(keywords)
+}
+
+fn moved(from: usize, to: usize, window: &mut Window, cx: &mut App) {
+    let Some(id) = now(cx).items.get(from).map(|t| t.id.clone()) else { return };
+    change(move |s| s.move_to(&id, to).outcome.whole(), window, cx, |_, _, _| {});
 }
 
 /// The empty row at the end. Once it has a name and a text it's saved, and
@@ -505,6 +463,11 @@ fn draft_row() -> SettingItem {
     SettingItem::render(move |_, window, cx| {
         let b = boxes(key, None, window, cx);
         DRAFT.set(Some(b.name.downgrade()));
+        if GO_ON.get().is_some_and(|from| from != key) {
+            GO_ON.set(None);
+            let name = b.name.clone();
+            window.defer(cx, move |window, cx| name.update(cx, |s, cx| s.focus(window, cx)));
+        }
         #[cfg(test)]
         DRAWN.set(Some(b.clone()));
         // The space of the rows' two buttons.
@@ -517,7 +480,7 @@ fn draft_row() -> SettingItem {
 
 pub fn group(cx: &App) -> SettingGroup {
     let bias = bias::current();
-    let rows = cfg(cx).saved_texts.iter().enumerate().map(|(i, t)| text_row(i, t, &bias));
+    let rows = now(cx).items.iter().enumerate().map(|(i, t)| text_row(i, t, &bias));
     SettingGroup::new().title(TITLE).items(problem_row(TITLE)).items(rows).item(draft_row())
 }
 
@@ -540,176 +503,33 @@ pub(super) fn focus_draft(window: &mut Window, cx: &mut App) {
 }
 
 #[cfg(test)]
-pub(super) fn press_add_nick(name: &str, window: &mut Window) {
-    add_nick(keys(|k| k.of(name)), window);
+pub(super) fn press_add_nick(id: &SavedId, window: &mut Window) {
+    add_nick(keys(|k| k.of(id)), window);
 }
 
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{change_item, Keys, List};
-    use crate::saved_texts::{self as texts, item, SavedText};
-    use crate::settings::Settings;
-    use crate::spotlight::bias::Bias;
-    use crate::spotlight::names::tests::World as Nicknames;
-    use std::cell::{Cell, RefCell};
-
-    /// Pins and nicknames whose file can be out of reach, or read-only.
-    #[derive(Default)]
-    struct Flaky {
-        bias: RefCell<Bias>,
-        unreadable: Cell<bool>,
-        unsaved: Cell<bool>,
-        saves: Cell<u32>,
-    }
-
-    impl List for Flaky {
-        fn load(&self) -> Result<Bias, String> {
-            if self.unreadable.get() { Err("unreadable".into()) } else { Ok(self.bias.borrow().clone()) }
-        }
-
-        fn update(&self, f: &mut dyn FnMut(&mut Bias)) -> Result<(), String> {
-            if self.unreadable.get() || self.unsaved.get() {
-                return Err("not saved".into());
-            }
-            self.saves.set(self.saves.get() + 1);
-            f(&mut self.bias.borrow_mut());
-            Ok(())
-        }
-    }
-
-    /// The items `m` and `other`; `m` has a pin and a nickname.
-    struct World {
-        settings: Settings,
-        list: Flaky,
-        /// Called where the settings are saved, which then fails.
-        read_only: Option<fn(&Flaky)>,
-    }
-
-    impl World {
-        fn new() -> World {
-            let saved_texts = vec![SavedText::plain("m", "x"), SavedText::plain("other", "y")];
-            let list = Flaky::default();
-            list.bias.borrow_mut().set_pinned(item("m"), true);
-            crate::spotlight::names::add_in(&mut list.bias.borrow_mut(), &item("m"), "n").unwrap();
-            World { settings: Settings { saved_texts, ..Settings::default() }, list, read_only: None }
-        }
-
-        fn rename(&mut self, old: &str, to: &str) -> Result<(), String> {
-            self.change(old, Some(to), |s| texts::rename(s, old, to).is_ok())
-        }
-
-        fn remove(&mut self, name: &str) -> Result<(), String> {
-            self.change(name, None, |s| {
-                texts::remove(s, name);
-                true
-            })
-        }
-
-        fn change(&mut self, old: &str, to: Option<&str>, f: impl FnOnce(&mut Settings) -> bool) -> Result<(), String> {
-            let (settings, list, read_only) = (&mut self.settings, &self.list, self.read_only);
-            change_item(list, old, to, || match read_only {
-                Some(meanwhile) => {
-                    meanwhile(list);
-                    false
-                }
-                None => f(settings),
-            })
-        }
-
-        fn names(&self) -> Vec<&str> {
-            self.settings.saved_texts.iter().map(|t| t.name.as_str()).collect()
-        }
-
-        /// The item the pin and the nickname are both on.
-        fn pinned(&self) -> Option<String> {
-            let b = self.list.bias.borrow();
-            assert_eq!(b.pinned.first(), b.nicks.first().map(|n| &n.item));
-            b.pinned.first().map(|s| s.title.clone())
-        }
-    }
-
-    #[test]
-    fn nothing_is_renamed_or_removed_while_the_pins_cannot_follow() {
-        let breaks: [fn(&Flaky) -> &Cell<bool>; 2] = [|l| &l.unreadable, |l| &l.unsaved];
-        for broken in breaks {
-            let mut w = World::new();
-            broken(&w.list).set(true);
-            assert!(w.rename("m", "ma").is_err() && w.remove("m").is_err());
-            assert_eq!((w.names(), w.pinned().as_deref()), (vec!["m", "other"], Some("m")));
-            // The next letter starts from the name it still has.
-            broken(&w.list).set(false);
-            assert_eq!(w.rename("m", "mai"), Ok(()));
-            assert_eq!((w.names(), w.pinned().as_deref()), (vec!["mai", "other"], Some("mai")));
-            // A new item of the old name gets nothing.
-            assert_eq!(w.rename("other", "m"), Ok(()));
-            assert_eq!(w.pinned().as_deref(), Some("mai"));
-            assert_eq!(w.remove("mai"), Ok(()));
-            assert_eq!((w.names(), w.pinned()), (vec!["m"], None));
-        }
-    }
-
-    #[test]
-    fn the_pins_go_back_if_the_settings_are_not_saved() {
-        let mut w = World::new();
-        let before = w.list.bias.borrow().clone();
-        w.read_only = Some(|_| {});
-        assert_eq!((w.rename("m", "ma"), w.remove("m")), (Ok(()), Ok(())));
-        assert_eq!((w.names(), &*w.list.bias.borrow()), (vec!["m", "other"], &before));
-
-        // With what the search bar did meanwhile.
-        w.read_only = Some(|l| l.bias.borrow_mut().set_pinned(item("new"), true));
-        let mut both = before.clone();
-        both.set_pinned(item("new"), true);
-        assert_eq!(w.rename("m", "ma"), Ok(()));
-        assert_eq!(*w.list.bias.borrow(), both);
-        w.read_only = Some(|l| l.bias.borrow_mut().set_pinned(item("new"), false));
-        assert_eq!(w.remove("m"), Ok(()));
-        assert_eq!(*w.list.bias.borrow(), before);
-
-        // If they can't, the user hears of it.
-        w.read_only = Some(|l| l.unsaved.set(true));
-        assert!(w.rename("m", "ma").is_err());
-        assert_eq!(w.names(), ["m", "other"]);
-    }
-
-    #[test]
-    fn an_unpinned_one_needs_no_save() {
-        let mut w = World::new();
-        w.list.unsaved.set(true);
-        assert_eq!(w.rename("other", "else"), Ok(()));
-        assert_eq!((w.names(), w.pinned().as_deref(), w.list.saves.get()), (vec!["m", "else"], Some("m"), 0));
-        w.list.unsaved.set(false);
-        assert_eq!(w.rename("m", "else"), Ok(())); // taken meanwhile, so not renamed
-        assert_eq!((w.names(), w.pinned().as_deref()), (vec!["m", "else"], Some("m")));
-    }
-
-    #[test]
-    fn an_items_nicknames_keep_the_rules() {
-        let mut k = Keys::default();
-        let key = k.of("notes");
-        Nicknames::new("settings-saved", item("notes")).check_adds(|| k.name_box(key).unwrap());
-        // Renamed while the box is open, or removed.
-        k.renamed("notes", "ideas");
-        assert_eq!(k.name_box(key).unwrap().item(), &item("ideas"));
-        k.removed("ideas");
-        assert!(k.name_box(key).is_none());
-    }
+    use super::Keys;
+    use crate::saved_texts::SavedId;
 
     #[test]
     fn a_row_keeps_its_key() {
         let mut k = Keys::default();
-        let (notes, draft) = (k.of("notes"), k.draft());
-        assert_eq!((k.of("notes"), k.draft()), (notes, draft));
+        let id = |n: u32| SavedId::parse(&format!("{n}-1")).unwrap();
+        let (notes, draft) = (k.of(&id(1)), k.draft());
+        assert_eq!((k.of(&id(1)), k.draft()), (notes, draft));
         // the row typed in becomes the saved one, and a new empty one comes
-        k.draft_saved("m");
-        assert_eq!(k.of("m"), draft);
-        k.renamed("m", "mail");
-        assert_eq!(k.of("mail"), draft);
-        assert!(![notes, draft].contains(&k.draft()));
-        // the name is free again: another text with it is another row
-        assert!(![notes, draft].contains(&k.of("m")));
-        k.removed("notes");
-        assert_ne!(k.of("notes"), notes);
+        k.is_now(draft, &id(2));
+        assert_eq!(k.of(&id(2)), draft);
+        let next = k.draft();
+        assert!(![notes, draft].contains(&next));
+        // each letter says so again
+        k.is_now(draft, &id(2));
+        assert_eq!((k.of(&id(1)), k.of(&id(2)), k.draft()), (notes, draft, next));
+        // the page may have shown it before that was known
+        let early = k.of(&id(3));
+        k.is_now(next, &id(3));
+        assert!(early != next && k.of(&id(3)) == next && k.draft() != next);
     }
 }

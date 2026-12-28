@@ -64,7 +64,7 @@
 //!
 //! Nothing here logs what's in an entry, nor its id: only counts and outcomes.
 
-#![allow(dead_code)] // some of it waits for the saved items to be moved over
+#![allow(dead_code)] // some of it only the tests use, here and in tests/audit.rs
 
 mod change;
 mod collection;

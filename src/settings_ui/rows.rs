@@ -93,11 +93,12 @@ pub fn row(
 }
 
 /// A row's usual content: its title, then buttons. `full` (an item's path)
-/// shows on hover, to tell apart items of the same name.
+/// shows on hover, to tell apart items of the same name. A command's id, or a
+/// saved item's, tells nobody anything.
 pub fn titled(title: &str, full: &str, buttons: impl IntoIterator<Item = Button>) -> Div {
     let text = div().id("title").flex_1().min_w_0().text_sm().truncate().child(title.to_string());
     let full = SharedString::from(full.trim_start_matches("shell:AppsFolder\\").to_string());
-    let text = if full.is_empty() || full.starts_with("action:") { text } else { text.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)) };
+    let text = if full.is_empty() || full.starts_with("action:") || full.starts_with("saved:") { text } else { text.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)) };
     h_flex().flex_1().min_w_0().gap_2().items_center().child(text).children(buttons)
 }
 

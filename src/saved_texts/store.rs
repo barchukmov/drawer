@@ -16,8 +16,6 @@
 //! drawer.ini there's no list, and that's never an empty one: [`Store::open`]
 //! refuses then. Whoever moves them makes it, also if there are none.
 
-#![allow(dead_code)] // until the items are moved here
-
 use super::SOURCE;
 use crate::clipboard::store::{self as clips, Copied, Copies, Entry};
 use crate::collections::{self, is_id, loose_id, Change, Collection, Names, Policy, Record, Refusal, Tx};
@@ -185,12 +183,12 @@ pub(super) fn same(a: &str, b: &str) -> bool {
 }
 
 /// The first with that name, whatever its case.
-pub(super) fn named<'a, T>(list: impl IntoIterator<Item = &'a T>, name: &str, name_of: impl Fn(&T) -> &str) -> Option<&'a T> {
+fn named<'a, T>(list: impl IntoIterator<Item = &'a T>, name: &str, name_of: impl Fn(&T) -> &str) -> Option<&'a T> {
     list.into_iter().find(|t| same(name_of(t), name))
 }
 
 /// `base`, or with a number after it if that's taken.
-pub(super) fn free(base: &str, taken: impl Fn(&str) -> bool) -> String {
+fn free(base: &str, taken: impl Fn(&str) -> bool) -> String {
     let base = base.split_whitespace().collect::<Vec<_>>().join(" ");
     let base = if base.is_empty() { "Untitled".into() } else { base };
     (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| !taken(n)).unwrap_or(base)
@@ -198,7 +196,7 @@ pub(super) fn free(base: &str, taken: impl Fn(&str) -> bool) -> String {
 
 /// A name as typed, with single spaces; not empty, and not another's: `taken`
 /// gives what to say if it is.
-pub(super) fn checked(typed: &str, taken: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+fn checked(typed: &str, taken: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let name = typed.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() {
         return Err("A saved item needs a name.".into());
@@ -289,6 +287,10 @@ impl Policy for Saved {
     const FILES: &'static [&'static str] = Copies::FILES;
     const BEGINS: bool = false;
 
+    fn says(why: &Refusal) -> String {
+        about(why)
+    }
+
     fn stays(&self, _: &SavedItem) -> bool {
         true
     }
@@ -321,9 +323,14 @@ fn put(tx: &mut Tx<Saved>, what: What) -> Result<(Secret, Option<Kept>), Refusal
     Ok(made(e))
 }
 
+/// Like `base`, with a number if that's taken.
+pub fn free_name(items: &[SavedItem], base: &str) -> String {
+    free(base, |n| find(items, n).is_some())
+}
+
 /// A checked name for one of `items`, or a new one (`of`: None). The error goes
 /// wherever a [`Refusal`] does, so it has no name in it.
-fn check(items: &[SavedItem], typed: &str, of: Option<&SavedId>) -> Result<String, String> {
+pub fn check(items: &[SavedItem], typed: &str, of: Option<&SavedId>) -> Result<String, String> {
     checked(typed, |name| named(items.iter().filter(|t| Some(&t.id) != of), name, |t| &t.name).map(|_| "A saved item already has that name.".into()))
 }
 
@@ -335,7 +342,7 @@ impl Store {
         self.edit(|tx| {
             let name = match name {
                 Name::Typed(typed) => check(tx.entries(), &typed, None)?,
-                Name::Like(base) => free(&base, |n| find(tx.entries(), n).is_some()),
+                Name::Like(base) => free_name(tx.entries(), &base),
             };
             let (text, copy) = put(tx, what)?;
             let id = SavedId(tx.new_id());
@@ -429,7 +436,7 @@ pub fn about(why: &Refusal) -> String {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::base::storage::cut::{self, How};
     use crate::base::storage::Step;
@@ -463,7 +470,7 @@ pub(super) mod tests {
     }
 
     /// With an empty list, as after the move.
-    fn temp(name: &str) -> (Temp, Store) {
+    pub fn temp(name: &str) -> (Temp, Store) {
         let t = folder(name);
         fs::write(list(&t.0), to_text(Vec::new(), &t.0).unwrap()).unwrap();
         let s = open(&t.0).unwrap();
@@ -626,7 +633,7 @@ pub(super) mod tests {
         assert_eq!(files(&history.0).len(), files(&t.0).len() - 1);
         // One that can't be read, or is gone, isn't saved without its files.
         let held = File::options().read(true).share_mode(0).open(clips::file(&history.0, &kept[0].id, "rtf")).unwrap();
-        clips::delete_from(&kept[1], &history.0);
+        fs::remove_file(clips::file(&history.0, &kept[1].id, "txt")).unwrap();
         let saved = files(&t.0);
         for e in &kept[..2] {
             assert!(matches!(save(&mut s, "new", What::Entry(e, &history.0)), Err(Refusal::Rule(_))));

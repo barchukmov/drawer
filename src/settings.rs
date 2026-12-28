@@ -5,7 +5,6 @@ use crate::base::refs::{ItemRef, Place};
 use crate::base::storage;
 use crate::bindings::{self, Binding, OLD_EVERYTHING};
 use crate::programs;
-use crate::saved_texts::{self, SavedText};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -253,8 +252,6 @@ settings! {
         /// The commands (by `bindings::known_as`) whose default key the user got
         /// already, and may have removed. Also of commands that aren't here now.
         shortcuts_known: Vec<String> = late_ids(commands()).collect();
-        /// Texts to copy by name, in the user's order.
-        saved_texts: Vec<SavedText> = Vec::new();
         /// Shortcuts that are off while a program is focused.
         shortcuts_off: Vec<OffRule> = OffRule::from_terminal_skip("AfterFX.exe");
         /// What this version doesn't know, for the one that does.
@@ -632,8 +629,6 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             }
             "clipboard_shortcut" => add(&mut clip, bindings::parse(v)),
             "clipboard_shortcuts_saved" => mark(&mut clip_saved),
-            saved_texts::KEY => add(&mut s.saved_texts, saved_texts::parse(v)),
-            saved_texts::ITEM_KEY => add(&mut s.saved_texts, saved_texts::parse_item(v)),
             "shortcut_off" => add(&mut off, OffRule::parse(v)),
             "shortcuts_off_saved" => mark(&mut off_saved),
             // before rules for any shortcut, only the terminal one had them
@@ -738,10 +733,6 @@ pub(crate) fn to_text(s: &Settings) -> String {
             Some(lines) => lines.iter().for_each(|line| text += &format!("{line}\n")),
             None => text += &format!("{}={}\n", value.key, (value.print)(s)),
         }
-    }
-    text += "\n; To copy by name: saved_text=<name><TAB><text>, or saved_item=<JSON> if it's more than a line\n";
-    for t in &s.saved_texts {
-        text += &(saved_texts::line(t) + "\n");
     }
     let mut shortcuts = String::from(
         "\n; Shortcuts, one per line: shortcut=<modifiers>,<virtual key><TAB><source><TAB><item id><TAB><title>\n\
@@ -1120,14 +1111,20 @@ mod tests {
         assert!(bindings::of(&parse(&format!("everything_hotkey=3,0\neverything_exe={exe}\n")).bindings, exe).is_none());
     }
 
+    /// Not the settings' any more: an older build saved them here since they were
+    /// moved, and the next start moves these too. Until then they stay to the
+    /// byte, and in their order.
     #[test]
-    fn saved_texts_round_trip() {
-        let mut s = parse("");
-        assert!(s.saved_texts.is_empty());
-        for (name, text) in [("notes", "https://example.com/?key=a#+$7=;"), ("two lines", "a = 1\n; b\n"), ("Work mail", "me@example.com")] {
-            s.saved_texts.push(SavedText::plain(name, text));
+    fn saved_items_of_an_older_build_stay() {
+        let path = temp("older-items");
+        let lines = "saved_text=notes\tkey=a#+$7=;\nsaved_item={\"name\":\"two\",\"text\":\"a\\nb\",\"copy\":null}\n saved_text = \thush\t\n";
+        fs::write(&path, format!("clipboard_keep=5\n{lines}")).unwrap();
+        for _ in 0..2 {
+            let (s, ()) = edit_at(&path, |s| Ok(s.clip_keep += 1)).unwrap();
+            assert!(!format!("{s:?}").contains("hush"));
+            assert!(fs::read_to_string(&path).unwrap().ends_with(&format!("\n{lines}")));
         }
-        assert_eq!(parse(&to_text(&s)).saved_texts, s.saved_texts);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use super::hash::{self, Hash};
 use super::picture::Picture;
-use crate::collections::{self, is_id, loose_id, About, Change, Collection, Handles, Names, Policy, Record, Refusal, Tx};
+use crate::collections::{self, is_id, About, Change, Collection, Handles, Names, Policy, Record, Refusal, Tx};
 use crate::core::content::{read_optional, Body, Content, ImageRef, Origin, Text};
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -405,58 +405,18 @@ pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {
     dir.join(format!("{id}.{what}"))
 }
 
-// Entries kept outside the history (`crate::saved_texts`), in a folder
-// without a list.
-
-fn loose(dir: &Path) -> Result<String, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    Ok(loose_id::<Copies>(dir))
-}
-
-/// A new entry with its files in `dir`.
-pub fn write_to(new: Copied, dir: PathBuf) -> Result<Entry, String> {
+/// A new entry with its files in `dir`, a folder without a list. For tests.
+#[cfg(test)]
+pub(crate) fn write_to(new: Copied, dir: PathBuf) -> Result<Entry, String> {
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let hash = new.hash();
     let (body, files) = new.unpack()?;
-    let id = loose(&dir)?;
+    let id = collections::loose_id::<Copies>(&dir);
     for (what, bytes) in files {
-        if let Err(e) = std::fs::write(file(&dir, &id, what), bytes) {
-            delete_files(&id, &dir);
-            return Err(format!("Could not save what was copied: {e}"));
-        }
+        std::fs::write(file(&dir, &id, what), bytes).map_err(|e| e.to_string())?;
     }
     let content = Content { body: placed(body, |what| file(&dir, &id, what)), origin: Origin::Unknown };
     Ok(Entry { id, time: now(), pinned: false, content, hash })
-}
-
-/// A copy of an entry, its files copied from one folder to the other.
-pub fn copy_to(e: &Entry, from: &Path, dir: PathBuf) -> Result<Entry, String> {
-    let id = loose(&dir)?;
-    let content = Content { body: placed(e.content.body.clone(), |what| file(&dir, &id, what)), origin: elsewhere(&e.content.origin) };
-    let new = Entry { id, pinned: false, content, ..*e };
-    for what in Copies::FILES {
-        match std::fs::copy(file(from, &e.id, what), file(&dir, &new.id, what)) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                delete_files(&new.id, &dir);
-                return Err(format!("Could not save it: {err}"));
-            }
-            _ => {}
-        }
-    }
-    if needs(&new.content.body).is_some_and(|what| !file(&dir, &new.id, what).exists()) {
-        delete_files(&new.id, &dir);
-        return Err("That copy is gone.".into());
-    }
-    Ok(new)
-}
-
-pub fn delete_from(e: &Entry, dir: &Path) {
-    delete_files(&e.id, dir);
-}
-
-fn delete_files(id: &str, dir: &Path) {
-    for what in Copies::FILES {
-        let _ = std::fs::remove_file(file(dir, id, what));
-    }
 }
 
 #[cfg(test)]
@@ -751,10 +711,8 @@ pub(crate) mod tests {
         let (t, mut s) = temp("origin-elsewhere");
         s.copied(text("a"), Origin::Screen, None).outcome.whole().unwrap();
         let e = s.entries()[0].clone();
-        let copies = [copy_to(&e, &t.0, t.0.join("saved")).unwrap(), s.edit(|tx| make_copy(tx, &e, &t.0)).outcome.whole().unwrap()];
-        for copy in copies {
-            assert_eq!((copy.content.origin.name(), copy.to_json().get("origin")), (DRAWER, None));
-        }
+        let copy = s.edit(|tx| make_copy(tx, &e, &t.0)).outcome.whole().unwrap();
+        assert_eq!((copy.content.origin.name(), copy.to_json().get("origin")), (DRAWER, None));
     }
 
     #[test]
@@ -776,23 +734,6 @@ pub(crate) mod tests {
         edit(&mut s, Edit::Remove, &pin).unwrap();
         edit(&mut s, Edit::Clear, "").unwrap();
         assert!(s.entries().is_empty());
-    }
-
-    #[test]
-    fn kept_on_their_own() {
-        let root = folder("kept");
-        let (a, b) = (root.0.join("a"), root.0.join("b"));
-        let long = "é".repeat(INLINE);
-        let e = write_to(with(&long, Some("<b>"), None), a.clone()).unwrap();
-        let copy = copy_to(&e, &a, b.clone()).unwrap();
-        delete_from(&e, &a);
-        assert_eq!(fs::read_dir(&a).unwrap().count(), 0);
-        assert_eq!(fs::read_to_string(file(&b, &copy.id, "txt")).unwrap(), long);
-        assert_eq!(copy.content.text().unwrap().unwrap(), long);
-        assert!(file(&b, &copy.id, "html").exists());
-        // its text is gone, so there's nothing to keep, and nothing is left
-        assert!(copy_to(&e, &a, root.0.join("c")).is_err());
-        assert_eq!(fs::read_dir(root.0.join("c")).unwrap().count(), 0);
     }
 
     #[test]

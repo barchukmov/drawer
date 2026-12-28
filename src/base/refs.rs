@@ -9,13 +9,15 @@ pub const PATTERNS: &str = "patterns";
 pub const SEARCH: &str = "search";
 pub const CLIPBOARD: &str = "clipboard";
 pub const DICTATION: &str = "dictation";
+/// The source of the user's saved items. Their ids are `saved:<id>`.
+pub const SAVED: &str = "texts";
 
 /// Something the search bar can find, or a command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ItemRef {
     /// Who can bring it back by its id: only a hint, never part of comparing.
     pub source: String,
-    /// Unique across all sources: `action:zed`, `text:Address`, a path.
+    /// Unique across all sources: `action:zed`, `saved:1766400000000-12-1`, a path.
     pub id: String,
     /// What it was called when it was saved, for when it's missing.
     pub title: String,

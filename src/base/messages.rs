@@ -107,7 +107,7 @@ pub enum ClipboardVerb {
     Clear,
     /// CopyQ's history comes in.
     ImportCopyq,
-    /// One of the user's saved items (`crate::saved_texts`), by name.
+    /// One of the user's saved items (`crate::saved_texts`), by its id there.
     CopySaved,
     /// The same, if it's still the link it was when that was offered.
     CopySavedLink(LinkMark),
@@ -116,7 +116,7 @@ pub enum ClipboardVerb {
     /// What the text step with this id (`core::steps`) makes of its text goes
     /// to the clipboard. The entry stays as it is.
     Step(String),
-    /// The same of a saved item, by name.
+    /// The same of a saved item.
     StepSaved(String),
 }
 
