@@ -1,5 +1,7 @@
 //! Tray icon and notifications.
 
+pub(crate) mod list;
+
 use crate::settings;
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::*;
