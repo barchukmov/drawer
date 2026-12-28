@@ -5,28 +5,28 @@
 
 use super::bias::{self, Bias};
 use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
-use super::engine;
 use super::preview::{self, Content, Preview};
 use super::watch::Watch;
 use super::sources::everything::FileHit;
 use crate::base::notices::Problem;
 use crate::core::commands::{Act, After, Meta, Offer};
 use crate::core::refs::Place;
-use crate::core::registry::{self, Registry};
+use crate::core::registry;
 use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, NOT_APPLIED, STILL_PAUSED};
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::jobs::record_pick;
 use crate::settings::{describe, Hotkey};
-use super::item::Item;
 use super::keys;
 use crate::ui::list::{Change, List, Owner, Policy};
 use super::names::NameBox;
 use super::offers::{self, name_box, saved, Target};
 use crate::features::saved::{self as saved_items, still_there};
 use crate::saved_texts::now as saved_now;
-use super::rank::{Ranker, Relevance};
-use super::source::{Source, ADMIN, REVEAL};
-use super::sources::actions::OPEN;
+use crate::search::engine;
+use crate::search::item::Item;
+use crate::search::rank::{Ranked, Ranker, Relevance};
+use crate::search::registry::Sources;
+use crate::search::source::{ADMIN, OPEN, REVEAL};
 use super::view::Views;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -62,7 +62,7 @@ pub(crate) fn height(rows: usize, footer: bool) -> f32 {
 fn dragged(item: &Item) -> Vec<std::path::PathBuf> {
     match item.data::<FileHit>() {
         Some(hit) => vec![hit.path.clone()],
-        None if item.source == crate::base::refs::SAVED => saved_items::files(&item.id),
+        None if *item.source == *crate::base::refs::SAVED => saved_items::files(&item.id),
         None => Vec::new(),
     }
 }
@@ -75,12 +75,12 @@ struct Naming {
 }
 
 pub(crate) struct Bar {
-    list: List<Item, Target>,
+    list: List<Ranked, Target>,
     ranker: Arc<dyn Ranker>,
     views: Views,
     /// Those of the last search: they opened, and offer what can be done with,
     /// the results.
-    sources: Vec<Arc<dyn Source>>,
+    sources: Sources,
     errors: Vec<String>,
     /// The query the shown results are for.
     shown_for: String,
@@ -137,13 +137,13 @@ struct Recall {
 
 impl Bar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let list = List::new(Policy::Follow, |i: &Item| &i.id, "Search apps, files and folders", window, cx);
+        let list = List::new(Policy::Follow, |i: &Ranked| &i.id, "Search apps, files and folders", window, cx);
         list.focus(window, cx);
         let mut bar = Bar {
             list,
             ranker: Arc::new(Relevance),
             views: super::views::standard(),
-            sources: Vec::new(),
+            sources: Sources::default(),
             errors: Vec::new(),
             shown_for: String::new(),
             pending: false,
@@ -292,7 +292,7 @@ impl Bar {
         }
         if text.trim().is_empty() {
             self._search = None;
-            self.show(text, engine::Outcome { items: Vec::new(), errors: Vec::new() }, false, cx);
+            self.show(text, engine::Outcome::empty(), false, cx);
             return;
         }
         let ranker = self.ranker.clone();
@@ -300,12 +300,12 @@ impl Bar {
             // The saved items and the settings are read afresh.
             let sources = cx.background_executor().spawn(async { super::sources::all(&crate::settings::load()) }).await;
             let _ = this.update(cx, |this, _| this.sources = sources.clone());
-            let mut search = engine::Search::new(sources, text.clone(), LIMIT, cancel, cx.background_executor().clone());
+            let mut search = engine::Search::new(sources.clone(), text.clone(), engine::candidates(LIMIT), cancel, cx.background_executor().clone());
             while let Some(p) = search.next().await {
                 if !p.show && !p.quick {
                     continue;
                 }
-                let outcome = engine::merge(&text, search.answers.iter().flatten(), ranker.as_ref(), LIMIT);
+                let outcome = engine::merge(&text, search.answers.iter().flatten(), &sources, ranker.as_ref(), LIMIT, |_| true);
                 let q = text.clone();
                 let _ = this.update_in(cx, |this, window, cx| this.arrived(q, outcome, p, window, cx));
             }
@@ -321,7 +321,7 @@ impl Bar {
         if p.replaces(&outcome) {
             self.held = None;
             self.show(query, outcome, !p.done, cx);
-            if p.done || engine::sure(&self.shown_for, self.list.all()) {
+            if p.done || engine::sure(self.list.all()) {
                 if let Some(command) = self.enter.take() {
                     self.act(&command, window, cx);
                 }
@@ -336,7 +336,7 @@ impl Bar {
     /// was typed.
     fn open_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if !self.held.as_ref().is_some_and(|o| engine::sure(&query, &o.items)) {
+        if !self.held.as_ref().is_some_and(|o| engine::sure(&o.items)) {
             return;
         }
         let Some(command) = self.enter.take() else { return };
@@ -362,11 +362,12 @@ impl Bar {
         if query != self.query(cx) {
             return;
         }
-        if !outcome.errors.is_empty() {
-            crate::log!("spotlight: {} search errors", outcome.errors.len());
+        let errors = outcome.says();
+        if !errors.is_empty() {
+            crate::log!("spotlight: {} search errors", errors.len());
         }
         let change = if query == self.shown_for { Change::Refresh } else { Change::Reset(None) };
-        self.list.results(outcome.items, &outcome.errors, change);
+        self.list.results(outcome.items, &errors, change);
         self.shown = bias::current(); // they're ordered by it
         self.errors.clear();
         self.shown_for = query;
@@ -376,7 +377,7 @@ impl Bar {
     }
 
     /// The item to preview: the one the mouse is on, else the selected one.
-    fn looked_at(&self) -> Option<&Item> {
+    fn looked_at(&self) -> Option<&Ranked> {
         self.list.hovered().and_then(|id| self.list.rows().find(id)).or_else(|| self.list.current())
     }
 
@@ -454,14 +455,14 @@ impl Bar {
 
     /// What can be done with it now.
     fn offers(&self, target: &Target) -> Vec<Offer> {
-        offers_of(registry::shared(), &self.sources, target, &self.shown_for)
+        offers::offers(registry::shared(), &self.sources, target, &self.shown_for)
     }
 
     /// A key, or a click that stands for one: does this to the selected result,
     /// as it's shown.
     fn act(&mut self, command: &Meta, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.list.current().cloned() else { return };
-        let target = Target::new(item, self.shown.clone());
+        let Some(row) = self.list.current().cloned() else { return };
+        let target = Target::new(row.item, self.shown.clone());
         let offer = keys::by_key(&self.offers(&target), command);
         self.perform(offer, target, window, cx);
     }
@@ -604,7 +605,7 @@ impl Bar {
     /// its shortcut. The tray's shortcuts pause meanwhile, so it reaches us.
     fn start_recording(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         // Only items the tray can find again by id can be opened by a shortcut.
-        if !self.sources.iter().find(|s| s.name() == item.source).is_some_and(|s| s.resolve(&item.id).is_some()) {
+        if !self.sources.is_lasting(&item) {
             crate::log!("spotlight: not an item a shortcut can open");
             return self.show_error(format!("{} can't have a shortcut.", item.title), cx);
         }
@@ -751,8 +752,8 @@ impl Bar {
 
     /// The same result as it is by now, with what the user saw of it.
     fn now(&self, target: &Target) -> Option<Target> {
-        let item = self.list.all().iter().find(|i| i.id == target.item.id && i.source == target.item.source)?;
-        Some(Target { item: item.clone(), ..target.clone() })
+        let row = self.list.all().iter().find(|i| i.id == target.item.id && i.source == target.item.source)?;
+        Some(Target { item: row.item.clone(), ..target.clone() })
     }
 
     /// At the end of a row: its shortcut if it has one, the pin, and the menu
@@ -854,7 +855,7 @@ impl Bar {
             vec![]
         } else {
             // Only what this result has.
-            let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&Target::new(i.clone(), self.shown.clone())));
+            let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&Target::new(i.item.clone(), self.shown.clone())));
             [(OPEN, "Open"), (REVEAL, "Show in folder"), (ADMIN, "As admin"), (offers::PIN, "Pin"), (offers::NICKNAME, "Nickname")]
                 .into_iter()
                 .filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id))
@@ -873,10 +874,10 @@ impl Bar {
 }
 
 impl Owner for Bar {
-    type Row = Item;
+    type Row = Ranked;
     type Target = Target;
 
-    fn list(&mut self) -> &mut List<Item, Target> {
+    fn list(&mut self) -> &mut List<Ranked, Target> {
         &mut self.list
     }
 
@@ -897,7 +898,7 @@ impl Owner for Bar {
     }
 
     fn menu(&self) -> Option<(Target, Vec<Offer>)> {
-        let target = Target::new(self.list.current()?.clone(), self.shown.clone());
+        let target = Target::new(self.list.current()?.item.clone(), self.shown.clone());
         let offers = self.offers(&target);
         Some((target, offers))
     }
@@ -980,12 +981,6 @@ impl Render for Bar {
     }
 }
 
-/// What can be done with a result, by its source and by the bar.
-fn offers_of(commands: &Registry, sources: &[Arc<dyn Source>], target: &Target, query: &str) -> Vec<Offer> {
-    let source = sources.iter().find(|s| s.name() == target.item.source);
-    offers::offers(commands, source.map(|s| &**s), target, query)
-}
-
 /// What a menu's entry does. `now`: the offers of its result, None if that's
 /// not among the results any more.
 fn chosen(now: Option<Vec<Offer>>, target: &Target, shown: &Offer) -> Result<Offer, Problem> {
@@ -1020,8 +1015,11 @@ fn next(result: Result<After, Problem>) -> Next {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{chosen, counts, dragged, height, next, offers_of, After, Bias, FileHit, Item, Next, Registry, Source, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::offers::offers;
+    use super::{chosen, counts, dragged, height, next, After, Bias, FileHit, Item, Next, Sources, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use crate::core::registry::Registry;
     use crate::saved_texts::tests::now_with;
+    use crate::search::source::Source;
     use crate::spotlight::sources::texts::Texts;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1049,14 +1047,14 @@ mod tests {
         let texts = Texts::new(Ok(now_with(&[("site", "https://a.b")])), r);
         let target = |item: Item| Target::new(item, Arc::new(Bias::default()));
         let site = target(texts.resolve("saved:1-1").unwrap());
-        let sources: Vec<Arc<dyn Source>> = vec![Arc::new(texts)];
-        let menu = offers_of(r, &sources, &site, "");
+        let sources = Sources::new([Arc::new(texts) as Arc<dyn Source>]);
+        let menu = offers(r, &sources, &site, "");
         let entry = |id: &str| menu.iter().find(|o| o.meta.id == id).unwrap();
         assert_eq!(menu[0].meta.id, "search:open");
         assert_eq!(chosen(Some(menu.clone()), &site, entry("search:copy-url")).unwrap().meta.id, "search:copy-url");
         // It holds another text by now.
         let plain = Texts::new(Ok(now_with(&[("site", "no link")])), r);
-        let now = offers_of(r, &sources, &target(plain.resolve("saved:1-1").unwrap()), "");
+        let now = offers(r, &sources, &target(plain.resolve("saved:1-1").unwrap()), "");
         assert_eq!(chosen(Some(now), &site, entry("search:copy-url")).err().unwrap().text, "\"Copy URL\" can't be done here.");
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
     }

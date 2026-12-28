@@ -1,6 +1,6 @@
 //! Installed apps: the app's own icon and its name.
 
-use crate::spotlight::item::Item;
+use crate::search::rank::Ranked;
 use crate::spotlight::sources::apps::AppHit;
 use crate::spotlight::view::ItemView;
 use gpui_kit::component::{h_flex, ActiveTheme as _};
@@ -9,7 +9,7 @@ use gpui_kit::*;
 pub struct App;
 
 impl ItemView for App {
-    fn row(&self, item: &Item, cx: &gpui_kit::App) -> AnyElement {
+    fn row(&self, item: &Ranked, cx: &gpui_kit::App) -> AnyElement {
         let Some(hit) = item.data::<AppHit>() else { return super::plain::Plain.row(item, cx) };
         let icon = super::lead(item, cx, || match &hit.icon {
             Some(image) => img(image.clone()).size(px(24.)).flex_shrink_0().into_any_element(),

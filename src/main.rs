@@ -31,6 +31,7 @@ mod platform;
 mod player;
 mod programs;
 mod saved_texts;
+mod search;
 mod settings;
 mod settings_ui;
 mod snip;

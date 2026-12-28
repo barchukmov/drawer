@@ -4,17 +4,17 @@
 
 use super::bias::Bias;
 use super::history;
-use super::item::Item;
 use super::keys::{key, offers as of_table, Can, Row};
 use super::links::{self, Read};
 use super::names::NameBox;
-use super::source::{Source, ADMIN, REVEAL};
-use super::sources::actions::OPEN;
 use super::sources::everything::{FileHit, START};
 use crate::core::commands::{After, Offer};
 use crate::core::refs::{ItemRef, Place};
 use crate::core::registry::Registry;
 use crate::saved_texts;
+use crate::search::item::Item;
+use crate::search::registry::Sources;
+use crate::search::source::{ADMIN, OPEN, REVEAL};
 use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -172,9 +172,9 @@ pub static ROWS: [Row<Target>; 11] = [
 ];
 
 /// All of it, by its source and by the bar, in the commands' order. `query`: the
-/// search it was found with. No source: only the bar's.
-pub fn offers(commands: &Registry, source: Option<&dyn Source>, target: &Target, query: &str) -> Vec<Offer> {
-    let mut all = source.map_or(Vec::new(), |s| s.offers(&target.item, query));
+/// search it was found with. Without its source, only the bar's.
+pub fn offers(commands: &Registry, sources: &Sources, target: &Target, query: &str) -> Vec<Offer> {
+    let mut all = sources.offers(commands, &target.item, query);
     all.extend(of_table(commands, &ROWS, target));
     let order = commands.of(Place::Search);
     all.sort_by_key(|o| order.iter().position(|c| c.meta.id == o.meta.id));
@@ -241,7 +241,7 @@ mod tests {
     use crate::saved_texts::{Now, SOURCE};
     use crate::platform::shell::LaunchOutcome;
     use crate::spotlight::keys::tests::{commands, ids, keys_agree};
-    use crate::spotlight::source::Activation;
+    use crate::search::source::{Activation, Source as _};
     use crate::spotlight::sources::actions::{ActionHit, Actions};
     use crate::spotlight::sources::apps::{AppHit, Apps};
     use crate::spotlight::sources::everything::{start, Everything};
@@ -265,14 +265,19 @@ mod tests {
         Item::new("apps", "app", "app".into(), "X".into(), String::new(), 0, Arc::new(hit))
     }
 
+    /// The commands, for sources to keep.
+    fn kept() -> &'static Registry {
+        Box::leak(Box::new(commands()))
+    }
+
     /// The ids without "search:", and that keys agree.
-    fn offered_for(commands: &Registry, item: Item) -> Vec<String> {
+    fn offered_for(commands: &'static Registry, item: Item) -> Vec<String> {
         let everything = Everything::new(r"C:\nowhere\Everything.exe", commands);
         let texts = Texts::new(Ok(now_with(&[("note", "x"), ("site", "https://a.b/?key=1")])), commands);
-        let sources: [&dyn Source; 5] = [&everything, &Apps(commands), &Actions(commands), &Patterns(commands), &texts];
-        let source = sources.into_iter().find(|s| s.name() == item.source).unwrap();
+        let sources = Sources::new([Arc::new(everything) as _, Arc::new(Apps(commands)) as _, Arc::new(Actions(commands)) as _, Arc::new(Patterns(commands)) as _, Arc::new(texts) as _]);
+        let source = sources.of(&item).unwrap();
         let t = target(item);
-        let offers = offers(commands, Some(source), &t, "q");
+        let offers = offers(commands, &sources, &t, "q");
         keys_agree(commands, Place::Search, &offers);
         // What the source refuses isn't offered, and the other way around.
         for how in [Activation::Reveal, Activation::Admin] {
@@ -285,10 +290,10 @@ mod tests {
 
     #[test]
     fn what_can_be_done_with_each_kind_of_result() {
-        let r = commands();
+        let r = kept();
         let all = ["nickname", "shortcut", "push-down"];
-        let (texts, patterns) = (Texts::new(Ok(now_with(&[("note", "x"), ("site", "https://a.b/?key=1")])), &r), Patterns(&r));
-        let link = crate::patterns::matching(&r, "https://youtu.be/jNQXAC9IVRw").remove(0);
+        let (texts, patterns) = (Texts::new(Ok(now_with(&[("note", "x"), ("site", "https://a.b/?key=1")])), r), Patterns(r));
+        let link = crate::patterns::matching(r, "https://youtu.be/jNQXAC9IVRw").remove(0);
         let link = patterns.resolve(&crate::patterns::item_id(&link.0.meta, &link.1)).unwrap();
         for (what, item, own) in [
             ("a file", file(r"C:\none\a.txt", false), vec!["open", "reveal", "pin", "favorite-folder"]),
@@ -300,26 +305,26 @@ mod tests {
             ("a program's app", app(Some(r"C:\none\a.exe"), false), vec!["open", "reveal", "admin", "pin"]),
             ("a store app", app(None, true), vec!["open", "reveal", "pin"]),
             ("an app of no file", app(None, false), vec!["open", "pin"]),
-            ("a command", Actions(&r).resolve("action:zed").unwrap(), vec!["open", "pin"]),
-            ("a mode", Actions(&r).resolve("action:clipboard").unwrap(), vec!["open", "pin"]),
+            ("a command", Actions(r).resolve("action:zed").unwrap(), vec!["open", "pin"]),
+            ("a mode", Actions(r).resolve("action:clipboard").unwrap(), vec!["open", "pin"]),
             ("a link's command", link, vec!["open", "copy-url", "pin"]),
             ("a saved text", texts.resolve("saved:1-1").unwrap(), vec!["open", "pin"]),
             ("a saved link", texts.resolve("saved:2-1").unwrap(), vec!["open", "copy-url", "pin"]),
         ] {
             let mut want: Vec<_> = own.into_iter().chain(all).map(String::from).collect();
             want.sort_by_key(|id| ROWS.iter().position(|r| r.id.strip_prefix("search:") == Some(id)));
-            assert_eq!(offered_for(&r, item), want, "{what}");
+            assert_eq!(offered_for(r, item), want, "{what}");
         }
         // Not a result.
-        assert_eq!(offered_for(&r, start(Path::new(r"C:\nowhere\Everything.exe"))), ["open"]);
+        assert_eq!(offered_for(r, start(Path::new(r"C:\nowhere\Everything.exe"))), ["open"]);
     }
 
     #[test]
     fn every_saved_kind_opens_and_no_more() {
-        let r = commands();
+        let r = kept();
         for icon in ["copy", "file-image", "file", "file-text"] {
             let item = Item::new(SOURCE, "action", "saved:1-1".into(), "note".into(), String::new(), 0, Arc::new(ActionHit { icon: icon.into(), text: None }));
-            assert_eq!(offered_for(&r, item), ["open", "pin", "nickname", "shortcut", "push-down"], "{icon}");
+            assert_eq!(offered_for(r, item), ["open", "pin", "nickname", "shortcut", "push-down"], "{icon}");
         }
     }
 
@@ -327,7 +332,7 @@ mod tests {
     fn labels_say_what_is_done_next() {
         let r = commands();
         let mut t = target(file(r"C:\a\b.txt", false));
-        let said = |t: &Target| -> Vec<String> { offers(&r, None, t, "").iter().map(|o| o.label().to_string()).collect() };
+        let said = |t: &Target| -> Vec<String> { offers(&r, &Sources::default(), t, "").iter().map(|o| o.label().to_string()).collect() };
         assert_eq!(said(&t), ["Pin to the top", "Give a nickname", "Set a shortcut", "Favor its folder", "Push to the back"]);
         let mut b = Bias::default();
         b.set_buried(saved(&t.item), true);
@@ -367,7 +372,7 @@ mod tests {
     #[test]
     fn what_changed_meanwhile_is_refused() {
         let r = commands();
-        let (menu, now) = (offers(&r, None, &target(file(r"C:\a.mp4", false)), ""), offers(&r, None, &target(file(r"C:\a.mp4", true)), ""));
+        let (menu, now) = (offers(&r, &Sources::default(), &target(file(r"C:\a.mp4", false)), ""), offers(&r, &Sources::default(), &target(file(r"C:\a.mp4", true)), ""));
         let convert = menu.iter().find(|o| o.meta.id == CONVERT).unwrap();
         assert!(matches!(convert.act, Act::Host));
         assert_eq!(crate::spotlight::keys::by_label(&now, convert).err().unwrap().text, "\"Convert\" can't be done here.");
@@ -381,7 +386,7 @@ mod tests {
         let mut t = target(file(r"C:\none\a.url", false));
         for (read, why) in [((|_| Ok(b"[InternetShortcut]\nURL=steam://run/1".to_vec())) as Read, "x has no URL."), (|_| Err(std::io::ErrorKind::NotFound.into()), "Could not read x")] {
             t.read = read;
-            let offers = offers(&r, None, &t, "");
+            let offers = offers(&r, &Sources::default(), &t, "");
             let Act::Work(work) = &offers.iter().find(|o| o.meta.id == "search:copy-url").unwrap().act else { panic!() };
             let said = work().unwrap_err().text;
             assert!(said.starts_with(why), "{said}");

@@ -1,6 +1,6 @@
 //! Files and folders: an icon by type (images: the picture), name over folder, a file's size.
 
-use crate::spotlight::item::Item;
+use crate::search::rank::Ranked;
 use crate::spotlight::keys;
 use crate::spotlight::sources::everything::FileHit;
 use crate::spotlight::view::ItemView;
@@ -83,7 +83,7 @@ pub(crate) fn key_hint(id: &str, what: &'static str, cx: &App) -> Option<Div> {
 }
 
 impl ItemView for File {
-    fn row(&self, item: &Item, cx: &App) -> AnyElement {
+    fn row(&self, item: &Ranked, cx: &App) -> AnyElement {
         let Some(hit) = item.data::<FileHit>() else { return super::plain::Plain.row(item, cx) };
         // The icon already says folder or file; files get their size.
         let right = match (hit.is_dir, hit.size) {
@@ -95,7 +95,11 @@ impl ItemView for File {
             .min_w_0()
             .gap_3()
             .items_center()
-            .child(super::lead(item, cx, || sign(hit, cx)))
+            .child(super::lead(item, cx, || match item.named {
+                // With a nickname it's one of the user's own things: as Windows shows it.
+                true => crate::icons::nick_icon(&item.id, px(24.), cx),
+                false => sign(hit, cx),
+            }))
             .child(super::two_lines(item, cx))
             .child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(right))
             .into_any_element()

@@ -7,7 +7,8 @@ use super::{cfg, picker};
 use crate::icons::icon;
 use crate::saved_texts::SavedId;
 use crate::spotlight::history::{self, Picked};
-use crate::spotlight::item::Item;
+use crate::search::item::{Item, PLAIN};
+use crate::search::rank::Ranked;
 use crate::spotlight::view::Views;
 use crate::spotlight::{sources, views};
 use crate::ui::list::Change;
@@ -23,7 +24,7 @@ struct Entry {
     /// Its place among all, from 1.
     place: usize,
     picked: Picked,
-    item: Item,
+    item: Ranked,
 }
 
 /// Something that's gone (a deleted file) still has its count: shown by the
@@ -33,7 +34,7 @@ fn gone(id: &str) -> Item {
         Some(_) => "Removed saved item",
         None => id.rsplit(['\\', ':']).find(|p| !p.is_empty()).unwrap_or(id),
     };
-    Item::new("", "plain", id.into(), title.into(), "Not found".into(), 0, Arc::new(()))
+    Item::new("", PLAIN, id.into(), title.into(), "Not found".into(), 0, Arc::new(()))
 }
 
 /// Opens the popup. What the items are is looked up off the UI thread.
@@ -42,8 +43,8 @@ pub fn show(window: &mut Window, cx: &mut App) {
     let look = cx.background_executor().spawn(async move {
         let all = sources::all(&settings);
         let entry = |(i, picked): (usize, Picked)| {
-            let item = all.iter().find_map(|s| s.resolve(&picked.id)).unwrap_or_else(|| gone(&picked.id));
-            Entry { place: i + 1, picked, item }
+            let item = all.all().iter().find_map(|s| s.resolve(&picked.id)).unwrap_or_else(|| gone(&picked.id));
+            Entry { place: i + 1, picked, item: item.into() }
         };
         let (rows, damaged) = history::all();
         (rows.into_iter().enumerate().map(entry).collect::<Vec<_>>(), damaged)

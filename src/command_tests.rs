@@ -49,7 +49,7 @@ fn the_registry_has_every_command() {
     let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
     assert_eq!(late.iter().map(|b| known_as(&b.item.id)).collect::<Vec<_>>(), ["screenshot", "dictate", "clipboard", "search:copy-url", "clipboard:copy-cleaned", "clipboard:save", "dictation:keep"]);
     // What the sources and `bindings` take for granted.
-    assert!(r.find(crate::spotlight::sources::actions::OPEN).is_some_and(|c| c.meta.place == Place::Search));
+    assert!(r.find(crate::search::source::OPEN).is_some_and(|c| c.meta.place == Place::Search));
     assert_eq!(bindings::FILES, crate::spotlight::sources::everything::NAME);
 }
 
