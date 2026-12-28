@@ -894,7 +894,7 @@ mod tests {
     fn lists_in_time() {
         let r = commands();
         let all = Everything::new("", &r);
-        let kinds = Kinds::new(crate::media::VIDEOS.iter().chain(crate::media::SOUNDS).copied().chain(["png", "jpg", "pdf"]));
+        let kinds = Kinds::new(["mp4", "mov", "mkv", "webm", "avi", "gif", "png", "jpg", "webp", "mp3", "wav", "flac", "m4a", "pdf"]);
         for text in ["", "a", "clip"] {
             let t = Instant::now();
             let n = all.browse(&Query { text: text.into(), candidates: 200 }, &kinds, &AtomicBool::new(false)).unwrap().map(|l| l.len());
