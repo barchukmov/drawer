@@ -60,7 +60,7 @@ pub fn asked(tray: HWND, asked: Conversion) -> bool {
         Request::Combine(_) => "Combining",
         Request::Separate(..) => "Separating",
     };
-    tasks::start(tray, r.key(), title, move |task| run(&r, task));
+    tasks::start(tray, r.key(), title, title, move |task| run(&r, task));
     true
 }
 

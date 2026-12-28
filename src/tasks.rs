@@ -140,10 +140,10 @@ fn enter(key: String, text: &str) -> Result<(u64, Arc<Stop>), (u64, String)> {
 }
 
 /// Runs `f`, unless a task with the same `key` runs already: then its toast
-/// comes back, with its Cancel. On the UI thread.
-pub fn start(tray: HWND, key: String, title: impl Into<String>, f: impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static) {
-    let title = title.into();
-    let text = format!("{title}\nStarting");
+/// comes back, with its Cancel. On the UI thread. The log only gets the `kind`:
+/// a `title` may be anyone's.
+pub fn start(tray: HWND, key: String, kind: &'static str, title: impl Into<String>, f: impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static) {
+    let text = format!("{}\nStarting", title.into());
     let (id, text, stop) = match enter(key, &text) {
         Ok((id, stop)) => (id, text, Some(stop)),
         Err((id, text)) => (id, text, None),
@@ -152,9 +152,7 @@ pub fn start(tray: HWND, key: String, title: impl Into<String>, f: impl FnOnce(&
     let Some(stop) = stop else { return };
     let task = Task { id, tray: tray as isize, stop };
     let spawned = std::thread::Builder::new().name("task".into()).spawn(move || {
-        let t = Instant::now();
-        let end = f(&task);
-        log!("{}", logged(&title, &end, t.elapsed().as_secs()));
+        let end = work(&task, kind, f);
         task.post(News::End(end));
     });
     if let Err(e) = spawned {
@@ -163,12 +161,20 @@ pub fn start(tray: HWND, key: String, title: impl Into<String>, f: impl FnOnce(&
     }
 }
 
+/// Does it, and logs how it went.
+pub(crate) fn work(task: &Task, kind: &'static str, f: impl FnOnce(&Task) -> Result<Finished, Problem>) -> Result<Finished, Problem> {
+    let t = Instant::now();
+    let end = f(task);
+    log!("{}", logged(kind, &end, t.elapsed().as_secs()));
+    end
+}
+
 /// A task's end, for the log. Not what it made or why it failed: both can name
 /// the user's files, and only the toast says them.
-fn logged(title: &str, end: &Result<Finished, Problem>, secs: u64) -> String {
+fn logged(kind: &'static str, end: &Result<Finished, Problem>, secs: u64) -> String {
     match end {
-        Ok(_) => format!("{title}: done in {secs} s"),
-        Err(_) => format!("{title}: failed after {secs} s"),
+        Ok(_) => format!("{kind}: done in {secs} s"),
+        Err(_) => format!("{kind}: failed after {secs} s"),
     }
 }
 
@@ -263,6 +269,22 @@ mod tests {
         assert_eq!(logged("Separating", &Err(why.into()), 3), "Separating: failed after 3 s");
         let made = Finished { text: "PDF separated\nTax 2025 1.pdf".into(), button: None };
         assert_eq!(logged("Separating", &Ok(made), 4), "Separating: done in 4 s");
+    }
+
+    /// Reads the code: no line logged by a task, or by what starts one, is
+    /// given its title, its text or its key.
+    #[test]
+    fn nothing_logged_of_a_task_names_it() {
+        let mut lines = 0;
+        for source in [include_str!("tasks.rs"), include_str!("patterns.rs"), include_str!("converting.rs")] {
+            for line in source.split(concat!("log", "!(")).skip(1).map(|l| &l[..l.find(");").unwrap()]) {
+                lines += 1;
+                for private in ["title", "text", "key", "meta", "name", "Problem"] {
+                    assert!(!line.contains(private), "{private} is logged: {line}");
+                }
+            }
+        }
+        assert_eq!(lines, 3);
     }
 
     #[test]
