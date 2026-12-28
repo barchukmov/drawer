@@ -61,6 +61,24 @@ struct Recording {
     saving: bool,
 }
 
+/// Ranking can start a preview too. Both tasks belong to one opening.
+#[derive(Default)]
+struct PreviewWork {
+    opening: Option<super::shell::Session>,
+    _rank: Option<Task<()>>,
+    _look: Option<Task<()>>,
+}
+
+impl PreviewWork {
+    fn current(&self) -> Option<super::shell::Session> {
+        self.opening.as_ref().filter(|s| s.is_current()).map(|_| super::session())
+    }
+
+    fn close(&mut self) {
+        *self = Self::default(); // dropping both tasks cancels them
+    }
+}
+
 pub(crate) struct Bar {
     list: List<Ranked, Target>,
     /// The query, what was found for it, and an Enter pressed too early for that:
@@ -79,7 +97,7 @@ pub(crate) struct Bar {
     panel: bool,
     /// The file being read for it.
     looking: Option<preview::Key>,
-    _look: Option<Task<()>>,
+    previews: PreviewWork,
     /// A nickname is typed in the query box.
     naming: Option<NameBox>,
     /// The bias the rows are drawn with, a pin that's being saved included. It
@@ -87,8 +105,6 @@ pub(crate) struct Bar {
     shown: Arc<Bias>,
     /// The changes being saved: until then `shown` knows better than the file.
     saving: usize,
-    /// Orders the rows again.
-    _rank: Option<Task<()>>,
     /// The keys go to `focus` (the window), not the query box.
     recording: Option<Recording>,
     focus: FocusHandle,
@@ -131,11 +147,10 @@ impl Bar {
             watch: cx.new(|_| Watch::new(false)),
             panel: false,
             looking: None,
-            _look: None,
+            previews: PreviewWork::default(),
             naming: None,
             shown: Arc::default(),
             saving: 0,
-            _rank: None,
             recording: None,
             focus: cx.focus_handle(),
             // The process has just read them. They're read again as it opens.
@@ -150,6 +165,7 @@ impl Bar {
 
     /// The window opened in this mode, or switched to it.
     pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.previews.opening = Some(super::session());
         (self.browsing, self.left) = (None, None);
         self.pointer = None;
         self.list.hover(None);
@@ -175,10 +191,12 @@ impl Bar {
 
     /// The window closed, or switched to the other mode.
     pub(crate) fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.previews.close();
+        self._search = None;
         self.panel = false;
         self.list.close_menu();
         self.list.hover(None);
-        (self.looking, self._look) = (None, None);
+        self.looking = None;
         self.set_preview(None, cx);
         cx.notify(); // narrow again, preview or not
         (self.browsing, self.left) = (None, None);
@@ -275,7 +293,7 @@ impl Bar {
         if self.saving == 0 && !again {
             self.shown = bias;
         }
-        self._rank = None; // it was of other rows
+        self.previews._rank = None; // it was of other rows
         if again {
             self.rerank(cx);
         }
@@ -291,16 +309,19 @@ impl Bar {
     /// What's looked at may have changed: opens, changes or closes the preview.
     /// `again`: also if it's of this file already.
     fn look(&mut self, again: bool, cx: &mut Context<Self>) {
+        let Some(opening) = self.previews.current() else { return };
         let hit = self.looked_at().and_then(|i| self.session.sources().preview(i)).filter(preview::could);
         let Some((key, size)) = hit.map(|h| (preview::key(&h), h.size)) else {
             self.looking = None;
-            self._look = None;
+            self.previews._look = None;
             if self.list.all().is_empty() {
                 self.set_preview(None, cx);
             } else if self.preview.is_some() {
-                self._look = Some(cx.spawn(async move |this, cx| {
+                self.previews._look = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(SETTLE).await;
-                    let _ = this.update(cx, |this, cx| this.set_preview(None, cx));
+                    if opening.is_current() {
+                        let _ = this.update(cx, |this, cx| this.set_preview(None, cx));
+                    }
                 }));
             }
             return;
@@ -310,16 +331,19 @@ impl Bar {
         }
         if !again && self.preview.as_ref().is_some_and(|p| p.key == key) {
             self.looking = None;
-            self._look = None;
+            self.previews._look = None;
             return;
         }
         self.looking = Some(key.clone());
         let open = self.panel;
         let passing = self.list.hovered().is_some(); // the mouse, over rows on its way
         let svg = cx.svg_renderer();
-        self._look = Some(cx.spawn(async move |this, cx| {
+        self.previews._look = Some(cx.spawn(async move |this, cx| {
             if !open || passing {
                 cx.background_executor().timer(SETTLE).await;
+            }
+            if !opening.is_current() {
+                return;
             }
             let load = Box::pin(preview::load(key.0.clone(), svg));
             // The file before it stays meanwhile, unless this one is slow.
@@ -327,13 +351,16 @@ impl Bar {
             let content = match futures::future::select(load, slow).await {
                 futures::future::Either::Left((content, _)) => content,
                 futures::future::Either::Right((_, load)) => {
-                    if open {
+                    if open && opening.is_current() {
                         let waiting = Preview { key: key.clone(), size, content: Content::Loading };
                         let _ = this.update(cx, |this, cx| this.set_preview(Some(waiting), cx));
                     }
                     load.await
                 }
             };
+            if !opening.is_current() {
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.looking = None;
                 this.set_preview(content.map(|content| Preview { key, size, content }), cx);
@@ -439,7 +466,7 @@ impl Bar {
             Next::Refresh => self.changed(cx),
             Next::Stay => {}
             Next::Say(why) => {
-                crate::log!("spotlight: a result's command failed");
+                edits::log("spotlight: a result's command failed");
                 self.show_error(why, cx);
             }
         }
@@ -455,11 +482,15 @@ impl Bar {
     /// Orders the shown results again (after the bias changed), keeping the
     /// selection on the same item.
     fn rerank(&mut self, cx: &mut Context<Self>) {
+        let Some(opening) = self.previews.current() else { return };
         let (query, rows) = (self.session.shown_for().to_string(), self.list.all().to_vec());
         let done = cx.background_executor().spawn(async move { session::ranked(&query, rows) });
         // Dropped if there are other rows before it's done.
-        self._rank = Some(cx.spawn(async move |this, cx| {
+        self.previews._rank = Some(cx.spawn(async move |this, cx| {
             let (rows, bias) = done.await;
+            if !opening.is_current() {
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.list.reorder(|all| *all = rows);
                 if this.saving == 0 {
@@ -548,31 +579,32 @@ impl Bar {
         let Some(recording) = &mut self.recording else { return };
         recording.saving = true;
         let id = recording.item.id.clone();
+        let opening = super::session();
         let done = edits::bind(recording.item.clone(), hotkey);
         cx.spawn_in(window, async move |this, cx| {
             let bound = done.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                // Else the window closed meanwhile.
-                let waiting = this.recording.as_mut().filter(|r| r.saving && r.item.id == id);
+                let waiting = this.recording.as_mut().filter(|r| opening.is_current() && r.saving && r.item.id == id);
+                let Some(recording) = waiting else {
+                    if let Some(message) = dismissed_binding(bound) {
+                        crate::ui::notify(message, crate::ui::Kind::Error);
+                    }
+                    return;
+                };
                 match bound {
                     Err(NotBound::Taken(e)) => {
-                        let Some(recording) = waiting else { return };
                         recording.saving = false; // try another combination
                         return this.show_error(e, cx);
                     }
                     Err(NotBound::Failed(e)) => this.errors = vec![crate::base::redact::text(&e)],
                     Ok(Bound { notice, warning, bindings }) => {
                         this.bindings = bindings;
-                        if waiting.is_some() {
-                            this.notice = Some(notice);
-                        }
+                        this.notice = Some(notice);
                         this.errors = warning.into_iter().collect();
                     }
                 }
                 // After the reload, so the tray registers the new set.
-                if this.recording.as_ref().is_some_and(|r| r.saving && r.item.id == id) {
-                    this.stop_recording(window, cx);
-                }
+                this.stop_recording(window, cx);
                 cx.notify();
             });
         })
@@ -646,7 +678,7 @@ impl Bar {
                 Recorded::Clear => self.record(None, window, cx),
                 Recorded::Set(h) => self.record(Some(h), window, cx),
                 Recorded::Refused(why) => {
-                    crate::log!("spotlight: shortcut refused");
+                    edits::log("spotlight: shortcut refused");
                     self.show_error(why.into(), cx);
                 }
             }
@@ -826,10 +858,10 @@ impl Searcher for Bar {
     }
 
     fn mended(&mut self, result: Result<After, Problem>, window: &mut Window, cx: &mut Context<Self>) {
-        match next(result) {
-            Next::Refresh | Next::Hide => self.search(window, cx),
-            Next::Stay => {}
-            Next::Say(why) => self.show_error(why, cx),
+        match repaired(&self.session, result) {
+            Ok(Some(query)) => self._search = self.find(query, window, cx),
+            Ok(None) => {}
+            Err(why) => self.show_error(why, cx),
         }
     }
 }
@@ -904,7 +936,7 @@ impl Owner for Bar {
                 let Some(item) = this.list.rows().find(&drag_id).cloned() else { return };
                 let (this, sources) = (cx.weak_entity(), this.session.sources().clone());
                 crate::drag::press(ev.position, move || sources.files(&item), move |e, cx| {
-                    crate::log!("spotlight: could not drag a result");
+                    edits::log("spotlight: could not drag a result");
                     let _ = this.update(cx, |this, cx| this.show_error(e, cx));
                 });
             }))
@@ -939,6 +971,23 @@ impl Render for Bar {
             })
             .when_some(footer, |d, footer| d.child(chrome::line(cx)).child(footer))
             .children(menu)
+    }
+}
+
+/// Once the recorder is gone, a failure needs a toast instead of its footer.
+fn dismissed_binding(bound: Result<Bound, NotBound>) -> Option<String> {
+    match bound {
+        Err(NotBound::Taken(e) | NotBound::Failed(e)) => Some(e),
+        Ok(bound) => bound.warning,
+    }
+}
+
+/// The input may be a nickname by the time the repair finishes.
+fn repaired<W>(session: &Session<W>, result: Result<After, Problem>) -> Result<Option<String>, String> {
+    match next(result) {
+        Next::Refresh | Next::Hide => Ok(Some(session.query().to_string())),
+        Next::Stay => Ok(None),
+        Next::Say(why) => Err(why),
     }
 }
 
@@ -985,6 +1034,43 @@ mod tests {
     use crate::features::saved::search::Texts;
     use std::sync::Arc;
 
+    #[test]
+    fn a_dismissed_recorder_still_reports_failures() {
+        use super::{dismissed_binding, Bound, NotBound};
+        for error in [NotBound::Taken("conflict".into()), NotBound::Failed("conflict".into())] {
+            assert_eq!(dismissed_binding(Err(error)).as_deref(), Some("conflict"));
+        }
+        let saved = |warning| Ok(Bound { notice: "set".into(), bindings: vec![], warning });
+        assert_eq!(dismissed_binding(saved(Some("not applied".into()))).as_deref(), Some("not applied"));
+        assert_eq!(dismissed_binding(saved(None)), None);
+    }
+
+    #[test]
+    fn a_repair_refreshes_the_search_even_if_the_box_is_now_a_nickname() {
+        use crate::search::session::{Eligible, Session};
+        let mut session = Session::<()>::new(9, Eligible::All);
+        session.search("notes".into());
+        session.chose(); // the nickname editor takes the box
+        for after in [After::Changed, After::Hide, After::Opened] {
+            let refresh = super::repaired(&session, Ok(after)).unwrap().unwrap();
+            session.search(refresh);
+            assert_eq!(session.query(), "notes");
+        }
+        assert_eq!(super::repaired(&session, Ok(After::Stay)), Ok(None));
+    }
+
+    #[test]
+    fn a_late_edit_cannot_restart_previews_while_hidden() {
+        let mut work = super::PreviewWork {
+            opening: Some(crate::spotlight::session()),
+            _rank: Some(gpui_kit::Task::ready(())),
+            _look: Some(gpui_kit::Task::ready(())),
+        };
+        assert!(work.current().is_some());
+        work.close();
+        assert!(work._rank.is_none() && work._look.is_none() && work.current().is_none());
+    }
+
     /// Declined, failed, or only taken on by the tray, it's no pick; only a
     /// failure has something to say.
     #[test]
@@ -1018,6 +1104,14 @@ mod tests {
         let now = offers(r, &sources, &target(plain.resolve("saved:1-1").unwrap()), "");
         assert_eq!(chosen(Some(now), &site, entry("search:copy-url")).err().unwrap().text, "\"Copy URL\" can't be done here.");
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
+    }
+
+    #[test]
+    fn synchronous_logging_stays_off_the_window_thread() {
+        for source in [include_str!("bar.rs"), include_str!("../ui/searching.rs"), include_str!("../search/session.rs").split("impl Asked {").next().unwrap()] {
+            let ui = source.split("mod tests {").next().unwrap();
+            assert!(!ui.contains("crate::log!") && !ui.contains("crate::log::write"));
+        }
     }
 
     /// These may wait for a disk. The rows and the pins they're drawn with come

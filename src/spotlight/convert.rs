@@ -636,7 +636,12 @@ impl Convert {
     /// Enter, which may come before the files that were typed for: then it waits,
     /// unless the user chose what's there. `number`: that's typed for what shows.
     fn enter(&mut self, number: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let step = self.session.enter((), number || self.files.is_chosen());
+        // The session knows nothing of the ticked files, so it can't be asked.
+        if (number || self.files.is_chosen()) && !self.files.targets().is_empty() {
+            self.session.chose();
+            return self.go(cx);
+        }
+        let step = self.session.enter((), false);
         self.step(step, window, cx);
     }
 
