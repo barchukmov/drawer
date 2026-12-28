@@ -46,7 +46,7 @@ fn item(source: &str, id: &str, title: &str) -> ItemRef {
 fn the_registry_has_every_command() {
     let r = commands();
     let count = |place| (r.of(place).len(), r.defaults(place).len());
-    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (11, 10), (10, 9), (6, 6)]);
+    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (11, 10), (9, 9), (6, 6)]);
     let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
     assert_eq!(late.iter().map(|b| known_as(&b.item.id)).collect::<Vec<_>>(), ["screenshot", "dictate", "clipboard", "search:copy-url", "clipboard:copy-cleaned", "clipboard:save", "dictation:keep"]);
     // What the sources and `bindings` take for granted.

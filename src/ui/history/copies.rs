@@ -14,7 +14,6 @@ use crate::spotlight::views::{ago, size_text};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Of a text, only so much is drawn in the preview.
@@ -50,12 +49,11 @@ pub const OPEN: &str = "clipboard:open";
 pub const PIN: &str = "clipboard:pin";
 pub const REMOVE: &str = "clipboard:remove";
 pub const SAVE: &str = "clipboard:save";
-pub const CONVERT: &str = "clipboard:convert";
 pub const NEXT_TYPE: &str = "clipboard:next-type";
 
 /// Nothing is pasted: a copy, then out of the way. In the toolbar's order, and
 /// Settings'.
-pub static ROWS: [Row<Target>; 10] = [
+pub static ROWS: [Row<Target>; 9] = [
     Row {
         id: COPY,
         title: "Copy",
@@ -113,16 +111,6 @@ pub static ROWS: [Row<Target>; 10] = [
             let open = opener(content)?;
             Some(Can::work(move || after_launch(open())).called(if content.link().is_some() { "Open link" } else { "Show in folder" }))
         },
-    },
-    Row {
-        id: CONVERT,
-        title: "Convert",
-        subtitle: "Videos, images, sounds or PDFs into something else",
-        keywords: "format compress resize trim",
-        icon: "refresh-cw",
-        key: None,
-        late: true,
-        offer: |t| (!convertible(&t.entry.as_ref()?.content).is_empty()).then(Can::host),
     },
     Row {
         id: SAVE,
@@ -256,14 +244,6 @@ fn opener(c: &Content) -> Option<impl Fn() -> LaunchOutcome + Send + Sync + 'sta
     })
 }
 
-/// Its files, if Convert takes all of them, going by their names.
-pub fn convertible(c: &Content) -> Vec<PathBuf> {
-    match &c.body {
-        Body::Files(files) if files.iter().all(|f| crate::spotlight::convert::takes(f)) => files.clone(),
-        _ => Vec::new(),
-    }
-}
-
 /// Whether there's a text to clean up here, and the user has to know before
 /// that it goes to a cloud service: else that's empty.
 fn clean_up(c: &Content, cfg: &Settings) -> Option<&'static str> {
@@ -281,7 +261,7 @@ fn clean_up(c: &Content, cfg: &Settings) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{clean_up, convertible, from, Entry, Settings, Target, ROWS};
+    use super::{clean_up, from, Entry, Settings, Target, ROWS};
     use crate::clipboard::store;
     use crate::core::commands::Offer;
     use crate::core::content::Origin;
@@ -331,7 +311,7 @@ mod tests {
         for (what, e, has) in [
             ("a text", Some(&all[0]), "copy copy-plain copy-cleaned save pin remove next-type"),
             ("an image", Some(&all[1]), "copy copy-plain read-image save pin remove next-type"),
-            ("files", Some(&all[2]), "copy copy-plain open convert save pin remove next-type"),
+            ("files", Some(&all[2]), "copy copy-plain open save pin remove next-type"),
             ("a link", Some(&all[3]), "copy copy-plain open save pin remove next-type"),
             ("nothing", None, "next-type"),
         ] {
@@ -343,17 +323,6 @@ mod tests {
         assert_eq!((label(2, "clipboard:open"), label(3, "clipboard:open")), ("Show in folder".into(), "Open link".into()));
         assert_eq!((label(0, "clipboard:pin"), label(3, "clipboard:pin")), ("Keep".into(), "Unkeep".into()));
         assert_eq!(label(0, "clipboard:copy-cleaned"), "Copy cleaned text");
-    }
-
-    #[test]
-    fn files_are_converted_if_all_of_them_can_be() {
-        let mut e = entries().remove(2);
-        let paths = |e: &Entry| convertible(&e.content).iter().map(|f| f.display().to_string()).collect::<Vec<_>>();
-        assert_eq!(paths(&e), [r"D:\Renders\a.mov", r"D:\Renders\b.mov"]); // in their order
-        for others in [vec![r"D:\a.mov", r"D:\notes.txt"], vec![r"D:\Renders"], vec![]] {
-            e.content.body = super::Body::Files(others.into_iter().map(Into::into).collect());
-            assert!(paths(&e).is_empty() && !ids(&offered(Some(&e))).contains(&super::CONVERT));
-        }
     }
 
     #[test]

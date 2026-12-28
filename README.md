@@ -114,8 +114,8 @@ Drawer starts, and `drawer-backup\` has the files as they were, so keep that pri
 
 ## Convert files
 
-Search for *Convert files*, or pick **Convert** in the menu of a file the search found or of files in the
-History. Tick one or more files (Ctrl+Space, or Shift+click for a range), choose, and press Enter:
+Search for *Convert files*, or pick **Convert** in a file's menu. Tick one or more files (Ctrl+Space, or
+Shift+click for a range), choose, and press Enter:
 
 - **Videos, images and sound** become MP4 (H.264 or H.265), WebM, ProRes, GIF, MP3, M4A, WAV, JPG, PNG or
   WebP, at a quality, a file size or a bitrate, and at a resolution or exact pixels. Give only a width or
