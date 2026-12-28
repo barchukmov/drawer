@@ -5,8 +5,9 @@
 //! menu lists them all, each with its Cancel.
 
 use crate::ui::{self, Kind};
+use crate::base::messages::WM_TASK;
 use crate::base::notices::{Button, Problem};
-use crate::{log, toast, WM_TASK};
+use crate::{log, toast};
 use std::os::windows::io::AsRawHandle as _;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

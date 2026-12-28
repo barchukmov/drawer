@@ -9,18 +9,18 @@
 //! the clipboard and the keyboard.
 
 use super::mic::{self, Mic};
-use super::store::{self, Entry, State, Store};
-use super::{engine, wav, worker};
+use super::store::{self, Dictations, Entry, State, Store};
+use super::{engine, wav, HISTORY};
 use crate::actions::{self, Ctx};
-use crate::base::{notices::{Button, Problem}, redact};
-use crate::collections::{self, Refusal};
+use crate::base::{messages::WM_DICTATION, notices::{Button, Problem}, redact};
+use crate::collections::{self, Policy as _, Refusal};
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, Target, To, Why};
 use crate::core::steps;
 use crate::core::text::{Cancel, Change, Stage, StepContext, TextStep};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
-use crate::{cleanup, log, WM_DICTATION};
+use crate::{cleanup, log};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -483,7 +483,7 @@ fn not_kept(why: &Refusal) {
     static TOLD: AtomicBool = AtomicBool::new(false);
     log!("dictation: could not save recording or history: {why:?}");
     if matches!(why, Refusal::Lost) && !TOLD.swap(true, Ordering::Relaxed) {
-        say(&store::about(why));
+        say(&Dictations::says(why));
     }
 }
 
@@ -493,7 +493,7 @@ type Edit = Box<dyn FnOnce(&mut Entry) + Send>;
 /// no entry, or not any more.
 fn save(id: Option<&str>, f: Edit) -> bool {
     let Some(id) = id.map(str::to_string) else { return false };
-    match worker().and_then(|w| w.change(move |s| s.update(&id, f)).wait().whole()) {
+    match HISTORY.worker().and_then(|w| w.change(move |s| s.update(&id, f)).wait().whole()) {
         Ok(()) => true,
         Err(Refusal::Missing) => false,
         Err(why) => {
@@ -505,7 +505,7 @@ fn save(id: Option<&str>, f: Edit) -> bool {
 
 /// Writes the recording, then the list. Without them there's still the text.
 fn keep(samples: &[i16], app: String, keep: Option<usize>, state: State) -> Option<String> {
-    let kept = worker().and_then(|w| {
+    let kept = HISTORY.worker().and_then(|w| {
         let (id, dir) = w.read(|s| Ok((s.new_id(), s.dir().to_path_buf()))).wait().whole()?;
         wav::write(&store::recording(&dir, &id), samples).map_err(Refusal::File)?;
         let new = Entry::new(id.clone(), app, wav::ms(samples), state);

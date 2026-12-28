@@ -110,6 +110,14 @@ impl Policy for Dictations {
     const REMOVAL: Removal = Removal::SetAside;
     const RECOVERS: bool = true;
 
+    fn says(why: &Refusal) -> String {
+        match why {
+            // Unlike another collection's, its files make a new list.
+            Refusal::Lost => "The list of dictations is gone (history.jsonl in Drawer's dictation folder), so nothing more is kept. Put it back, or restart Drawer to make a new one from the recordings.".into(),
+            why => why.about(&Self::NAMES),
+        }
+    }
+
     fn busy(&self, e: &Entry) -> bool {
         e.state == State::Working
     }
@@ -180,16 +188,7 @@ pub fn recording(dir: &Path, id: &str) -> PathBuf {
 
 /// The list as saved, to show it; empty if there's none yet.
 pub fn read(dir: &Path) -> Result<Vec<Entry>, String> {
-    collections::read::<Dictations>(dir).map(Option::unwrap_or_default).map_err(|why| about(&why))
-}
-
-/// For the user.
-pub fn about(why: &Refusal) -> String {
-    match why {
-        // Unlike another collection's, its files make a new list.
-        Refusal::Lost => "The list of dictations is gone (history.jsonl in Drawer's dictation folder), so nothing more is kept. Put it back, or restart Drawer to make a new one from the recordings.".into(),
-        why => why.about(&Dictations::NAMES),
-    }
+    collections::read::<Dictations>(dir).map(Option::unwrap_or_default).map_err(|why| Dictations::says(&why))
 }
 
 #[cfg(test)]

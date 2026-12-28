@@ -4,6 +4,7 @@
 //! what comes of it to the user through `core::delivery`. Opening something waits for other programs (Explorer, a UAC
 //! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
+use crate::base::messages::WM_LAUNCH_FAILED;
 use crate::base::notices::{Button, Problem};
 use crate::platform::shell::LaunchOutcome;
 use crate::core::commands::{Ctx, Global, How, Run};
@@ -15,7 +16,7 @@ use crate::settings;
 use crate::spotlight::{history, recent};
 use crate::ui::{self, Kind};
 use crate::{background, clip, log, ocr, programs, pump_for, tools};
-use crate::{PENDING_HOTKEY, WM_LAUNCH_FAILED};
+use crate::PENDING_HOTKEY;
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::Instant;

@@ -352,7 +352,7 @@ pub fn dir() -> PathBuf {
 
 /// The list as saved, to show it; empty if there's none yet.
 pub fn read(dir: &Path) -> Result<Vec<Entry>, String> {
-    collections::read::<Copies>(dir).map(Option::unwrap_or_default).map_err(|why| why.about(&Copies::NAMES))
+    collections::read::<Copies>(dir).map(Option::unwrap_or_default).map_err(|why| Copies::says(&why))
 }
 
 pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {

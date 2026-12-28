@@ -19,9 +19,9 @@ pub mod window;
 use crate::actions::Ctx;
 use crate::core::delivery::Baseline;
 pub use crate::base::messages::DictationVerb as Do;
-use crate::base::messages::{to_tray, to_window, Mode, ToTray, ToWindow};
-use crate::collections::{About, Change, Handles, Outcome, Refusal, Request, Worker};
-use std::sync::OnceLock;
+use crate::base::messages::{changed, to_tray, List, Mode, Request, ToTray};
+use crate::collections::{About, Change, Handles, Owned, Refusal};
+use std::fmt;
 use store::{Dictations, Store};
 use windows_sys::Win32::Foundation::HWND;
 
@@ -29,31 +29,22 @@ use windows_sys::Win32::Foundation::HWND;
 pub const SHOW: &str = "--show-dictation";
 
 /// The list has a thread of its own, as the clipboard history does: the tray
-/// never waits for the disk.
-static WORKER: OnceLock<Worker<Dictations>> = OnceLock::new();
+/// never waits for the disk. Only the threads of `session` wait for what it
+/// does, not the tray's, nor its own.
+static HISTORY: Owned<Dictations> = Owned::new();
 
 /// In the tray, once: the list, with what a crash or a restart cut off. If it
 /// can't be opened, what's asked of it later says why.
 pub fn open_store() {
-    let changed = || {
-        to_window(&ToWindow::DictationsChanged); // it may not be running
-    };
-    match Worker::start(store::dir(), Dictations, changed) {
-        Ok((worker, _)) => drop(WORKER.set(worker)),
-        Err(why) => crate::log!("could not open dictation history: {why:?}"),
+    if let Err(why) = HISTORY.open(store::dir(), Dictations, || changed(List::Dictations)) {
+        crate::log!("could not open dictation history: {why:?}");
     }
-}
-
-/// Only the threads of `session` wait for what it does, not the tray's, nor
-/// the store's own.
-fn worker() -> Result<&'static Worker<Dictations>, Refusal> {
-    WORKER.get().ok_or("The dictation history isn't available.".into())
 }
 
 /// From the window (or Settings): asks the tray. Only that it's accepted: the
 /// list says how it went, and the tray shows what didn't.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Dictation { what, id: id.into() }).or_refused("The dictation history isn't available.")
+    to_tray(&ToTray::Dictation(Request { what, id: id.into() })).or_refused("The dictation history isn't available.")
 }
 
 /// What the window asks for, and the user's last copy as they did.
@@ -61,6 +52,12 @@ pub fn ask(what: Do, id: &str) -> Result<(), String> {
 pub struct Asked {
     what: Do,
     since: Baseline,
+}
+
+impl fmt::Debug for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.what.fmt(f)
+    }
 }
 
 impl Handles for Dictations {
@@ -88,16 +85,10 @@ impl Handles for Dictations {
 
 /// In the tray: passes on what the window asks for. Any process can ask, so
 /// the worker checks it, and the entry is looked up in the list there.
-pub fn asked(tray: HWND, what: Do, id: String) -> bool {
+pub fn asked(tray: HWND, Request { what, id }: Request<Do>) -> bool {
     session::listen(tray);
     let request = Request { what: Asked { what, since: Baseline::now() }, id };
-    let done = move |outcome: Outcome<()>| {
-        if let Some(why) = outcome.problem() {
-            crate::log!("dictation {what:?} failed: {why:?}");
-            session::say(&store::about(why));
-        }
-    };
-    worker().and_then(|w| w.ask(request, done)).is_ok()
+    HISTORY.asked(request, |why| session::say(&why))
 }
 
 fn text_of(s: &Store, id: &str, raw: bool) -> Result<String, Refusal> {
@@ -121,6 +112,7 @@ pub fn toggle_window(_: &Ctx) -> Result<(), String> {
 mod tests {
     use super::store::{Entry, State};
     use super::*;
+    use crate::collections::{Policy as _, Worker};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -164,7 +156,7 @@ mod tests {
             while self.told.try_recv().is_ok() {}
             let (tx, rx) = mpsc::channel();
             let request = Request { what: Asked { what, since: Baseline::now() }, id: id.into() };
-            self.worker.ask(request, move |o| tx.send(o.whole().map_err(|why| store::about(&why))).unwrap()).ok()?;
+            self.worker.ask(request, move |o| tx.send(o.whole().map_err(|why| Dictations::says(&why))).unwrap()).ok()?;
             let went = rx.recv().unwrap();
             self.worker.read(|_| Ok(())).wait().whole().unwrap(); // it's told by then
             Some((went, self.told.try_recv().is_ok()))
@@ -182,7 +174,7 @@ mod tests {
             }
         }
         assert_eq!((tray.ask(Do::Clear, ""), tray.ask(Do::Clear, "1-1")), (Some((Ok(()), false)), None));
-        assert!(!asked(std::ptr::null_mut(), Do::Clear, "1-1".into()));
+        assert!(!asked(std::ptr::null_mut(), Request { what: Do::Clear, id: "1-1".into() }));
     }
 
     /// The window reads the list again whenever it may show another one, also
