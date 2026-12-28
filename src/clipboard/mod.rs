@@ -2,15 +2,15 @@
 //!
 //! - `capture` notices copies, on a thread of the tray's process;
 //! - `store` is the list and its files (`picture` scales the images, `hash` tells what was copied before);
-//! - `window` shows it, as the search window's Clipboard mode, and asks the tray ([`ask`]) for anything that changes the
-//!   list or the clipboard: the tray alone writes the list.
+//! - `ui::history` shows it, with the dictations, and asks the tray ([`ask`])
+//!   for anything that changes the list or the clipboard: the tray alone writes
+//!   the list.
 
 pub mod capture;
 pub mod copyq;
 mod hash;
 pub mod picture;
 pub mod store;
-pub mod window;
 
 use crate::actions::Ctx;
 use crate::clip::Made;
@@ -307,8 +307,8 @@ fn raised(cfg: &settings::Settings, count: usize) -> Option<u32> {
     cfg.clipboard_limit().filter(|limit| count > *limit).map(|_| u32::try_from(count.div_ceil(100) * 100).unwrap_or(u32::MAX))
 }
 
-/// The action: shows the search window in Clipboard mode, or hides it if it
-/// shows that already.
+/// The action: shows the History on what was copied, or hides it if it shows
+/// that already.
 pub fn toggle(_: &Ctx) -> Result<(), String> {
     spotlight::toggle_mode(Mode::Clipboard)
 }

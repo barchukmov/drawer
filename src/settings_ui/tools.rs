@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 // What the lists' `clear` does, said before it does.
-const CLEARS_COPIES: &str = "Pinned copies stay. The others can't be brought back.";
+const CLEARS_COPIES: &str = "Kept copies stay. The others can't be brought back.";
 const CLEARS_DICTATIONS: &str = "Kept ones stay. The others' texts and recordings are deleted, and can't be brought back.";
 
 /// Asks the tray, then closes this window, also if the tray is gone.
@@ -220,7 +220,7 @@ pub fn drawer() -> SettingPage {
 mod tests {
     #[test]
     fn clearing_says_first_what_stays() {
-        assert!(super::CLEARS_COPIES.starts_with("Pinned copies stay."));
+        assert!(super::CLEARS_COPIES.starts_with("Kept copies stay."));
         assert!(super::CLEARS_DICTATIONS.starts_with("Kept ones stay."));
     }
 }

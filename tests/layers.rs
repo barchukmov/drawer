@@ -138,8 +138,6 @@ const LAYERS: &[(&str, Layer)] = &[
     ("icons", Ui),
     ("toast", Ui),
     ("settings_ui::**", Ui),
-    ("clipboard::window", Ui),
-    ("dictation::window", Ui),
     ("spotlight", Ui),
     ("spotlight::bar", Ui),
     ("spotlight::chrome", Ui),

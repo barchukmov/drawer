@@ -48,20 +48,21 @@ Start with Windows** turns starting at sign-in on or off.
 | `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
 | `Alt+Space` | Search window: apps, files, folders and Drawer's actions |
-| `Ctrl+Alt+V` | Search window, on the clipboard history |
+| `Ctrl+Alt+V` | Search window, on the [History](#history), with what you copied |
 
-Search, the clipboard history, the dictations and converting are the four modes of one window, with a
+Search, the History (what you copied and what you dictated) and converting are the three modes of one window, with a
 preview of the selected item beside the list; in search that's for texts, images, PDFs, Photoshop,
 Illustrator and Blender files, Word, PowerPoint and Excel (what they say), and videos and sounds,
 which play when you click them.
 A click opens a search result; the arrow keys, or the mouse over them, preview without opening.
 Each shortcut opens its mode, switches to it if another is showing, and closes the window if it
-shows that mode already. Searching for *Clipboard history* or *Dictation history* gets you there
-too (the dictations have no shortcut until you give them one). The window closes the Start menu
+shows that already. Copies and dictations each have a shortcut into the History, which opens it with
+only those: from one to the other it changes the filter. Searching for *Clipboard history* or
+*Dictation history* gets you there too (the dictations have no shortcut until you give them one). The window closes the Start menu
 if that's open, and is gone as soon as another window has the focus. Each mode's own keys (Enter opens
-or copies, Ctrl+P pins, and so on) work only while it shows.
+or copies, Ctrl+P keeps a copy, and so on) work only while it shows.
 
-Drag a file or folder out of the results, or files and images out of the clipboard history, into
+Drag a file or folder out of the results, or files and images out of the History, into
 Explorer, a web page or any other app. It's a copy or a link: the original stays where it is.
 `Ctrl+Shift+C` copies the web address of the selected result, if it has one: a saved link, a YouTube
 link or an internet shortcut.
@@ -94,7 +95,7 @@ Use both controls to clear both records.
 For what you copy again and again: an address, a link, a reply, a logo. Type a name (*notes*, say)
 and the text in the empty row of **Settings → Clipboard → Saved items**; Shift+Enter starts a new line.
 For an image or files, paste or drop them where the text goes. It's saved as you type, and
-another empty row comes below it. In the clipboard history, `Ctrl+S` saves the selected copy, a text
+another empty row comes below it. In the History, `Ctrl+S` saves the selected copy, a text
 with its formatting (until you edit it). Then search for the name and press Enter: it's on the
 clipboard. The tag button adds nicknames, other names to find it by. A saved item can also have a
 shortcut or a pin, like anything the search finds.
@@ -165,17 +166,26 @@ FluidVoice install. Don't redistribute it with Drawer.
 API keys are stored in plain text in `drawer.ini`. They're masked in Settings and
 never written to the log; keep the ini private.
 
-## Clipboard history
+## History
+
+What you copied and what you dictated are in one list, newest first. The filters above it, or
+Tab, show one kind: copies, text, links, files, images, dictations, text read from the screen, or what
+you kept. Typing searches in the one that's chosen. Keeping one means that it stays, whatever the limit
+and also when you clear the list: `Ctrl+P` does that for a copy and `Ctrl+K` for a dictation (there `Ctrl+P` plays the
+recording). Copies and dictations are still two lists on the disk, each with its own limit and its own Clear in Settings; if one can't
+be read the window says so, and goes on with the other.
+
+### What you copied
 
 Drawer keeps what you copy: text (with its formatting), links, colours, files and images.
-`Ctrl+Alt+V` opens the search window on it (or the Clipboard tab), newest first under the pinned; Enter copies,
+`Ctrl+Alt+V` opens the History with only the copies; Enter copies,
 and Shift+Enter copies as plain text (for an image, the text in it, read with OCR). `Ctrl+E` copies a text
 cleaned up (see *Text cleanup*) and leaves the entry as it is; if it goes to a cloud service, the window says so first. It never
 pastes: that's Ctrl+V, where you want it.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
 borrows the clipboard for. The history stays on this PC, unencrypted, in `clipboard\`
 next to `drawer.exe`; Settings → Clipboard turns it off, sets how many copies to keep
-(500 by default; images up to 1 GB in all) and clears it. Pinned copies are never dropped.
+(500 by default; images up to 1 GB in all) and clears it. Copies you keep are never dropped.
 
 ## Dictation
 
@@ -199,7 +209,7 @@ after the same idle time as the cleanup model.
 **Languages:** English and other European languages. **Not Hebrew**: the model has no Hebrew letters at all,
 so Hebrew speech comes out as nothing or as nonsense in another alphabet.
 
-**The dictation history** (search for *Dictation history*, or the Dictation tab) keeps each dictation's
+**The dictation history** (search for *Dictation history*, or choose *Dictations* in the [History](#history)) keeps each dictation's
 raw and cleaned-up text and its recording, to copy, play or transcribe again. The recordings and texts
 stay on this PC, **unencrypted**, in `dictation\` next to `drawer.exe`. Settings → Dictation sets
 how many to keep (200) and clears them; `Ctrl+K` keeps one whatever the limit, also when they're cleared. Sound never leaves the PC; but if the cleanup engine is

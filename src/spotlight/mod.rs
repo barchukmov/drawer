@@ -3,8 +3,8 @@
 //! What finds and orders the results is `crate::search`; the sources it has are
 //! listed in `sources`. Here is what's seen of it: a [`view::ItemView`] draws an
 //! item's row (`view`, `views/`), picked by `Item::kind`. `bar` is the Search
-//! mode of the search window (`shell`), whose other mode is the clipboard
-//! history; `chrome` is the look they share.
+//! mode of the search window (`shell`), whose others are the History
+//! (`ui::history`) and Convert; `chrome` is the look they share.
 //!
 //! Search and Settings share one GPUI process
 //! (`drawer.exe --spotlight`), so GPUI never shares a thread with the tray's

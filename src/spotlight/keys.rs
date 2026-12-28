@@ -1,7 +1,7 @@
 //! What can be done with what's selected in Drawer's own windows (the search
-//! bar, the clipboard history, the dictations), and the keys for it.
+//! bar, the History), and the keys for it.
 //!
-//! Each window has a table of [`Row`]s. One entry there is all a command takes:
+//! Each has a table of [`Row`]s, the History one for each kind of row. One entry there is all a command takes:
 //! it's registered from it, so Settings lists it and it can have keys, and the
 //! window makes its offers from it, so it's in the menu or the toolbar, with its
 //! keys, exactly where it can be done.

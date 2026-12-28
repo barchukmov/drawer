@@ -19,15 +19,15 @@
 //! - then [`Chosen::step`] says what's the window's to do, and [`begin`] does
 //!   the rest.
 
-use super::{Entry, Row, Source};
+use super::{copies, said, Entry, Row, Source};
 use crate::base::messages::Mode;
 use crate::base::notices::Problem;
 use crate::bindings::Binding;
-use crate::clipboard::{store as clips, window as copies};
+use crate::clipboard::store as clips;
 use crate::core::commands::{Act, After, Meta, Offer};
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
-use crate::dictation::{store as dictations, window as said};
+use crate::dictation::store as dictations;
 use crate::settings::Settings;
 use crate::spotlight::keys::{self, Asks};
 use futures::FutureExt as _;
@@ -61,7 +61,7 @@ impl Now<'_> {
 }
 
 /// What can be done with the selected row, or without one. In the order of its
-/// own list's window, those of the window last.
+/// kind's table, those of the window last.
 pub fn offers(commands: &Registry, row: Option<&Row>, now: Now) -> Vec<Offer> {
     let mut all = Vec::new();
     let mut copy = None;
@@ -72,10 +72,6 @@ pub fn offers(commands: &Registry, row: Option<&Row>, now: Now) -> Vec<Offer> {
     }
     // Without a copy, that's only what is for the window.
     all.extend(keys::offers(commands, &copies::ROWS, &copies::Target::new(copy, now.cfg)));
-    if let Some(pin) = all.iter_mut().find(|o| o.meta.id == copies::PIN) {
-        // It isn't above the others here: it's kept, as a dictation is.
-        pin.label = Some(if row.is_some_and(Row::kept) { "Unkeep" } else { "Keep" }.into());
-    }
     all
 }
 
@@ -199,7 +195,7 @@ pub fn conflicts(commands: &Registry, copies: &[Binding], dictations: &[Binding]
 /// Whether a copy's command is to it what the dictation's is to that.
 fn same(copy: &str, dictation: &str) -> bool {
     let twins = copy.split_once(':').zip(dictation.split_once(':')).is_some_and(|(a, b)| a.1 == b.1);
-    twins || (copy, dictation) == (copies::PIN, said::KEEP)
+    twins || [(copies::PIN, said::KEEP), (copies::COPY_PLAIN, said::COPY_RAW)].contains(&(copy, dictation))
 }
 
 #[cfg(test)]
@@ -473,7 +469,7 @@ mod tests {
             assert_eq!(told, [("clipboard:copy-cleaned", "dictation:keep"), ("clipboard:next-type", "dictation:play"), ("clipboard:save", "dictation:again")]);
         }
         // The same thing on both is no clash.
-        for ids in [["clipboard:copy", "dictation:copy"], ["clipboard:pin", "dictation:keep"], ["clipboard:remove", "dictation:remove"]] {
+        for ids in [["clipboard:copy", "dictation:copy"], ["clipboard:pin", "dictation:keep"], ["clipboard:copy-plain", "dictation:copy-raw"], ["clipboard:remove", "dictation:remove"]] {
             let both = ids.map(|id| Binding { hotkey: key(CTRL, VK_J), item: item(id) });
             assert!(conflicts(&r, &both[..1], &both[1..]).is_empty(), "{ids:?}");
         }

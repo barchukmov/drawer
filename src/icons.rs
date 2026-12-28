@@ -247,8 +247,9 @@ mod tests {
     #[test]
     fn every_icon_used_is_bundled() {
         let sources = [
-            include_str!("clipboard/window.rs"),
-            include_str!("dictation/window.rs"),
+            include_str!("ui/history/copies.rs"),
+            include_str!("ui/history/pane.rs"),
+            include_str!("ui/history/said.rs"),
             include_str!("settings_ui/fields.rs"),
             include_str!("settings_ui/mod.rs"),
             include_str!("settings_ui/picker.rs"),

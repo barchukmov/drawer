@@ -1,6 +1,5 @@
 //! Tray icon and notifications.
 
-#[allow(dead_code)] // Until the one window over both histories shows it.
 pub(crate) mod history;
 pub(crate) mod list;
 

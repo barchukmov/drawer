@@ -1,26 +1,34 @@
-//! One History over the two lists, what was copied and what was dictated, for
-//! the window that shows both. Each list stays its own, with its own rules and
-//! its own thread that writes it; here they are only read, merged and filtered.
-//! No windows and no disk.
+//! One History over the two lists, what was copied and what was dictated. Each
+//! list stays its own, with its own rules and its own thread that writes it;
+//! here they are only read, merged and filtered. No windows and no disk in this
+//! file.
 //!
-//! What the window does with it, `list` being its `ui::list::List`:
+//! - [`pane`] is the search window's History mode, which shows both;
+//! - [`commands`] is what can be done with a row, and by which keys;
+//! - [`copies`] and [`said`] are what's particular to each kind of row: its
+//!   commands, how it looks, its preview; [`playback`] plays a recording.
+//!
+//! What the pane does with this, `list` being its `ui::list::List`:
 //!
 //! - it reads both lists on a worker, or the one that changed, and gives the
 //!   [`Snapshot`] each ([`copies`](Snapshot::copies), [`dictations`](Snapshot::dictations));
 //! - it shows them: `list.read(Ok(snapshot.rows()), change, |all| matching(all, filter, query))`,
 //!   then `list.warn` with [`problem`](Snapshot::problem), if there is one;
-//! - `change` is [`opened`] as it opens or the query changes, `Change::Refresh`
-//!   for news of a list, and [`filtered`] with another [`Filter`], which takes
+//! - `change` is [`opened`] as the query changes, [`Opening::change`] for news
+//!   of a list, and [`filtered`] with another [`Filter`], which takes
 //!   `list.arrange`;
-//! - what the user asks for goes to the list that has the entry: [`target`].
-//!   Keep is the clipboard's `Pin` and the dictations' `Keep`; Clear is the
-//!   clipboard's alone, and [`Snapshot::clearing`] says what it will do.
-//!
-//! What can be done with a row, and by which keys, is in [`commands`].
+//! - what the user asks for goes to the list that has the entry. Keep is the
+//!   clipboard's `Pin` and the dictations' `Keep`. Each list has a Clear of its
+//!   own, in Settings, and both leave what's kept.
 
 pub mod commands;
+pub mod copies;
+pub mod pane;
+mod playback;
+pub mod said;
 
 use super::list::Change;
+use crate::base::messages::Mode;
 use crate::clipboard::store as clips;
 use crate::collections::Record as _;
 use crate::core::content::{Body, Look, Origin};
@@ -57,11 +65,6 @@ impl Source {
     pub fn row_id(self, id: &str) -> String {
         format!("{}{id}", self.prefix())
     }
-}
-
-/// The list and the entry's id there, of a [`Row::id`].
-pub fn target(row_id: &str) -> Option<(Source, &str)> {
-    [Source::Clipboard, Source::Dictation].into_iter().find_map(|s| Some((s, row_id.strip_prefix(s.prefix()).filter(|id| !id.is_empty())?)))
 }
 
 /// An entry as its own list has it. Shared, as it's shown while the lists are
@@ -145,6 +148,7 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     All,
+    Copies,
     Text,
     Links,
     Files,
@@ -155,8 +159,9 @@ pub enum Filter {
 }
 
 /// In the order the window has them.
-pub const FILTERS: [(Filter, &str); 8] = [
+pub const FILTERS: [(Filter, &str); 9] = [
     (Filter::All, "All"),
+    (Filter::Copies, "Copies"),
     (Filter::Text, "Text"),
     (Filter::Links, "Links"),
     (Filter::Files, "Files"),
@@ -167,15 +172,46 @@ pub const FILTERS: [(Filter, &str); 8] = [
 ];
 
 impl Filter {
+    /// The one the History opens with. Its shortcuts are from when each list had
+    /// a window of its own, and still say which one is wanted.
+    pub fn of(mode: Mode) -> Filter {
+        if mode == Mode::Dictation { Filter::Dictations } else { Filter::Copies }
+    }
+
+    /// Whether what `mode` is for shows already, so its shortcut hides the
+    /// window. All of the filters but the dictations' show copies.
+    pub fn shows(self, mode: Mode) -> bool {
+        match mode {
+            Mode::Clipboard => self != Filter::Dictations,
+            Mode::Dictation => self == Filter::Dictations,
+            Mode::Search | Mode::Convert => false,
+        }
+    }
+
+    /// What to say if there's nothing of the kind. `dictate`: the keys to do so.
+    pub fn nothing(self, dictate: Option<&str>) -> String {
+        let nothing = match self {
+            Filter::All => "Nothing copied or dictated yet",
+            Filter::Copies => "Nothing copied yet",
+            Filter::Text => "No text copied yet",
+            Filter::Links => "No links copied yet",
+            Filter::Files => "No files copied yet",
+            Filter::Images => "No images copied yet",
+            Filter::Dictations => return dictate.map_or("Nothing dictated yet".into(), |keys| format!("Nothing dictated yet. Press {keys} to dictate.")),
+            Filter::ScreenText => "No text read from the screen yet",
+            Filter::Kept => "Nothing kept yet",
+        };
+        nothing.into()
+    }
+
     /// The one after it, and after the last the first.
     pub fn next(self) -> Filter {
         let at = FILTERS.iter().position(|f| f.0 == self).unwrap_or(0);
         FILTERS[(at + 1) % FILTERS.len()].0
     }
 
-    /// The kinds of copies are the clipboard window's. A dictation that couldn't
-    /// be saved is a copy, and the only one there is, so it's found with the
-    /// other dictations too.
+    /// A dictation that couldn't be saved is a copy, and the only one there is,
+    /// so it's found with the other dictations too.
     pub fn takes(self, row: &Row) -> bool {
         let content = match (self, &row.entry) {
             (Filter::All, _) => return true,
@@ -191,7 +227,7 @@ impl Filter {
             Filter::Images => matches!(content.body, Body::Image(_)),
             Filter::Dictations => content.origin == Origin::Dictation,
             Filter::ScreenText => content.origin == Origin::Screen,
-            Filter::All | Filter::Kept => true,
+            Filter::All | Filter::Copies | Filter::Kept => true,
         }
     }
 }
@@ -220,15 +256,42 @@ pub fn filtered(selected: Option<&Row>) -> Change {
     Change::Reset(selected.map(|row| row.id.clone()))
 }
 
-/// What Clear will do, for the user to agree to. Dictations aren't cleared with
-/// the History: there's a Clear of their own in Settings, which leaves the kept
-/// ones too.
+/// What the window still waits for since it opened: both lists, and its keys.
+/// Until then it shows what it had, and that may have changed.
+#[derive(Default)]
+pub struct Opening(Vec<Part>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Clearing {
-    /// So many copies go.
-    pub gone: usize,
-    /// So many stay, as they're kept.
-    pub kept: usize,
+pub enum Part {
+    List(Source),
+    Keys,
+}
+
+impl Opening {
+    pub const PARTS: [Part; 3] = [Part::List(Source::Clipboard), Part::List(Source::Dictation), Part::Keys];
+
+    pub fn begun() -> Opening {
+        Opening(Self::PARTS.into())
+    }
+
+    pub fn came(&mut self, part: Part) {
+        self.0.retain(|p| *p != part);
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// What a list that comes in now does to the selection: as the window opens
+    /// it's the first row that's selected, unless the user went to another.
+    pub fn change(&self, moved: bool) -> Change {
+        if self.is_over() || moved { Change::Refresh } else { opened() }
+    }
+
+    /// Whether a key for the selected row has to wait: the row isn't known yet.
+    pub fn waits(&self, moved: bool) -> bool {
+        !self.is_over() && !moved
+    }
 }
 
 /// Both lists as they were last read.
@@ -291,17 +354,20 @@ impl Snapshot {
         }
     }
 
+    /// Whether either list was read, or tried to.
+    pub fn is_read(&self) -> bool {
+        [&self.copies, &self.dictations].iter().any(|s| s.rows.is_some() || s.problem.is_some())
+    }
+
+    /// Whether there's a row with this [`Row::id`].
+    pub fn has(&self, id: &str) -> bool {
+        [&self.copies, &self.dictations].iter().any(|s| s.rows().iter().any(|r| r.id == id))
+    }
+
     /// What couldn't be read, for the user. It isn't for the log.
     pub fn problem(&self) -> Option<String> {
         let all: Vec<&str> = [&self.copies, &self.dictations].iter().filter_map(|s| s.problem.as_deref()).collect();
         (!all.is_empty()).then(|| all.join(" · "))
-    }
-
-    /// None if what's in the clipboard history isn't known now.
-    pub fn clearing(&self) -> Option<Clearing> {
-        let rows = self.copies.rows.as_ref().filter(|_| self.copies.problem.is_none())?;
-        let kept = rows.iter().filter(|r| r.kept()).count();
-        Some(Clearing { gone: rows.len() - kept, kept })
     }
 }
 
@@ -377,10 +443,6 @@ mod tests {
     #[test]
     fn an_id_names_the_list_too() {
         assert_eq!((Source::Clipboard.row_id("1-1"), Source::Dictation.row_id("1-1")), ("clipboard:1-1".into(), "dictation:1-1".into()));
-        assert_eq!((target("clipboard:1-1"), target("dictation:1-1")), (Some((Source::Clipboard, "1-1")), Some((Source::Dictation, "1-1"))));
-        for bad in ["", "1-1", "clipboard:", "dictation", "saved:1-1", "Clipboard:1-1"] {
-            assert_eq!(target(bad), None, "{bad}");
-        }
         assert_eq!(format!("{:?}", Row::from(copy("1-1", 5, "hush"))), "Row(clipboard:1-1)");
     }
 
@@ -418,6 +480,7 @@ mod tests {
         let found = |filter, query: &str| matching(&rows, filter, query).into_iter().map(|i| rows[i].id.as_str().replace("clipboard:", "c").replace("dictation:", "d")).collect::<Vec<_>>().join(" ");
         for (filter, ids) in [
             (Filter::All, "c9 c8 c7 c6 c5 c4 c3 d2 d1"),
+            (Filter::Copies, "c9 c8 c7 c6 c5 c4 c3"),
             (Filter::Text, "c9 c7 c6 c5"),
             (Filter::Links, "c8"),
             (Filter::Files, "c4"),
@@ -543,7 +606,7 @@ mod tests {
         s.snapshot.dictations(Ok(vec![dictation("2", 30, "d"), dictation("1", 15, "c")]));
         s.read(Change::Refresh);
         assert_eq!((s.on(), s.shown()), ("clipboard:1", vec!["dictation:2", "clipboard:2", "dictation:1", "clipboard:1"]));
-        assert_eq!((s.snapshot.problem().as_deref(), s.snapshot.clearing()), (Some("Copies unread"), None));
+        assert_eq!(s.snapshot.problem().as_deref(), Some("Copies unread"));
         s.snapshot.dictations(Err("Dictations unread".into()));
         s.read(Change::Refresh);
         assert_eq!((s.on(), s.shown().len(), s.snapshot.problem().as_deref()), ("clipboard:1", 4, Some("Copies unread · Dictations unread")));
@@ -552,9 +615,73 @@ mod tests {
         assert_eq!((s.snapshot.rows().len(), s.snapshot.problem()), (0, None));
         // Not read even once isn't empty either.
         let mut never = Snapshot::default();
-        assert_eq!(never.clearing(), None);
+        assert!(!never.is_read());
         never.copies(Err("Copies unread".into()));
-        assert_eq!((never.rows().len(), never.problem().is_some(), never.clearing()), (0, true, None));
+        assert_eq!((never.rows().len(), never.problem().is_some(), never.is_read()), (0, true, true));
+    }
+
+    /// The search window's modes are from when each list had a window.
+    #[test]
+    fn each_way_in_opens_its_filter() {
+        use crate::spotlight::sources::actions::mode_of;
+        for (id, mode, flag, filter) in [
+            ("action:clipboard", Mode::Clipboard, "--show-clipboard", Filter::Copies),
+            ("action:dictations", Mode::Dictation, "--show-dictation", Filter::Dictations),
+        ] {
+            assert_eq!((mode_of(id), mode.flag(), Filter::of(mode)), (Some(mode), flag, filter));
+            assert!(filter.shows(mode));
+        }
+        // From one to the other, it changes the filter; it doesn't hide.
+        assert!(!Filter::Copies.shows(Mode::Dictation) && !Filter::Dictations.shows(Mode::Clipboard));
+        for (filter, name) in FILTERS {
+            assert!(!(filter.shows(Mode::Clipboard) && filter.shows(Mode::Dictation)), "{name}");
+            assert!(![Mode::Search, Mode::Convert].iter().any(|m| filter.shows(*m)), "{name}");
+        }
+        assert_eq!(Filter::Dictations.nothing(Some("Ctrl+Alt+D")), "Nothing dictated yet. Press Ctrl+Alt+D to dictate.");
+        assert_eq!((Filter::Dictations.nothing(None), Filter::Copies.nothing(Some("x"))), ("Nothing dictated yet".into(), "Nothing copied yet".into()));
+    }
+
+    /// It opens on the rows of the last time, and something was copied since.
+    #[test]
+    fn a_key_waits_until_it_is_known_what_is_selected() {
+        let before = || snapshot(vec![copy("2", 20, "c2"), copy("1", 10, "c1")], vec![dictation("1", 15, "d1")]);
+        let newer = || Ok(vec![copy("3", 30, "c3"), copy("2", 20, "c2"), copy("1", 10, "c1")]);
+        let come = |s: &mut Shown, o: &mut Opening, part| {
+            let change = o.change(s.list.cursor.moved());
+            o.came(part);
+            s.read(change);
+        };
+        let [copies, said, keys] = Opening::PARTS;
+        for order in [[copies, said, keys], [keys, said, copies], [said, copies, keys]] {
+            let (mut s, mut o) = (Shown::new(before(), Filter::All), Opening::begun());
+            assert_eq!(s.on(), "clipboard:2");
+            for part in order {
+                assert!(o.waits(s.list.cursor.moved()), "{part:?}");
+                if part == copies {
+                    s.snapshot.copies(newer());
+                }
+                come(&mut s, &mut o, part);
+            }
+            assert!(o.is_over() && !o.waits(false));
+            assert_eq!(s.on(), "clipboard:3");
+            // From now on it stays on its entry.
+            s.snapshot.copies(Ok(vec![copy("4", 40, "c4"), copy("3", 30, "c3")]));
+            s.read(o.change(s.list.cursor.moved()));
+            assert_eq!(s.on(), "clipboard:3");
+        }
+        // The user went to one meanwhile: that's the one.
+        let (mut s, mut o) = (Shown::new(before(), Filter::All), Opening::begun());
+        s.select("dictation:1");
+        assert!(!o.waits(s.list.cursor.moved()));
+        s.snapshot.copies(newer());
+        come(&mut s, &mut o, copies);
+        assert_eq!(s.on(), "dictation:1");
+        // It can't be read: that's an answer too.
+        let mut o = Opening::begun();
+        s.snapshot.copies(Err("Copies unread".into()));
+        Opening::PARTS.into_iter().for_each(|p| come(&mut s, &mut o, p));
+        assert!(o.is_over());
+        assert_eq!((s.on(), s.shown().len()), ("dictation:1", 4));
     }
 
     struct Temp(PathBuf);
@@ -564,45 +691,146 @@ mod tests {
         }
     }
 
-    /// From the lists on disk: Keep, trimming, Clear, and what's selected then.
-    #[test]
-    fn clearing_the_history_takes_the_copies_that_are_not_kept() {
-        let t = Temp(std::env::temp_dir().join(format!("drawer-test-one-history-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&t.0);
-        let (clips_dir, said_dir) = (t.0.join("clipboard"), t.0.join("dictation"));
-        let mut copies = Collection::open(clips_dir.clone(), Copies).unwrap();
-        let mut said = Collection::open(said_dir.clone(), dictations::Dictations).unwrap();
-        for text in ["a", "b", "c"] {
-            copies.copied(Copied::Text { text: text.into(), html: None, rtf: None }, "Zed".into(), None).outcome.whole().unwrap();
-            said.recorded(dictation(&said.new_id(), 1, text), None).outcome.whole().unwrap();
+    /// Both lists on disk, in folders of the test's, and three entries in each.
+    struct Lists {
+        copies: Collection<Copies>,
+        said: Collection<dictations::Dictations>,
+        t: Temp,
+    }
+
+    impl Lists {
+        fn new(name: &str) -> Lists {
+            let t = Temp(std::env::temp_dir().join(format!("drawer-test-one-history-{name}-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&t.0);
+            let mut lists = Lists::open(t);
+            for text in ["a", "b", "c"] {
+                lists.copy(text, None);
+                lists.dictate(text, None);
+            }
+            lists
         }
-        let read = |s: &mut Snapshot| {
-            s.copies(clips::read(&clips_dir));
-            s.dictations(dictations::read(&said_dir));
-        };
-        let (pin, keep) = (copies.entries()[1].id.clone(), said.entries()[2].id.clone());
-        Copies::run(&mut copies, Edit::Pin, &pin).outcome.whole().unwrap();
-        said.keep(&keep, true).outcome.whole().unwrap();
 
+        fn open(t: Temp) -> Lists {
+            let copies = Collection::open(t.0.join("clipboard"), Copies).unwrap();
+            let said = Collection::open(t.0.join("dictation"), dictations::Dictations).unwrap();
+            Lists { copies, said, t }
+        }
+
+        /// Drawer was closed and started again.
+        fn again(self) -> Lists {
+            let Lists { copies, said, t } = self;
+            drop((copies, said));
+            Lists::open(t)
+        }
+
+        fn copy(&mut self, text: &str, limit: Option<usize>) {
+            self.copies.copied(Copied::Text { text: text.into(), html: None, rtf: None }, "Zed".into(), limit).outcome.whole().unwrap();
+        }
+
+        fn dictate(&mut self, text: &str, limit: Option<usize>) {
+            let new = dictation(&self.said.new_id(), 1, text);
+            self.said.recorded(new, limit).outcome.whole().unwrap();
+        }
+
+        /// As the window reads them.
+        fn read(&self, s: &mut Snapshot) {
+            s.copies(clips::read(&self.t.0.join("clipboard")));
+            s.dictations(dictations::read(&self.t.0.join("dictation")));
+        }
+    }
+
+    #[test]
+    fn what_is_kept_stays_after_a_restart_trimming_and_clear() {
+        let mut lists = Lists::new("kept");
+        let (pin, keep) = (lists.copies.entries()[1].id.clone(), lists.said.entries()[2].id.clone());
+        Copies::run(&mut lists.copies, Edit::Pin, &pin).outcome.whole().unwrap();
+        lists.said.keep(&keep, true).outcome.whole().unwrap();
+        let (pin, keep) = (Source::Clipboard.row_id(&pin), Source::Dictation.row_id(&keep));
+
+        let mut lists = lists.again();
         let mut s = Snapshot::default();
-        read(&mut s);
+        lists.read(&mut s);
         let mut s = Shown::new(s, Filter::Kept);
-        assert_eq!(s.shown(), [Source::Clipboard.row_id(&pin), Source::Dictation.row_id(&keep)]);
+        assert_eq!(s.shown(), [pin.as_str(), &keep]);
         s.filter(Filter::All);
-        s.select(&Source::Dictation.row_id(&keep));
-        // Both lists are at their limits, and the kept one isn't in the way.
-        said.recorded(dictation(&said.new_id(), 2, "d"), Some(1)).outcome.whole().unwrap();
-        read(&mut s.snapshot);
+        s.select(&keep);
+        // Both lists are at their limits, and the kept ones aren't in the way.
+        lists.dictate("d", Some(1));
+        lists.copy("d", Some(1));
+        lists.read(&mut s.snapshot);
         s.read(Change::Refresh);
-        assert_eq!((s.on(), s.list.len()), (Source::Dictation.row_id(&keep).as_str(), 5));
+        assert_eq!((s.on(), s.list.len()), (keep.as_str(), 4));
 
-        let clearing = s.snapshot.clearing().unwrap();
-        assert_eq!(clearing, Clearing { gone: 2, kept: 1 });
-        let cleared = copies.clear().outcome.whole().unwrap();
-        assert_eq!((cleared.gone, cleared.kept), (clearing.gone, clearing.kept));
-        read(&mut s.snapshot);
+        // Clear, of each list, in Settings.
+        let gone = lists.copies.clear().outcome.whole().unwrap();
+        assert_eq!((gone.gone, gone.kept), (1, 1));
+        lists.read(&mut s.snapshot);
         s.read(Change::Refresh);
-        assert_eq!((s.on(), s.list.len()), (Source::Dictation.row_id(&keep).as_str(), 3));
-        assert_eq!(said.entries().len(), 2);
+        assert_eq!((s.on(), s.list.len()), (keep.as_str(), 3));
+        lists.said.clear().outcome.whole().unwrap();
+        let lists = lists.again();
+        lists.read(&mut s.snapshot);
+        s.read(Change::Refresh);
+        let mut left = s.shown();
+        left.sort();
+        assert_eq!((s.on(), left), (keep.as_str(), vec![pin.as_str(), &keep]));
+    }
+
+    /// The text of a dictation goes on the clipboard, which the clipboard history
+    /// watches.
+    #[test]
+    fn a_dictation_is_there_once_and_the_same_text_copied_is_another() {
+        use crate::platform::fake;
+        for saved in [true, false] {
+            let mut lists = Lists::new(&format!("once-{saved}"));
+            if saved {
+                lists.dictate("Send it.", None);
+            }
+            crate::dictation::session::pasted("Send it.", saved);
+            assert_eq!(fake::text().as_deref(), Some("Send it."));
+            crate::clipboard::notice(&mut lists.copies, "Zed");
+            let mut s = Snapshot::default();
+            lists.read(&mut s);
+            let mut s = Shown::new(s, Filter::All);
+            s.query = "send it.";
+            for (filter, rows) in [(Filter::All, 1), (Filter::Dictations, 1), (Filter::Copies, usize::from(!saved))] {
+                s.filter(filter);
+                assert_eq!(s.list.len(), rows, "{filter:?}, saved: {saved}");
+            }
+            if saved {
+                // It goes by who put it there, never by what it says.
+                fake::copies(fake::OTHER, "Send it.");
+                crate::clipboard::notice(&mut lists.copies, "Zed");
+                lists.read(&mut s.snapshot);
+                s.filter(Filter::All);
+                s.read(Change::Refresh);
+                assert_eq!(s.list.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_is_told_and_the_other_goes_on() {
+        let mut lists = Lists::new("damaged");
+        let mut s = Snapshot::default();
+        lists.read(&mut s);
+        let mut s = Shown::new(s, Filter::All);
+        for (folder, says) in [("dictation", "Could not read the dictations"), ("clipboard", "Could not read the clipboard history")] {
+            let file = lists.t.0.join(folder).join("history.jsonl");
+            let whole = std::fs::read(&file).unwrap();
+            std::fs::write(&file, "not a list").unwrap();
+            if folder == "dictation" {
+                lists.copy("new", None);
+            }
+            lists.read(&mut s.snapshot);
+            s.read(Change::Refresh);
+            let why = s.snapshot.problem().unwrap();
+            assert!(why.starts_with(says) && !why.contains(" · "), "{why}");
+            // The one it couldn't read has the rows it had.
+            assert_eq!(s.list.len(), 7);
+            std::fs::write(&file, whole).unwrap();
+        }
+        lists.read(&mut s.snapshot);
+        assert_eq!(s.snapshot.problem(), None);
     }
 }

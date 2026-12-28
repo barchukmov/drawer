@@ -1,5 +1,5 @@
 //! The look the modes of the search window share: the frame, the header with
-//! the query box, the rows, the footer, and the histories'
+//! the query box, the rows, the footer, and the History's
 //! list beside a preview. A mode fills these in; it doesn't style its own.
 
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
@@ -61,11 +61,12 @@ pub fn body(list: AnyElement, preview: Option<AnyElement>, cx: &App) -> Div {
         .child(div().flex_1().h_full().min_w_0().children(preview))
 }
 
-/// The two histories have a fixed frame. Only Clipboard adds a filter strip.
-pub fn history(top: Div, filters: Option<Div>, list: AnyElement, preview: Option<AnyElement>, bottom: Div, cx: &App) -> Div {
+/// The History has a fixed frame, with a strip of filters.
+pub fn history(top: Div, filters: Div, list: AnyElement, preview: Option<AnyElement>, bottom: Div, cx: &App) -> Div {
     frame(cx)
         .child(top)
-        .when_some(filters, |d, filters| d.child(line(cx)).child(filters))
+        .child(line(cx))
+        .child(filters)
         .child(line(cx))
         .child(body(list, preview, cx))
         .child(line(cx))
