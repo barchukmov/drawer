@@ -136,6 +136,8 @@ pub struct Watch {
     still: Option<Arc<RenderImage>>,
     /// What ffprobe says; none yet, or an error.
     info: Option<Result<Info, String>>,
+    /// Resolved off the window thread, alongside the probe for this file.
+    ffmpeg: Option<PathBuf>,
     player: Option<Player>,
     frame: Option<Arc<RenderImage>>,
     /// Where it stopped, to go on from.
@@ -149,6 +151,7 @@ pub struct Watch {
     _probe: Option<Task<()>>,
     _news: Option<Task<()>>,
     _seek: Option<Task<()>>,
+    seek_generation: u64,
 }
 
 impl Watch {
@@ -157,6 +160,7 @@ impl Watch {
             file: None,
             still: None,
             info: None,
+            ffmpeg: None,
             player: None,
             frame: None,
             at: 0.,
@@ -167,6 +171,7 @@ impl Watch {
             _probe: None,
             _news: None,
             _seek: None,
+            seek_generation: 0,
         }
     }
 
@@ -188,8 +193,14 @@ impl Watch {
         }
         self._probe = Some(cx.spawn(async move |this, cx| {
             // This task goes when another file shows, and ffprobe with it.
-            let info = media::probe_apart(file).await.unwrap_or_else(|_| Err("Could not start ffprobe".into()));
+            let locate = cx.background_executor().spawn(async { crate::programs::FFMPEG.locate().ok() });
+            let info = media::probe_apart(file.clone()).await.unwrap_or_else(|_| Err("Could not start ffprobe".into()));
+            let ffmpeg = locate.await;
             let _ = this.update(cx, |this, cx| {
+                if this.file() != Some(&file) {
+                    return;
+                }
+                this.ffmpeg = ffmpeg;
                 this.info = Some(info.map_err(|e| crate::base::redact::text(&e.to_string())));
                 this.at = this.edit().trim.map_or(0., |t| t.0);
                 cx.notify();
@@ -199,7 +210,9 @@ impl Watch {
 
     /// Stops, and lets go of the file.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        (self._probe, self._news, self._seek, self.player) = (None, None, None, None);
+        self.cancel_seek();
+        self.ffmpeg = None;
+        (self._probe, self._news, self.player) = (None, None, None);
         (self.file, self.info, self.at, self.hold) = (None, None, 0., None);
         for old in [self.still.take(), self.frame.take()].into_iter().flatten() {
             cx.drop_image(old, None);
@@ -280,6 +293,7 @@ impl Watch {
 
     /// Plays, or pauses.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.cancel_seek();
         let (from, to) = self.range();
         let outside = self.at < from - 0.05 || to > 0. && self.at >= to - 0.05;
         match &self.player {
@@ -291,6 +305,7 @@ impl Watch {
     }
 
     pub fn pause(&mut self, cx: &mut Context<Self>) {
+        self.cancel_seek();
         if let Some(p) = &self.player {
             p.pause(true);
             cx.notify();
@@ -298,15 +313,14 @@ impl Watch {
     }
 
     fn play(&mut self, from: f64, cx: &mut Context<Self>) {
-        let (Some(file), Some(info)) = (self.file.clone(), self.info().cloned()) else { return };
-        let Ok(ffmpeg) = crate::programs::FFMPEG.locate() else { return };
+        let (Some(file), Some(info), Some(ffmpeg)) = (self.file.as_ref(), self.info(), self.ffmpeg.as_ref()) else { return };
         let k = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() }.max(96) as f32 / 96.;
         let source = Source { video: info.video.as_ref().map(|v| (v.width, v.height)), fps: info.video.as_ref().map_or(0., |v| v.fps), audio: info.audio.is_some(), length: info.length };
         let news = Arc::new(Mutex::new(News::default()));
         let (tx, mut rx) = mpsc::channel::<()>(1);
         let put = news.clone();
         self.at = from;
-        self.player = Some(Player::play(&ffmpeg, &file, source, from, ((AREA.0 * k) as u32, (AREA.1 * k) as u32), move |e| {
+        self.player = Some(Player::play(ffmpeg, file, source, from, ((AREA.0 * k) as u32, (AREA.1 * k) as u32), move |e| {
             let mut n = put.lock().unwrap_or_else(|p| p.into_inner());
             match e {
                 Event::Frame { width, height, bgra } => n.frame = Some((width, height, bgra)),
@@ -349,20 +363,35 @@ impl Watch {
             // ends by itself.
             (self.player, self.at) = (None, self.range().0);
             if let Err(e) = end {
-                crate::log!("media playback failed");
+                super::edits::log("media playback failed");
                 self.info = Some(Err(crate::base::redact::text(&e)));
             }
         }
         cx.notify();
     }
 
+    fn cancel_seek(&mut self) {
+        self._seek = None;
+        self.seek_generation = self.seek_generation.wrapping_add(1);
+    }
+
+    fn current_seek(&self, file: &PathBuf, generation: u64) -> bool {
+        self.file() == Some(file) && self.seek_generation == generation
+    }
+
     /// Goes to `at` once the mouse rests, playing on if it played.
     fn seek(&mut self, at: f64, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else { return };
+        self.cancel_seek();
+        let generation = self.seek_generation;
         self.at = at;
         let playing = self.playing();
         self._seek = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(70)).await;
             let _ = this.update(cx, |this, cx| {
+                if !this.current_seek(&file, generation) {
+                    return;
+                }
                 let at = this.at;
                 this.play(at, cx);
                 if let Some(p) = this.player.as_ref().filter(|_| !playing) {
@@ -604,6 +633,19 @@ mod tests {
     }
 
     const NONE: Edges = Edges { left: false, top: false, right: false, bottom: false };
+
+    #[test]
+    fn a_delayed_seek_only_plays_the_current_file_and_position() {
+        let mut watch = super::Watch::new(true);
+        let first = std::path::PathBuf::from("first.mp4");
+        watch.file = Some(first.clone());
+        let generation = watch.seek_generation;
+        assert!(watch.current_seek(&first, generation));
+        watch.cancel_seek();
+        assert!(!watch.current_seek(&first, generation));
+        watch.file = Some("second.mp4".into());
+        assert!(!watch.current_seek(&first, watch.seek_generation));
+    }
 
     #[test]
     fn frames_are_dragged_within_the_picture() {

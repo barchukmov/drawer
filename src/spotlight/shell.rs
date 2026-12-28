@@ -261,7 +261,8 @@ impl Shell {
         if mode == self.mode && (!active || self.shows(mode, cx)) {
             return;
         }
-        crate::log!("search window: {:?} → {mode:?}", self.mode);
+        let from = self.mode;
+        cx.background_executor().spawn(async move { crate::log!("search window: {from:?} → {mode:?}") }).detach();
         self.pane().closed(window, cx);
         self.mode = mode;
         if active {
@@ -309,7 +310,8 @@ impl Shell {
     fn asked(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let h = super::find();
         let shown = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) } != 0 && window.is_window_active();
-        crate::log!("search window asked for {mode:?}: showing {:?}", shown.then_some(self.mode));
+        let current = shown.then_some(self.mode);
+        cx.background_executor().spawn(async move { crate::log!("search window asked for {mode:?}: showing {current:?}") }).detach();
         if shown && self.shows(mode, cx) {
             super::hide();
             return false;
@@ -399,8 +401,8 @@ pub fn run(show: Option<Mode>) {
         });
         cx.spawn(async move |cx| {
             // A request before the window is there would be dropped below.
-            if let Err(e) = opening.await {
-                crate::log!("search window: could not open: {e:#}");
+            if opening.await.is_err() {
+                super::edits::log("search window: could not open");
                 return;
             }
             if show.is_some() {
@@ -419,7 +421,9 @@ pub fn run(show: Option<Mode>) {
                 }
             }
             let timer = cx.background_executor().clone();
-            say_ready(|| to_tray(&ToTray::WindowReady), || timer.timer(Duration::from_secs(1))).await;
+            cx.background_executor().spawn(async move {
+                say_ready(|| to_tray(&ToTray::WindowReady), || timer.timer(Duration::from_secs(1))).await;
+            }).await;
             // The tray's shortcuts. The window shows after the mode switched,
             // outside the update: GPUI draws it as it shows.
             while let Some(request) = asked.next().await {
