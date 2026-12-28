@@ -92,6 +92,19 @@ impl Origin {
     }
 }
 
+/// A program's name.
+impl From<String> for Origin {
+    fn from(name: String) -> Origin {
+        Origin::app(name)
+    }
+}
+
+impl From<&str> for Origin {
+    fn from(name: &str) -> Origin {
+        Origin::app(name.into())
+    }
+}
+
 /// What can be told from the text alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Look {

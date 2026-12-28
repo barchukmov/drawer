@@ -66,7 +66,7 @@ impl Handles for Notes {
             Do::Show if c.get(id).is_some() => Change::none(()),
             Do::Show => Change::refused(Refusal::Missing),
             Do::Remove => c.remove(id),
-            Do::Clear => c.clear(),
+            Do::Clear => c.clear().map(|_| ()),
         }
     }
 }
@@ -263,7 +263,7 @@ fn a_failed_save_changes_nothing() {
             failed(&|c| add_full(c, "b", Some(1)).map(|_| ())); // it would push `a` out
             failed(&|c| c.update(&a, |n| n.text = "x".into()));
             failed(&|c| c.remove(&a));
-            failed(&|c| c.clear());
+            failed(&|c| c.clear().map(|_| ()));
         }
         // The system's own no.
         let t = temp(&format!("held-{name}"));
@@ -383,7 +383,7 @@ fn a_file_in_use_keeps_its_entry_or_goes_later() {
     whole(&c, &["b", "a"]);
     // The rest of a clear is done and shown, and the user hears of it.
     let change = c.clear();
-    assert!(matches!(change, Change { outcome: Outcome::Partial((), Refusal::SomeInUse(1)), refresh: true }));
+    assert!(matches!(change, Change { outcome: Outcome::Partial(Cleared { gone: 1, kept: 0, busy: 0, in_use: 1 }, Refusal::SomeInUse(1)), refresh: true }));
     whole(&c, &["a"]);
     assert!(!names(&t.0).iter().any(|n| n.starts_with(&b)));
     // None of it is done: that's no change.
@@ -462,7 +462,7 @@ fn a_damaged_list_is_left_alone() {
             Some(n) => matches!(why, Refusal::Damaged(l) if *l == n),
             None => matches!(why, Refusal::List(_)), // not text
         };
-        for change in [c.remove(&a), c.clear(), c.update(&a, |_| panic!()), c.add(Note::new("1-1", ""), Some(1))] {
+        for change in [c.remove(&a), c.clear().map(|_| ()), c.update(&a, |_| panic!()), c.add(Note::new("1-1", ""), Some(1))] {
             assert!(change.refresh && change.outcome.problem().is_some_and(check), "{change:?}");
         }
         assert!(check(&c.reload().unwrap_err()) && check(&read::<Notes>(&t.0).unwrap_err()));
@@ -486,7 +486,7 @@ fn a_list_gone_meanwhile_is_not_begun_again() {
     fs::rename(list(&t.0), &moved).unwrap();
     let files = names(&t.0);
     for c in [&mut opened_before, &mut c, &mut opened_after] {
-        for change in [c.remove(&a), c.clear(), add_full(c, "new", Some(1)).map(|_| ())] {
+        for change in [c.remove(&a), c.clear().map(|_| ()), add_full(c, "new", Some(1)).map(|_| ())] {
             assert!(matches!(change, Change { outcome: Outcome::Refused(Refusal::Lost), refresh: true }));
         }
         assert!(matches!(c.reload(), Err(Refusal::Lost)));
@@ -650,7 +650,7 @@ fn only_a_known_limit_trims() {
     whole(&c, &["7", "0"]);
     assert_eq!(names(&t.0).len(), 1 + 2 * 2);
     // Clearing leaves it, removing doesn't.
-    c.clear().outcome.whole().unwrap();
+    assert_eq!(c.clear().outcome.whole().unwrap(), Cleared { gone: 1, kept: 1, ..Default::default() });
     whole(&c, &["0"]);
     c.remove(&ids[0]).outcome.whole().unwrap();
     whole(&c, &[]);
@@ -661,7 +661,7 @@ fn only_a_known_limit_trims() {
     c.update(&a, |n| n.busy = true).outcome.whole().unwrap();
     assert!(matches!(c.remove(&a).outcome, Outcome::Refused(Refusal::Busy)));
     add_full(&mut c, "b", Some(1)).outcome.whole().unwrap();
-    c.clear().outcome.whole().unwrap();
+    assert_eq!(c.clear().outcome.whole().unwrap(), Cleared { gone: 1, busy: 1, ..Default::default() });
     whole(&c, &["a"]);
 }
 

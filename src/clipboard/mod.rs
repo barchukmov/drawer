@@ -13,6 +13,7 @@ pub mod store;
 pub mod window;
 
 use crate::actions::Ctx;
+use crate::clip::Made;
 pub use crate::base::messages::ClipboardVerb as Do;
 use crate::base::messages::{changed, to_tray, List, Mode, Request, ToTray, MAX_WAITING, WM_CLIPBOARD_ASKED};
 use crate::base::notices::{Kind as Toast, Problem};
@@ -47,11 +48,32 @@ fn open_store() -> Result<(), Refusal> {
     HISTORY.open(store::dir(), Copies, || changed(List::Clipboard))?.wait().whole()
 }
 
+/// Where a copy came from. `ours`: as what Drawer put it there, if it did.
+fn origin(ours: Option<Record>, app: impl FnOnce() -> String) -> Origin {
+    match ours {
+        Some(Record::Made(Made::Screen)) => Origin::Screen,
+        Some(Record::Made(Made::Dictation)) => Origin::Dictation,
+        Some(Record::Made(Made::Cleaned)) => Origin::Cleaned,
+        Some(Record::History | Record::Kept | Record::Private) => store::DRAWER.into(),
+        None => app().into(),
+    }
+}
+
 /// Puts a copy in the history. For the thread that watches the clipboard.
-fn record(new: Copied, app: String) -> Result<(), Refusal> {
+fn record(new: Copied, ours: Option<Record>, app: impl FnOnce() -> String) -> Result<(), Refusal> {
+    let from = origin(ours, app);
     // The limit once it's its turn: an import before it may have raised it.
-    let add = |s: &mut Store| s.copied(new, app, settings::get().clipboard_limit());
+    let add = |s: &mut Store| s.copied(new, from, settings::get().clipboard_limit());
     HISTORY.worker()?.change(add).wait().whole()
+}
+
+/// What the thread that watches the clipboard does with what's on it now, which
+/// `app` put there if Drawer didn't.
+#[cfg(test)]
+pub(crate) fn notice(s: &mut Store, app: &str) {
+    if let Some((new, ours)) = capture::to_keep(crate::platform::fake::TRAY) {
+        s.copied(new, origin(ours, || app.into()), None).outcome.whole().unwrap();
+    }
 }
 
 /// The tray can keep servicing messages while the store commits.
