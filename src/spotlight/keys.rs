@@ -176,6 +176,11 @@ pub fn set_current(list: Vec<Binding>) {
     *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = list;
 }
 
+#[cfg(test)]
+pub fn current() -> Vec<Binding> {
+    CURRENT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 /// The command `hotkey` is for in the window of `place`, or what to say if that
 /// one is missing.
 pub fn pressed(place: Place, hotkey: Hotkey) -> Option<Result<Command, Problem>> {

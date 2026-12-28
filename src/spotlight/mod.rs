@@ -454,6 +454,32 @@ pub fn hide_window(h: HWND) {
 mod tests {
     use super::*;
 
+    /// Whoever ends last, and however many: the keys are those of the settings that
+    /// were read last, and so are the settings.
+    #[test]
+    fn the_keys_are_those_of_the_settings_in_use() {
+        use crate::bindings::Binding;
+        use crate::settings::{self, Hotkey, Settings};
+        let key = |n: u64| Binding { hotkey: Hotkey { mods: 0, vk: n as u32 }, item: crate::core::refs::ItemRef { source: "a".into(), id: "a".into(), title: "a".into() } };
+        let with = |n: u64| Settings { search_bindings: vec![key(n)], ..Settings::default() };
+        let last = std::thread::scope(|s| {
+            let readers: Vec<_> = (0..8).map(|_| s.spawn(|| (0..500).map(|_| {
+                let since = settings::turn();
+                use_shortcuts(since, Some(with(since)));
+                since
+            }).max())).collect();
+            readers.into_iter().filter_map(|r| r.join().unwrap()).max().unwrap()
+        });
+        let vks = |all: Vec<Binding>| all.iter().map(|b| b.hotkey.vk).collect::<Vec<_>>();
+        let latest = vks(with(last).window_bindings());
+        assert!(latest.contains(&(last as u32)));
+        assert_eq!((vks(settings::get().window_bindings()), vks(keys::current())), (latest.clone(), latest.clone()));
+        // If they can't be read, the last that could stay.
+        use_shortcuts(settings::turn(), None);
+        assert_eq!(vks(keys::current()), latest);
+        settings::set(Settings::default());
+    }
+
     #[test]
     fn what_is_asked_before_it_is_ready_waits_for_that() {
         let (search, settings) = (ToWindow::Toggle(control::Mode::Search), ToWindow::Settings(None));

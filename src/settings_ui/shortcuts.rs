@@ -142,18 +142,19 @@ fn set_shortcut(item: &ItemRef, h: Hotkey, window: &mut Window, cx: &mut App) ->
         return false;
     }
     let items = items_of(registry::shared(), cfg(cx), item);
-    let Some(taken) = super::commit(cx, |s| bind(s, h, items)) else { return false };
-    if !taken.is_empty() {
-        let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), settings::titles(&taken), item.title);
-        window.push_notification(Notification::warning(crate::base::redact::text(&msg)), cx);
-    }
-    true
+    let (title, handle) = (item.title.clone(), window.window_handle());
+    super::commit(cx, move |s| bind(s, h, items.clone()), move |taken, cx| {
+        if !taken.is_empty() {
+            let msg = format!("{} was the shortcut for {}; now it's for {title}.", settings::describe(h), settings::titles(&taken));
+            let _ = handle.update(cx, |_, window, cx| window.push_notification(Notification::warning(crate::base::redact::text(&msg)), cx));
+        }
+    })
 }
 
 /// The shortcut goes, and with it the programs it was off in (on saving).
 fn remove_shortcut(item: &ItemRef, cx: &mut App) {
     let items = items_of(registry::shared(), cfg(cx), item);
-    update(cx, |s| items.iter().for_each(|i| s.unbind(i)));
+    update(cx, move |s| items.iter().for_each(|i| s.unbind(i)));
 }
 
 fn on_record_key(item: &ItemRef, ks: &Keystroke, window: &mut Window, cx: &mut App) {
@@ -317,10 +318,16 @@ fn hotkey_row(row: Row) -> SettingItem {
             .child(div().text_sm().truncate().child(title.clone()))
             .when(missing, |d| d.child(div().text_xs().text_color(cx.theme().muted_foreground).child(says_gone(&item).unwrap_or(MISSING))))
             .children(clash(registry::shared(), s, &item).map(|why| div().text_xs().text_color(cx.theme().warning).child(why)))
-            .children(chips(off, "Enable in this program", move |exe, _, cx| update(cx, |s| remove_rule(&mut s.shortcuts_off, &chip_id, exe)), cx));
+            .children(chips(off, "Enable in this program", move |exe, _, cx| {
+                let (id, exe) = (chip_id.clone(), exe.to_string());
+                update(cx, move |s| remove_rule(&mut s.shortcuts_off, &id, &exe));
+            }, cx));
         let disable = tool("off-add", "ban", "Disable while a program is focused").on_click(move |_, window, cx| {
             let id = add_id.clone();
-            picker::pick_program(window, cx, move |exe, _, cx| update(cx, |s| add_rule(&mut s.shortcuts_off, &id, &exe)));
+            picker::pick_program(window, cx, move |exe, _, cx| {
+                let id = id.clone();
+                update(cx, move |s| add_rule(&mut s.shortcuts_off, &id, &exe));
+            });
         });
         let remove = tool("hotkey-rm", "x", "Remove the shortcut").on_click(move |_, _, cx| remove_shortcut(&gone, cx));
         if !takes_key {

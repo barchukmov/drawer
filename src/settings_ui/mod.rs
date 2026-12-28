@@ -20,22 +20,86 @@ mod tools;
 
 use crate::base::messages::{find_tray, to_tray, SendResult, ToTray, NOT_APPLIED};
 use crate::features::saved::Listed;
-use crate::settings::{self, Settings};
+use crate::settings::Settings;
 use crate::spotlight::control::Page;
 use gpui_kit::component::{
     setting::{SelectIndex, Settings as SettingsPanel, SettingsState},
     v_flex, ActiveTheme as _, Theme,
 };
 use gpui_kit::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The window's title, used to find and focus it.
 pub const TITLE: &str = "Drawer Settings";
 
-struct Current(Settings, Option<String>);
+/// What the window shows of the settings. A change shows at once, and is saved
+/// and told to the tray off this thread (`edits`), one after another.
+struct Current {
+    /// With the changes that are still to be saved.
+    shown: Settings,
+    /// As they were last read or saved.
+    saved: Settings,
+    warning: Option<String>,
+    /// How many changes are still to be saved.
+    waiting: usize,
+    /// What went wrong with one while others were waiting.
+    wrong: Option<String>,
+    /// Which window's: one that was closed may still have changes to be saved.
+    window: u64,
+}
 impl Global for Current {}
 
+impl Current {
+    fn new(s: Settings, warning: Option<String>) -> Current {
+        static WINDOWS: AtomicU64 = AtomicU64::new(0);
+        Current { shown: s.clone(), saved: s, warning, waiting: 0, wrong: None, window: WINDOWS.fetch_add(1, Ordering::Relaxed) }
+    }
+
+    /// Shows a change that is now to be saved, unless it can't be made.
+    fn ask<T>(&mut self, change: impl Fn(&mut Settings) -> Result<T, String>) -> bool {
+        let mut s = self.shown.clone();
+        match change(&mut s) {
+            Ok(_) => {
+                self.shown = s;
+                self.waiting += 1;
+                true
+            }
+            Err(e) => {
+                self.warning = Some(not_saved(&e));
+                if self.waiting > 0 {
+                    self.wrong = self.warning.clone(); // stays after they're saved
+                }
+                false
+            }
+        }
+    }
+
+    /// The next change was saved, maybe with a warning, or wasn't. After the last
+    /// one the window shows what's in the file, whatever it showed before.
+    fn came(&mut self, now: Result<(Settings, Option<String>), String>) {
+        let wrong = match now {
+            Ok((s, warning)) => {
+                self.saved = s;
+                warning
+            }
+            Err(e) => Some(not_saved(&e)),
+        };
+        if wrong.is_some() {
+            (self.warning, self.wrong) = (wrong.clone(), wrong);
+        }
+        self.waiting -= 1;
+        if self.waiting == 0 {
+            (self.shown, self.warning) = (self.saved.clone(), self.wrong.take());
+        }
+    }
+}
+
+fn not_saved(why: &str) -> String {
+    format!("Change not saved. {why}")
+}
+
 fn cfg(cx: &App) -> &Settings {
-    &cx.global::<Current>().0
+    &cx.global::<Current>().shown
 }
 
 /// How a saved change of the settings reaches the tray, in every process
@@ -61,41 +125,56 @@ fn unconfirmed(answer: SendResult) -> Option<String> {
     }
 }
 
-fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Option<T> {
-    let (recorded, warned) = (cfg(cx).clip_history, cx.global::<Current>().1.is_some());
-    let confirm = |s: &Settings| warned || s.clip_history != recorded;
-    let result = match settings::edit_confirmed(confirm, change) {
-        Ok((settings, value, told)) => {
-            let warning = if confirm(&settings) { unconfirmed(told) } else { told.or_warn(NOT_APPLIED) };
-            show(settings, warning, cx);
-            Some(value)
-        }
-        Err(e) => {
-            crate::log!("settings change failed"); // `e` may name a saved item
-            cx.global_mut::<Current>().1 = Some(format!("Change not saved. {e}"));
-            None
-        }
-    };
-    cx.refresh_windows();
-    result
-}
-
-/// The shortcuts of saved items get the names those have now: the file has the
-/// ones from when each was set.
-fn show(mut settings: Settings, warning: Option<String>, cx: &mut App) {
-    let now = texts::now(cx);
-    for b in &mut settings.bindings {
-        if let Some(t) = now.of_ref(&b.item.id) {
-            b.item.title = t.name.clone();
-        }
+/// Changes the settings: what's shown at once, then those in the file as they are
+/// by then. `done` gets what `change` did there, once it's saved. False if it can't
+/// be made.
+fn commit<T: Send + 'static>(cx: &mut App, change: impl Fn(&mut Settings) -> Result<T, String> + Send + 'static, done: impl FnOnce(T, &mut App) + 'static) -> bool {
+    let now = cx.global_mut::<Current>();
+    let (recorded, warned, window) = (now.shown.clip_history, now.warning.is_some(), now.window);
+    let made = now.ask(&change);
+    retitle(cx);
+    if !made {
+        crate::spotlight::edits::log("settings change failed"); // why may name a saved item
+        return false;
     }
-    cx.set_global(Current(settings, warning));
+    let confirm = move |s: &Settings| warned || s.clip_history != recorded;
+    let saving = crate::spotlight::edits::change_settings(confirm, change);
+    cx.spawn(async move |cx| {
+        let saved = saving.await.map(|(s, value, told)| {
+            let warning = if confirm(&s) { unconfirmed(told) } else { told.or_warn(NOT_APPLIED) };
+            (s, warning, value)
+        });
+        cx.update(|cx| {
+            let (now, value) = match saved {
+                Ok((s, warning, value)) => (Ok((s, warning)), Some(value)),
+                Err(e) => (Err(e), None),
+            };
+            if cx.try_global::<Current>().is_some_and(|c| c.window == window) {
+                cx.global_mut::<Current>().came(now);
+                retitle(cx);
+            } else if let Some(why) = now.map_or_else(|e| Some(not_saved(&e)), |(_, warning)| warning) {
+                crate::spotlight::edits::tell(&why);
+            }
+            if let Some(value) = value {
+                done(value, cx);
+            }
+        });
+    })
+    .detach();
+    true
 }
 
-/// Once other saved items are shown.
+/// Once other settings or other saved items are shown: the shortcuts of saved items
+/// get the names those have now. The file has the ones from when each was set.
 fn retitle(cx: &mut App) {
-    if let Some(Current(settings, warning)) = cx.try_global::<Current>() {
-        show(settings.clone(), warning.clone(), cx);
+    if let Some(Current { shown, .. }) = cx.try_global::<Current>() {
+        let mut bindings = shown.bindings.clone();
+        for b in &mut bindings {
+            if let Some(t) = texts::now(cx).of_ref(&b.item.id) {
+                b.item.title = t.name.clone();
+            }
+        }
+        cx.global_mut::<Current>().shown.bindings = bindings;
     }
     cx.refresh_windows();
 }
@@ -105,8 +184,8 @@ pub fn saved_changed(listed: Option<Listed>, cx: &mut App) {
     texts::changed(listed, None, cx);
 }
 
-fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
-    commit(cx, |s| Ok(f(s)));
+fn update(cx: &mut App, f: impl Fn(&mut Settings) + Send + 'static) {
+    commit(cx, move |s| Ok(f(s)), |(), _| ());
 }
 
 /// The panel's state (page shown, its search), to bring a row into view.
@@ -134,7 +213,7 @@ impl Render for SettingsView {
             .size_full()
             .bg(cx.theme().background)
             .child(title_bar::title_bar(window, cx))
-            .children(cx.global::<Current>().1.clone().into_iter().chain(texts::problems(cx)).map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
+            .children(cx.global::<Current>().warning.clone().into_iter().chain(texts::problems(cx)).map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
             .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(200.)).pages(pages)))
             // Last, so it paints once every row has been drawn.
             .child(shortcuts::watch_recording())
@@ -155,21 +234,13 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         let _ = handle.update(cx, |_, window, _| window.activate_window());
         return Task::ready(());
     }
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(920.), px(640.)), cx)),
-        titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: None }),
-        ..Default::default()
-    };
-    let opening = open_window(options, cx, move |window, cx| {
+    let show = move |read: Result<Settings, String>, window: &mut Window, cx: &mut App| {
         window.set_window_title(TITLE);
         Theme::sync_system_appearance(Some(window), cx);
         window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
-        cx.set_global(match settings::try_load() {
-            Ok(s) => {
-                settings::set(s.clone());
-                Current(s, None)
-            }
-            Err(e) => Current(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing defaults. Recording state unknown."))),
+        cx.set_global(match read {
+            Ok(s) => Current::new(s, None),
+            Err(e) => Current::new(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing defaults. Recording state unknown."))),
         });
         let keys = shortcuts::init(window.window_handle().window_id(), cx);
         search::init(cx);
@@ -194,8 +265,18 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
             .detach();
             SettingsView { panel, _keys: keys }
         })
-    });
-    cx.spawn(async move |_| {
+    };
+    let read = crate::spotlight::edits::settings();
+    cx.spawn(async move |cx| {
+        let read = read.await;
+        let opening = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(920.), px(640.)), cx)),
+                titlebar: Some(TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: None }),
+                ..Default::default()
+            };
+            open_window(options, cx, move |window, cx| show(read, window, cx))
+        });
         if opening.await.is_err() {
             crate::log!("Could not open Settings");
         }
@@ -235,6 +316,40 @@ mod tests {
     }
 
     #[test]
+    fn a_change_shows_at_once_and_ends_as_the_file_has_it() {
+        use super::{Current, Settings};
+        let with = |keep: u32, dictation: u32| Settings { clip_keep: keep, dictation_keep: dictation, ..Settings::default() };
+        let keep = |n: u32| move |s: &mut Settings| { s.clip_keep = n; Ok(()) };
+        let sees = |c: &Current| (c.shown.clip_keep, c.shown.dictation_keep, c.warning.clone());
+        let mut now = Current::new(with(100, 7), None);
+        // Typed faster than it's saved: what was typed last stays shown.
+        assert!(now.ask(keep(1)) && now.ask(keep(12)));
+        assert_eq!(sees(&now), (12, 7, None));
+        now.came(Ok((with(1, 7), None)));
+        assert_eq!(sees(&now), (12, 7, None));
+        // Another window changed the other meanwhile.
+        now.came(Ok((with(12, 8), None)));
+        assert_eq!(sees(&now), (12, 8, None));
+
+        // One that isn't saved is told of, and isn't shown as if it was.
+        assert!(now.ask(keep(13)));
+        now.came(Err("The disk is full.".into()));
+        assert_eq!(sees(&now), (12, 8, Some("Change not saved. The disk is full.".into())));
+        // Also if a later one is; then the next clears it.
+        assert!(now.ask(keep(14)) && now.ask(|s| { s.dictation_keep = 9; Ok(()) }));
+        now.came(Err("The disk is full.".into()));
+        now.came(Ok((with(12, 9), None)));
+        assert_eq!(sees(&now), (12, 9, Some("Change not saved. The disk is full.".into())));
+        assert!(now.ask(keep(15)));
+        now.came(Ok((with(15, 9), None)));
+        assert_eq!(sees(&now), (15, 9, None));
+
+        // One that can't be made changes nothing, and there's nothing to wait for.
+        assert!(!now.ask(|s| { s.clip_keep = 1; Err::<(), _>("No such key.".to_string()) }));
+        assert_eq!((sees(&now), now.waiting), ((15, 9, Some("Change not saved. No such key.".into())), 0));
+    }
+
+    #[test]
     #[ignore = "opens a window"]
     fn draws_programs() {
         use super::*;
@@ -259,7 +374,7 @@ mod tests {
             std::fs::create_dir_all(&saved_dir).unwrap();
             std::fs::write(saved_dir.join("items.jsonl"), crate::collections::to_text::<crate::saved_texts::store::Saved>(items, &saved_dir).unwrap()).unwrap();
             let wrong = Settings { seven_zip: r"C:\gone\7zG.exe".into(), ..Settings::default() };
-            cx.set_global(Current(wrong, None));
+            cx.set_global(Current::new(wrong, None));
             let made = std::rc::Rc::new(std::cell::RefCell::new(None));
             let put = made.clone();
             open_window(options, cx, move |window, cx| {
@@ -290,7 +405,7 @@ mod tests {
                 shot("wrong.png");
                 // As if changed on the tool's own page.
                 cx.update(|cx| {
-                    cx.global_mut::<Current>().0.seven_zip = String::new();
+                    cx.global_mut::<Current>().shown.seven_zip = String::new();
                     cx.refresh_windows();
                 });
                 wait(1500).await;

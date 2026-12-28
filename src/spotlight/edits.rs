@@ -1,4 +1,4 @@
-//! What the search bar and Settings → Search read and write in the user's files,
+//! What the search bar and Settings read and write in the user's files,
 //! and look up on the disk. All file work is on one thread, in the order it was
 //! asked for, so no window waits for a disk and a second Ctrl+P comes after the
 //! first. What was asked for is done also if its window closes, or Drawer quits
@@ -20,7 +20,7 @@ use crate::features::saved::{name_in_file, still_there};
 use crate::saved_texts::now as saved_now;
 use crate::search::item::Item;
 use crate::search::registry::Sources;
-use crate::settings::{describe, Hotkey};
+use crate::settings::{describe, Hotkey, Settings};
 use futures::future::BoxFuture;
 use futures::FutureExt as _;
 use std::future::Future;
@@ -317,6 +317,29 @@ pub fn reset_ranks() -> BoxFuture<'static, Went<Option<PathBuf>>> {
 
 pub fn clear_recent() -> BoxFuture<'static, Went<()>> {
     ask(&LINE, "settings: the recent searches could not be cleared", || Went { result: super::recent::clear(), lists: None })
+}
+
+/// The settings as they are once what was asked for before is saved.
+pub fn settings() -> impl Future<Output = Result<Settings, String>> {
+    let read = LINE.run(|| {
+        let since = crate::settings::turn();
+        let s = crate::settings::try_load()?;
+        crate::settings::set_read(s.clone(), since);
+        Ok(s)
+    });
+    async { read.await.unwrap_or_else(|e| Err(e.text)) }
+}
+
+/// [`edit_confirmed`](crate::settings::edit_confirmed), in line.
+pub fn change_settings<T: Send + 'static>(
+    confirm: impl Fn(&Settings) -> bool + Send + 'static,
+    change: impl FnOnce(&mut Settings) -> Result<T, String> + Send + 'static,
+) -> impl Future<Output = Result<(Settings, T, SendResult), String>> {
+    let done = LINE.run(move || {
+        // What went wrong may name a saved item.
+        crate::settings::edit_confirmed(confirm, change).inspect_err(|_| crate::log!("settings change failed"))
+    });
+    async { done.await.unwrap_or_else(|e| Err(e.text)) }
 }
 
 /// Why something wasn't done, by the tray, as the window it was asked in is gone.

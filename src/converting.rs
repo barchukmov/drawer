@@ -8,7 +8,7 @@ use crate::pdf::{self, Split};
 use crate::core::content::size_text;
 use crate::tasks::{self, Finished, Task};
 use crate::base::notices::{Button, Problem};
-use crate::media::{self, Info};
+use crate::media;
 use crate::programs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -162,6 +162,7 @@ fn each_file(jobs: &[Job], task: &Task, convert: &dyn Fn(&Job, &mut dyn FnMut(u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::Info;
     use crate::base::notices::TaskId;
     use crate::convert::{Format, Goal, Size};
     use crate::platform::process::fake::{until, Owner, Tool, LIMIT};
@@ -317,8 +318,8 @@ mod tests {
     fn canceled_after_the_last_file_it_is_done() {
         let dir = Folder::new("late");
         let job = |n: &str| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None };
-        for (jobs, end) in [(vec![job("a.mkv")], Ok("a.mp4")), (vec![job("b.mkv"), job("c.mkv")], Err("Canceled"))] {
-            let (_, ended) = as_task("late", move |task, cancel| {
+        for (name, jobs, end) in [("late one", vec![job("a.mkv")], Ok("a.mp4")), ("late two", vec![job("b.mkv"), job("c.mkv")], Err("Canceled"))] {
+            let (_, ended) = as_task(name, move |task, cancel| {
                 each_file(&jobs, task, &|job, _| {
                     let made = job.file.with_extension("mp4");
                     std::fs::write(&made, "made").unwrap();

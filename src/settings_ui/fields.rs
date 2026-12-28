@@ -13,8 +13,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 type Get<T> = fn(&Settings) -> T;
@@ -37,19 +39,19 @@ pub fn number_field(title: &'static str, max: f64, get: Get<u64>, set: Set<u64>)
         SettingField::number_input(
             NumberFieldOptions { min: 0., max, step: if max > 1000. { 50. } else { 1. } },
             move |cx| get(cfg(cx)) as f64,
-            move |v, cx| update(cx, |s| set(s, v.max(0.).round() as u64)),
+            move |v, cx| update(cx, move |s| set(s, v.max(0.).round() as u64)),
         ),
     )
 }
 
 /// An input bound to a setting, kept under `key` so typing isn't reset.
-pub(super) fn bound_input(key: String, value: String, empty: &'static str, masked: bool, set: impl Fn(&mut Settings, String) + 'static, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+pub(super) fn bound_input(key: String, value: String, empty: &'static str, masked: bool, set: Set<String>, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx).masked(masked).placeholder(empty).default_value(value));
         let sub = cx.subscribe(&input, move |_, input, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
                 let v = input.read(cx).value().trim().to_string();
-                update(cx, |s| set(s, v));
+                update(cx, move |s| set(s, v.clone()));
             }
         });
         (input, sub)
@@ -66,6 +68,49 @@ pub fn secret_field(title: &'static str, get: fn(&Settings) -> &Secret, set: Set
             Input::new(&input).aria_label(title).mask_toggle().w_80()
         }),
     )
+}
+
+/// What the disk, or Windows, says about something a row shows.
+struct Looked {
+    now: Option<Rc<dyn Any>>,
+    at: Instant,
+    looking: bool,
+}
+
+#[derive(Default)]
+struct Looks(HashMap<&'static str, Looked>);
+impl Global for Looks {}
+
+/// What `look` gives, off this thread: at first, and again now and then while a row
+/// shows it. None while that's not known yet.
+pub fn looked<T: Clone + PartialEq + Send + 'static>(what: &'static str, look: fn() -> T, cx: &mut App) -> Option<T> {
+    let seen = cx.default_global::<Looks>().0.entry(what).or_insert_with(|| Looked { now: None, at: Instant::now(), looking: false });
+    let now = seen.now.as_ref().and_then(|n| n.downcast_ref::<T>()).cloned();
+    if !seen.looking && (now.is_none() || seen.at.elapsed() > Duration::from_secs(3)) {
+        (seen.looking, seen.at) = (true, Instant::now());
+        let (at, before) = (seen.at, now.clone());
+        let looking = cx.background_executor().spawn(async move { look() });
+        cx.spawn(async move |cx| {
+            let now = looking.await;
+            cx.update(|cx| {
+                // Not if it was changed meanwhile.
+                let Some(seen) = cx.default_global::<Looks>().0.get_mut(what).filter(|s| s.at == at) else { return };
+                let changed = before.as_ref() != Some(&now);
+                *seen = Looked { now: Some(Rc::new(now)), at: Instant::now(), looking: false };
+                if changed {
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+    }
+    now
+}
+
+/// The row's own button changed it: it's looked at again.
+pub fn look_again(what: &'static str, cx: &mut App) {
+    cx.default_global::<Looks>().0.remove(what);
+    cx.refresh_windows();
 }
 
 /// What was last found for a program in the list, kept while its row shows.
@@ -155,7 +200,7 @@ pub fn program_field(p: &'static Program) -> SettingItem {
                     }
                     // set_value doesn't emit Change, so store it ourselves
                     target.update(cx, |st, cx| st.set_value(path.clone(), window, cx));
-                    update(cx, |s| (p.set)(s, path));
+                    update(cx, move |s| (p.set)(s, path.clone()));
                 });
             });
             h_flex()

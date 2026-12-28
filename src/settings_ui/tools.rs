@@ -1,6 +1,6 @@
 //! The pages of Drawer's tools, one each.
 
-use super::fields::{button_row, number_field, program_field, secret_field, text_field};
+use super::fields::{button_row, look_again, looked, number_field, program_field, secret_field, text_field};
 use super::{cfg, update};
 use crate::base::messages::{to_tray, ToTray};
 use crate::icons::icon;
@@ -12,10 +12,14 @@ use gpui_kit::component::{
     notification::Notification,
     switch::Switch,
     setting::{SettingField, SettingGroup, SettingItem, SettingPage},
-    WindowExt as _,
+    Disableable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+/// What `looked` looks at.
+const ADMIN: &str = "admin";
+const STARTUP: &str = "startup";
 
 /// What Clear does, said before it does.
 const CLEARS: &str = "What you kept stays. All other copies, dictations and their recordings are deleted, and can't be brought back.";
@@ -37,19 +41,26 @@ pub fn history(cx: &App) -> SettingPage {
         button_row(Button::new("clear-history").outline().label("Clear history…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
                 dialog.confirm().title("Clear the History?").description(CLEARS).ok_text("Clear").on_ok(|_, window, cx| {
-                    // The same for both, if the tray is gone.
-                    let mut problems = clear_history();
-                    problems.dedup();
-                    for e in problems {
-                        window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
-                    }
+                    let asked = cx.background_executor().spawn(async { clear_history() });
+                    window
+                        .spawn(cx, async move |cx| {
+                            // The same for both, if the tray is gone.
+                            let mut problems = asked.await;
+                            problems.dedup();
+                            let _ = cx.update(|window, cx| {
+                                for e in problems {
+                                    window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
+                                }
+                            });
+                        })
+                        .detach();
                     true
                 })
             });
         }))
     });
     let entries = SettingGroup::new().items([
-        SettingItem::new("Remember what's copied", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, |s| s.clip_history = v))),
+        SettingItem::new("Remember what's copied", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, move |s| s.clip_history = v))),
         number_field("Copies to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
         number_field("Dictations to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32),
         clear.keywords(["Clear history", "clipboard", "dictations", "recordings"]),
@@ -59,7 +70,7 @@ pub fn history(cx: &App) -> SettingPage {
 
 pub fn dictation() -> SettingPage {
     SettingPage::new("Dictation").icon(icon("mic")).groups([
-        SettingGroup::new().item(SettingItem::new("Clean up dictated text", SettingField::switch(|cx| cfg(cx).dictation_clean, |v, cx| update(cx, |s| s.dictation_clean = v)))),
+        SettingGroup::new().item(SettingItem::new("Clean up dictated text", SettingField::switch(|cx| cfg(cx).dictation_clean, |v, cx| update(cx, move |s| s.dictation_clean = v)))),
         SettingGroup::new().title("Speech engine").items([
             program_field(&programs::SPEECH_ENGINE),
             program_field(&programs::SPEECH_MODEL),
@@ -88,7 +99,7 @@ pub fn cleanup() -> SettingPage {
                 // Which texts leave the PC has to show in the choice itself.
                 vec![("auto".into(), "Auto (cloud for Hebrew)".into()), ("fluid".into(), "Local model only".into()), ("cloud".into(), "Cloud only".into())],
                 |cx| cfg(cx).engine.name().into(),
-                |v: SharedString, cx| update(cx, |s| s.engine = Engine::ALL.into_iter().find(|e| e.name() == v.as_ref()).unwrap_or(Engine::Auto)),
+                |v: SharedString, cx| update(cx, move |s| s.engine = Engine::ALL.into_iter().find(|e| e.name() == v.as_ref()).unwrap_or(Engine::Auto)),
             ),
         )]),
         SettingGroup::new().title("Local model").items([
@@ -111,9 +122,10 @@ pub fn ocr() -> SettingPage {
         text_field("Languages", "Detected automatically", |s| s.vision_langs.clone(), |s, v| s.vision_langs = v),
         number_field("Monthly limit", 1_000_000., |s| s.vision_limit as u64, |s, v| s.vision_limit = v as u32),
         SettingItem::new("Used this month", SettingField::render(|_, _, cx| {
-            div().text_sm().child(match crate::ocr::used_this_month() {
-                Ok(n) => format!("{n} / {}", cfg(cx).vision_limit),
-                Err(_) => "Usage unavailable".into(),
+            div().text_sm().child(match looked("vision", || crate::ocr::used_this_month().ok(), cx) {
+                Some(Some(n)) => format!("{n} / {}", cfg(cx).vision_limit),
+                Some(None) => "Usage unavailable".into(),
+                None => String::new(),
             })
         })),
     ])])
@@ -136,7 +148,7 @@ fn admin_setup(window: &mut Window, cx: &mut App, remove: bool) {
                     Err(e) if e == "Cancelled" => {}
                     Err(e) => window.push_notification(Notification::error(crate::base::redact::text(&e)), cx),
                 }
-                window.refresh();
+                look_again(ADMIN, cx);
             });
         })
         .detach();
@@ -168,8 +180,8 @@ pub fn open_here() -> SettingPage {
         // Its buttons say whether it's set up.
         SettingItem::new(
             "Open as administrator without a prompt",
-            SettingField::render(|_, _, _| {
-                let status = crate::elevate::status();
+            SettingField::render(|_, _, cx| {
+                let Some(status) = looked(ADMIN, crate::elevate::status, cx) else { return h_flex() };
                 let setup = Button::new("admin-setup")
                     .outline()
                     .label(if status == Status::Off { "Set up…" } else { "Set up again…" })
@@ -197,13 +209,22 @@ pub fn drawer() -> SettingPage {
     let quit = SettingItem::render(|_, _, _| button_row(Button::new("quit").outline().label("Quit Drawer").on_click(|_, window, _| ask_and_close(&ToTray::Quit, window))));
     let start = SettingItem::new(
         "Start with Windows",
-        SettingField::render(|_, _, _| {
-            Switch::new("startup").accessibility_label("Start with Windows").checked(crate::startup::enabled()).on_click(|on, window, cx| {
-                if let Err(e) = crate::startup::set(*on) {
-                    crate::log!("could not change startup registration");
-                    window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
-                }
-                window.refresh();
+        SettingField::render(|_, _, cx| {
+            let now = looked(STARTUP, crate::startup::enabled, cx);
+            Switch::new("startup").accessibility_label("Start with Windows").checked(now == Some(true)).disabled(now.is_none()).on_click(|on, window, cx| {
+                let on = *on;
+                let set = cx.background_executor().spawn(async move { crate::startup::set(on).inspect_err(|_| crate::log!("could not change startup registration")) });
+                window
+                    .spawn(cx, async move |cx| {
+                        let set = set.await;
+                        let _ = cx.update(|window, cx| {
+                            if let Err(e) = set {
+                                window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
+                            }
+                            look_again(STARTUP, cx);
+                        });
+                    })
+                    .detach();
             })
         }),
     );

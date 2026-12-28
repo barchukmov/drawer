@@ -453,27 +453,36 @@ impl Settings {
     }
 }
 
-/// What this process goes by, and how often that was set.
+/// What this process goes by. Each change and each reading of the file has a
+/// number of its own, in the order they began.
 #[derive(Default)]
 struct Current {
     settings: Option<Settings>,
-    turn: u64,
+    /// Whose the settings are.
+    of: u64,
+    last: u64,
 }
 
 impl Current {
     fn set(&mut self, s: Settings) {
         crate::base::redact::set([&s.vision_key.0, &s.gemini_key.0, &s.anthropic_key.0]);
-        (self.settings, self.turn) = (Some(s), self.turn + 1);
+        (self.settings, self.of) = (Some(s), self.turn());
+    }
+
+    fn turn(&mut self) -> u64 {
+        self.last += 1;
+        self.last
     }
 
     fn set_read(&mut self, s: Settings, since: u64) {
-        if self.turn == since {
+        if self.of < since {
             self.set(s);
+            self.of = since;
         }
     }
 }
 
-static CURRENT: Mutex<Current> = Mutex::new(Current { settings: None, turn: 0 });
+static CURRENT: Mutex<Current> = Mutex::new(Current { settings: None, of: 0, last: 0 });
 
 pub fn get() -> Settings {
     CURRENT.lock().unwrap().settings.clone().unwrap_or_default()
@@ -485,11 +494,11 @@ pub fn set(s: Settings) {
 
 /// To take before the file is read on another thread: see [`set_read`].
 pub fn turn() -> u64 {
-    CURRENT.lock().unwrap().turn
+    CURRENT.lock().unwrap().turn()
 }
 
-/// Sets what was read from the file, unless they were set `since` that began:
-/// the user may have changed one meanwhile, which `s` doesn't have.
+/// Sets what was read from the file, unless they were changed `since` that began,
+/// or read by one that began later: `s` may not have what the user changed.
 pub fn set_read(s: Settings, since: u64) {
     CURRENT.lock().unwrap().set_read(s, since);
 }
@@ -911,19 +920,22 @@ mod tests {
         let with = |keep: u32| Settings { clip_keep: keep, ..Settings::default() };
         let mut now = Current::default();
         let has = |now: &Current| now.settings.as_ref().map(|s| s.clip_keep);
-        let since = now.turn;
+        let since = now.turn();
         now.set_read(with(100), since);
         assert_eq!(has(&now), Some(100));
 
-        let (first, second) = (now.turn, now.turn);
+        let (first, second) = (now.turn(), now.turn());
         now.set(with(200));
         now.set_read(with(100), first);
         assert_eq!(has(&now), Some(200));
-        // Nor does one that began before another read did.
-        let third = now.turn;
-        now.set_read(with(300), third);
+        // Nor does one that began before another read did, whichever ends first.
+        let (third, fourth, fifth) = (now.turn(), now.turn(), now.turn());
         now.set_read(with(100), second);
+        now.set_read(with(300), fourth);
+        now.set_read(with(100), third);
         assert_eq!(has(&now), Some(300));
+        now.set_read(with(400), fifth);
+        assert_eq!(has(&now), Some(400));
     }
 
     /// A setting that takes one declaration, and nothing else, to be read and written.
