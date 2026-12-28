@@ -110,6 +110,10 @@ fn main() {
         ask_running(ToTray::Quit);
         return;
     }
+    // One that's quitting takes no request, and has its files until it's gone.
+    if messages::is_quitting(messages::find_tray()) {
+        update::wait_for_old(|| !messages::find_tray().is_null());
+    }
     let settings = has("--settings") || has("--settings-ui");
     if settings {
         // open the running instance's settings window, or start and open it
@@ -140,13 +144,18 @@ fn main() {
     if has(update::AFTER_UPDATE) {
         update::wait_for_old(|| !messages::find_tray().is_null());
     }
-    if !messages::find_tray().is_null() {
+    // This one's until its process has ended. One that just quit may still be
+    // ending, and of several that waited for that, one goes on.
+    let only = if messages::find_tray().is_null() { platform::process::others::only("DrawerTray", std::time::Duration::from_secs(5)) } else { None };
+    if only.is_none() {
         log!("already running");
         if open_settings {
             ask_running(ToTray::OpenSettings);
         }
         return;
     }
+
+    std::mem::forget(only); // Windows lets go of it, once no thread of ours runs any more
 
     // Before anything reads the settings, or can write a file.
     let moved = saved_texts::migration::at_startup(|dir| platform::process::others::wait_until_alone(dir, std::time::Duration::from_secs(10), spotlight::close));

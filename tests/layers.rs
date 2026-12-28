@@ -119,6 +119,7 @@ const LAYERS: &[(&str, Layer)] = &[
     ("zoom", Features),
     ("clipboard", Features),
     ("clipboard::copyq", Features),
+    ("clipboard::imports", Features),
     ("dictation", Features),
     ("dictation::engine", Features),
     ("dictation::session", Features),

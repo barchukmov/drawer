@@ -6,6 +6,7 @@ use super::picture::Picture;
 use super::store::Copied;
 use crate::clip;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows_sys::Win32::System::DataExchange::*;
@@ -21,6 +22,11 @@ const MAX_FORMATTED: usize = 4 << 20;
 
 pub const CF_DIB: u32 = 8;
 pub const CF_HDROP: u32 = 15;
+
+/// Drawer quits: what's copied from then on is none of its business.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+/// The window that hears of copies, once there's one.
+static WATCH: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     /// A copy that isn't Drawer borrowing the clipboard, not read yet.
@@ -46,6 +52,10 @@ pub fn start() {
             crate::log!("can't watch the clipboard (error {})", GetLastError());
             return;
         }
+        WATCH.store(hwnd as isize, Ordering::SeqCst);
+        if stopped() {
+            return; // too early for `stop` to reach the window
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             DispatchMessageW(&msg);
@@ -56,8 +66,28 @@ pub fn start() {
     }
 }
 
+/// From any thread: no copy is kept after this, also if a program is just
+/// handing one over. Doesn't wait for that.
+pub fn stop() {
+    STOPPED.store(true, Ordering::SeqCst);
+    let watch = WATCH.load(Ordering::SeqCst) as HWND;
+    if !watch.is_null() {
+        unsafe { PostMessageW(watch, WM_CLOSE, 0, 0) };
+    }
+}
+
+fn stopped() -> bool {
+    STOPPED.load(Ordering::SeqCst)
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_CLIPBOARDUPDATE | WM_TIMER if stopped() => 0,
+        WM_DESTROY => {
+            RemoveClipboardFormatListener(hwnd);
+            PostQuitMessage(0);
+            0
+        }
         WM_CLIPBOARDUPDATE => {
             if !clip::borrowed() && clip::seq() != clip::restored() {
                 FRESH.set(true);
@@ -79,7 +109,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let from = if fresh { FROM.take() } else { source_exe() };
             if crate::settings::get().clip_history {
-                if let Some((copied, ours)) = to_keep(hwnd) {
+                // Reading may take a while, and Drawer have quit meanwhile.
+                if let Some((copied, ours)) = to_keep(hwnd).filter(|_| !stopped()) {
                     if let Err(why) = super::record(copied, ours, || app_name(&from)) {
                         crate::log!("could not save clipboard entry: {why:?}");
                     }
@@ -238,6 +269,25 @@ mod tests {
         assert_eq!(dropped_files(&drop_files(&files)), files);
         assert!(dropped_files(&[1, 2, 3]).is_empty());
         assert!(dropped_files(&[0xFF; 20]).is_empty());
+    }
+
+    /// Nothing reads the clipboard once Drawer begins to quit, whatever is still
+    /// to finish. No other test sends these messages.
+    #[test]
+    fn a_copy_made_as_drawer_quits_is_not_noticed() {
+        use crate::platform::fake::{self, OTHER, TRAY};
+        let hear = || {
+            fake::copies(OTHER, "mine");
+            unsafe { wndproc(TRAY, WM_CLIPBOARDUPDATE, 0, 0) };
+            FRESH.get()
+        };
+        assert!(hear());
+        stop(); // before it's read
+        fake::at(fake::next_open(1), || panic!("it was read"));
+        unsafe { wndproc(TRAY, WM_TIMER, 1, 0) };
+        FRESH.set(false);
+        assert!(!hear());
+        STOPPED.store(false, Ordering::SeqCst);
     }
 
     #[test]

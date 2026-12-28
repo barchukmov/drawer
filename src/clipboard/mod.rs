@@ -2,6 +2,7 @@
 //!
 //! - `capture` notices copies, on a thread of the tray's process;
 //! - `store` is the list and its files (`picture` scales the images, `hash` tells what was copied before);
+//! - `imports` brings another program's over (`copyq`), on a thread of its own;
 //! - `ui::history` shows it, with the dictations, and asks the tray ([`ask`])
 //!   for anything that changes the list or the clipboard: the tray alone writes
 //!   the list.
@@ -9,6 +10,7 @@
 pub mod capture;
 pub mod copyq;
 mod hash;
+mod imports;
 pub mod picture;
 pub mod store;
 
@@ -23,13 +25,14 @@ use crate::core::delivery::{self, deliver, Baseline, Record, To, Why};
 use crate::core::formats::Formats;
 use crate::core::steps;
 use crate::core::text::{Stage, TextStep};
-use crate::platform::wait::{background, pump_until, receive};
+use crate::platform::wait::{background, receive};
 use crate::saved_texts::{self, SavedId, SavedItem};
 use crate::{settings, spotlight, ui};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 use store::{Copied, Copies, Edit, Store};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -43,8 +46,10 @@ static HISTORY: Owned<Copies> = Owned::new();
 /// What to say of what the history was asked for, on the tray's thread: toasts
 /// are its own.
 static NEWS: Mutex<Vec<(String, Toast)>> = Mutex::new(Vec::new());
-/// Imports that aren't done yet, the running one included.
-static IMPORTS: AtomicUsize = AtomicUsize::new(0);
+static IMPORTS: imports::Imports = imports::Imports::new();
+/// How long quitting waits for an import at most. Less than a Drawer that starts
+/// meanwhile waits for this one to be gone (`update::wait_for_old`).
+const QUIT_MS: u64 = 10_000;
 
 thread_local! {
     /// What needs the clipboard, on the tray's thread, oldest first.
@@ -136,15 +141,17 @@ pub(crate) fn asked_of(history: &Owned<Copies>, tray: HWND, request: Request<Do>
 }
 
 /// From any thread: the tray shows it as soon as it can.
-fn tell(tray: HWND, text: String, kind: Toast) {
+pub(crate) fn tell(tray: HWND, text: String, kind: Toast) {
     NEWS.lock().unwrap_or_else(|p| p.into_inner()).push((text, kind));
     wake(tray);
 }
 
-/// In the tray, whatever else it's doing.
-pub fn show_news() {
+/// In the tray, whatever else it's doing. Whether there was any.
+pub fn show_news() -> bool {
     let news = std::mem::take(&mut *NEWS.lock().unwrap_or_else(|p| p.into_inner()));
+    let any = !news.is_empty();
     news.into_iter().for_each(|(text, kind)| ui::notify(text, kind));
+    any
 }
 
 fn wake(tray: HWND) -> bool {
@@ -297,11 +304,11 @@ fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: 
 /// Brings CopyQ's history over. False if it won't be done.
 fn start_import(tray: HWND, history: Worker<Copies>) -> bool {
     let tray = tray as usize;
-    aside(move || {
-        let (text, kind) = match import_copyq(&history) {
+    IMPORTS.add(move |canceled| {
+        let (text, kind) = match import_copyq(&history, canceled) {
             Ok(n) => (format!("Brought over {n} copies from CopyQ"), Toast::Info),
             Err(e) => {
-                crate::log!("clipboard: ImportCopyq failed"); // `e` may name a file
+                crate::log!("clipboard: ImportCopyq failed, or Drawer quit"); // `e` may name a file
                 (e, Toast::Error)
             }
         };
@@ -309,42 +316,34 @@ fn start_import(tray: HWND, history: Worker<Copies>) -> bool {
     })
 }
 
-/// Runs an import on a thread of its own: CopyQ takes its time, and the
-/// clipboard isn't used. One after another, as they share a folder.
-fn aside(import: impl FnOnce() + Send + 'static) -> bool {
-    /// Given back however the import ends, or if it never begins.
-    struct Count;
-    impl Drop for Count {
-        fn drop(&mut self) {
-            IMPORTS.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    static TURN: Mutex<()> = Mutex::new(());
-    let (waiting, count) = (IMPORTS.fetch_add(1, Ordering::SeqCst), Count);
-    let run = move || {
-        let _count = count;
-        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
-        import();
-    };
-    waiting < MAX_WAITING && std::thread::Builder::new().name("import".into()).spawn(run).is_ok()
-}
-
 /// Whether CopyQ's history is being brought over, so not the moment to restart
 /// for an update.
 pub fn importing() -> bool {
-    IMPORTS.load(Ordering::SeqCst) > 0
+    IMPORTS.busy()
 }
 
-/// As the tray quits: an import that was asked for is still done.
-pub fn finish_imports() {
-    pump_until(u64::MAX / 4, || !importing());
+/// As the tray begins to quit: from here on nothing that's copied is kept, and
+/// an import gives up, unless its copies are being saved already.
+pub fn stop() {
+    capture::stop();
+    IMPORTS.stop();
+}
+
+/// Then waits for the import that ran, though not forever: one cut off leaves
+/// the list as it was. Whether it's over.
+pub fn finish_imports() -> bool {
+    IMPORTS.finish(QUIT_MS)
+}
+
+fn import_copyq(history: &Worker<Copies>, canceled: &dyn Fn() -> bool) -> Result<usize, String> {
+    let exe = copyq::exe().ok_or("CopyQ isn't installed where Drawer looks for it.")?;
+    bring_over(history, &exe, &store::dir().join("copyq"), copyq::EXPORT_TIME, canceled)
 }
 
 /// CopyQ's history, after ours. Keeps enough copies for all of it. Returns how
-/// many there are.
-fn import_copyq(history: &Worker<Copies>) -> Result<usize, String> {
-    let exe = copyq::exe().ok_or("CopyQ isn't installed where Drawer looks for it.")?;
-    let items = copyq::items(&exe, &store::dir().join("copyq"))?;
+/// many there are. The list only changes once CopyQ handed all of it over.
+fn bring_over(history: &Worker<Copies>, exe: &Path, dir: &Path, time: Duration, canceled: &dyn Fn() -> bool) -> Result<usize, String> {
+    let items = copyq::items(exe, dir, time, canceled)?;
     let found = items.len();
     let n = history.change(move |s| s.import(items, "CopyQ", keep_at_least)).wait().whole().map_err(|why| Copies::says(&why))?;
     crate::log!("clipboard: {n} of CopyQ's {found} copies brought over");
@@ -383,6 +382,7 @@ mod tests {
     use crate::core::held;
     use crate::core::steps::tests::{cleans_to, cut_off, CUT_OFF};
     use crate::platform::fake::{self, OTHER, TRAY};
+    use crate::platform::process::fake::LIMIT;
     use std::path::PathBuf;
 
     #[test]
@@ -483,33 +483,36 @@ mod tests {
         assert!(queue(here, copy("more")));
     }
 
-    /// They take no place among what waits for the clipboard, and the tray only
-    /// quits, or restarts for an update, once they're done.
     #[test]
-    fn imports_run_one_after_another_beside_the_jobs() {
-        use std::sync::mpsc::channel;
-        let (tell, told) = channel();
-        let gates: Vec<_> = (0..MAX_WAITING).map(|i| {
-            let (open, gate) = channel::<()>();
-            let tell = tell.clone();
-            assert!(aside(move || {
-                tell.send(format!("begins {i}")).unwrap();
-                let _ = gate.recv();
-                tell.send(format!("ends {i}")).unwrap();
-            }));
-            open
-        }).collect();
-        assert!(!aside(|| panic!("one too many")));
-        assert!(importing() && next_request().is_none());
-        drop(gates);
-        finish_imports();
-        assert!(!importing());
-        let told: Vec<String> = told.try_iter().collect();
-        assert_eq!(told.len(), 2 * MAX_WAITING);
-        // In whatever order, but never two at once.
-        assert!(told.chunks(2).all(|c| c[0].strip_prefix("begins") == c[1].strip_prefix("ends")), "{told:?}");
-        assert!(aside(|| {}));
-        finish_imports();
+    fn an_import_that_fails_leaves_the_list_as_it_was() {
+        let t = Temp(std::env::temp_dir().join(format!("drawer-test-clip-import-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&t.0);
+        let history = Owned::new();
+        history.open(t.0.clone(), Copies, || {}).unwrap().wait().whole().unwrap();
+        let w = history.worker().unwrap();
+        for text in ["one", "ours"] {
+            w.change(move |s| s.copied(Copied::Text { text: text.into(), html: None, rtf: None }, "Zed".into(), None)).wait().whole().unwrap();
+        }
+        let tool = copyq::tests::fake_copyq_in("copyq-import");
+        let import = |time, canceled: &dyn Fn() -> bool| bring_over(w, &tool.exe(), &t.0.join("copyq"), time, canceled);
+        // All that's there but the locks.
+        let files = || {
+            let paths = std::fs::read_dir(&t.0).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_none_or(|e| e != "lock"));
+            let mut all: Vec<_> = paths.map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+            all.sort();
+            all
+        };
+        let (before, on_disk) = (store::read(&t.0).unwrap(), files());
+        assert_eq!(before.len(), 2);
+        tool.hang_at(1);
+        assert_eq!(import(LIMIT * 2, &|| tool.hangs()), Err("Canceled".into()));
+        assert_eq!(import(Duration::ZERO, &|| false), Err("CopyQ took too long".into()));
+        assert!(import(LIMIT, &|| true).is_err());
+        assert_eq!(files(), on_disk);
+        // Then only what's new, after ours.
+        assert_eq!(import(LIMIT, &|| false), Ok(1));
+        let after = store::read(&t.0).unwrap();
+        assert_eq!((&after[..2], after.len()), (&before[..], 3));
     }
 
     // What a command on an entry or a saved item leaves on the clipboard.

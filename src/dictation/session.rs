@@ -391,9 +391,30 @@ pub fn job_ended(hwnd: HWND) {
     if OUT.with_borrow(|o| !o.is_empty()) {
         wake(hwnd);
     }
+    interrupted(hwnd, false);
+}
+
+/// Something that isn't about dictating was told: that we're listening, or
+/// working, shows again once that was read.
+pub fn interrupted(hwnd: HWND, busy: bool) {
     if status().is_some() {
-        settle(hwnd, false);
+        settle(hwnd, busy);
     }
+}
+
+/// As the tray begins to quit: the microphone and the keys are let go.
+pub fn quit(hwnd: HWND) {
+    if let Some(live) = LIVE.take() {
+        let_go(hwnd);
+        live.mic.stop();
+    }
+}
+
+/// As after a tap on the shortcut, without a microphone.
+#[cfg(test)]
+pub(crate) fn pretend_to_listen() {
+    LIVE.set(Some(Live { n: 0, mic: Mic::fake(), vk: 0, since: Instant::now(), hold: Hold::Tapped }));
+    show_status();
 }
 
 /// Pastes and copies what's ready. An exclusive job (`tray::exclusive`).
