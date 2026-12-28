@@ -1118,4 +1118,15 @@ mod tests {
         }
         assert_eq!(parse(&to_text(&s)).saved_texts, s.saved_texts);
     }
+
+    #[test]
+    fn no_settings_are_saved_while_the_saved_items_move() {
+        let path = temp("moving");
+        fs::write(&path, "clipboard_keep=5\n").unwrap();
+        fs::write(path.with_file_name("drawer-migration.json"), r#"{"state":"moving"}"#).unwrap();
+        let why = edit_at(&path, |_| Ok(())).map(drop).unwrap_err();
+        assert!(why.contains("hasn't finished moving"), "{why}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "clipboard_keep=5\n");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }

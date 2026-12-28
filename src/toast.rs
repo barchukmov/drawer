@@ -651,6 +651,7 @@ mod tests {
             Button::Windows("ms-settings:privacy-microphone"),
             Button::CancelTask(TaskId(42)),
             Button::ShowFile(r"C:\folder\name.txt".into()),
+            Button::RestoreSaved,
         ] {
             for wording in [text, "Another wording"] {
                 let n = notice(Problem::new(wording, button.clone()), Kind::Error);

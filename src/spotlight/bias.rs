@@ -1176,4 +1176,14 @@ pub(crate) mod tests {
         edit_at(&dir.path(), |b| b.set_favorite_folder(r"C:\f", !seen.is_favorite_folder(r"C:\f"))).unwrap();
         dir.assert_kept(&before);
     }
+
+    #[test]
+    fn nothing_is_saved_while_the_saved_items_move() {
+        let dir = Fixture::new("moving");
+        fs::write(dir.path(), "pin\ttexts\ttext:a\n").unwrap();
+        fs::write(dir.path().with_file_name("drawer-migration.json"), r#"{"state":"moving"}"#).unwrap();
+        let why = edit_at(&dir.path(), |b| b.set_favorite_folder(r"C:\f", true)).map(drop).unwrap_err();
+        assert!(why.contains("hasn't finished moving"), "{why}");
+        assert_eq!(fs::read_to_string(dir.path()).unwrap(), "pin\ttexts\ttext:a\n");
+    }
 }
