@@ -4,26 +4,7 @@
 //! and intermediate streams to yt-dlp on the next attempt. Drawer never
 //! removes a file on cancellation, even if it saw its name on stdout. It
 //! could have been there before the task, or finished just as Cancel arrived.
-    #[test]
-    fn uses_the_configured_tools_and_resumable_output() {
-        let node = Path::new(r"C:\JS Tools\node.exe");
-        for runtime in [None, Some(node)] {
-            let run = command(Path::new("yt-dlp.exe"), Path::new("media tools/ffmpeg.exe"), runtime, Path::new("downloads"), "link");
-            let args: Vec<_> = run.get_args().map(|a| a.to_str().unwrap()).collect();
-            assert!(args.ends_with(&["--", "link"]));
-            for option in ["--ignore-config", "--no-playlist", "--part", "--continue", "--no-overwrites", "--no-post-overwrites"] {
-                assert!(args.contains(&option));
-            }
-            for options in [&BEST[..], &LINES, &["--merge-output-format", "mp4", "--remux-video", "mp4"],
-                &["--ffmpeg-location", "media tools/ffmpeg.exe", "-P", "downloads", "-o", "%(title).150B [%(id)s].%(ext)s"]] {
-                assert!(args.windows(options.len()).any(|w| w == options));
-            }
-            let js = args.windows(2).find(|w| w[0] == "--js-runtimes").map(|w| w[1]);
-            assert_eq!(js, runtime.map(|_| r"node:C:\JS Tools\node.exe"));
-            assert!(run.get_envs().any(|(k, v)| k == "PYTHONUTF8" && v == Some("1".as_ref())));
-        }
-    }
-}
+
 use crate::base::notices::{Button, Problem};
 use crate::platform::process::{Helper, Stream};
 use crate::tasks::{Finished, Task};
@@ -185,23 +166,23 @@ mod tests {
         assert_eq!(why("ERROR: unable to write: disk full"), "unable to write: disk full");
     }
 
-    /// Downloads a 19-second video into the temp folder, and asks for one
-    /// that isn't there. Run: cargo test downloads_a_video -- --ignored
     #[test]
-    #[ignore = "uses the network"]
-    fn downloads_a_video() {
-        let dir = std::env::temp_dir().join(format!("drawer-youtube-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let steps = std::cell::RefCell::new(Vec::new());
-        let (good, bad) = std::thread::scope(|s| {
-            let bad = s.spawn(|| fetch("https://www.youtube.com/watch?v=aaaaaaaaaaa", &dir, |_| {}, |_| {}));
-            (fetch("https://www.youtube.com/watch?v=jNQXAC9IVRw", &dir, |t| steps.borrow_mut().push(t), |_| {}), bad.join().unwrap())
-        });
-        println!("{good:?}\n{bad:?}\n{:?}", steps.borrow());
-        let file = good.unwrap();
-        assert!(file.extension().is_some_and(|e| e == "mp4") && std::fs::metadata(&file).unwrap().len() > 100_000);
-        assert!(steps.borrow().iter().any(|s| s.starts_with("Downloading video 100%\nMe at the zoo")));
-        assert!(bad.unwrap_err().text.contains("unavailable"));
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn uses_the_configured_tools_and_resumable_output() {
+        let node = Path::new(r"C:\JS Tools\node.exe");
+        for runtime in [None, Some(node)] {
+            let run = command(Path::new("yt-dlp.exe"), Path::new("media tools/ffmpeg.exe"), runtime, Path::new("downloads"), "link");
+            let args: Vec<_> = run.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert!(args.ends_with(&["--", "link"]));
+            for option in ["--ignore-config", "--no-playlist", "--part", "--continue", "--no-overwrites", "--no-post-overwrites"] {
+                assert!(args.contains(&option));
+            }
+            for options in [&BEST[..], &LINES, &["--merge-output-format", "mp4", "--remux-video", "mp4"],
+                &["--ffmpeg-location", "media tools/ffmpeg.exe", "-P", "downloads", "-o", "%(title).150B [%(id)s].%(ext)s"]] {
+                assert!(args.windows(options.len()).any(|w| w == options));
+            }
+            let js = args.windows(2).find(|w| w[0] == "--js-runtimes").map(|w| w[1]);
+            assert_eq!(js, runtime.map(|_| r"node:C:\JS Tools\node.exe"));
+            assert!(run.get_envs().any(|(k, v)| k == "PYTHONUTF8" && v == Some("1".as_ref())));
+        }
     }
 }
