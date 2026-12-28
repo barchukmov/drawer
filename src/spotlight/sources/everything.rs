@@ -6,11 +6,10 @@
 
 use crate::platform::shell::{self, LaunchOutcome};
 use crate::platform::wide;
-use crate::spotlight::item::{Item, Query};
 use crate::core::commands::{after_launch, Act, Offer};
 use crate::core::registry::Registry;
-use crate::spotlight::source::{elevates, opens, Activation, Source};
-use crate::spotlight::sources::actions::only_opens;
+use crate::search::item::{Evidence, Item, Query, PLAIN};
+use crate::search::source::{elevates, only_opens, opens, Activation, Answer as Found, Source};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -422,7 +421,7 @@ fn list_dir(dir: &Path, filter: &str, cancel: &AtomicBool) -> Result<Vec<Item>, 
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let path = e.path();
         let mut item = Item::new(NAME, KIND, path.display().to_string(), name, dir.display().to_string(), 0, Arc::new(()));
-        item.highlights = hl;
+        item.evidence = Evidence::marked(hl);
         // folders first, then newest first (the ranker sees an empty title
         // score when there's no filter)
         item.boost = if is_dir { 10. } else { 0. };
@@ -522,7 +521,7 @@ fn narrowed(text: &str) -> Option<Narrowed> {
             let mut it = it.clone();
             it.source_rank = out.len();
             // Everything's marks were for the old query.
-            it.highlights = if ascii { marks(&it.title, &terms) } else { Vec::new() };
+            it.evidence = Evidence::marked(if ascii { marks(&it.title, &terms) } else { Vec::new() });
             out.push(it);
         } else if exact {
             // Everything folds case beyond ASCII (and accents, for searches
@@ -599,7 +598,7 @@ fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
         let mut item = Item::new(NAME, KIND, raw.path.clone(), title, subtitle, rank, Arc::new(()));
         if let Some((plain, marks)) = raw.highlighted_name.as_deref().map(highlights) {
             if plain == item.title {
-                item.highlights = marks;
+                item.evidence = Evidence::marked(marks);
             }
         }
         item.boost = boost(&raw.path, raw.run_count);
@@ -610,18 +609,18 @@ fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
 }
 
 impl Source for Everything<'_> {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         NAME
     }
 
-    fn search(&self, query: &Query, cancel: &AtomicBool) -> Result<Vec<Item>, String> {
+    fn search(&self, query: &Query, cancel: &AtomicBool) -> Found {
         let text = query.text.trim();
         if text.is_empty() {
             return Ok(Vec::new());
         }
         // A path lists that folder; `@pattern` = regex, as in Flow Launcher.
         if let Some((dir, filter)) = split_path(text) {
-            return list_dir(&dir, &filter, cancel);
+            return Ok(list_dir(&dir, &filter, cancel)?);
         }
         // One letter matches most of a big index: slow for Everything, and
         // the next keystroke replaces it anyway.
@@ -648,7 +647,7 @@ impl Source for Everything<'_> {
         // Accents fold ("cafe" finds "café"). Matching them exactly would
         // halve Everything's time (~190 -> ~100 ms, measured), but miss those.
         let flags = if regex { SEARCH_REGEX } else { 0 };
-        let bytes = match ask(&search, flags, sort, CANDIDATES.max(query.limit as u32 * 6))? {
+        let bytes = match ask(&search, flags, sort, CANDIDATES.max(query.candidates as u32))? {
             Asked::Reply(b) => b,
             Asked::NotRunning => {
                 return Ok(vec![start(&self.exe)]);
@@ -703,11 +702,11 @@ impl Source for Everything<'_> {
         launch(&self.exe, item, how)
     }
 
-    fn offers(&self, item: &Item, _query: &str) -> Vec<Offer> {
-        opens(self.commands, &ways(item), |how| {
+    fn offers(&self, item: &Item, _query: &str) -> Option<Vec<Offer>> {
+        Some(opens(self.commands, &ways(item), |how| {
             let (exe, item) = (self.exe.clone(), item.clone());
             Act::Work(Arc::new(move || after_launch(launch(&exe, &item, how))))
-        })
+        }))
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
@@ -730,7 +729,7 @@ impl Source for Everything<'_> {
 pub const START: &str = "everything:start";
 
 pub(crate) fn start(exe: &Path) -> Item {
-    let mut fix = Item::new(NAME, "plain", START.into(), "Everything isn't running".into(), "Open this to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(exe.into())));
+    let mut fix = Item::new(NAME, PLAIN, START.into(), "Everything isn't running".into(), "Open this to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(exe.into())));
     fix.boost = 500.; // above everything else
     fix
 }
@@ -812,7 +811,7 @@ mod tests {
         remember("zqxexact", &[file(r"C:\a\zqxexact-one.txt"), file(r"C:\a\zqxexact-two.txt"), file(r"C:\x\zqxexact-three.txt")], true);
         let n = narrowed("ZQXexact-t").unwrap();
         assert!(n.exact);
-        assert_eq!(n.items.iter().map(|i| (i.title.as_str(), i.source_rank, i.highlights.clone())).collect::<Vec<_>>(), [("zqxexact-two.txt", 0, vec![0..10]), ("zqxexact-three.txt", 1, vec![0..10])]);
+        assert_eq!(n.items.iter().map(|i| (i.title.as_str(), i.source_rank, i.evidence.marks.clone())).collect::<Vec<_>>(), [("zqxexact-two.txt", 0, vec![0..10]), ("zqxexact-three.txt", 1, vec![0..10])]);
         assert!(narrowed(r"zqxexact a\ t").unwrap().exact);
         remember("zqxpath", &[file(r"C:\a\zqxpath-one.txt"), file(r"C:\a\one\zqxpath-two.txt")], true);
         assert!(!narrowed(r"zqxpath a\ one").unwrap().exact, "Everything may match `one` against the path too");
@@ -879,7 +878,7 @@ mod tests {
                         if cancel.load(Ordering::Relaxed) {
                             return None;
                         }
-                        let query = Query { text: q, limit: 50 };
+                        let query = Query { text: q, candidates: 50 };
                         let mut early = src.provisional(&query).filter(|v| !v.is_empty()).map(|_| t.elapsed());
                         if let Some(found) = src.first(&query, &cancel) {
                             early = early.or((!found.is_empty()).then(|| t.elapsed()));
@@ -1093,14 +1092,14 @@ mod tests {
         let mut found = Vec::new();
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(500));
-            found = src.search(&Query { text: "drawer-cafe-accent".into(), limit: 50 }, &cancel).unwrap();
+            found = src.search(&Query { text: "drawer-cafe-accent".into(), candidates: 50 }, &cancel).unwrap();
             if !found.is_empty() {
                 break;
             }
         }
         let _ = std::fs::remove_file(&f);
         assert!(found.iter().any(|i| i.title.contains("caf\u{e9}")), "cafe should find caf\u{e9}");
-        let items = src.search(&Query { text: "cargo".into(), limit: 50 }, &cancel).unwrap();
+        let items = src.search(&Query { text: "cargo".into(), candidates: 50 }, &cancel).unwrap();
         let dates: Vec<SystemTime> = items.iter().filter_map(|i| i.data::<FileHit>()?.modified).collect();
         assert!(dates.len() > 10);
         assert!(dates.windows(2).all(|w| w[0] >= w[1]), "newest first");
@@ -1115,11 +1114,11 @@ mod tests {
         let cancel = AtomicBool::new(false);
         for q in ["notepad.exe", "notepad.exe", "notepad.exe", "drawer", "invoice", r"C:\Windows\", "@^cargo\\.toml$"] {
             let t = Instant::now();
-            let items = src.search(&Query { text: q.into(), limit: 50 }, &cancel).unwrap();
+            let items = src.search(&Query { text: q.into(), candidates: 50 }, &cancel).unwrap();
             println!("{q:?}: {} items in {:?}", items.len(), t.elapsed());
             for it in items.iter().take(4) {
                 let h = it.data::<FileHit>().unwrap();
-                println!("   {} | {} | dir={} size={:?} mod={:?} hl={:?}", it.title, it.subtitle, h.is_dir, h.size, h.modified.is_some(), it.highlights);
+                println!("   {} | {} | dir={} size={:?} mod={:?} hl={:?}", it.title, it.subtitle, h.is_dir, h.size, h.modified.is_some(), it.evidence.marks);
             }
             assert!(!items.is_empty(), "{q}");
         }

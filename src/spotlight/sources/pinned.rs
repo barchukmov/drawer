@@ -6,12 +6,13 @@
 use crate::base::refs::SAVED;
 use crate::core::refs::ItemRef;
 use crate::platform::shell::LaunchOutcome;
+use crate::search::item::{Evidence, Item, Query};
+use crate::search::registry::Sources;
+use crate::search::source::{Activation, Answer, Source};
 use crate::spotlight::bias::{self, Bias};
-use crate::spotlight::item::{Item, Query};
-use crate::spotlight::source::{Activation, Source};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const NAME: &str = "pinned";
@@ -23,11 +24,11 @@ static CACHE: Mutex<Option<HashMap<String, (Item, Instant)>>> = Mutex::new(None)
 
 pub struct Pinned {
     /// The sources that can bring their items back.
-    others: Vec<Arc<dyn Source>>,
+    others: Sources,
 }
 
 impl Pinned {
-    pub fn new(others: Vec<Arc<dyn Source>>) -> Self {
+    pub fn new(others: Sources) -> Self {
         Pinned { others }
     }
 
@@ -39,10 +40,9 @@ impl Pinned {
                 return Some(item.clone());
             }
         }
-        let src = self.others.iter().find(|s| s.name() == saved.source)?;
-        let mut item = src.resolve(&saved.id)?;
+        let mut item = self.others.resolve(saved)?;
         item.cached = true;
-        item.highlights.clear();
+        item.evidence = Evidence::default(); // not of this search
         CACHE.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(saved.id.clone(), (item.clone(), Instant::now()));
         Some(item)
     }
@@ -73,11 +73,11 @@ impl Pinned {
 }
 
 impl Source for Pinned {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         NAME
     }
 
-    fn search(&self, query: &Query, _cancel: &AtomicBool) -> Result<Vec<Item>, String> {
+    fn search(&self, query: &Query, _cancel: &AtomicBool) -> Answer {
         Ok(self.found(&query.text))
     }
 
@@ -92,12 +92,14 @@ mod tests {
     use super::*;
     use crate::core::registry::Registry;
     use crate::saved_texts::tests::now_with;
+    use crate::search::fake::{item, Fake};
     use crate::spotlight::links;
     use crate::spotlight::sources::texts::Texts;
+    use std::sync::Arc;
 
     fn pinned(name: &str, text: &str) -> Pinned {
         let r: &'static Registry = Box::leak(Box::default());
-        Pinned::new(vec![Arc::new(Texts::new(Ok(now_with(&[(name, text)])), r))])
+        Pinned::new(Sources::new([Arc::new(Texts::new(Ok(now_with(&[(name, text)])), r)) as Arc<dyn Source>]))
     }
 
     #[test]
@@ -119,5 +121,18 @@ mod tests {
         let renamed = pinned("ideas", "x");
         assert_eq!(ids(&renamed, "ide"), [(item.id.clone(), "ideas".to_string())]);
         assert!(ids(&renamed, "pinned").is_empty());
+    }
+
+    /// Its row comes back as soon as its source does.
+    #[test]
+    fn one_whose_source_is_missing_has_no_row() {
+        let back = item("made up", "pinned elsewhere");
+        let mut bias = Bias::default();
+        bias.set_pinned(ItemRef { source: back.source.to_string(), id: back.id.clone(), title: back.title.clone() }, true);
+        let found = |all: Vec<Arc<dyn Source>>| Pinned::new(Sources::new(all)).found_in(&bias, "pinned else");
+        assert!(found(vec![Fake::new("files").source()]).is_empty());
+        let there = found(vec![Fake::new("made up").finds(&["pinned elsewhere"]).source()]);
+        assert_eq!((there.len(), &*there[0].source), (1, "made up")); // its owner's, not "pinned"
+        assert!(there[0].cached);
     }
 }

@@ -1,13 +1,13 @@
 //! Visual: how an item looks. The window draws the row frame (selection,
 //! hover); a view fills in the row.
 
-use super::item::Item;
+use crate::search::rank::Ranked;
 use gpui_kit::*;
 use std::collections::HashMap;
 
 pub trait ItemView {
     /// The row's content.
-    fn row(&self, item: &Item, cx: &App) -> AnyElement;
+    fn row(&self, item: &Ranked, cx: &App) -> AnyElement;
 }
 
 /// Views by `Item::kind`, with a plain one for kinds nobody registered.

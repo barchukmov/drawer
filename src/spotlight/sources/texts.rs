@@ -2,15 +2,15 @@
 //! has the tray copy it.
 
 use crate::platform::shell::LaunchOutcome;
-use super::actions::{only_open, only_opens, ActionHit, KIND};
+use super::actions::{ActionHit, KIND};
 use crate::clipboard::{ask, Do};
 use crate::core::commands::{Act, After, Offer};
 use crate::core::registry::Registry;
-use crate::core::content::{Body, Icon};
+use crate::core::content::{self, Body};
 use crate::saved_texts::{self as texts, Now, SavedId, SavedItem};
+use crate::search::item::{Evidence, Icon, Item, Query};
+use crate::search::source::{only_open, only_opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
-use crate::spotlight::item::{Item, Query};
-use crate::spotlight::source::{Activation, Source};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -41,9 +41,9 @@ fn item(t: &SavedItem) -> Item {
     let mut it = Item::new(texts::SOURCE, KIND, t.id.to_ref(), t.name.clone(), format!("Copy {what}"), 0, Arc::new(ActionHit { icon: icon.into(), text: link }));
     it.boost = BOOST;
     // What it looks like, until a nickname says otherwise.
-    it.nick_icon = t.whole().and_then(|e| match e.content.icon() {
-        Icon::Picture(f) | Icon::OfFile(f) => Some(f.to_string_lossy().into_owned()),
-        Icon::Swatch(_) | Icon::Sign(_) => None,
+    it.icon = t.whole().and_then(|e| match e.content.icon() {
+        content::Icon::Picture(f) | content::Icon::OfFile(f) => Some(Icon::Shell(f.to_string_lossy().into_owned())),
+        content::Icon::Swatch(_) | content::Icon::Sign(_) => None,
     });
     it
 }
@@ -67,7 +67,7 @@ impl<'a> Texts<'a> {
             .filter_map(|t| {
                 let m = fuzzy(query, &t.name).filter(|m| m.score >= MIN_MATCH)?;
                 let mut it = item(t);
-                it.highlights = m.ranges;
+                it.evidence = Evidence::marked(m.ranges);
                 Some((m.score, it))
             })
             .collect();
@@ -80,16 +80,20 @@ impl<'a> Texts<'a> {
 }
 
 impl Source for Texts<'_> {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         texts::SOURCE
     }
 
-    fn search(&self, query: &Query, _cancel: &AtomicBool) -> Result<Vec<Item>, String> {
-        self.now.as_ref().map(|_| self.find(&query.text)).map_err(String::clone)
+    fn search(&self, query: &Query, _cancel: &AtomicBool) -> Answer {
+        self.now.as_ref().map(|_| self.find(&query.text)).map_err(|e| e.as_str().into())
     }
 
     fn provisional(&self, query: &Query) -> Option<Vec<Item>> {
         Some(self.find(&query.text))
+    }
+
+    fn weight(&self) -> Weight {
+        Weight::Launch
     }
 
     fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
@@ -101,12 +105,12 @@ impl Source for Texts<'_> {
     }
 
     /// The tray looks it up again, and keeps it out of the clipboard history.
-    fn offers(&self, item: &Item, _query: &str) -> Vec<Offer> {
-        let Some(id) = SavedId::of_ref(&item.id) else { return Vec::new() };
-        only_open(self.commands, Act::Work(Arc::new(move || {
+    fn offers(&self, item: &Item, _query: &str) -> Option<Vec<Offer>> {
+        let Some(id) = SavedId::of_ref(&item.id) else { return Some(Vec::new()) };
+        Some(only_open(self.commands, Act::Work(Arc::new(move || {
             ask(Do::CopySaved, id.as_str())?;
             Ok(After::Opened)
-        })))
+        }))))
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
@@ -118,8 +122,10 @@ impl Source for Texts<'_> {
 mod tests {
     use super::*;
     use crate::saved_texts::tests::now_with;
-    use crate::spotlight::engine;
-    use crate::spotlight::rank::Relevance;
+    use crate::search::engine;
+    use crate::search::fake::Fake;
+    use crate::search::rank::Relevance;
+    use crate::search::registry::Sources;
     use gpui_kit::AssetSource as _;
 
     #[test]
@@ -129,9 +135,10 @@ mod tests {
         let file = Item::new("everything", "file", r"C:\notes".into(), "notes".into(), String::new(), 0, Arc::new(()));
         let mut app = Item::new("apps", "app", "Notes".into(), "Notes".into(), String::new(), 0, Arc::new(()));
         app.boost = 15.;
-        let out = engine::merge("notes", &[Ok(vec![file, app]), Ok(texts.find("notes"))], &Relevance, 9);
+        let sources = Sources::new([texts::SOURCE, "apps"].map(|name| Fake::new(name).weight(Weight::Launch).source()));
+        let out = engine::merge("notes", &[Ok(vec![file, app]), Ok(texts.find("notes"))], &sources, &Relevance, 9, |_| true);
         assert_eq!((out.items.len(), out.items[0].id.as_str()), (3, "saved:2-1")); // the empty one isn't offered
-        assert!(engine::sure("notes", &out.items));
+        assert!(engine::sure(&out.items));
         assert!(texts.find("").is_empty() && texts.find("example").is_empty());
         assert_eq!(texts.resolve("saved:1-1").map(|i| i.title), Some("work mail".into()));
         assert!(texts.resolve("saved:9-1").is_none() && texts.resolve("text:notes").is_none());
@@ -145,8 +152,8 @@ mod tests {
     fn a_list_that_cannot_be_read_is_an_error() {
         let commands = Registry::default();
         let texts = Texts::new(Err("unreadable".into()), &commands);
-        let found = texts.search(&Query { text: "notes".into(), limit: 9 }, &AtomicBool::new(false));
-        assert_eq!(found.err().as_deref(), Some("unreadable"));
+        let found = texts.search(&Query { text: "notes".into(), candidates: 9 }, &AtomicBool::new(false));
+        assert_eq!(found.err().map(|e| e.text).as_deref(), Some("unreadable"));
         assert!(texts.resolve("saved:1-1").is_none());
     }
 }

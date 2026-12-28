@@ -88,18 +88,13 @@ const LAYERS: &[(&str, Layer)] = &[
 
     ("spotlight::bias", Search),
     ("spotlight::documents", Search),
-    ("spotlight::engine", Search),
     ("spotlight::fuzzy", Search),
     ("spotlight::history", Search),
-    ("spotlight::item", Search),
     ("spotlight::names", Search),
     ("spotlight::rank", Search),
     ("spotlight::recent", Search),
     ("spotlight::source", Search),
-    ("spotlight::sources", Search),
-    ("spotlight::sources::actions", Search),
-    ("spotlight::sources::apps", Search),
-    ("spotlight::sources::everything", Search),
+    ("spotlight::sources::**", Search), // a new one needs no line here
 
     ("saved_texts", Collections),
     ("saved_texts::legacy", Collections),

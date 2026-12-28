@@ -1,7 +1,7 @@
 //! Drawer's actions: their icon, title over what they do. The shortcut, if
 //! one is bound, shows with the row's buttons, as for any item.
 
-use crate::spotlight::item::Item;
+use crate::search::rank::Ranked;
 use crate::spotlight::sources::actions::ActionHit;
 use crate::spotlight::view::ItemView;
 use gpui_kit::component::{h_flex, ActiveTheme as _};
@@ -10,7 +10,7 @@ use gpui_kit::*;
 pub struct Action;
 
 impl ItemView for Action {
-    fn row(&self, item: &Item, cx: &App) -> AnyElement {
+    fn row(&self, item: &Ranked, cx: &App) -> AnyElement {
         let Some(ActionHit { icon, .. }) = item.data::<ActionHit>() else { return super::plain::Plain.row(item, cx) };
         h_flex()
             .flex_1()

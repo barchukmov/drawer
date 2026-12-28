@@ -1,6 +1,5 @@
 //! The web address of a result, if it has one, for "Copy URL".
 
-use super::item::Item;
 use super::sources::actions::ActionHit;
 use super::sources::apps::AppHit;
 use super::sources::everything::FileHit;
@@ -8,6 +7,7 @@ use crate::base::messages::LinkMark;
 use crate::clipboard::Do;
 use crate::core::content::web_address;
 use crate::base::refs::SAVED;
+use crate::search::item::Item;
 use crate::saved_texts::{self, Now, SavedId};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ pub enum Address {
 pub fn of(item: &Item) -> Option<Address> {
     if let Some(hit) = item.data::<ActionHit>() {
         let url = web(hit.text.as_deref()?)?;
-        return Some(match item.source {
+        return Some(match &*item.source {
             SAVED => Address::Saved(SavedId::of_ref(&item.id)?, LinkMark::of(&url)),
             _ => Address::Known(url),
         });

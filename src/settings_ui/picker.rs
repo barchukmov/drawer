@@ -4,10 +4,9 @@
 use super::fields::pick_path;
 use crate::core::refs::ItemRef;
 use crate::icons::icon;
-use crate::spotlight::engine;
-use crate::spotlight::item::Item;
-use crate::spotlight::rank::Relevance;
-use crate::spotlight::source::Source;
+use crate::search::engine;
+use crate::search::rank::{Ranked, Relevance};
+use crate::search::registry::Sources;
 use crate::spotlight::sources;
 use crate::spotlight::view::Views;
 use crate::spotlight::views;
@@ -169,27 +168,26 @@ impl Drop for Items {
 
 /// The best of what the sources answered so far that can be picked. Reads
 /// the disk (`resolve`): off the UI thread.
-fn best(text: &str, answered: &engine::Answers, all: &[Arc<dyn Source>], accept: fn(&str) -> bool) -> engine::Outcome {
-    let mut outcome = engine::merge(text, answered.iter().flatten(), &Relevance, LIMIT);
+fn best(text: &str, answered: &engine::Answers, all: &Sources, accept: fn(&str) -> bool) -> engine::Outcome {
+    let outcome = engine::merge(text, answered.iter().flatten(), all, &Relevance, LIMIT, |i| accept(&i.id) && all.is_lasting(i));
     if !outcome.errors.is_empty() {
         crate::log!("settings picker: {} search errors", outcome.errors.len());
     }
-    outcome.items.retain(|i| accept(&i.id) && all.iter().any(|s| s.name() == i.source && s.resolve(&i.id).is_some()));
     outcome
 }
 
 impl Items {
-    fn pick(&self, item: &Item, window: &mut Window, cx: &mut App) {
+    fn pick(&self, item: &Ranked, window: &mut Window, cx: &mut App) {
         let saved = ItemRef { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
         finish(saved, &self.done, window, cx);
     }
 }
 
 impl Choices for Items {
-    type Row = Item;
+    type Row = Ranked;
     const POLICY: Policy = Policy::Follow;
 
-    fn id(item: &Item) -> &String {
+    fn id(item: &Ranked) -> &String {
         &item.id
     }
 
@@ -212,7 +210,7 @@ impl Choices for Items {
         picker.search = Some(cx.spawn_in(window, async move |list, cx| {
             let bg = cx.background_executor().clone();
             let all = bg.spawn(async { sources::all(&crate::settings::load()) }).await;
-            let mut search = engine::Search::new(all.clone(), text.clone(), LIMIT, cancel.clone(), bg.clone());
+            let mut search = engine::Search::new(all.clone(), text.clone(), engine::candidates(LIMIT), cancel.clone(), bg.clone());
             // As in the bar: shown together, once every source has something.
             while let Some(p) = search.next().await {
                 if !p.show {
@@ -222,7 +220,7 @@ impl Choices for Items {
                 let (outcome, sure) = bg
                     .spawn(async move {
                         let outcome = best(&text, &answers, &all, accept);
-                        let sure = engine::sure(&text, &outcome.items);
+                        let sure = engine::sure(&outcome.items);
                         (outcome, sure)
                     })
                     .await;
@@ -235,7 +233,8 @@ impl Choices for Items {
                 let _ = list.update_in(cx, |picker, window, cx| {
                     let d = &mut picker.choices;
                     let change = if std::mem::take(&mut d.stale) { Change::Reset(None) } else { Change::Refresh };
-                    picker.list.results(outcome.items, &outcome.errors, change);
+                    let errors = outcome.says();
+                    picker.list.results(outcome.items, &errors, change);
                     if p.done {
                         picker.list.input.update(cx, |input, cx| input.set_loading(false, window, cx));
                     }
@@ -250,7 +249,7 @@ impl Choices for Items {
         }));
     }
 
-    fn row(&self, item: &Item, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement {
+    fn row(&self, item: &Ranked, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement {
         row.child(h_flex().w_full().child(self.views.get(item.kind).row(item, cx))).into_any_element()
     }
 
@@ -258,7 +257,7 @@ impl Choices for Items {
         self.enter = false;
     }
 
-    fn confirm(&mut self, list: &List<Item>, window: &mut Window, cx: &mut App) {
+    fn confirm(&mut self, list: &List<Ranked>, window: &mut Window, cx: &mut App) {
         if self.stale && !list.moved() {
             self.enter = true;
         } else if let Some(item) = list.current() {

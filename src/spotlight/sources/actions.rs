@@ -7,10 +7,9 @@ use crate::actions;
 use crate::base::messages::Mode;
 use crate::core::commands::{Act, After, Command, Does, How, Offer};
 use crate::core::registry::Registry;
+use crate::search::item::{Evidence, Item, Query};
+use crate::search::source::{only_open, only_opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
-use crate::spotlight::item::{Item, Query};
-use crate::spotlight::rank::app_priority;
-use crate::spotlight::source::{Activation, Source};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -22,9 +21,6 @@ const BOOST: f32 = 15.;
 /// Weaker matches (scattered letters) are noise for a dozen short titles.
 const MIN_MATCH: f32 = 45.;
 
-/// What Enter does, among the search bar's commands (`spotlight::keys`).
-pub const OPEN: &str = "search:open";
-
 /// What the view needs, and what else there is to one of these.
 pub struct ActionHit {
     /// A Lucide icon, which may not be bundled (`icons::bundled`).
@@ -32,22 +28,6 @@ pub struct ActionHit {
     /// What a command for texts was found by, tidied; of a saved item, the link
     /// if it is one, which may hold a key.
     pub text: Option<String>,
-}
-
-/// The offer of an item that Enter does something with, and that's all.
-pub fn only_open(commands: &Registry, act: Act) -> Vec<Offer> {
-    commands.find(OPEN).map(|c| Offer { meta: c.meta, label: None, act }).into_iter().collect()
-}
-
-/// The same for `Source::activate`: these are in no folder, and no program to
-/// open as administrator. Else Ctrl+Enter would run them like Enter.
-pub fn only_opens(how: Activation) -> Result<(), String> {
-    let what = match how {
-        Activation::Open => return Ok(()),
-        Activation::Reveal => "Show in folder",
-        Activation::Admin => "Open as administrator",
-    };
-    Err(format!("\"{what}\" can't be done here."))
 }
 
 /// The mode of the search window that a command shows: no need to ask the tray.
@@ -74,16 +54,20 @@ fn item(c: &Command) -> Item {
 }
 
 impl Source for Actions<'_> {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         actions::SOURCE
     }
 
-    fn search(&self, query: &Query, _cancel: &AtomicBool) -> Result<Vec<Item>, String> {
+    fn search(&self, query: &Query, _cancel: &AtomicBool) -> Answer {
         Ok(find(self.0, &query.text))
     }
 
     fn provisional(&self, query: &Query) -> Option<Vec<Item>> {
         Some(find(self.0, &query.text)) // a dozen titles: instant
+    }
+
+    fn weight(&self) -> Weight {
+        Weight::Launch
     }
 
     fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
@@ -96,19 +80,19 @@ impl Source for Actions<'_> {
         actions::ask_tray(&a.meta, None).into()
     }
 
-    fn offers(&self, item: &Item, query: &str) -> Vec<Offer> {
-        let Some(a) = self.0.find(&item.id).and_then(|c| c.global()) else { return Vec::new() };
+    fn offers(&self, item: &Item, query: &str) -> Option<Vec<Offer>> {
+        let Some(a) = self.0.find(&item.id).and_then(|c| c.global()) else { return Some(Vec::new()) };
         if let Some(mode) = mode_of(&item.id) {
-            return only_open(self.0, Act::Switch(mode));
+            return Some(only_open(self.0, Act::Switch(mode)));
         }
         // Of a launch only the tray hears whether it opened, so it counts it,
         // for this search.
         let after = after(a.how);
         let query = (after == After::Hide).then(|| query.to_string());
-        only_open(self.0, Act::Work(Arc::new(move || {
+        Some(only_open(self.0, Act::Work(Arc::new(move || {
             actions::ask_tray(&a.meta, query.as_deref())?;
             Ok(after)
-        })))
+        }))))
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
@@ -128,16 +112,15 @@ fn find(commands: &Registry, text: &str) -> Vec<Item> {
     for c in commands.all().iter().filter(|c| matches!(c.does, Does::Global { in_bar: true, .. })) {
         let by_title = fuzzy(q, &c.meta.title).filter(|m| m.score >= MIN_MATCH);
         let by_keyword = fuzzy(q, &c.meta.keywords).map(|m| m.score).filter(|&s| s >= MIN_MATCH);
-        let (score, highlights, boost) = match (by_title, by_keyword) {
-            (Some(m), _) => (m.score, m.ranges, BOOST),
-            // Only a keyword matched: the ranker sees no title match, so the
-            // boost carries part of it, as for an app found by its exe name.
-            (None, Some(s)) => (s * 0.7, Vec::new(), BOOST + s * 0.4 + app_priority(s)),
+        let (score, evidence) = match (by_title, by_keyword) {
+            (Some(m), _) => (m.score, Evidence::marked(m.ranges)),
+            // As for an app found by its exe name.
+            (None, Some(s)) => (s * 0.7, Evidence::other_name(s)),
             (None, None) => continue,
         };
         let mut it = item(c);
-        it.highlights = highlights;
-        it.boost = boost;
+        it.evidence = evidence;
+        it.boost = BOOST;
         found.push((score, it));
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -156,7 +139,8 @@ pub mod tests {
     use super::*;
     use crate::core::commands::Meta;
     use crate::core::refs::Place;
-    use crate::spotlight::rank::{Ranker, Relevance};
+    use crate::search::rank::{Ranked, Ranker, Relevance};
+    use crate::search::source::OPEN;
 
     /// The actions, and Enter.
     pub fn commands() -> Registry {
@@ -220,7 +204,7 @@ pub mod tests {
         let source = Actions(&r);
         for (id, mode) in [("action:zed", None), ("action:ocr", None), ("action:clipboard", Some(Mode::Clipboard)), ("action:dictations", Some(Mode::Dictation)), ("action:convert", Some(Mode::Convert))] {
             let it = source.resolve(id).unwrap();
-            let offers = source.offers(&it, "q");
+            let offers = source.offers(&it, "q").unwrap();
             assert_eq!(offers.iter().map(|o| o.meta.id.as_str()).collect::<Vec<_>>(), [OPEN], "{id}");
             match &offers[0].act {
                 Act::Switch(m) => assert_eq!(Some(*m), mode, "{id}"),
@@ -233,15 +217,15 @@ pub mod tests {
         }
         // Gone since it was found.
         let gone = Item::new(actions::SOURCE, KIND, "action:gone".into(), "X".into(), String::new(), 0, Arc::new(()));
-        assert!(source.offers(&gone, "q").is_empty());
+        assert!(source.offers(&gone, "q").unwrap().is_empty());
     }
 
     #[test]
     fn ranks_like_an_app_against_files() {
-        let mut items = find(&commands(), "terminal");
+        let mut items: Vec<_> = find(&commands(), "terminal").into_iter().map(|i| Ranked::new(i, Weight::Launch)).collect();
         let mut file = Item::new("everything", "file", r"C:\Users\me\terminal-notes.txt".into(), "terminal-notes.txt".into(), String::new(), 0, Arc::new(()));
         file.boost = 2.;
-        items.push(file);
+        items.push(file.into());
         Relevance.rank("terminal", &mut items);
         assert_eq!(items[0].title, "Open Terminal here");
     }

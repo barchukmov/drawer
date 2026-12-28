@@ -1,16 +1,8 @@
 //! The spotlight bar: a floating search box, like macOS Spotlight.
 //!
-//! It is built from three layers that know nothing about each other:
-//!
-//! - **sourcing** (`source`, `sources/`): a [`source::Source`] turns a query
-//!   into [`item::Item`]s and knows how to open them. It has no say in the
-//!   order or the looks.
-//! - **sorting** (`rank`): a [`rank::Ranker`] merges what every source found
-//!   and orders it.
-//! - **visual** (`view`, `views/`): an [`view::ItemView`] draws an item's
-//!   row. Views are picked by `Item::kind`.
-//!
-//! `engine` runs sourcing + sorting off the UI thread; `bar` is the Search
+//! What finds and orders the results is `crate::search`; the sources it has are
+//! listed in `sources`. Here is what's seen of it: a [`view::ItemView`] draws an
+//! item's row (`view`, `views/`), picked by `Item::kind`. `bar` is the Search
 //! mode of the search window (`shell`), whose other mode is the clipboard
 //! history; `chrome` is the look they share.
 //!
@@ -27,19 +19,21 @@ pub(crate) mod control;
 pub mod convert;
 mod documents;
 mod watch;
-pub(crate) mod engine;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
-pub(crate) mod item;
 pub(crate) mod keys;
 mod links;
 #[allow(dead_code)]
 pub(crate) mod names;
 pub(crate) mod offers;
 pub(crate) mod preview;
+// Their old names, for the tests in `features/saved.rs`. Here until those use the
+// new ones.
+#[cfg(test)]
 pub(crate) mod rank;
 pub(crate) mod recent;
 pub(crate) mod shell;
+#[cfg(test)]
 pub(crate) mod source;
 pub(crate) mod sources;
 pub(crate) mod view;
@@ -50,6 +44,7 @@ pub use shell::{run, session};
 use crate::base::messages::{to_window, SendResult, ToWindow};
 use crate::platform::shell::LaunchOutcome;
 use crate::platform::wide;
+use crate::search::source::Activation;
 use sources::everything;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -243,7 +238,7 @@ pub fn give_focus_back(before: HWND) -> bool {
 pub fn open(saved: &crate::core::refs::ItemRef) -> Result<LaunchOutcome, crate::base::notices::Problem> {
     let cfg = crate::settings::get();
     let all = sources::all(&cfg);
-    let Some(src) = all.iter().find(|s| s.name() == saved.source).cloned() else {
+    let Some(src) = all.find(&saved.source) else {
         return Err(format!("{} can't be opened by a shortcut.", saved.title).into());
     };
     let Some(item) = src.resolve(&saved.id) else {
@@ -256,7 +251,7 @@ pub fn open(saved: &crate::core::refs::ItemRef) -> Result<LaunchOutcome, crate::
         }
         return Err(format!("{} is gone, so its shortcut does nothing.", saved.title).into());
     };
-    Ok(src.activate(&item, source::Activation::Open))
+    Ok(src.activate(&item, Activation::Open))
 }
 
 /// In the tray, whenever the shortcuts change: the app list is read ahead

@@ -12,13 +12,11 @@
 
 use crate::platform::shell::{self, LaunchOutcome};
 use crate::platform::{com::{Com, ComApartment}, images, wide};
-use crate::spotlight::rank::app_priority;
+use crate::search::item::{Evidence, Item, Query};
+use crate::search::source::{elevates, only_opens, opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
-use crate::spotlight::item::{Item, Query};
 use crate::core::commands::{after_launch, Act, Offer};
 use crate::core::registry::Registry;
-use crate::spotlight::source::{elevates, opens, Activation, Source};
-use crate::spotlight::sources::actions::only_opens;
 use gpui_kit::{Image, ImageFormat};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -31,8 +29,8 @@ use windows_sys::core::GUID;
 /// The view that draws these items.
 pub const KIND: &str = "app";
 pub const NAME: &str = "apps";
-/// Apps beat files that match equally well (the ranker adds `app_priority`
-/// on top for good matches).
+/// Apps beat files that match equally well (for good matches, the ranker adds
+/// what `Weight::Launch` is worth).
 const BOOST: f32 = 15.;
 /// A search re-reads the list (in the background) when it is older than this.
 const STALE: Duration = Duration::from_secs(60);
@@ -170,11 +168,11 @@ fn launch(hit: &AppHit, title: &str, how: Activation) -> LaunchOutcome {
 }
 
 impl Source for Apps<'_> {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         NAME
     }
 
-    fn search(&self, query: &Query, cancel: &AtomicBool) -> Result<Vec<Item>, String> {
+    fn search(&self, query: &Query, cancel: &AtomicBool) -> Answer {
         let q = query.text.trim();
         if q.is_empty() {
             return Ok(Vec::new());
@@ -187,21 +185,19 @@ impl Source for Apps<'_> {
             }
             let by_name = fuzzy(q, &app.name);
             let by_exe = app.exe.as_deref().and_then(|e| fuzzy(q, e)).map(|m| m.score);
-            let (score, highlights, boost) = match (by_name, by_exe) {
-                (Some(m), _) => (m.score, m.ranges, BOOST),
-                // Only the exe matched: the ranker sees no title match, so carry
-                // part of the exe's score in the boost, with the same priority a
-                // name match would get.
-                (None, Some(s)) => (s * 0.7, Vec::new(), BOOST + s * 0.4 + app_priority(s)),
+            let (score, evidence) = match (by_name, by_exe) {
+                (Some(m), _) => (m.score, Evidence::marked(m.ranges)),
+                // Only the exe matched, which its title doesn't tell.
+                (None, Some(s)) => (s * 0.7, Evidence::other_name(s)),
                 (None, None) => continue,
             };
             let mut item = app_item(app);
-            item.highlights = highlights;
-            item.boost = boost;
+            item.evidence = evidence;
+            item.boost = BOOST;
             found.push((score, item));
         }
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
-        found.truncate(query.limit);
+        found.truncate(query.candidates);
         Ok(found
             .into_iter()
             .enumerate()
@@ -210,6 +206,10 @@ impl Source for Apps<'_> {
                 item
             })
             .collect())
+    }
+
+    fn weight(&self) -> Weight {
+        Weight::Launch
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
@@ -225,12 +225,12 @@ impl Source for Apps<'_> {
         launch(hit, &item.title, how)
     }
 
-    fn offers(&self, item: &Item, _query: &str) -> Vec<Offer> {
-        let Some(hit) = item.data::<AppHit>() else { return Vec::new() };
-        opens(self.0, &ways(hit), |how| {
+    fn offers(&self, item: &Item, _query: &str) -> Option<Vec<Offer>> {
+        let Some(hit) = item.data::<AppHit>() else { return Some(Vec::new()) };
+        Some(opens(self.0, &ways(hit), |how| {
             let item = item.clone();
             Act::Work(Arc::new(move || after_launch(item.data::<AppHit>().map_or(LaunchOutcome::Declined, |hit| launch(hit, &item.title, how)))))
-        })
+        }))
     }
 }
 
@@ -444,14 +444,14 @@ mod tests {
 
         let src = Apps(crate::core::registry::shared());
         for q in ["note", "term", "chrome", "code"] {
-            let items = src.search(&Query { text: q.into(), limit: 5 }, &AtomicBool::new(false)).unwrap();
+            let items = src.search(&Query { text: q.into(), candidates: 5 }, &AtomicBool::new(false)).unwrap();
             println!("{q:?}:");
             for it in &items {
                 let hit = it.data::<AppHit>().unwrap();
                 println!("  {} [{}] boost {} icon {:?}", it.title, it.subtitle, it.boost, hit.icon.as_ref().map(|i| i.bytes().len()));
             }
         }
-        let note = src.search(&Query { text: "note".into(), limit: 10 }, &AtomicBool::new(false)).unwrap();
+        let note = src.search(&Query { text: "note".into(), candidates: 10 }, &AtomicBool::new(false)).unwrap();
         assert!(note.iter().any(|i| i.title.to_lowercase().contains("notepad")));
 
         let icons = ICONS.lock().unwrap();

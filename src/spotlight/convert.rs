@@ -4,14 +4,14 @@
 //! separated. The tray does the work (`crate::converting`).
 
 use super::chrome::{self, LIST_PAD, PAGE};
-use super::item::Item;
 use super::preview::{self, Content};
-use super::source::Source as _;
 use super::sources::everything::{self, FileHit};
 use super::view::Views;
 use super::watch::{Form, Watch, EDIT_AREA};
 use crate::convert::{Format, Goal, Job, Kind, Size};
 use crate::converting::{ask_tray, Request};
+use crate::search::item::Item;
+use crate::search::source::Source as _;
 use crate::{media, pdf};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -538,7 +538,7 @@ impl Convert {
         let row = chrome::row(ix == self.selected, cx)
             .id(ix)
             .child(tick)
-            .child(self.views.get(item.kind).row(item, cx))
+            .child(self.views.get(item.kind).row(&item.clone().into(), cx))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 match ev.modifiers() {
                     m if m.control => this.tick(ix, cx),

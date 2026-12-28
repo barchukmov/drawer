@@ -18,7 +18,7 @@ pub(crate) use file::{ago, is_image, key_hint, size_text};
 /// item's matched parts of the title are drawn bold in the accent colour.
 /// Found by a nickname, the nickname is the title and the real name the
 /// subtitle.
-pub(crate) fn two_lines(item: &crate::spotlight::item::Item, cx: &gpui_kit::App) -> gpui_kit::Div {
+pub(crate) fn two_lines(item: &crate::search::rank::Ranked, cx: &gpui_kit::App) -> gpui_kit::Div {
     use gpui_kit::component::{v_flex, ActiveTheme as _};
     use gpui_kit::prelude::FluentBuilder as _;
     use gpui_kit::*;
@@ -40,13 +40,18 @@ pub(crate) fn two_lines(item: &crate::spotlight::item::Item, cx: &gpui_kit::App)
         .when(!subtitle.is_empty(), |d| d.child(div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(subtitle.clone())))
 }
 
-/// The row's leading icon: the item's nickname icon if it has one, else
-/// what `own` draws, in the same box either way so titles line up.
-pub(crate) fn lead(item: &crate::spotlight::item::Item, cx: &gpui_kit::App, own: impl FnOnce() -> gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+/// The row's leading icon: the item's nickname icon if it has one, else the
+/// item's, else what `own` draws, in the same box either way so titles line up.
+pub(crate) fn lead(item: &crate::search::rank::Ranked, cx: &gpui_kit::App, own: impl FnOnce() -> gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+    use crate::search::item::Icon;
+    use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::*;
     let size = px(24.);
-    match &item.nick_icon {
-        Some(icon) => crate::icons::nick_icon(icon, size, cx),
-        None => div().size(size).flex_shrink_0().flex().items_center().justify_center().child(own()).into_any_element(),
-    }
+    let own = match (&item.nick_icon, &item.icon) {
+        (Some(icon), _) | (None, Some(Icon::Shell(icon))) => return crate::icons::nick_icon(icon, size, cx),
+        (None, Some(Icon::Image(image))) => img(image.clone()).size(size).into_any_element(),
+        (None, Some(Icon::Sign(name))) => icon(crate::icons::bundled(name)).size(px(18.)).text_color(cx.theme().muted_foreground).into_any_element(),
+        (None, None) => own(),
+    };
+    div().size(size).flex_shrink_0().flex().items_center().justify_center().child(own).into_any_element()
 }
