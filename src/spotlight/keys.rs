@@ -17,7 +17,7 @@ use crate::core::registry::{self, Registry};
 use crate::platform::shell::LaunchOutcome;
 use crate::settings::{describe, Hotkey};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 /// A command on what's selected in a window (`T`).
 pub struct Row<T: 'static> {
@@ -126,6 +126,39 @@ pub fn work(meta: &Meta, work: Arc<dyn Fn() -> Result<After, Problem> + Send + S
             LaunchOutcome::Failed(why) => Err(why.into()),
             _ => Ok(told.await.unwrap_or(After::Stay)),
         }
+    }
+}
+
+/// What one window asks of the tray, on one thread and in the order it was asked
+/// for: a Delete must not get ahead of the "Transcribe again" before it. Not for
+/// what opens something: that has a thread of its own ([`work`]).
+pub struct Asks(OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>>);
+
+impl Asks {
+    pub const fn new() -> Asks {
+        Asks(OnceLock::new())
+    }
+
+    /// As [`work`], after what was asked before it.
+    pub fn work(&self, meta: &Meta, work: Arc<dyn Fn() -> Result<After, Problem> + Send + Sync>) -> impl Future<Output = Result<After, Problem>> + use<> {
+        let line = self.0.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            // If the thread can't start, `rx` is dropped and each request says so.
+            let _ = std::thread::Builder::new().name("asks".into()).spawn(move || {
+                for ask in rx {
+                    // One that panics must not take the later ones with it.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+                }
+            });
+            tx
+        });
+        let (tell, told) = futures::channel::oneshot::channel();
+        let what = meta.id.clone();
+        let _ = line.send(Box::new(move || {
+            let since = std::time::Instant::now();
+            let _ = tell.send(work().map_err(|e| crate::jobs::failed(&what, since, e)));
+        }));
+        async move { told.await.unwrap_or_else(|_| Err("Could not ask for it.".into())) }
     }
 }
 
@@ -292,6 +325,34 @@ pub(crate) mod tests {
         // A key does what can be done now.
         assert_eq!(by_key(&[offer("Unpin", After::Stay)], &shown.meta).unwrap().label(), "Unpin");
         assert!(by_key(&[], &shown.meta).is_err());
+    }
+
+    /// The first takes a while to get to the tray; the second must not pass it.
+    #[test]
+    fn a_window_s_requests_keep_their_order() {
+        static ASKS: Asks = Asks::new();
+        let r = commands();
+        let meta = |id| r.find(id).unwrap().meta;
+        let (sent, tray) = mpsc::channel();
+        let ask = |id: &'static str, before: Box<dyn Fn() + Send + Sync>, then: Result<After, Problem>| {
+            let sent = sent.clone();
+            ASKS.work(&meta(id), Arc::new(move || {
+                before();
+                sent.send(id).unwrap();
+                then.clone()
+            }))
+        };
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let again = ask("dictation:again", Box::new(move || wait.lock().unwrap().recv().unwrap()), Ok(After::Changed));
+        let broken = ask("dictation:copy", Box::new(|| panic!("a test's")), Ok(After::Hide));
+        let remove = ask("dictation:remove", Box::new(|| ()), Err("no".into()));
+        // What opens something doesn't wait for them.
+        assert_eq!(futures::executor::block_on(work(&meta("clipboard:open"), Arc::new(|| Ok(After::Opened)))), Ok(After::Opened));
+        assert!(tray.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        go.send(()).unwrap();
+        assert_eq!(futures::executor::block_on(async { (again.await, broken.await.is_err(), remove.await) }), (Ok(After::Changed), true, Err("no".into())));
+        assert_eq!(tray.try_iter().collect::<Vec<_>>(), ["dictation:again", "dictation:remove"]);
     }
 
     #[test]

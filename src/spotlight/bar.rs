@@ -104,7 +104,8 @@ pub(crate) struct Bar {
     looking: Option<preview::Key>,
     _look: Option<Task<()>>,
     naming: Option<Naming>,
-    /// The bias the rows were last drawn with.
+    /// The bias the rows are drawn with. Read when they come or it changes, never
+    /// while drawing: that may read the file.
     shown: Arc<Bias>,
     /// Recording a shortcut for this item. The keys go to `focus`
     /// (the window), not the query box.
@@ -178,6 +179,7 @@ impl Bar {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
+        self.shown = bias::current(); // Settings may have changed it
         self.look(true, cx); // it may have been edited since
         // So may the results: a saved item was renamed in Settings, say.
         self.search(window, cx);
@@ -362,6 +364,7 @@ impl Bar {
         }
         let change = if query == self.shown_for { Change::Refresh } else { Change::Reset(None) };
         self.list.results(outcome.items, &outcome.errors, change);
+        self.shown = bias::current(); // they're ordered by it
         self.errors.clear();
         self.shown_for = query;
         self.pending = pending;
@@ -718,7 +721,7 @@ impl Bar {
             cx.stop_propagation();
             return;
         }
-        if self.menu_key(&ks.key, window, cx) {
+        if self.menu_key(ks, window, cx) {
             return;
         }
         if let Some(command) = self.list.binding(Place::Search, ks, cx) {
@@ -948,7 +951,6 @@ impl Owner for Bar {
 
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.shown = bias::current();
         let list = (self.panel || self.rows() > 0).then(|| self.list.view("results", "search", if self.no_results() { "No results" } else { "" }, cx));
         let footer = self.has_footer().then(|| self.footer(cx));
         let menu = self.list.menu_layer(cx);
@@ -1053,6 +1055,20 @@ mod tests {
         let now = offers_of(r, &sources, &target(plain.resolve("text:site").unwrap()), "");
         assert_eq!(chosen(Some(now), &site, entry("search:copy-url")).err().unwrap().text, "\"Copy URL\" can't be done here.");
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
+    }
+
+    /// `bias::current` may look at the file, and read it.
+    #[test]
+    fn drawing_never_looks_at_the_bias_file() {
+        let bar = include_str!("bar.rs").split("mod tests {").next().unwrap();
+        let list = include_str!("../ui/list.rs");
+        for (source, drawn) in [
+            (bar, "fn render("), (bar, "fn row("), (bar, "fn bias_controls("), (bar, "fn footer("),
+            (list, "fn view<"), (list, "fn draw("), (list, "fn menu_layer<"),
+        ] {
+            let body = source.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
+            assert!(!body.contains("bias::"), "{drawn}");
+        }
     }
 
     #[test]

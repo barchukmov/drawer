@@ -333,11 +333,11 @@ pub trait Owner: Sized + 'static {
 
     /// Before shortcuts. An unrelated key dismisses the popup and continues
     /// through the normal command or text-input path.
-    fn menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn menu_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(menu) = &mut self.list().model.menu else { return false };
-        match key {
-            "up" | "down" => menu.step(key == "down"),
-            "enter" => {
+        match ks.key.as_str() {
+            "up" | "down" => menu.step(ks.key == "down"),
+            "enter" if picks_entry(ks) => {
                 if let Some(n) = menu.on {
                     self.choose_offer(n, window, cx);
                 }
@@ -353,6 +353,12 @@ pub trait Owner: Sized + 'static {
         cx.stop_propagation();
         true
     }
+}
+
+/// Whether a key does what the open menu's entry says: Enter alone. Ctrl+Enter
+/// and Ctrl+Shift+Enter have commands of their own.
+fn picks_entry(ks: &Keystroke) -> bool {
+    ks.key == "enter" && !ks.modifiers.modified()
 }
 
 /// Preview tools are a subset of the same offers as the row menu.
@@ -374,4 +380,18 @@ pub fn toolbar<O: Owner<Target = String>>(id: &str, offers: Vec<Offer>, omit: &[
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(id.clone(), &offer, window, cx)))
     });
     h_flex().gap_1().flex_shrink_0().children(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::picks_entry;
+
+    #[test]
+    fn only_enter_alone_picks_a_menu_s_entry() {
+        let picks = |key: &'static str| picks_entry(&gpui_kit::Keystroke::parse(key).unwrap());
+        assert!(picks("enter"));
+        for key in ["ctrl-enter", "ctrl-shift-enter", "shift-enter", "alt-enter", "down"] {
+            assert!(!picks(key), "{key}");
+        }
+    }
 }

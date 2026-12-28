@@ -108,7 +108,7 @@ pub fn asked(tray: HWND, what: Do, id: String) -> bool {
         Do::Clear => Edit::Clear,
         _ => {
             // Saved items are in the settings, not in the history.
-            let without = matches!(what, Do::CopySaved | Do::StepSaved(_) | Do::CopyUrl);
+            let without = matches!(what, Do::CopySaved | Do::CopySavedLink(_) | Do::StepSaved(_) | Do::CopyUrl);
             return valid(&what, &id, &settings::get().saved_texts) && (without || WORKER.get().is_some()) && queue(tray, Request { what, id, since: Baseline::now() });
         }
     };
@@ -138,7 +138,7 @@ fn valid(what: &Do, id: &str, saved: &[SavedText]) -> bool {
     let is_saved = || crate::saved_texts::find(saved, id).is_some();
     match what {
         Do::ImportCopyq => id.is_empty(),
-        Do::CopySaved => is_saved(),
+        Do::CopySaved | Do::CopySavedLink(_) => is_saved(), // `run` says if it changed
         Do::CopyUrl => web_address(id).is_some(),
         Do::Copy | Do::CopyPlain | Do::ReadImage => is_id(id),
         Do::Step(step) => step_of(step).is_ok() && is_id(id),
@@ -181,6 +181,7 @@ pub fn run(hwnd: HWND, Request { what, id, since }: Request) -> Result<(), Probl
         Do::Copy | Do::CopyPlain | Do::ReadImage => copy(hwnd, what, id, since)?,
         Do::CopyUrl => copy_url(hwnd, &id, since)?,
         Do::CopySaved => Some(copy_saved(hwnd, &saved(&id)?, since)?),
+        Do::CopySavedLink(link) => Some(copy_saved(hwnd, crate::saved_texts::same_link(&settings::get().saved_texts, &id, link)?, since)?),
         Do::Step(step) => {
             let content = look(move |s| Ok(s.get(&id).ok_or("That copy is gone.")?.content.clone()))?;
             Some(step_on(hwnd, step_of(&step)?, content, false, since, &say)?)
@@ -327,6 +328,8 @@ mod tests {
         assert!(valid(&Do::ImportCopyq, "", &saved) && !valid(&Do::ImportCopyq, "1-1", &saved));
         assert!(valid(&Do::CopySaved, "Address", &saved));
         assert!(!valid(&Do::CopySaved, "Gone", &saved) && !valid(&Do::CopySaved, "", &saved));
+        let link = Do::CopySavedLink(crate::base::messages::LinkMark::of("https://a.b"));
+        assert!(valid(&link, "Address", &saved) && !valid(&link, "Gone", &saved));
         assert!(valid(&Do::CopyUrl, "https://a.b/c", &saved));
         for bad in ["", "a.b", "steam://run/1", "file:///C:/x", "https://a.b\r\nmore"] {
             assert!(!valid(&Do::CopyUrl, bad, &saved), "{bad}");
