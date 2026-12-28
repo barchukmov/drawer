@@ -37,6 +37,11 @@ pub trait Policy: Sized + Send + 'static {
     /// Whether `recover` has something to do.
     const RECOVERS: bool = false;
 
+    /// Why something wasn't done, for the user.
+    fn says(why: &Refusal) -> String {
+        why.about(&Self::NAMES)
+    }
+
     /// Whether the user wants it kept: it's not trimmed, nor cleared.
     fn stays(&self, _: &Self::Record) -> bool {
         false
@@ -116,6 +121,12 @@ impl<P: Policy> Collection<P> {
     /// Fails if there's a list that can't be read, rather than start an empty
     /// one over it. Writes only what `recover` changes.
     pub fn open(dir: PathBuf, policy: P) -> Result<Self, Refusal> {
+        Self::recover(dir, policy, &mut false)
+    }
+
+    /// The same. `changed`: the list on disk is another one now, also if it
+    /// can't be opened after all.
+    pub(super) fn recover(dir: PathBuf, policy: P, changed: &mut bool) -> Result<Self, Refusal> {
         assert!(P::LIST.ends_with(".jsonl") && !P::FILES.iter().any(|f| f.ends_with("gone")));
         std::fs::create_dir_all(&dir).map_err(Refusal::File)?;
         let in_use = if P::RECOVERS { Some(in_use(&dir).map_err(Refusal::File)?) } else { None };
@@ -127,7 +138,9 @@ impl<P: Policy> Collection<P> {
             Some(Err(TryLockError::Error(e))) => return Err(Refusal::File(e)),
         };
         let mut c = Collection { dir, policy, rows: Rows::default(), seen: false, owed: Vec::new(), _in_use: in_use };
-        c.edit(|tx| if alone { tx.policy.recover(tx) } else { Ok(()) }).outcome.whole()?;
+        let recovered = c.edit(|tx| if alone { tx.policy.recover(tx) } else { Ok(()) }).outcome;
+        *changed = recovered.saved();
+        recovered.whole()?;
         if let Some(lock) = &c._in_use {
             if alone {
                 lock.unlock().map_err(Refusal::File)?;

@@ -44,7 +44,7 @@ mod youtube;
 mod zoom;
 
 use crate::platform::wide;
-use base::messages::{self, to_tray, Recorder, SendResult, ToTray};
+use base::messages::{self, to_tray, Recorder, SendResult, ToTray, MAX_WAITING, WM_CLIPBOARD_ASKED, WM_DICTATION, WM_LAUNCH_FAILED, WM_TASK};
 use base::notices::HeldId;
 use bindings::Reg;
 use core::commands::{Ctx, Global, How};
@@ -70,16 +70,6 @@ const TIMER_IDLE: usize = 1;
 const TIMER_UPDATE: usize = 0x5550;
 /// From the tray itself: does the next thing it was asked for (`ASKED`).
 const WM_ASKED: u32 = WM_APP + 6;
-/// From a launch's thread: it failed (`jobs::show_failures`).
-pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
-/// From the tray itself: the clipboard window asked for something
-/// (`clipboard::next_request`).
-pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
-/// From dictation's threads, and the tray itself: news, or a text to paste
-/// (`dictation::session`).
-pub const WM_DICTATION: u32 = WM_APP + 9;
-/// A task has something to say (`tasks`).
-pub const WM_TASK: u32 = WM_APP + 11;
 /// A held result is wanted on the clipboard (`HELD_ASKED`).
 const WM_HELD: u32 = WM_APP + 12;
 /// Looks again whether the clipboard is free for it.
@@ -110,9 +100,6 @@ thread_local! {
     /// Held results the user asked to copy, and when.
     static HELD_ASKED: RefCell<VecDeque<(HeldId, clip::Baseline)>> = const { RefCell::new(VecDeque::new()) };
 }
-
-/// How many commands may wait for their turn.
-const MAX_WAITING: usize = 64;
 
 /// Something another process asked for (`ToTray`), checked. The clipboard,
 /// dictation and tasks have queues of their own.
@@ -447,17 +434,17 @@ mod input_tests {
         register_commands(&commands);
         let accept = |hwnd, message| accept(hwnd, &commands, message);
         let run = |command: &str, picked: Option<&str>| ToTray::Run { command: command.into(), picked: picked.map(String::from) };
-        use messages::{ClipboardVerb, Conversion, DictationVerb};
+        use messages::{ClipboardVerb, Conversion, DictationVerb, Request};
         for refused in [
             run("nope", None),
             run("", Some("zed")),
             run("clipboard:copy", None), // a window's
             run("pattern:youtube-video", None), // and one that needs a text
-            ToTray::Clipboard { what: ClipboardVerb::Copy, id: "../x".into() },
-            ToTray::Clipboard { what: ClipboardVerb::Clear, id: "1-1".into() },
-            ToTray::Clipboard { what: ClipboardVerb::CopySaved, id: "No such item".into() },
-            ToTray::Dictation { what: DictationVerb::Again, id: String::new() },
-            ToTray::Dictation { what: DictationVerb::Clear, id: "1-1".into() },
+            ToTray::Clipboard(Request { what: ClipboardVerb::Copy, id: "../x".into() }),
+            ToTray::Clipboard(Request { what: ClipboardVerb::Clear, id: "1-1".into() }),
+            ToTray::Clipboard(Request { what: ClipboardVerb::CopySaved, id: "No such item".into() }),
+            ToTray::Dictation(Request { what: DictationVerb::Again, id: String::new() }),
+            ToTray::Dictation(Request { what: DictationVerb::Clear, id: "1-1".into() }),
             ToTray::Convert(Conversion::Files(vec![])),
             ToTray::Convert(Conversion::Combine(vec!["a.pdf".into()])),
             ToTray::Pattern { id: "pattern:youtube-video".into(), text: "calc.exe".into() },
@@ -565,10 +552,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if BUSY.get() {
                 return 0;
             }
-            let Some(request) = clipboard::next_request() else { return 0 };
+            let Some(waiting) = clipboard::next_request() else { return 0 };
             exclusive(hwnd, "clipboard", || {
-                let what = request.what.clone();
-                let result = clipboard::run(hwnd, request);
+                let what = waiting.request.what.clone();
+                let result = clipboard::run(hwnd, waiting);
                 ui::set_busy(None);
                 if let Err(e) = result {
                     log!("clipboard: {what:?} failed"); // `e` may name a file
@@ -666,8 +653,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// queue so the sender isn't kept waiting. Whether it will be done.
 fn accept(hwnd: HWND, commands: &Registry, message: ToTray) -> bool {
     ask_self(hwnd, match message {
-        ToTray::Clipboard { what, id } => return clipboard::asked(hwnd, what, id),
-        ToTray::Dictation { what, id } => return dictation::asked(hwnd, what, id),
+        ToTray::Clipboard(request) => return clipboard::asked(hwnd, request),
+        ToTray::Dictation(request) => return dictation::asked(hwnd, request),
         ToTray::Convert(what) => return converting::asked(hwnd, what),
         ToTray::Pattern { id, text } => return patterns::asked(commands, hwnd, &id, &text),
         // Settings waits to hear that this process, which records the copies,

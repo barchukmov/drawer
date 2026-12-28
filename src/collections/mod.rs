@@ -12,6 +12,7 @@
 //! - `collection`: the list in memory, and changing it ([`Collection::edit`]);
 //! - `change`: how a change went, and whether a window should read again;
 //! - `worker`: a thread that owns a collection, so nobody waits for the disk;
+//! - `owned`: the one worker of a feature's collection, and what it's asked;
 //! - `request`: what a window, or any process, may ask of it.
 //!
 //! # The rules
@@ -68,6 +69,7 @@
 mod change;
 mod collection;
 mod files;
+mod owned;
 mod record;
 mod request;
 mod rows;
@@ -80,7 +82,8 @@ mod tests;
 pub use self::{
     change::{Change, Names, Outcome, Refusal},
     collection::{loose_id, read, to_text, Collection, Policy, Removal, Tx},
+    owned::Owned,
     record::{is_id, Record},
-    request::{About, Handles, Request},
+    request::{About, Handles},
     worker::{Reply, Worker},
 };

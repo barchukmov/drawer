@@ -370,7 +370,7 @@ pub fn dir() -> PathBuf {
 
 /// The list as saved, to show it; empty if there's none yet.
 pub fn read(dir: &Path) -> Result<Vec<Entry>, String> {
-    collections::read::<Copies>(dir).map(Option::unwrap_or_default).map_err(|why| why.about(&Copies::NAMES))
+    collections::read::<Copies>(dir).map(Option::unwrap_or_default).map_err(|why| Copies::says(&why))
 }
 
 pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {
@@ -441,7 +441,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::base::storage::cut::{self, How};
     use crate::base::storage::Step;
-    use crate::collections::{Outcome, Request, Worker};
+    use crate::base::messages::Request;
+    use crate::collections::{Outcome, Worker};
     use crate::core::content::{Icon, Look};
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt as _;

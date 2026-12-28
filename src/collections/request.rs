@@ -5,7 +5,8 @@
 use super::change::Change;
 use super::collection::{Collection, Policy};
 use super::record::is_id;
-use serde::{Deserialize, Serialize};
+use crate::base::messages::Request;
+use std::fmt::Debug;
 
 /// What a request is about.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,16 +17,10 @@ pub enum About {
     All,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Request<V> {
-    pub what: V,
-    pub id: String,
-}
-
 /// A collection that takes requests.
 pub trait Handles: Policy {
-    type Verb: Copy + Send + 'static;
+    /// Its `Debug` goes to the log.
+    type Verb: Copy + Debug + Send + 'static;
 
     fn about(what: Self::Verb) -> About;
 
@@ -34,11 +29,9 @@ pub trait Handles: Policy {
     fn run(collection: &mut Collection<Self>, what: Self::Verb, id: &str) -> Change<()>;
 }
 
-impl<V: Copy> Request<V> {
-    pub(super) fn valid<P: Handles<Verb = V>>(&self) -> bool {
-        match P::about(self.what) {
-            About::Entry => is_id(&self.id),
-            About::All => self.id.is_empty(),
-        }
+pub(super) fn valid<P: Handles>(Request { what, id }: &Request<P::Verb>) -> bool {
+    match P::about(*what) {
+        About::Entry => is_id(id),
+        About::All => id.is_empty(),
     }
 }
