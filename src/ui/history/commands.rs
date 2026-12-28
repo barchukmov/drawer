@@ -460,7 +460,7 @@ mod tests {
         // One the user chose for both, one that came so with one of them, and
         // one that takes the window's own on its kind.
         for (hotkey, id) in [(key(CTRL, VK_G), "clipboard:save"), (key(CTRL, VK_G), "dictation:again"), (key(CTRL, VK_E), "dictation:keep"), (key(0, VK_TAB), "dictation:play")] {
-            assert_eq!(s.bind(hotkey, item(id)), Ok(None), "{id}");
+            assert_eq!(s.bind(hotkey, item(id)), Ok(vec![]), "{id}");
         }
         for _ in 0..2 {
             s = read_with(&to_text(&s), &r);

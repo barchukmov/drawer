@@ -291,7 +291,7 @@ fn search_keys_are_shortcuts_too() {
     assert_eq!(s.search_bindings, defaults(Place::Search));
     assert_eq!(s.shortcut_of(&key("pin").id), Some(ctrl('P')));
     // one key takes another's, as anywhere
-    assert_eq!(s.bind(ctrl('N'), key("pin")), Ok(Some(key("nickname"))));
+    assert_eq!(s.bind(ctrl('N'), key("pin")), Ok(vec![key("nickname")]));
     s.unbind(&key("reset-rank"));
     let again = parse(&to_text(&s));
     assert_eq!(again.search_bindings, s.search_bindings);
@@ -299,9 +299,13 @@ fn search_keys_are_shortcuts_too() {
     assert!(again.bindings.is_empty()); // the tray doesn't get them
     // one that works anywhere takes a search key's, but not the reverse
     let app = item("apps", "x", "X");
-    assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(Some(key("favorite-folder"))));
+    assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(vec![key("favorite-folder")]));
     assert!(s.bind(ctrl('F'), key("favorite-folder")).is_err());
     assert_eq!(s.shortcut_of("x"), Some(ctrl('F')));
+    // It says all that lost it, of whichever window.
+    let lost = s.bind(ctrl('P'), app).unwrap();
+    assert_eq!(lost.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["clipboard:pin", "dictation:play"]);
+    assert_eq!(crate::settings::titles(&lost), "Pin and Play the recording");
 }
 
 #[test]

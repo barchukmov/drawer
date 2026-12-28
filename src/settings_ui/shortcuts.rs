@@ -122,8 +122,8 @@ fn set_shortcut(item: &ItemRef, h: Hotkey, window: &mut Window, cx: &mut App) ->
         return false;
     }
     let Some(taken) = super::commit(cx, |s| s.bind(h, item.clone())) else { return false };
-    if let Some(old) = taken {
-        let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), old.title, item.title);
+    if !taken.is_empty() {
+        let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), settings::titles(&taken), item.title);
         window.push_notification(Notification::warning(crate::base::redact::text(&msg)), cx);
     }
     true

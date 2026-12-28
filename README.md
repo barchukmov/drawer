@@ -182,7 +182,7 @@ Press `Ctrl+Alt+D`, talk, and press it again; or hold it while you talk and let 
 cancels: nothing is pasted, but the recording is in the dictation history, where *Transcribe again*
 turns it into text. The recording is turned into text on this PC, cleaned up like any other text
 (see *Text cleanup*), pasted into the window you're in when you stop, and left on the
-clipboard, so it's in the clipboard history too. If you've gone to another window
+clipboard. It's in the dictation history; only if it couldn't be saved there is it in the clipboard history. If you've gone to another window
 by the time it's ready, it's only copied; and if you copied something else after you stopped talking, that stays on the
 clipboard. If the clean-up fails you get the text as it was heard.
 A dictation can be up to 10 minutes long.
@@ -201,7 +201,7 @@ so Hebrew speech comes out as nothing or as nonsense in another alphabet.
 **The dictation history** (search for *Dictation history*, or the Dictation tab) keeps each dictation's
 raw and cleaned-up text and its recording, to copy, play or transcribe again. The recordings and texts
 stay on this PC, **unencrypted**, in `dictation\` next to `drawer.exe`. Settings → Dictation sets
-how many to keep (200) and clears them. Sound never leaves the PC; but if the cleanup engine is
+how many to keep (200) and clears them; `Ctrl+K` keeps one whatever the limit, also when they're cleared. Sound never leaves the PC; but if the cleanup engine is
 set to the cloud, the *text* is sent to Gemini or Claude like any text you clean up. Turn off *Clean up
 dictated text*, or choose *Local model only*, to keep that here too.
 

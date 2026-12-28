@@ -393,21 +393,23 @@ impl Settings {
         self.search_bindings.iter().chain(&self.clip_bindings).chain(&self.dictation_bindings).cloned().collect()
     }
 
-    /// Gives `item` a shortcut. Returns the item that had it and lost it. A
-    /// key of one of our windows can't take one that works anywhere: that
-    /// one would go off in the window too.
-    pub fn bind(&mut self, hotkey: Hotkey, item: ItemRef) -> Result<Option<ItemRef>, String> {
+    /// Gives `item` a shortcut. Returns the items that had it and lost it: more
+    /// than one if it was used in several of our windows, and works anywhere
+    /// now. A key of one of our windows can't take one that works anywhere:
+    /// that one would go off in the window too. It leaves the other windows
+    /// theirs, also those of the two histories, where the row decides.
+    pub fn bind(&mut self, hotkey: Hotkey, item: ItemRef) -> Result<Vec<ItemRef>, String> {
         if Place::of(&item.source) != Place::Anywhere {
             if let Some(b) = self.bindings.iter().find(|b| b.hotkey == hotkey) {
                 return Err(format!("{} is the shortcut for {} everywhere.", describe(hotkey), b.item.title));
             }
-            return Ok(bindings::assign(self.list_of(&item), hotkey, item));
+            return Ok(bindings::assign(self.list_of(&item), hotkey, item).into_iter().collect());
         }
-        let mut lost = None;
+        let mut lost: Vec<ItemRef> = bindings::assign(&mut self.bindings, hotkey, item).into_iter().collect();
         for list in [&mut self.search_bindings, &mut self.clip_bindings, &mut self.dictation_bindings] {
-            lost = list.iter().position(|b| b.hotkey == hotkey).map(|i| list.remove(i).item).or(lost);
+            lost.extend(list.extract_if(.., |b| b.hotkey == hotkey).map(|b| b.item));
         }
-        Ok(bindings::assign(&mut self.bindings, hotkey, item).or(lost))
+        Ok(lost)
     }
 
     pub fn unbind(&mut self, item: &ItemRef) {
@@ -778,6 +780,15 @@ pub(crate) fn to_text(s: &Settings) -> String {
         }
     }
     text
+}
+
+/// "Pin", or "Pin, Keep and Play the recording".
+pub fn titles(items: &[ItemRef]) -> String {
+    let (last, others) = items.split_last().map_or(("", items), |(last, others)| (last.title.as_str(), others));
+    if others.is_empty() {
+        return last.into();
+    }
+    format!("{} and {last}", others.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 /// "Ctrl+Shift+F10"
