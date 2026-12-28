@@ -8,7 +8,7 @@
 //! uses the store and its own id together, `(Collection, String)`, since two
 //! stores may give the same id. There is one cursor over all of its rows, so
 //! moving crosses from one store's rows to the other's. Headings between rows
-//! aren't rows: they are left out here, and only matter for [`reveal`].
+//! aren't rows: they are left out here.
 //!
 //! There is always a selected row, unless there are no rows.
 //!
@@ -25,14 +25,13 @@
 //! | The selected row went | `Stay`: the row that came after it, or before it. `Follow`: the first, and follows again |
 //! | Rows ordered again on request | [`reorder`](Cursor::reorder) stays on the row |
 //! | From no rows to some | the first |
-//! | Up, Down at an end | stop, unless [`wrapping`](Cursor::wrapping) |
-//! | Page Up, Page Down | [`page`](Cursor::page), never wraps |
-//! | Home, End | [`first`](Cursor::first), [`last`](Cursor::last), for a list that wants them |
+//! | Up, Down at an end | stop |
+//! | Page Up, Page Down | [`page`](Cursor::page), as far as there are rows |
+//! | Home | [`first`](Cursor::first), for a list that wants it |
 //! | A key that can't move | counts as a move |
 //! | Clicking | [`select`](Cursor::select) by id, so rows that changed since they were drawn can't be mistaken |
 //! | Mouse over a row | [`hover`](Cursor::hover); selection stays |
 //! | Hover ends | on a move, another query, closing, and when its row goes |
-//! | Scrolls to the selection | after every change, no further than needed: [`reveal`] |
 //!
 //! - A list either stays on the entry (the History), or follows the best result
 //!   until the user moves (Search, the picker).
@@ -40,12 +39,11 @@
 //!   forget a move back to the first row.
 //! - If the row the user moved to is gone from the results, there is no choice
 //!   left to respect, so the best result is followed again.
-//! - Search can't wrap, as Up on its first row means something else (recent
-//!   searches).
+//! - Up on Search's first row means something else (recent searches), so no list
+//!   goes around at its ends.
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::ops::Range;
 
 /// Where the selection goes when the rows change under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +58,6 @@ pub enum Policy {
 #[derive(Clone, Debug)]
 pub struct Cursor<Id> {
     policy: Policy,
-    wraps: bool,
     /// What's shown, in order.
     rows: Vec<Id>,
     /// A place in `rows`; `None` only if there are none. The rows change only
@@ -73,13 +70,7 @@ pub struct Cursor<Id> {
 
 impl<Id: Clone + Eq + Hash> Cursor<Id> {
     pub fn new(policy: Policy) -> Self {
-        Cursor { policy, wraps: false, rows: Vec::new(), selected: None, moved: false, hovered: None }
-    }
-
-    /// Up on the first row goes to the last, and Down on the last to the first.
-    pub fn wrapping(mut self) -> Self {
-        self.wraps = true;
-        self
+        Cursor { policy, rows: Vec::new(), selected: None, moved: false, hovered: None }
     }
 
     pub fn rows(&self) -> &[Id] {
@@ -97,11 +88,6 @@ impl<Id: Clone + Eq + Hash> Cursor<Id> {
 
     pub fn hovered(&self) -> Option<&Id> {
         self.hovered.as_ref()
-    }
-
-    /// The row to preview: the one the mouse is on, else the selected one.
-    pub fn looked_at(&self) -> Option<&Id> {
-        self.hovered().or(self.selected())
     }
 
     /// Whether the user chose the selected row. If not, and its rows are still
@@ -178,13 +164,7 @@ impl<Id: Clone + Eq + Hash> Cursor<Id> {
     pub fn move_by(&mut self, by: isize) -> bool {
         let Some(at) = self.selected else { return false };
         let last = self.rows.len() - 1;
-        self.choose(if self.wraps && by < 0 && at == 0 {
-            last
-        } else if self.wraps && by > 0 && at == last {
-            0
-        } else {
-            at.saturating_add_signed(by).min(last)
-        })
+        self.choose(at.saturating_add_signed(by).min(last))
     }
 
     /// Down by `pages` of `rows` rows each, or up if it's negative.
@@ -196,10 +176,6 @@ impl<Id: Clone + Eq + Hash> Cursor<Id> {
 
     pub fn first(&mut self) -> bool {
         self.choose(0)
-    }
-
-    pub fn last(&mut self) -> bool {
-        self.choose(self.rows.len().saturating_sub(1))
     }
 
     /// The user clicked this row or one of its buttons. If it's gone since it
@@ -226,48 +202,6 @@ impl<Id: Clone + Eq + Hash> Cursor<Id> {
         let changed = self.hovered.as_ref() != id;
         self.hovered = id.cloned();
         changed
-    }
-}
-
-// --------------------------------------------------------- scrolling ----
-
-/// How far down to scroll so that `row` is in view, moving no further than
-/// needed. `scrolled` is how far it is now, `view` the height that shows and
-/// `content` the height of everything. A row taller than the view shows its top.
-///
-/// To show a heading along with the row under it, start `row` at the heading.
-pub fn reveal(scrolled: f32, view: f32, content: f32, row: Range<f32>) -> f32 {
-    let to = if row.start < scrolled || row.end - row.start > view {
-        row.start
-    } else if row.end > scrolled + view {
-        row.end - view
-    } else {
-        scrolled
-    };
-    to.clamp(0., (content - view).max(0.))
-}
-
-/// Rows of one height, with `pad` above the first and below the last.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rows {
-    pub count: usize,
-    pub height: f32,
-    pub pad: f32,
-}
-
-impl Rows {
-    /// The height of everything.
-    pub fn content(&self) -> f32 {
-        self.count as f32 * self.height + 2. * self.pad
-    }
-
-    /// [`reveal`] for the row at `at`. The first and last bring the padding
-    /// beside them into view, so the list looks scrolled all the way.
-    pub fn reveal(&self, scrolled: f32, view: f32, at: usize) -> f32 {
-        let top = self.pad + at as f32 * self.height;
-        let start = if at == 0 { 0. } else { top };
-        let end = if at + 1 >= self.count { self.content() } else { top + self.height };
-        reveal(scrolled, view, self.content(), start..end)
     }
 }
 
@@ -310,7 +244,7 @@ mod tests {
     fn another_question_starts_over() {
         for policy in [Policy::Stay, Policy::Follow] {
             let mut c = list(policy, &["a", "b", "c"]);
-            c.last();
+            c.move_by(2);
             c.hover(Some(&"b"));
             c.reset(["b", "c"], None);
             assert_eq!((on(&c), c.moved(), c.hovered()), ("b", false, None));
@@ -444,28 +378,6 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_goes_around_from_the_ends_only() {
-        let mut c = stay(&["a", "b", "c"]).wrapping();
-        c.move_by(-1);
-        assert_eq!(on(&c), "c");
-        c.move_by(1);
-        assert_eq!(on(&c), "a");
-        c.move_by(0);
-        assert_eq!(on(&c), "a");
-        c.move_by(1);
-        c.move_by(5); // stops at the end first
-        assert_eq!(on(&c), "c");
-        c.page(1, 7);
-        assert_eq!(on(&c), "c");
-        c.first();
-        c.page(-1, 7);
-        assert_eq!(on(&c), "a");
-        let mut one = stay(&["a"]).wrapping();
-        assert!(one.move_by(1) && one.move_by(-1));
-        assert_eq!(on(&one), "a");
-    }
-
-    #[test]
     fn pages_and_ends() {
         let mut c = Cursor::new(Policy::Stay);
         c.reset(0..20, None);
@@ -478,7 +390,7 @@ mod tests {
         assert_eq!(at(&|c| c.page(1, 7)), 19);
         assert_eq!(at(&|c| c.page(-1, 7)), 12);
         assert_eq!(at(&|c| c.page(-2, 7)), 0);
-        assert_eq!(at(&|c| c.last()), 19);
+        assert_eq!(at(&|c| c.page(9, 7)), 19);
         assert_eq!(at(&|c| c.first()), 0);
         assert_eq!(at(&|c| c.page(1, 0)), 1); // a view too small for a row
         assert_eq!(at(&|c| c.page(isize::MAX, usize::MAX)), 19);
@@ -489,8 +401,8 @@ mod tests {
     fn an_empty_list_has_nothing_selected() {
         for policy in [Policy::Stay, Policy::Follow] {
             let mut c = list(policy, &[]);
-            assert!(!c.move_by(1) && !c.move_by(-1) && !c.page(1, 7) && !c.first() && !c.last() && !c.select(&"a") && !c.hover(Some(&"a")));
-            assert_eq!((c.selected(), c.index(), c.looked_at(), c.moved()), (None, None, None, false));
+            assert!(!c.move_by(1) && !c.move_by(-1) && !c.page(1, 7) && !c.first() && !c.select(&"a") && !c.hover(Some(&"a")));
+            assert_eq!((c.selected(), c.index(), c.hovered(), c.moved()), (None, None, None, false));
             c.refresh([]);
             c.reorder([]);
             assert_eq!(c.selected(), None);
@@ -527,18 +439,18 @@ mod tests {
     // ----------------------------------------------------------- hover ----
 
     #[test]
-    fn hovering_looks_without_selecting() {
+    fn hovering_does_not_select() {
         let mut c = follow(&["a", "b", "c"]);
         assert!(c.hover(Some(&"c")));
         assert!(!c.hover(Some(&"c")));
-        assert_eq!((on(&c), c.looked_at(), c.moved()), ("a", Some(&"c"), false));
+        assert_eq!((on(&c), c.hovered(), c.moved()), ("a", Some(&"c"), false));
         // So it still follows the best, and the mouse is still on its row.
         c.refresh(["best", "a", "b", "c"]);
         assert_eq!((on(&c), c.hovered()), ("best", Some(&"c")));
         c.reorder(["c", "best"]);
         assert_eq!((on(&c), c.hovered()), ("best", Some(&"c")));
         assert!(c.hover(None));
-        assert_eq!(c.looked_at(), Some(&"best"));
+        assert_eq!((on(&c), c.hovered()), ("best", None));
         assert!(!c.hover(Some(&"gone")));
     }
 
@@ -547,10 +459,10 @@ mod tests {
         let mut c = follow(&["a", "b", "c"]);
         c.hover(Some(&"c"));
         c.move_by(1);
-        assert_eq!((c.hovered(), c.looked_at()), (None, Some(&"b")));
+        assert_eq!((c.hovered(), on(&c)), (None, "b"));
         c.hover(Some(&"c"));
         c.refresh(["a", "b"]);
-        assert_eq!(c.looked_at(), Some(&"b"));
+        assert_eq!((c.hovered(), on(&c)), (None, "b"));
         c.refresh(["a", "b", "c"]); // back, but the mouse didn't move
         assert_eq!(c.hovered(), None);
     }
@@ -587,50 +499,6 @@ mod tests {
         assert_eq!((c.selected(), c.index()), (Some(&(Clipboard, "2")), Some(3)));
         c.reset([(Dictation, "3"), (Dictation, "2")], None); // only dictations
         assert_eq!(c.selected(), Some(&(Dictation, "3")));
-    }
-
-    // ------------------------------------------------------- scrolling ----
-
-    #[test]
-    fn it_scrolls_no_further_than_needed() {
-        // Ten rows of 10, four of which show.
-        let to = |scrolled: f32, at: f32| reveal(scrolled, 40., 100., at * 10.0..(at + 1.) * 10.);
-        assert_eq!(to(20., 3.), 20.); // in view
-        assert_eq!(to(20., 2.), 20.); // just
-        assert_eq!(to(20., 5.), 20.);
-        assert_eq!(to(20., 6.), 30.); // below
-        assert_eq!(to(20., 1.), 10.); // above
-        assert_eq!(to(25., 2.), 20.); // cut off
-        assert_eq!(to(0., 9.), 60.);
-        assert_eq!(to(60., 0.), 0.);
-    }
-
-    #[test]
-    fn it_never_scrolls_past_the_content() {
-        assert_eq!(reveal(60., 40., 50., 40.0..50.), 10.); // rows were removed
-        assert_eq!(reveal(30., 40., 20., 10.0..20.), 0.); // everything fits
-        assert_eq!(reveal(-5., 40., 100., 0.0..10.), 0.);
-        assert_eq!(reveal(0., 40., 0., 0.0..0.), 0.);
-    }
-
-    #[test]
-    fn a_row_taller_than_the_view_shows_its_top() {
-        assert_eq!(reveal(0., 40., 200., 50.0..120.), 50.);
-        assert_eq!(reveal(90., 40., 200., 50.0..120.), 50.);
-        assert_eq!(reveal(0., 0., 200., 50.0..60.), 50.); // not laid out yet
-    }
-
-    #[test]
-    fn the_first_and_last_rows_show_the_padding() {
-        let rows = Rows { count: 20, height: 48., pad: 6. };
-        assert_eq!(rows.content(), 972.);
-        assert_eq!(rows.reveal(100., 396., 0), 0.);
-        assert_eq!(rows.reveal(0., 396., 19), 576.);
-        assert_eq!(rows.reveal(0., 396., 7), 0.);
-        assert_eq!(rows.reveal(0., 396., 8), 42.);
-        assert_eq!(rows.reveal(300., 396., 1), 54.);
-        assert_eq!(Rows { count: 1, ..rows }.reveal(50., 396., 0), 0.);
-        assert_eq!(Rows { count: 0, ..rows }.reveal(50., 396., 0), 0.);
     }
 
     // ------------------------------------------------------ everything ----

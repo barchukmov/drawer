@@ -4,10 +4,8 @@
 pub mod gate;
 pub mod messages;
 pub mod models;
-#[allow(dead_code)]
 pub mod notices;
 pub mod redact;
-#[allow(dead_code)]
 pub mod refs;
 pub mod show;
 pub mod storage;

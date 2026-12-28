@@ -204,7 +204,8 @@ pub fn programs() -> SettingPage {
     SettingPage::new("Programs").icon(icon("app-window")).groups(programs::ALL.iter().map(group))
 }
 
-/// The tray icon has no menu (a click opens this window), so quitting lives here.
+/// A click on the tray icon opens this window, and its menu has only what may be in
+/// a hurry, so quitting lives here.
 pub fn drawer() -> SettingPage {
     let quit = SettingItem::render(|_, _, _| button_row(Button::new("quit").outline().label("Quit Drawer").on_click(|_, window, _| ask_and_close(&ToTray::Quit, window))));
     let start = SettingItem::new(

@@ -71,8 +71,8 @@ MP4 in Downloads (H.264 where YouTube has it at that size, which is up to 1080p)
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org/) installed. What a pasted
 text offers is a list in `src/patterns.rs`: each entry says which texts it's for and what to do.
 
-All of them can be changed or turned off in **Settings** (double-click the tray icon,
-or right-click → Settings…). The settings window is built with [GPUI](https://www.gpui.rs/)
+All of them can be changed or turned off in **Settings** (click the tray icon,
+or right-click → Settings…), which is also where you quit Drawer (**Settings → Drawer → Quit Drawer**). The settings window is built with [GPUI](https://www.gpui.rs/)
 and [gpui-kit](https://gpui-kit.com/), with a title bar modeled on [Zed](https://zed.dev/)'s; changes save as you make them. Click a shortcut
 and press the new keys (Backspace turns it off). If an older AutoHotkey script still holds one of these
 keys, quit it first or pick another shortcut. While Drawer is working the tray icon
@@ -187,6 +187,11 @@ you kept. Typing searches in the one that's chosen.
 | `Shift+Enter` | Copies it as plain text (of an image, the text in it, read with OCR); of a dictation, the text as it was heard |
 | `Ctrl+P` | Keeps it, or lets it go again: what's kept stays, whatever the limit and also when you clear the History |
 | `Ctrl+Space` | Plays a dictation's recording, or stops it |
+| `Ctrl+R` | Transcribes a dictation again |
+| `Ctrl+E` | Copies a text cleaned up |
+| `Ctrl+T` | Copies the text in an image |
+| `Ctrl+Enter` | Opens a copied link, or the folder of copied files |
+| `Ctrl+S` | Saves a copy under a name (see [Saved items](#saved-items)) |
 | Delete | Removes it |
 
 If you changed a shortcut it stays as you made it.
@@ -283,8 +288,8 @@ Rust 1.100 or newer; `rust-toolchain.toml` pins it, so rustup fetches it on firs
 cargo build --release
 ```
 
-Run `cargo test` for the ordinary suite. The four storage and rank regression tests
-use disposable files and can be run separately with
+Run `cargo test` for the ordinary suite. The slower storage and rank regression tests
+use disposable files and are run separately with
 `cargo test --test audit -- --ignored`.
 
 The live tests use a real llama-server and the Vision API with a dummy key.

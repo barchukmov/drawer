@@ -1,5 +1,7 @@
 # Drawer systems review
 
+*Written before the rewrite (`REWRITE-PLAN.md`): files and windows named below may be gone. There is one History now.*
+
 Static review of the working tree over `46f794b`, including untracked modules. The examples below describe code paths, with proposed APIs and behavior called out separately. No runtime measurements or live Windows tests were performed.
 
 **Drawer shares the machinery more consistently than it shares the decisions.** Search already fans out to sources. Both history windows use the same frame. Cleanup already has one routing rule. Yet callers still decide which results count, what editing a nickname means, how to keep a selection, and how to run the model. Those decisions are the best places to put small APIs.

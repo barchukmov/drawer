@@ -133,7 +133,6 @@ pub fn uses_cloud(start: &str, whole: bool, cfg: &CleanConfig) -> Option<bool> {
 fn problem(e: CleanError) -> Problem {
     match e {
         CleanError::NoKey => Problem { text: "No cloud cleanup key. Set a Gemini or Anthropic one.".into(), button: Some(Button::Settings(Page::Refinement)) },
-        CleanError::EngineMissing => "The cleanup model isn't installed".into(),
         CleanError::EngineFailed(why) => why.into(),
         CleanError::TooLong => "The text is too long to clean up".into(),
         CleanError::Empty => "Cleanup returned nothing".into(),

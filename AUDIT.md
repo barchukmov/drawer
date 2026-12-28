@@ -1,5 +1,7 @@
 # Drawer audit
 
+*Written before the rewrite (`REWRITE-PLAN.md`): files, lines and windows named below may be gone.*
+
 ## Remediation
 
 All seven findings below have code changes in this worktree. The original report and failure results follow for comparison. The four isolated regression checks passed after the changes.

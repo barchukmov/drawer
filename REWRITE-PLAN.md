@@ -1,6 +1,6 @@
 # Drawer rewrite plan
 
-Status: planning only. All phases below are proposed work.
+Status: carried out. This is the plan as it was; where the code differs, the code is right.
 
 Rust code blocks are proposed shapes, not existing code, unless marked "today".
 

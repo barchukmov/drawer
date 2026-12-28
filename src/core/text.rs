@@ -19,7 +19,6 @@ pub enum Change {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CleanError {
     NoKey,
-    EngineMissing,
     EngineFailed(String),
     /// The text doesn't fit, or the answer was cut off.
     TooLong,
