@@ -93,7 +93,7 @@ pub struct Target {
 }
 
 impl Target {
-    fn new(entry: Option<Entry>, cfg: &Settings) -> Target {
+    pub fn new(entry: Option<Entry>, cfg: &Settings) -> Target {
         let clean = entry.as_ref().and_then(|e| clean_up(&e.content, cfg));
         Target { entry, clean }
     }
@@ -108,14 +108,14 @@ impl Target {
     }
 }
 
-const COPY: &str = "clipboard:copy";
+pub const COPY: &str = "clipboard:copy";
 const COPY_PLAIN: &str = "clipboard:copy-plain";
 const COPY_CLEANED: &str = "clipboard:copy-cleaned";
-const OPEN: &str = "clipboard:open";
-const PIN: &str = "clipboard:pin";
-const REMOVE: &str = "clipboard:remove";
-const SAVE: &str = "clipboard:save";
-const NEXT_TYPE: &str = "clipboard:next-type";
+pub const OPEN: &str = "clipboard:open";
+pub const PIN: &str = "clipboard:pin";
+pub const REMOVE: &str = "clipboard:remove";
+pub const SAVE: &str = "clipboard:save";
+pub const NEXT_TYPE: &str = "clipboard:next-type";
 
 /// Nothing is pasted: a copy, then out of the way. In the toolbar's order, and
 /// Settings'.

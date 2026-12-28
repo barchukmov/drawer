@@ -11,8 +11,9 @@ use crate::core::commands::{Command, Does};
 use crate::core::refs::{ItemRef, Place};
 use crate::core::registry::{self, Registry};
 use crate::icons::icon;
-use crate::settings::{self, Hotkey, OffRule};
+use crate::settings::{self, Hotkey, OffRule, Settings};
 use crate::spotlight::find_titled;
+use crate::ui::history::commands::conflicts;
 use gpui_kit::component::{
     button::Button,
     h_flex,
@@ -217,6 +218,21 @@ fn hotkey_box(item: &ItemRef, current: Option<Hotkey>, cx: &App) -> impl IntoEle
 const MISSING: &str = "Missing. The shortcut is kept for when it's back.";
 const BY_TEXT: &str = "Found by its text";
 
+/// What the keys of one of the History's commands do on its other kind of
+/// entry, if the user gave them something else there. Neither loses them.
+fn clash(commands: &Registry, s: &Settings, item: &ItemRef) -> Option<String> {
+    let place = Place::of(&item.source);
+    conflicts(commands, &s.clip_bindings, &s.dictation_bindings).into_iter().find_map(|(copy, dictation)| {
+        let (own, other, on) = match place {
+            Place::Clipboard => (copy, dictation, "a dictation"),
+            Place::Dictation => (dictation, copy, "a copy"),
+            Place::Anywhere | Place::Search => return None,
+        };
+        let does = commands.find(&other.item.id).map_or(other.item.title, |c| c.meta.title.clone());
+        (own.item.id == item.id).then(|| format!("Used twice: on {on}, {} is for \"{does}\".", settings::describe(own.hotkey)))
+    })
+}
+
 /// A row of the list.
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
@@ -265,6 +281,7 @@ fn hotkey_row(row: Row) -> SettingItem {
             .gap_1()
             .child(div().text_sm().truncate().child(item.title.clone()))
             .when(missing, |d| d.child(div().text_xs().text_color(cx.theme().muted_foreground).child(MISSING)))
+            .children(clash(registry::shared(), s, &item).map(|why| div().text_xs().text_color(cx.theme().warning).child(why)))
             .children(chips(off, "Enable in this program", move |exe, _, cx| update(cx, |s| remove_rule(&mut s.shortcuts_off, &chip_id, exe)), cx));
         let disable = tool("off-add", "ban", "Disable while a program is focused").on_click(move |_, window, cx| {
             let id = add_id.clone();
@@ -373,7 +390,7 @@ pub fn page(cx: &App) -> SettingPage {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{add_rule, anywhere, in_window, off_in, remove_rule, Row};
+    use super::{add_rule, anywhere, clash, in_window, off_in, remove_rule, Row};
     use crate::bindings::Binding;
     use crate::core::commands::Meta;
     use crate::core::refs::{ItemRef, Place};
@@ -469,6 +486,31 @@ mod tests {
             // Recorded again after its shortcut was removed, it's still there.
             assert_eq!(in_window(&r, &[first], place, Some(&gone)), rows);
         }
+    }
+
+    #[test]
+    fn a_clash_between_copies_and_dictations_is_told_at_both() {
+        let r = commands();
+        let mut s = crate::settings::read_with("", &r);
+        let told = |s: &crate::settings::Settings| -> Vec<(String, String)> {
+            let all = r.all().into_iter().map(|c| c.item()).chain([item("dictation", "dictation:gone")]);
+            all.filter_map(|i| Some((i.id.clone(), clash(&r, s, &i)?))).collect()
+        };
+        assert_eq!(told(&s), []); // Ctrl+P came so
+        let key = |c: char| Hotkey { mods: 2, vk: c as u32 };
+        s.bind(key('G'), r.find("clipboard:save").unwrap().item()).unwrap();
+        s.bind(key('G'), r.find("dictation:again").unwrap().item()).unwrap();
+        s.bind(key('E'), item("dictation", "dictation:gone")).unwrap();
+        let want = [
+            ("clipboard:copy-cleaned", "Used twice: on a dictation, Ctrl+E is for \"DICTATION:GONE\"."),
+            ("clipboard:save", "Used twice: on a dictation, Ctrl+G is for \"Transcribe again\"."),
+            ("dictation:again", "Used twice: on a copy, Ctrl+G is for \"Save\"."),
+            ("dictation:gone", "Used twice: on a copy, Ctrl+E is for \"Copy cleaned text\"."),
+        ];
+        assert_eq!(told(&s), want.map(|(a, b)| (a.to_string(), b.to_string())));
+        // Changed on one side, it's over.
+        s.unbind(&r.find("dictation:again").unwrap().item());
+        assert_eq!(told(&s).len(), 2);
     }
 
     #[test]

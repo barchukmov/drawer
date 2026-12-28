@@ -111,6 +111,10 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn new(entry: Entry, playing: bool) -> Target {
+        Target { entry, playing }
+    }
+
     fn asks(&self, what: Do, then: After) -> Can {
         let id = self.entry.id.clone();
         Can::work(move || {
@@ -125,14 +129,15 @@ impl Target {
     }
 }
 
-const COPY: &str = "dictation:copy";
+pub const COPY: &str = "dictation:copy";
 const COPY_RAW: &str = "dictation:copy-raw";
 const AGAIN: &str = "dictation:again";
-const PLAY: &str = "dictation:play";
-const REMOVE: &str = "dictation:remove";
+pub const PLAY: &str = "dictation:play";
+pub const KEEP: &str = "dictation:keep";
+pub const REMOVE: &str = "dictation:remove";
 
 /// The window goes after a copy: the text is wanted in the one below it.
-pub static ROWS: [Row<Target>; 5] = [
+pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: COPY,
         title: "Copy",
@@ -172,6 +177,19 @@ pub static ROWS: [Row<Target>; 5] = [
         key: key(MOD_CONTROL, VK_R),
         late: false,
         offer: |t| (!t.working()).then(|| t.asks(Do::Again, After::Changed)),
+    },
+    Row {
+        id: KEEP,
+        title: "Keep",
+        subtitle: "Never cleared, however many come after it",
+        keywords: "unkeep pin favorite save hold",
+        icon: "pin",
+        key: key(MOD_CONTROL, VK_K),
+        late: true,
+        offer: |t| {
+            let (what, label) = if t.entry.kept { (Do::Unkeep, "Unkeep") } else { (Do::Keep, "Keep") };
+            Some(t.asks(what, After::Changed).called(label))
+        },
     },
     Row {
         id: REMOVE,
@@ -316,7 +334,7 @@ impl Dictation {
 
     fn target(&self, entry: Entry) -> Target {
         let playing = self.playing.as_ref().is_some_and(|(id, _)| id == &entry.id);
-        Target { entry, playing }
+        Target::new(entry, playing)
     }
 
     /// A key, or a click that stands for one: does this to the selected entry.
@@ -472,8 +490,8 @@ impl Dictation {
         let about = if best(e).is_empty() { length(e.ms) } else { format!("{} · {}", length(e.ms), words(best(e))) };
         // The texts have the copy buttons.
         let tools = list::toolbar(&e.id, offers, &[COPY, COPY_RAW], |o| {
-            let on = target.playing && o.meta.id == PLAY;
-            (on, if on { "square" } else { bundled(&o.meta.icon) })
+            let playing = target.playing && o.meta.id == PLAY;
+            (playing || e.kept && o.meta.id == KEEP, if playing { "square" } else { bundled(&o.meta.icon) })
         }, cx);
         v_flex().size_full().min_w_0().child(body).child(
             h_flex()
@@ -603,16 +621,16 @@ mod tests {
     #[test]
     fn what_can_be_done_with_each_dictation() {
         let r = commands();
-        let all = vec!["copy", "copy-raw", "play", "again", "remove"];
+        let all = vec!["copy", "copy-raw", "play", "again", "keep", "remove"];
         for (what, e, has) in [
             ("done", entry("um yes", "Yes.", "", State::Done), all.clone()),
             ("not corrected", entry("yes", " ", "", State::Done), all.clone()),
             ("failed with a text", entry("yes", "", "", State::Failed("No key.".into())), all),
-            ("failed", entry("", "", "", State::Failed("No model.".into())), vec!["play", "again", "remove"]),
-            ("empty", entry(" ", "\n", "", State::Done), vec!["play", "again", "remove"]),
-            ("cancelled", entry("", "", "", State::Cancelled), vec!["play", "again", "remove"]),
-            ("working", entry("", "", "", State::Working), vec!["play"]),
-            ("working again", entry("um yes", "Yes.", "", State::Working), vec!["copy", "copy-raw", "play"]),
+            ("failed", entry("", "", "", State::Failed("No model.".into())), vec!["play", "again", "keep", "remove"]),
+            ("empty", entry(" ", "\n", "", State::Done), vec!["play", "again", "keep", "remove"]),
+            ("cancelled", entry("", "", "", State::Cancelled), vec!["play", "again", "keep", "remove"]),
+            ("working", entry("", "", "", State::Working), vec!["play", "keep"]),
+            ("working again", entry("um yes", "Yes.", "", State::Working), vec!["copy", "copy-raw", "play", "keep"]),
         ] {
             let offers = offered(&e, false);
             keys_agree(&r, Place::Dictation, &offers);
@@ -620,6 +638,8 @@ mod tests {
         }
         let play = |playing| offered(&entry("a", "", "", State::Done), playing).into_iter().find(|o| o.meta.id == "dictation:play").unwrap().label().to_string();
         assert_eq!((play(false), play(true)), ("Play the recording".into(), "Stop".into()));
+        let keep = |kept| offered(&Entry { kept, ..entry("a", "", "", State::Done) }, false).into_iter().find(|o| o.meta.id == super::KEEP).unwrap().label().to_string();
+        assert_eq!((keep(false), keep(true)), ("Keep".into(), "Unkeep".into()));
     }
 
     #[test]
