@@ -77,6 +77,11 @@ pub fn is_legacy_key(key: &str) -> bool {
     key == EVERYTHING_KEY || LEGACY.iter().any(|(k, _)| *k == key)
 }
 
+/// The actions whose old key was set to nothing.
+pub fn turned_off(legacy: &HashMap<String, String>) -> impl Iterator<Item = &'static str> + use<'_> {
+    LEGACY.into_iter().filter(|(key, _)| legacy.get(*key).and_then(|v| parse_hotkey(v)).is_some_and(|h| h.vk == 0)).map(|(_, id)| id)
+}
+
 /// The bindings an ini from before bindings meant: each action's old key, or
 /// its default (in `defaults`) when the key is missing. A key set to vk 0 was
 /// turned off and stays off. `legacy` maps ini keys to their values.

@@ -232,6 +232,43 @@ fn old_ini_migrates() {
 }
 
 #[test]
+fn what_was_turned_off_before_bindings_stays_off() {
+    // The late ones too: they aren't new to a file that turned them off.
+    let old = "dictate_hotkey=3,0\nscreenshot_hotkey=3,0\nclipboard_hotkey=3,0\n";
+    let s = parse(old);
+    let gone = ["dictate", "screenshot", "clipboard"].map(|id| action(id).id);
+    for s in [&s, &parse(&to_text(&s)), &saved_without(&s), &parse(&to_text(&read_with(old, &Registry::default())))] {
+        assert!(gone.iter().all(|id| s.shortcut_of(id).is_none()));
+    }
+    assert_eq!(hotkey_of(&s, "ocr"), Some(Hotkey { mods: CTRL_ALT, vk: 'O' as u32 }));
+    // Only what was turned off.
+    assert_eq!(hotkey_of(&parse("dictate_hotkey=3,0\n"), "screenshot"), Some(Hotkey { mods: CTRL_ALT, vk: 'S' as u32 }));
+}
+
+#[test]
+fn a_window_s_keys_count_without_their_marker() {
+    let key = Hotkey { mods: CTRL_ALT, vk: 'K' as u32 };
+    for (line, place, id) in [("search_shortcut", Place::Search, "search:pin"), ("clipboard_shortcut", Place::Clipboard, "clipboard:pin"), ("dictation_shortcut", Place::Dictation, "dictation:play")] {
+        let source = place.source().unwrap();
+        // What's new since comes as it does to any saved file.
+        let known: Vec<_> = defaults(place).iter().map(|b| b.item.id.clone()).collect();
+        let text = format!("shortcuts_saved=1\nshortcuts_known={}\n{line}={},{}\t{source}\t{id}\tX\n", known.join(","), key.mods, key.vk);
+        let s = parse(&text);
+        let of = |s: &Settings| match place {
+            Place::Search => s.search_bindings.clone(),
+            Place::Clipboard => s.clip_bindings.clone(),
+            _ => s.dictation_bindings.clone(),
+        };
+        assert_eq!(of(&s), [Binding { hotkey: key, item: item(source, id, "X") }], "{line}");
+        assert_eq!(of(&parse(&to_text(&s))), of(&s));
+        // None that could be read: the defaults, and the line stays.
+        let s = parse(&format!("shortcuts_saved=1\n{line}=junk\n"));
+        assert_eq!(of(&s), defaults(place), "{line}");
+        assert!(to_text(&s).contains(&format!("\n{line}=junk\n")));
+    }
+}
+
+#[test]
 fn bindings_round_trip() {
     let mut s = parse("");
     let app = item("apps", r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calculator");
@@ -333,6 +370,9 @@ fn enter_copies_where_it_pasted() {
     assert_eq!((s.shortcut_of("clipboard:paste"), s.shortcut_of("clipboard:gone").map(|h| h.vk)), (None, Some('Q' as u32)));
     assert_eq!(s.shortcut_of("clipboard:pin"), Some(Hotkey { mods: MOD_CONTROL, vk: 'P' as u32 }));
     assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings);
+    // Without it, a Copy that was changed keeps its key.
+    let s = parse("clipboard_shortcuts_saved=1\nclipboard_shortcut=1,13\tclipboard\tclipboard:paste-plain\tPaste plain\nclipboard_shortcut=2,75\tclipboard\tclipboard:copy\tCopy\n");
+    assert_eq!((s.shortcut_of("clipboard:copy"), s.shortcut_of("clipboard:copy-plain").map(|h| h.vk)), (Some(Hotkey { mods: MOD_CONTROL, vk: 'K' as u32 }), Some(VK_RETURN as u32)));
     // Also with nothing to rename.
     let s = parse("shortcuts_known=clipboard:save,clipboard:copy-cleaned\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n");
     assert_eq!(s.clip_bindings.iter().map(|b| b.item.id.as_str()).collect::<Vec<_>>(), ["clipboard:gone"]);

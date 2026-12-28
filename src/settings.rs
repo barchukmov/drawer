@@ -319,7 +319,7 @@ settings! {
 }
 
 /// Lines this version can't read, whole and in order: a newer one's settings,
-/// say. Debug output only counts them, as there's no knowing what they hold.
+/// say, or a shortcut that isn't one. Debug output only counts them, as there's no knowing what they hold.
 #[derive(Clone, Default)]
 pub struct Unknown(Vec<String>);
 
@@ -376,6 +376,11 @@ impl Settings {
     /// if that isn't known.
     pub fn clipboard_limit(&self) -> Option<usize> {
         self.known("clipboard_keep").then_some(self.clip_keep as usize)
+    }
+
+    /// Whether a shortcut's line couldn't be read, so there's no telling whose it is.
+    fn has_unread_shortcut(&self) -> bool {
+        self.unknown.0.iter().any(|line| line.split_once('=').is_some_and(|(k, _)| k.trim() == bindings::KEY))
     }
 
     /// The shortcut of an item, by id.
@@ -575,6 +580,13 @@ fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, Strin
     }
 }
 
+/// Adds what a line of a list says. False if it couldn't be read.
+fn add<T>(list: &mut Vec<T>, read: Option<T>) -> bool {
+    let was_read = read.is_some();
+    list.extend(read);
+    was_read
+}
+
 /// Settings from drawer.ini's text; defaults for what it doesn't say. Looks at
 /// nothing but the text, so opening Everything may still be an action in them
 /// (`place_everything`). A shortcut to a command that isn't there is kept.
@@ -601,24 +613,38 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             continue;
         };
         let v = v.trim();
-        match k.trim() {
-            bindings::KEY => found.extend(bindings::parse(v)),
-            bindings::SAVED_KEY => migrated = true,
-            "search_shortcut" => search.extend(bindings::parse(v)),
-            "search_shortcuts_saved" => search_saved = true,
-            "dictation_shortcut" => dictation.extend(bindings::parse(v)),
-            "dictation_shortcuts_saved" => dictation_saved = true,
-            "shortcuts_known" => known.extend(v.split(',').map(str::trim).filter(|id| !id.is_empty()).map(String::from)),
-            "clipboard_shortcut" => clip.extend(bindings::parse(v)),
-            "clipboard_shortcuts_saved" => clip_saved = true,
-            saved_texts::KEY => s.saved_texts.extend(saved_texts::parse(v)),
-            saved_texts::ITEM_KEY => s.saved_texts.extend(saved_texts::parse_item(v)),
-            "shortcut_off" => off.extend(OffRule::parse(v)),
-            "shortcuts_off_saved" => off_saved = true,
+        let mark = |saved: &mut bool| {
+            *saved = true;
+            true
+        };
+        let was_read = match k.trim() {
+            bindings::KEY => add(&mut found, bindings::parse(v)),
+            bindings::SAVED_KEY => mark(&mut migrated),
+            "search_shortcut" => add(&mut search, bindings::parse(v)),
+            "search_shortcuts_saved" => mark(&mut search_saved),
+            "dictation_shortcut" => add(&mut dictation, bindings::parse(v)),
+            "dictation_shortcuts_saved" => mark(&mut dictation_saved),
+            "shortcuts_known" => {
+                known.extend(v.split(',').map(str::trim).filter(|id| !id.is_empty()).map(String::from));
+                true
+            }
+            "clipboard_shortcut" => add(&mut clip, bindings::parse(v)),
+            "clipboard_shortcuts_saved" => mark(&mut clip_saved),
+            saved_texts::KEY => add(&mut s.saved_texts, saved_texts::parse(v)),
+            saved_texts::ITEM_KEY => add(&mut s.saved_texts, saved_texts::parse_item(v)),
+            "shortcut_off" => add(&mut off, OffRule::parse(v)),
+            "shortcuts_off_saved" => mark(&mut off_saved),
             // before rules for any shortcut, only the terminal one had them
-            "terminal_skip" => s.shortcuts_off = OffRule::from_terminal_skip(v),
+            "terminal_skip" => {
+                s.shortcuts_off = OffRule::from_terminal_skip(v);
+                true
+            }
             k if bindings::is_legacy_key(k) => {
-                legacy.insert(k.to_string(), v.to_string());
+                let is_key = bindings::parse_hotkey(v).is_some();
+                if is_key {
+                    legacy.insert(k.to_string(), v.to_string());
+                }
+                is_key
             }
             k => match Settings::VALUES.iter().find(|x| x.key == k) {
                 Some(value) => {
@@ -626,9 +652,13 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
                         bad.push(value.key);
                     }
                     value_lines.push((value.key, line));
+                    true
                 }
-                None => s.unknown.0.push(line.into()),
+                None => false,
             },
+        };
+        if !was_read {
+            s.unknown.0.push(line.into());
         }
     }
     for value in Settings::VALUES.iter().filter(|x| bad.contains(&x.key)) {
@@ -645,6 +675,12 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
         }
     }
     s.bindings = if migrated || !found.is_empty() { commands.upgrade(found) } else { bindings::migrate(&legacy, commands.defaults(Place::Anywhere), OLD_EVERYTHING) };
+    // What's there was saved, also if the line that says so is gone.
+    search_saved |= !search.is_empty();
+    clip_saved |= !clip.is_empty();
+    dictation_saved |= !dictation.is_empty();
+    // One that was turned off isn't a new one.
+    known.extend(bindings::turned_off(&legacy).map(|id| bindings::known_as(id).to_string()));
     if clip_saved {
         // The first of the late ones, from before they were noted.
         known.push("clipboard".into());
@@ -728,13 +764,15 @@ pub(crate) fn to_text(s: &Settings) -> String {
     shortcuts += &format!("\n; Actions that got their first shortcut already\nshortcuts_known={}\n", s.shortcuts_known.join(","));
     shortcuts += "\n; Shortcuts off while a program is focused: shortcut_off=<exe><TAB><item id>\nshortcuts_off_saved=1\n";
     // A removed shortcut takes its programs with it, wherever it was removed.
-    for r in s.shortcuts_off.iter().filter(|r| bindings::of(&s.bindings, &r.item).is_some()) {
+    // One whose line couldn't be read wasn't removed.
+    let unread = s.has_unread_shortcut();
+    for r in s.shortcuts_off.iter().filter(|r| unread || bindings::of(&s.bindings, &r.item).is_some()) {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
         shortcuts += &format!("shortcut_off={}\t{}\n", clean(&r.exe), clean(&r.item));
     }
     text += &shortcuts;
     if !s.unknown.0.is_empty() {
-        text += "\n; Not known to the Drawer that saved this, and kept for one that knows it\n";
+        text += "\n; Not read by the Drawer that saved this, and kept as it was\n";
         for line in &s.unknown.0 {
             text += &format!("{line}\n");
         }
@@ -833,8 +871,25 @@ mod tests {
     #[test]
     fn what_a_newer_version_saved_stays() {
         let path = temp("unknown");
-        let lines = ["theme=dark = very", "rule=1", "rule=1", "  rule = 2\t", "zoom_hotkey=3,90", "not a setting", "RULE=\u{5e9}"];
-        let known = "clean_hotkey=3,81\r\ngemini_model=\r\nvision_limit=x\r\nshortcut=junk\r\n";
+        // What's known but can't be read stays among them.
+        let lines = [
+            "theme=dark = very",
+            "rule=1",
+            "rule=1",
+            "  rule = 2\t",
+            "shortcut=junk",
+            " shortcut = 3,8x\tactions\taction:ocr\tOCR ",
+            "search_shortcut=2\tsearch\tsearch:pin\tPin",
+            "clipboard_shortcut=2,80\tclipboard",
+            "dictation_shortcut=",
+            "shortcut_off=game.exe action:ocr",
+            "saved_item={\"name\":",
+            "zip_hotkey=off",
+            "zoom_hotkey=3,90",
+            "not a setting",
+            "RULE=\u{5e9}",
+        ];
+        let known = "clean_hotkey=3,81\r\ngemini_model=\r\nvision_limit=x\r\n";
         fs::write(&path, format!("\u{feff}; drawer settings\r\n\r\n{}\r\n{known}{}\r\n", lines[..4].join("\r\n"), lines[4..].join("\r\n"))).unwrap();
         for _ in 0..2 {
             let (s, ()) = super::edit_at(&path, |s| Ok(s.clip_keep += 1), || "e.exe".into()).unwrap();
@@ -842,14 +897,27 @@ mod tests {
             let text = fs::read_to_string(&path).unwrap();
             // Each once, and in order; what was known isn't there again.
             assert!(text.ends_with(&format!("\n{}\n", lines.join("\n"))), "{text}");
-            assert!(!text.contains("clean_hotkey") && text.matches("gemini_model=").count() == 1 && !text.contains("junk"));
+            assert!(!text.contains("clean_hotkey") && text.matches("gemini_model=").count() == 1);
             assert_eq!(s.shortcut_of("action:clean-selection"), Some(Hotkey { mods: CTRL_ALT, vk: 'Q' as u32 }));
         }
         assert_eq!(read_at(&path).unwrap().clip_keep, 502);
         // In no log, whatever it is.
         let shown = format!("{:?}", read_at(&path).unwrap());
-        assert!(shown.contains("<7 lines>") && !shown.contains("dark") && !shown.contains("not a setting"));
+        assert!(shown.contains("<15 lines>") && !shown.contains("junk") && !shown.contains("dark") && !shown.contains("not a setting"));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_rule_outlives_a_shortcut_that_cannot_be_read() {
+        let rule = "shortcut_off=game.exe\taction:ocr\n";
+        let mut s = parse(&format!("shortcuts_saved=1\nshortcut=3,7x\tactions\taction:ocr\tOCR\n{rule}"));
+        for _ in 0..2 {
+            let text = to_text(&s);
+            assert!(text.contains(rule) && text.contains("shortcut=3,7x\tactions\taction:ocr\tOCR\n"), "{text}");
+            s = parse(&text);
+        }
+        // With every shortcut read, it goes with its own.
+        assert!(!to_text(&parse(&format!("shortcuts_saved=1\n{rule}"))).contains(rule));
     }
 
     #[test]

@@ -138,9 +138,10 @@ impl Registry {
         if !list.iter().any(|b| renamed(&b.item.id).is_some()) {
             return list;
         }
+        let has_paste = list.iter().any(|b| b.item.id == "clipboard:paste");
         list.into_iter()
-            // The old Copy, which Enter's takes over.
-            .filter(|b| b.item.id != "clipboard:copy")
+            // The old Copy, which Enter's takes over, if that's there to do it.
+            .filter(|b| !has_paste || b.item.id != "clipboard:copy")
             .map(|b| match renamed(&b.item.id) {
                 Some(new) => {
                     let title = self.find(new).map_or(b.item.title, |c| c.meta.title.clone());
@@ -267,6 +268,9 @@ mod tests {
         let new = some().upgrade(vec![key("clipboard:paste", 1), key("clipboard:copy", 2), key("clipboard:gone", 3)]);
         let got: Vec<_> = new.iter().map(|b| (b.item.id.as_str(), b.item.title.as_str(), b.hotkey.vk)).collect();
         assert_eq!(got, [("clipboard:copy", "Copy", 1), ("clipboard:gone", "old", 3)]);
+        // With only the plain one to rename, Copy keeps the key it has.
+        let new = some().upgrade(vec![key("clipboard:paste-plain", 1), key("clipboard:copy", 2)]);
+        assert_eq!(new.iter().map(|b| (b.item.id.as_str(), b.hotkey.vk)).collect::<Vec<_>>(), [("clipboard:copy-plain", 1), ("clipboard:copy", 2)]);
         let same = vec![key("clipboard:copy", 2), key("clipboard:gone", 3)];
         assert_eq!(some().upgrade(same.clone()), same);
     }
