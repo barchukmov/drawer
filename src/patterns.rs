@@ -10,6 +10,7 @@
 //! off the UI thread, for as long as it takes.
 
 use crate::base::messages::{to_tray, ToTray};
+use crate::base::notices::Problem;
 use crate::core::commands::{Command, Does, Meta};
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
@@ -22,6 +23,8 @@ pub use crate::base::refs::PATTERNS as SOURCE;
 /// The ids of these commands start so. An item's goes on with the text:
 /// `pattern:<id>:<text>`.
 const PREFIX: &str = "pattern:";
+/// All the log says of one: what a command is called may name anything.
+const KIND: &str = "text command";
 
 struct Pattern {
     id: &'static str,
@@ -34,7 +37,7 @@ struct Pattern {
     /// quick and touch nothing.
     read: fn(&str) -> Option<String>,
     /// Does it, given what `read` gave. On its own thread, in the tray.
-    run: fn(&str, &Task) -> Result<Finished, crate::base::notices::Problem>,
+    run: fn(&str, &Task) -> Result<Finished, Problem>,
 }
 
 const BUILT_IN: &[Pattern] = &[Pattern {
@@ -94,10 +97,18 @@ pub fn ask_tray(command: &Meta, text: &str) -> Result<(), String> {
 
 /// In the tray: starts what's asked for, if the text is of the command's form.
 pub fn asked(commands: &Registry, tray: HWND, id: &str, text: &str) -> bool {
-    let Some(command) = commands.find(id).filter(|c| c.meta.id == id) else { return false };
-    let (Some(text), Does::Text { run, .. }) = (read(&command, text), command.does) else { return false };
-    tasks::start(tray, item_id(&command.meta, &text), command.meta.title.clone(), move |task| run(&text, task));
+    let Some((meta, text, run)) = to_run(commands, id, text) else { return false };
+    tasks::start(tray, item_id(&meta, &text), KIND, meta.title.clone(), run);
     true
+}
+
+/// The command of that id, the text tidied, and what does it.
+fn to_run(commands: &Registry, id: &str, text: &str) -> Option<(Arc<Meta>, String, impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static)> {
+    let command = commands.find(id).filter(|c| c.meta.id == id)?;
+    let text = read(&command, text)?;
+    let Does::Text { run, .. } = command.does else { return None };
+    let given = text.clone();
+    Some((command.meta, text, move |task: &Task| run(&given, task)))
 }
 
 #[cfg(test)]
@@ -111,6 +122,27 @@ mod tests {
             assert!(!p.id.contains([':', '\t']) && BUILT_IN[..i].iter().all(|q| q.id != p.id), "{}", p.id);
             assert!(crate::icons::Assets.load(&format!("icons/{}.svg", p.icon)).unwrap().is_some(), "{}", p.icon);
         }
+    }
+
+    /// One registered while Drawer runs may be called anything.
+    #[test]
+    fn a_command_s_title_and_text_are_not_logged() {
+        crate::log::init();
+        let r = Registry::default();
+        let title = format!("Hidden title {}", std::process::id());
+        let meta = Meta { id: "pattern:late".into(), title: title.clone(), subtitle: String::new(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Anywhere };
+        let run = |text: &str, _: &Task| if text == "hidden good" { Ok(Finished { text: text.into(), button: None }) } else { Err(text.into()) };
+        let does = Does::Text { read: Arc::new(|t| Some(t.into())), run: Arc::new(run) };
+        r.register(Command { meta: Arc::new(meta), late: true, does }).unwrap();
+        for (text, good) in [("hidden good", true), ("hidden bad", false)] {
+            let (meta, _, run) = to_run(&r, "pattern:late", text).unwrap();
+            assert_eq!(meta.title, title);
+            assert_eq!(tasks::work(&Task::alone(), KIND, run).is_ok(), good);
+        }
+        let log = std::env::current_exe().unwrap().with_file_name("drawer.log");
+        let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+        assert!(log.contains("text command: done in 0 s") && log.contains("text command: failed after 0 s"));
+        assert!(!log.contains("Hidden title") && !log.contains("hidden good") && !log.contains("hidden bad"));
     }
 
     #[test]
