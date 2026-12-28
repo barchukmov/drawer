@@ -4,6 +4,15 @@ fn map(names: &[&str]) -> Vec<(String, String)> {
     names.iter().enumerate().map(|(i, name)| (name.to_string(), format!("id-{i}"))).collect()
 }
 
+// A first move, unless a test says otherwise.
+fn migrate(assignments: &[(String, String)], input: Files<&[u8]>) -> Result<Migration, Error> {
+    super::migrate(assignments, None, input)
+}
+
+fn validate(assignments: &[(String, String)], backup: Files<&[u8]>, actual: Files<&[u8]>, missing: Missing) -> Result<(), Error> {
+    super::validate(assignments, None, backup, actual, missing)
+}
+
 const EMPTY: Files<&[u8]> = Files { ini: b"", bias: None, history: None };
 
 fn check(names: &[&str], input: Files<&[u8]>, expected: Files<&[u8]>, missing: Missing) {
@@ -402,4 +411,23 @@ fn history_is_never_pruned() {
         Files { history: Some(format!("{prefix}9\t\tsaved:id-0").as_bytes()), ..EMPTY },
         Missing::default(),
     );
+}
+
+#[test]
+fn what_moved_before_stays_and_what_is_gone_of_it_is_counted() {
+    let others = HashSet::from(["9-1".to_string()]);
+    let backup: Files<&[u8]> = Files {
+        ini: b"saved_text=a\tone\nshortcut=3,71\ttexts\tsaved:9-1\tb\nshortcut_off=x\ttext:a",
+        bias: Some(b"pin\ttexts\tsaved:9-2\nbury\ttexts\ttext:gone\n"),
+        history: Some(b"2\t\tsaved:id-0\n3\t\ttext:a\n1\tq\tsaved:9-1\n4\t\tsaved:9-2\n"),
+    };
+    let expected: Files<&[u8]> = Files {
+        ini: b"shortcut=3,71\ttexts\tsaved:9-1\tb\nshortcut_off=x\tsaved:id-0",
+        bias: backup.bias,
+        history: Some(b"5\t\tsaved:id-0\n1\tq\tsaved:9-1\n4\t\tsaved:9-2\n"),
+    };
+    let missing = Missing { ini: 0, bias: 2, history: 1 };
+    let output = super::migrate(&map(&["a"]), Some(&others), backup).unwrap();
+    assert!(output.files.as_bytes() == expected && output.missing == missing);
+    super::validate(&map(&["a"]), Some(&others), backup, expected, missing).unwrap();
 }

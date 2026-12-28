@@ -16,6 +16,11 @@
 //!    they're in their list.
 //! 6. All is read back and compared, and the journal says it's done.
 //!
+//! Someone may go back to an older build with that copy, and have saved items in
+//! drawer.ini again. The next start then moves those as well: they go after the
+//! ones in the list, which stay as they are. One that's the same as one there
+//! is that one, and what points at it does so again.
+//!
 //! A file is only replaced if it's still what was copied, or already what it
 //! should be. If it's neither, someone else wrote it, and the user is asked.
 //!
@@ -33,9 +38,10 @@ use super::store::{self, SavedId, SavedItem};
 use crate::base::gate::{self, BIAS, HISTORY, INDEX, INI, SAVED};
 use crate::base::notices::{self, Button, Problem};
 use crate::base::storage::{self, Held, StorageError};
-use crate::collections::Record as _;
+use crate::collections::{Policy as _, Record as _};
 use crate::core::saved_migration::{self as refs, Files, Missing};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -77,11 +83,13 @@ pub enum Outcome {
     Done,
     Moved(Moved),
     /// The backup is back, which was cut off the last time.
-    Restored,
+    Restored(Replaced),
     /// Another Drawer is moving them, so this one needn't start.
     Elsewhere,
-    /// It isn't done, and the files can't be written until it is.
-    Blocked { why: Why, backup: Option<PathBuf>, look: Option<PathBuf> },
+    /// It isn't done, and the files can't be written until it is. With `open`
+    /// they can: it was done before, and there's no telling whether an older
+    /// build has saved items in drawer.ini since.
+    Blocked { why: Why, backup: Option<PathBuf>, look: Option<PathBuf>, open: bool },
 }
 
 pub struct Moved {
@@ -89,10 +97,31 @@ pub struct Moved {
     /// What pointed at items that were gone already.
     missing: usize,
     backup: PathBuf,
+    /// There were others in the list already.
+    again: bool,
 }
 
-/// What a restored backup means, for the user.
-pub const RESTORED: &str = "Backup restored\nYour files are as they were before the saved items were moved. Drawer tries again when it's restarted.";
+/// The folder with what there was when a backup was put back over it.
+pub struct Replaced(PathBuf);
+
+/// Without the path: this may end up in the log.
+impl fmt::Debug for Replaced {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Replaced")
+    }
+}
+
+impl Replaced {
+    /// What a restored backup means, for the user.
+    pub fn notice(&self) -> Problem {
+        let name = self.0.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!(
+            "Backup restored\nYour files are as they were before the saved items were moved. What you had since is kept in {}\\{name}. Drawer tries again when it's restarted.",
+            backup::FOLDER
+        );
+        Problem::new(text, Button::ShowFile(self.0.clone()))
+    }
+}
 
 impl Outcome {
     /// What the user should hear.
@@ -100,12 +129,21 @@ impl Outcome {
         Some(match self {
             Outcome::Off | Outcome::Done | Outcome::Elsewhere => return None,
             Outcome::Moved(m) => {
-                let text = "Saved items have moved\nThey have a file of their own now. The files as they were, with your keys in them, are in drawer-backup.";
+                let what = if m.again {
+                    "Saved items from an older Drawer were added\nNew ones are at the end of your list."
+                } else {
+                    "Saved items have moved\nThey have a file of their own now."
+                };
+                let text = format!("{what} The files as they were, with your keys in them, are in drawer-backup.");
                 (Problem::new(text, Button::ShowFile(m.backup.clone())), notices::Kind::News)
             }
-            Outcome::Restored => (RESTORED.into(), notices::Kind::News),
-            Outcome::Blocked { why, backup, look } => {
-                let text = format!("Saved items couldn't be moved\n{} Until they are, settings and search preferences can't be changed.", why.text);
+            Outcome::Restored(replaced) => (replaced.notice(), notices::Kind::News),
+            Outcome::Blocked { why, backup, look, open } => {
+                let text = if *open {
+                    format!("Couldn't look for saved items of an older Drawer\n{} Restart Drawer to try again.", why.text)
+                } else {
+                    format!("Saved items couldn't be moved\n{} Until they are, settings and search preferences can't be changed.", why.text)
+                };
                 let button = if backup.is_some() { Some(Button::RestoreSaved) } else { look.clone().map(Button::ShowFile) };
                 (Problem { text, button }, notices::Kind::Error)
             }
@@ -120,7 +158,7 @@ impl fmt::Debug for Outcome {
             Outcome::Off => f.write_str("left where they are"),
             Outcome::Done => f.write_str("moved already"),
             Outcome::Moved(m) => write!(f, "moved {}; {} references were to missing ones", m.items, m.missing),
-            Outcome::Restored => f.write_str("the backup is back"),
+            Outcome::Restored(_) => f.write_str("the backup is back"),
             Outcome::Elsewhere => f.write_str("another Drawer is moving them"),
             Outcome::Blocked { why, backup, .. } => write!(f, "not moved ({why:?}), with {} backup", if backup.is_some() { "a" } else { "no" }),
         }
@@ -149,6 +187,13 @@ struct Journal {
     items: Vec<(String, String)>,
     /// The files that are in place, as in `gate`.
     published: Vec<String>,
+    /// With `Restored`: there's a list all the same, from a move before, and
+    /// what's in drawer.ini goes to it.
+    #[serde(default)]
+    again: bool,
+    /// The folder in `drawer-backup` with what a restored backup replaced.
+    #[serde(default)]
+    replaced: Option<String>,
 }
 
 /// The files that aren't the items' own; None if there's none.
@@ -168,10 +213,14 @@ impl Set {
 
 /// All the new files, before any is written.
 pub struct Stage {
+    /// All in the list, also those that were there before.
     pub items: Vec<SavedItem>,
     pub files: Set,
+    /// Of those that move.
     ids: Vec<(String, String)>,
     index: String,
+    /// The ids there were, if there was a list.
+    others: Option<HashSet<String>>,
     missing: Missing,
 }
 
@@ -253,7 +302,7 @@ fn here() -> Result<Mover, Why> {
 pub fn at_startup(alone: impl FnOnce(&Path) -> bool) -> Outcome {
     let outcome = match here() {
         Ok(mover) => mover.run(gate::ENABLED, || alone(&mover.root)),
-        Err(why) => Outcome::Blocked { why, backup: None, look: None },
+        Err(why) => Outcome::Blocked { why, backup: None, look: None, open: false },
     };
     if !matches!(outcome, Outcome::Off | Outcome::Done) {
         crate::log!("saved items: {outcome:?}");
@@ -264,10 +313,10 @@ pub fn at_startup(alone: impl FnOnce(&Path) -> bool) -> Outcome {
 /// For the button that offers it: puts the files back as they were before the
 /// move, whether it's done or not. What's there now is kept in another folder.
 /// Takes a while, so not on a UI thread.
-pub fn restore() -> Result<(), String> {
+pub fn restore() -> Result<Replaced, String> {
     let result = here().and_then(|mover| mover.restore());
     match &result {
-        Ok(()) => crate::log!("saved items: the backup is back"),
+        Ok(_) => crate::log!("saved items: the backup is back"),
         Err(why) => crate::log!("saved items: could not restore the backup ({why:?})"),
     }
     result.map_err(|why| format!("Could not restore the backup\n{}", why.text))
@@ -297,25 +346,45 @@ impl Mover {
     /// None: there's something to do, or to tell.
     fn settled(&self, enabled: bool) -> Option<Outcome> {
         match self.journal().ok()?.map(|j| j.state) {
-            Some(State::Done) => Some(Outcome::Done),
+            // It says so also after someone went back to an older build.
+            Some(State::Done) if !enabled || !self.legacy().unwrap_or(true) => Some(Outcome::Done),
             None | Some(State::Restored) if !enabled => Some(Outcome::Off),
             _ => None,
         }
     }
 
+    /// Whether drawer.ini has saved items, also damaged ones.
+    fn legacy(&self) -> Result<bool, Why> {
+        let Some(ini) = storage::bytes(&self.root.join(INI)).map_err(|e| unread(e, INI))? else { return Ok(false) };
+        Ok(match legacy::decode(&String::from_utf8_lossy(&ini), &self.saved()) {
+            Ok(items) => !items.is_empty(),
+            Err(LegacyError::NoSettings) => false,
+            Err(_) => true,
+        })
+    }
+
     fn attempt(&self, enabled: bool, alone: impl FnOnce() -> bool) -> Result<Outcome, Why> {
-        let journal = self.journal()?;
+        let mut journal = self.journal()?;
         if !enabled && journal.as_ref().is_some_and(|j| j.state == State::Moving) {
             return Err(Why::new("begun by another build", "Another version of Drawer began to move them. Start that one again, or restore the backup."));
+        }
+        if let Some(j) = journal.as_mut().filter(|j| j.state == State::Done) {
+            if !self.legacy()? {
+                return Ok(Outcome::Done);
+            }
+            // Until these are moved too, nobody writes: a save of the settings
+            // could drop one it can't read.
+            (j.state, j.again) = (State::Restored, true);
+            self.save(j)?;
         }
         if !alone() {
             return Err(Why::new("another Drawer runs", "Another copy of Drawer is still running. Close it and restart Drawer."));
         }
         let locks = self.lock()?;
         match journal {
-            Some(j) if j.state == State::Restoring => self.put_back(&locks, j).map(|()| Outcome::Restored),
+            Some(j) if j.state == State::Restoring => self.put_back(&locks, j).map(Outcome::Restored),
             Some(j) if j.state == State::Moving => self.publish(&locks, j),
-            _ => match self.plan(&locks)? {
+            j => match self.plan(&locks, j)? {
                 Some(j) => self.publish(&locks, j),
                 None => Ok(Outcome::Done),
             },
@@ -323,14 +392,16 @@ impl Mover {
     }
 
     fn blocked(&self, why: Why) -> Outcome {
-        let backup = match self.journal() {
-            Ok(Some(j)) if j.state != State::Restored => j.backup,
+        let journal = self.journal();
+        let open = matches!(&journal, Ok(Some(j)) if j.state == State::Done);
+        let backup = match journal {
+            Ok(Some(j)) if !open && j.state != State::Restored => j.backup,
             Err(why) if why.kind == DAMAGED => backup::latest(&self.root),
             _ => None,
         };
         let backup = backup.and_then(|name| Backup::open(&self.root, &name).ok()).map(|b| b.dir);
         let look = why.file.map(|f| self.root.join(f)).filter(|f| f.exists());
-        Outcome::Blocked { why, backup, look }
+        Outcome::Blocked { why, backup, look, open }
     }
 
     fn saved(&self) -> PathBuf {
@@ -366,25 +437,33 @@ impl Mover {
 
     /// The journal of a new move, with nothing moved yet. None if there's
     /// nothing to move: then the list is there, too, and it's done.
-    fn plan(&self, locks: &Locks) -> Result<Option<Journal>, Why> {
+    fn plan(&self, locks: &Locks, before: Option<Journal>) -> Result<Option<Journal>, Why> {
         let live = locks.read()?;
         let old = self.items(&live, &self.saved())?;
-        let nothing = Journal { version: VERSION, state: State::Done, backup: None, items: Vec::new(), published: Vec::new() };
-        if locks.index()?.is_some() {
+        let listed = locks.index()?.is_some();
+        let before = before.filter(|j| listed && j.again);
+        let again = before.is_some();
+        // The backup there was stays the one to go back to.
+        let nothing = Journal { version: VERSION, state: State::Done, backup: before.and_then(|j| j.backup), items: Vec::new(), published: Vec::new(), again: false, replaced: None };
+        if again && old.is_empty() {
+            self.save(&nothing)?;
+            return Ok(None);
+        }
+        if listed && !again {
             // The journal is gone, say. If all is moved, that's fine; if not,
             // there's no telling which of the two are the user's items.
             if !old.is_empty() {
                 let text = "There are saved items both in drawer.ini and in a list of their own, clipboard\\saved\\items.jsonl. Move one of the two files away and restart Drawer.";
                 return Err(Why::new("two lists", text).at(INDEX));
             }
-            self.list()?;
+            are_whole(&list(&self.saved())?.ok_or_else(changed)?, &self.saved())?;
             self.save(&nothing)?;
             return Ok(None);
         }
-        let ids: Vec<_> = old.iter().map(|t| (t.name.clone(), SavedId::new(&self.saved()).as_str().to_string())).collect();
+        let ids = self.assign(&old, list(&self.saved())?.unwrap_or_default());
         // All of it, before anything is written.
         let stage = self.stage(&ids, &live, &self.saved())?;
-        if stage.items.is_empty() && stage.files == live {
+        if !again && stage.items.is_empty() && stage.files == live {
             locks.index.replace(stage.index.as_bytes()).map_err(|e| unsaved(e, INDEX))?;
             self.save(&nothing)?;
             return Ok(None);
@@ -393,6 +472,20 @@ impl Mover {
         let journal = Journal { state: State::Moving, backup: Some(backup), items: ids, ..nothing };
         self.save(&journal)?;
         Ok(Some(journal))
+    }
+
+    /// An id for each: a new one, or that of one of `others` that's just the
+    /// same.
+    fn assign(&self, old: &[legacy::Legacy], mut others: Vec<SavedItem>) -> Vec<(String, String)> {
+        let taken: HashSet<String> = others.iter().map(|t| t.id.as_str().into()).collect();
+        let new = || std::iter::repeat_with(|| SavedId::new(&self.saved())).find(|id| !taken.contains(id.as_str())).expect("endless");
+        old.iter()
+            .map(|t| {
+                let same = others.iter().position(|o| *o == t.clone().with_id(o.id.clone()));
+                let id = same.map_or_else(new, |at| others.remove(at).id);
+                (t.name.clone(), id.as_str().to_string())
+            })
+            .collect()
     }
 
     /// The items as drawer.ini has them, with their files in `dir`.
@@ -411,17 +504,35 @@ impl Mover {
         }
     }
 
-    /// The new files from the old ones, whose items' files are in `dir`.
+    /// The new files from the old ones, whose items' files are in `dir`, with
+    /// the list if there was one.
     fn stage(&self, ids: &[(String, String)], old: &Set, dir: &Path) -> Result<Stage, Why> {
         let items = self.items(old, dir)?;
         if !items.iter().map(|t| &t.name).eq(ids.iter().map(|(name, _)| name)) {
             return Err(mistake());
         }
-        let items = items.into_iter().zip(ids).map(|(t, (_, id))| Some(t.with_id(SavedId::parse(id)?))).collect::<Option<Vec<_>>>().ok_or_else(damaged)?;
-        let index = store::to_text(items.clone(), dir).ok_or_else(mistake)?;
-        let refs::Migration { files, missing } = refs::migrate(ids, old.files()).map_err(references)?;
+        let moved = items.into_iter().zip(ids).map(|(t, (_, id))| Some(t.with_id(SavedId::parse(id)?))).collect::<Option<Vec<_>>>().ok_or_else(damaged)?;
+        let before = list(dir)?;
+        let others: Option<HashSet<String>> = before.as_ref().map(|all| all.iter().map(|t| t.id.as_str().into()).collect());
+        let mut items = before.unwrap_or_default();
+        let mut new = Vec::new();
+        for t in moved {
+            match items.iter().find(|o| o.id == t.id) {
+                None => new.push(t),
+                Some(same) if *same == t => {}
+                Some(_) => return Err(mistake()),
+            }
+        }
+        // What's there stays to the byte, with what only a newer build knows.
+        let mut index = storage::read(&dir.join(store::Saved::LIST)).map_err(|e| unread(e, INDEX))?.unwrap_or_default();
+        if !index.is_empty() && !index.ends_with('\n') {
+            index.push('\n');
+        }
+        index += &store::to_text(new.clone(), dir).ok_or_else(mistake)?;
+        items.extend(new);
+        let refs::Migration { files, missing } = refs::migrate(ids, others.as_ref(), old.files()).map_err(references)?;
         let files = Set { ini: old.ini.is_some().then_some(files.ini), bias: files.bias, history: files.history };
-        Ok(Stage { items, files, ids: ids.to_vec(), index, missing })
+        Ok(Stage { items, files, ids: ids.to_vec(), index, others, missing })
     }
 
     /// Puts the new files in place, as far as they aren't, checks them, and is
@@ -430,7 +541,7 @@ impl Mover {
         let backup = Backup::open(&self.root, journal.backup.as_deref().ok_or_else(damaged)?)?;
         let old = backup.set()?;
         let stage = self.stage(&journal.items, &old, &backup.dir.join(SAVED))?;
-        self.put(&mut journal, &locks.index, INDEX, &None, Some(stage.index.as_bytes()))?;
+        self.put(&mut journal, &locks.index, INDEX, &backup.get(INDEX)?, Some(stage.index.as_bytes()))?;
         self.put(&mut journal, &locks.bias, BIAS, &old.bias, stage.files.bias.as_deref())?;
         self.put(&mut journal, &locks.history, HISTORY, &old.history, stage.files.history.as_deref())?;
         // After the next one, the items are only there.
@@ -440,11 +551,11 @@ impl Mover {
         if now != stage.files {
             return Err(changed());
         }
-        refs::validate(&stage.ids, old.files(), now.files(), stage.missing).map_err(references)?;
+        refs::validate(&stage.ids, stage.others.as_ref(), old.files(), now.files(), stage.missing).map_err(references)?;
         // The names aren't needed any more.
-        self.save(&Journal { state: State::Done, items: Vec::new(), ..journal })?;
+        self.save(&Journal { state: State::Done, items: Vec::new(), again: false, ..journal })?;
         let Missing { ini, bias, history } = stage.missing;
-        Ok(Outcome::Moved(Moved { items: stage.items.len(), missing: ini + bias + history, backup: backup.dir }))
+        Ok(Outcome::Moved(Moved { items: stage.ids.len(), missing: ini + bias + history, backup: backup.dir, again: stage.others.is_some() }))
     }
 
     fn put(&self, journal: &mut Journal, held: &Held, file: &'static str, old: &Option<Vec<u8>>, new: Option<&[u8]>) -> Result<(), Why> {
@@ -460,33 +571,26 @@ impl Mover {
         Ok(())
     }
 
-    /// The list as it's on disk, with every item's files looked at.
-    fn list(&self) -> Result<Vec<SavedItem>, Why> {
-        let bad = |text: String| Why::new("the new list can't be read", text).at(INDEX);
-        let items = store::read(&self.saved()).map_err(|why| bad(store::about(&why)))?.ok_or_else(changed)?;
-        if items.iter().any(|t| t.copy.as_ref().is_some_and(|c| c.check(&self.saved()).is_err())) {
-            return Err(bad("A saved item's file in clipboard\\saved is missing or damaged.".into()));
-        }
-        Ok(items)
-    }
-
     /// Whether the items are all in their list, with their files as they were.
     /// A file that's gone since comes back.
     fn check_items(&self, backup: &Backup, stage: &Stage) -> Result<(), Why> {
         for path in backup.attachments() {
             let (kept, live) = (backup.get(path)?, self.root.join(path));
             match storage::bytes(&live)? {
-                None => bring(&live, |to| storage::create(to, kept.as_deref().unwrap_or_default()))?,
+                None => bring(&live, kept.as_deref().unwrap_or_default())?,
                 now if now == kept => {}
                 _ => return Err(changed()),
             }
         }
         // As JSON: an item also has where its files are, and here that's not
         // the same folder.
-        if !self.list()?.iter().map(|t| t.to_json()).eq(stage.items.iter().map(|t| t.to_json())) {
+        let mut now = list(&self.saved())?.ok_or_else(changed)?;
+        if !now.iter().map(|t| t.to_json()).eq(stage.items.iter().map(|t| t.to_json())) {
             return Err(changed());
         }
-        Ok(())
+        // One that was in the list before may have lost a file long ago.
+        now.retain(|t| stage.ids.iter().any(|(_, id)| id == t.id.as_str()));
+        are_whole(&now, &self.saved())
     }
 
     fn view(&self) -> Result<Option<Stage>, Why> {
@@ -495,7 +599,7 @@ impl Mover {
         self.stage(&journal.items, &backup.set()?, &backup.dir.join(SAVED)).map(Some)
     }
 
-    fn restore(&self) -> Result<(), Why> {
+    fn restore(&self) -> Result<Replaced, Why> {
         let _ours = match gate::alone(&self.root) {
             Ok(Some(lock)) => lock,
             _ => return Err(Why::new("someone is at it", "Drawer is moving them right now. Try again in a moment.")),
@@ -504,7 +608,7 @@ impl Mover {
             Ok(Some(j)) if j.state != State::Restored => j,
             Ok(_) => return Err(Why::new("nothing to restore", "Nothing was moved.")),
             // Which backup it was is lost with it.
-            Err(why) if why.kind == DAMAGED => Journal { version: VERSION, state: State::Moving, backup: backup::latest(&self.root), items: Vec::new(), published: Vec::new() },
+            Err(why) if why.kind == DAMAGED => Journal { version: VERSION, state: State::Moving, backup: backup::latest(&self.root), items: Vec::new(), published: Vec::new(), again: false, replaced: None },
             Err(why) => return Err(why),
         };
         let name = journal.backup.as_deref().ok_or_else(|| Why::new("no backup", "There is no backup."))?;
@@ -514,41 +618,60 @@ impl Mover {
             return self.put_back(&locks, journal);
         }
         // What's there now may be the user's later changes.
-        backup::make(&self.root, Kind::Replaced)?;
-        let journal = Journal { state: State::Restoring, items: Vec::new(), published: Vec::new(), ..journal };
+        let replaced = Some(backup::make(&self.root, Kind::Replaced)?);
+        let journal = Journal { state: State::Restoring, items: Vec::new(), published: Vec::new(), replaced, ..journal };
         self.save(&journal)?;
         self.put_back(&locks, journal)
     }
 
     /// All as it was. The list goes last: until drawer.ini has the items again,
-    /// they're only there. Files that weren't there stay: they're of items that
-    /// came later.
-    fn put_back(&self, locks: &Locks, journal: Journal) -> Result<(), Why> {
+    /// they're only there. If there was one, it's as it was then. Files that
+    /// weren't there stay: they're of items that came later.
+    fn put_back(&self, locks: &Locks, journal: Journal) -> Result<Replaced, Why> {
         let backup = Backup::open(&self.root, journal.backup.as_deref().ok_or_else(damaged)?)?;
-        let old = backup.set()?;
+        let (old, index) = (backup.set()?, backup.get(INDEX)?);
         for path in backup.attachments() {
             let (kept, live) = (backup.get(path)?, self.root.join(path));
             if storage::bytes(&live)? != kept {
-                bring(&live, |to| storage::publish(to, kept.as_deref().unwrap_or_default()))?;
+                bring(&live, kept.as_deref().unwrap_or_default())?;
             }
         }
-        for (held, file, old) in [(&locks.ini, INI, &old.ini), (&locks.bias, BIAS, &old.bias), (&locks.history, HISTORY, &old.history), (&locks.index, INDEX, &None)] {
+        for (held, file, old) in [(&locks.ini, INI, &old.ini), (&locks.bias, BIAS, &old.bias), (&locks.history, HISTORY, &old.history), (&locks.index, INDEX, &index)] {
             if held.read().map_err(|e| unread(e, file))? != *old {
                 let put = old.as_ref().map_or_else(|| held.remove(), |old| held.replace(old));
                 put.map_err(|e| unsaved(e, file))?;
             }
         }
-        if locks.read()? != old || locks.index()?.is_some() {
+        if locks.read()? != old || locks.index()? != index {
             return Err(changed());
         }
-        self.save(&Journal { state: State::Restored, ..journal })
+        let replaced = self.root.join(backup::FOLDER).join(journal.replaced.as_deref().unwrap_or_default());
+        self.save(&Journal { state: State::Restored, again: index.is_some(), ..journal })?;
+        Ok(Replaced(replaced))
     }
 }
 
-/// Writes a file of an item, whose folder may be gone too.
-fn bring(to: &Path, write: impl FnOnce(&Path) -> Result<(), StorageError>) -> Result<(), Why> {
+fn bad_list(text: String) -> Why {
+    Why::new("the new list can't be read", text).at(INDEX)
+}
+
+/// The items' own list in `dir`; None if there's none.
+fn list(dir: &Path) -> Result<Option<Vec<SavedItem>>, Why> {
+    store::read(dir).map_err(|why| bad_list(store::about(&why)))
+}
+
+/// Whether these have their files, in `dir`.
+fn are_whole(items: &[SavedItem], dir: &Path) -> Result<(), Why> {
+    if items.iter().any(|t| t.copy.as_ref().is_some_and(|c| c.check(dir).is_err())) {
+        return Err(bad_list("A saved item's file in clipboard\\saved is missing or damaged.".into()));
+    }
+    Ok(())
+}
+
+/// Writes a file of an item, whole or not at all. Its folder may be gone too.
+fn bring(to: &Path, bytes: &[u8]) -> Result<(), Why> {
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir).map_err(|error| StorageError::Write { path: dir.into(), error })?;
     }
-    Ok(write(to)?)
+    Ok(storage::publish(to, bytes)?)
 }

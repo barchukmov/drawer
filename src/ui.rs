@@ -481,9 +481,9 @@ pub fn activate(button: Button) {
 fn restore_saved() {
     use crate::saved_texts::migration;
     match crate::background(migration::restore) {
-        Ok(()) => {
+        Ok(replaced) => {
             crate::reload_settings(MAIN_WND.get());
-            notify(migration::RESTORED, Kind::News);
+            notify(replaced.notice(), Kind::News);
         }
         Err(e) => notify(e, Kind::Error),
     }

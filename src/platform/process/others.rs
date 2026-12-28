@@ -31,6 +31,38 @@ extern "system" {
     fn Process32NextW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
 }
 
+#[repr(C)]
+#[allow(non_snake_case, non_camel_case_types)]
+struct WTS_PROCESS_INFOW {
+    SessionId: u32,
+    ProcessId: u32,
+    pProcessName: *mut u16,
+    pUserSid: *mut std::ffi::c_void,
+}
+
+#[link(name = "wtsapi32", kind = "raw-dylib")]
+extern "system" {
+    fn WTSEnumerateProcessesW(server: HANDLE, reserved: u32, version: u32, all: *mut *mut WTS_PROCESS_INFOW, count: *mut u32) -> BOOL;
+    fn WTSFreeMemory(memory: *mut std::ffi::c_void);
+}
+
+/// Whether it's of another user who is signed in, or of Windows itself; false
+/// if that can't be told. `ProcessIdToSessionId` can't, just for those that
+/// can't be opened.
+fn in_another_session(pid: u32) -> bool {
+    let (mut all, mut count) = (std::ptr::null_mut(), 0);
+    let sessions: Vec<(u32, u32)> = unsafe {
+        if WTSEnumerateProcessesW(std::ptr::null_mut(), 0, 1, &mut all, &mut count) == 0 || all.is_null() {
+            return false;
+        }
+        let found = std::slice::from_raw_parts(all, count as usize).iter().map(|p| (p.ProcessId, p.SessionId)).collect();
+        WTSFreeMemory(all.cast());
+        found
+    };
+    let of = |pid| sessions.iter().find(|(p, _)| *p == pid).map(|(_, session)| *session);
+    matches!((of(pid), of(std::process::id())), (Some(its), Some(ours)) if its != ours)
+}
+
 /// The processes there are, with their programs' names; None if Windows
 /// doesn't say.
 fn all() -> Option<Vec<(u32, String)>> {
@@ -83,7 +115,8 @@ fn runs(pid: u32) -> Runs {
 
 /// The other processes of a program in `dir` whose name begins with `name`. An
 /// exe that was renamed while it ran is still in there. One that Windows says
-/// too little of counts too; None if it says nothing at all.
+/// too little of counts too, but not another user's: that Drawer has a folder of
+/// its own. None if Windows says nothing at all.
 fn others(dir: &Path, name: &str) -> Option<Vec<u32>> {
     let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into()).as_os_str().to_ascii_lowercase();
     let dir = full(dir);
@@ -92,7 +125,7 @@ fn others(dir: &Path, name: &str) -> Option<Vec<u32>> {
             && exe.to_ascii_lowercase().starts_with(name)
             && match runs(*pid) {
                 Runs::Ended => false,
-                Runs::Somewhere => true,
+                Runs::Somewhere => !in_another_session(*pid),
                 Runs::From(exe) => exe.parent().is_none_or(|p| full(p) == dir),
             }
     };
@@ -137,6 +170,16 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let _ = std::io::stdin().read_line(&mut String::new());
         }
+    }
+
+    /// Windows' own can't be opened, and are in a session without a user.
+    #[test]
+    fn what_another_user_runs_is_not_waited_for() {
+        assert!(!in_another_session(std::process::id()) && !in_another_session(u32::MAX));
+        let all = all().unwrap();
+        let services = all.iter().find(|(_, exe)| exe.eq_ignore_ascii_case("services.exe")).unwrap().0;
+        assert!(in_another_session(services));
+        assert_eq!(others(&std::env::temp_dir(), "services"), Some(vec![]));
     }
 
     #[test]

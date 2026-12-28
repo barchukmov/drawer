@@ -32,7 +32,7 @@ fn start(root: &Path) -> Option<Outcome> {
     catch_unwind(AssertUnwindSafe(|| run(root))).ok()
 }
 
-fn restore(root: &Path) -> Option<Result<(), Why>> {
+fn restore(root: &Path) -> Option<Result<Replaced, Why>> {
     catch_unwind(AssertUnwindSafe(|| mover(root).restore())).ok()
 }
 
@@ -228,7 +228,7 @@ fn everything_moves_and_what_points_at_it_follows() {
     s.save(store::Name::Typed("new".into()), store::What::Text("x".into())).outcome.whole().unwrap();
     s.rename(&items[0].id, "other").outcome.whole().unwrap();
     s.remove(items[6].id.as_str()).outcome.whole().unwrap();
-    fs::write(root.join(INI), "clipboard_keep=9\nsaved_text=by hand\tx\n").unwrap();
+    fs::write(root.join(INI), "clipboard_keep=9\n; saved_text=not one\tx\n").unwrap();
     let now = tree(root);
     for enabled in [true, false] {
         assert!(matches!(mover(root).run(enabled, || panic!("nobody has to end for this")), Outcome::Done));
@@ -577,10 +577,244 @@ fn what_someone_else_wrote_is_not_written_over() {
             assert_eq!(text(&t.0.join(FOLDER).join(aside), file), "theirs");
         }
     }
-    // A file that's only gone comes back.
-    let t = part_moved(1);
-    fs::remove_file(t.0.join(view)).unwrap();
-    assert!(matches!(run(&t.0), Outcome::Moved(_)) && by_order(&t.0) == whole);
+    // A file that's only gone comes back, and half of one isn't taken for
+    // someone's work.
+    for step in 0.. {
+        let t = part_moved(1);
+        fs::remove_file(t.0.join(view)).unwrap();
+        cut::after(step, How::Kill);
+        start(&t.0);
+        let reached = !cut::not_reached();
+        assert!(matches!(run(&t.0), Outcome::Moved(_) | Outcome::Done) && by_order(&t.0) == whole, "{step}");
+        if !reached {
+            break;
+        }
+    }
+}
+
+/// What the user does by hand to go back to an older build.
+fn put_back_by_hand(root: &Path, backup: &str) {
+    for (file, bytes) in tree(&root.join(FOLDER).join(backup)) {
+        if file != "manifest.json" {
+            fs::write(root.join(file), bytes).unwrap();
+        }
+    }
+}
+
+fn add_line(root: &Path, line: &str) {
+    let ini = text(root, INI);
+    fs::write(root.join(INI), format!("{ini}\r\n{line}")).unwrap();
+}
+
+/// Moved, then changed in the list, then back to an older build by hand, which
+/// saved another item.
+fn gone_back() -> Tree {
+    static ONCE: LazyLock<Tree> = LazyLock::new(|| {
+        let t = copy(&everything(), "move-gone-back");
+        assert!(matches!(run(&t.0), Outcome::Moved(_)));
+        let mut s = Store::open(t.0.join(SAVED), store::Saved).unwrap();
+        let ids: Vec<_> = s.entries().iter().map(|t| t.id.clone()).collect();
+        s.set_text(&ids[0], "edited since").outcome.whole().unwrap();
+        s.rename(&ids[4], "signature").outcome.whole().unwrap();
+        s.remove(ids[6].as_str()).outcome.whole().unwrap();
+        s.save(store::Name::Typed("since".into()), store::What::Copied(formatted("since"))).outcome.whole().unwrap();
+        // A field of a newer build's.
+        let list = text(&t.0, INDEX).replacen("{\"", "{\"later\":[1, 2],\"", 1);
+        fs::write(t.0.join(INDEX), list).unwrap();
+        put_back_by_hand(&t.0, &backups(&t.0)[0]);
+        add_line(&t.0, "saved_text=older\tby the older build");
+        tree(&t.0)
+    });
+    ONCE.clone()
+}
+
+#[test]
+fn what_an_older_build_saved_goes_to_the_list_too() {
+    let before = gone_back();
+    let t = copy(&before, "move-again");
+    let root = &t.0;
+    // To a build that keeps them in drawer.ini, nothing's amiss.
+    assert!(matches!(mover(root).run(false, || panic!()), Outcome::Done) && tree(root) == before);
+    let (old, list) = (store::read(&root.join(SAVED)).unwrap().unwrap(), text(root, INDEX));
+    let o = run(root);
+    assert!(o.notice().unwrap().0.text.contains("were added"));
+    let Outcome::Moved(m) = o else { panic!() };
+    assert_eq!((m.items, m.missing), (9, 3));
+    // The list is what it was, and then those that aren't the same as one there.
+    assert!(text(root, INDEX).starts_with(&list));
+    let now = store::read(&root.join(SAVED)).unwrap().unwrap();
+    assert!(now[..old.len()] == old[..]);
+    assert_eq!(now[old.len()..].iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["notes", "sign", "image", "older"]);
+    assert_eq!(now.iter().map(|t| t.id.as_str()).collect::<BTreeSet<_>>().len(), now.len());
+    // What pointed at an item points at the one it was.
+    let (notes, image, files) = (now[old.len()].id.to_ref(), now[old.len() + 2].id.to_ref(), now.iter().find(|t| t.name == "files").unwrap().id.to_ref());
+    assert!(text(root, INI).contains(&format!("shortcut=3,78\ttexts\t{notes}\t")) && !text(root, INI).contains("saved_"));
+    assert!(text(root, BIAS).starts_with(&format!("pin\ttexts\t{image}\ttext:notes\nbury\ttexts\t{files}\t")));
+    assert!(text(root, HISTORY).starts_with(&format!("7\t\t{notes}\n")));
+    assert!(writable(root) && backups(root).len() == 2);
+    let done = tree(root);
+    assert!(matches!(run(root), Outcome::Done) && tree(root) == done);
+
+    // This one goes back too: to the list and the older build's items.
+    let Replaced(kept) = mover(root).restore().unwrap();
+    assert!(live(root) == live(&copy(&before, "move-again-was").0) && !writable(root));
+    assert_eq!(fs::read(kept.join(INDEX)).unwrap(), done[INDEX]);
+    assert!(matches!(mover(root).run(false, || panic!()), Outcome::Off));
+    assert!(matches!(run(root), Outcome::Moved(m) if m.items == 9) && text(root, INDEX).starts_with(&list));
+
+    // With nothing changed since, there's nothing to add.
+    let t = copy(&everything(), "move-again-same");
+    assert!(matches!(run(&t.0), Outcome::Moved(_)));
+    let first = live(&t.0);
+    put_back_by_hand(&t.0, &backups(&t.0)[0]);
+    assert!(matches!(run(&t.0), Outcome::Moved(_)) && live(&t.0) == first);
+}
+
+#[test]
+fn moving_again_can_be_cut_off_anywhere() {
+    let before = gone_back();
+    let whole = {
+        let t = copy(&before, "move-again-whole");
+        assert!(matches!(run(&t.0), Outcome::Moved(_)));
+        by_order(&t.0)
+    };
+    let list = &before[INDEX];
+    every_step(|how, step| {
+        let t = copy(&before, "move-again-cut");
+        let root = &t.0;
+        let at = format!("{how:?} at {step}");
+        cut::after(step, how);
+        let first = start(root);
+        if cut::not_reached() {
+            assert!(matches!(first, Some(Outcome::Moved(_))) && step > 60, "{step}");
+            return false;
+        }
+        // The new items are in the list before drawer.ini is without them.
+        assert!(live(root)[INDEX].starts_with(list), "{at}");
+        let journal = mover(root).journal().unwrap().unwrap();
+        assert!(live(root)[INI] == before[INI] || journal.state != State::Restored, "{at}");
+        // By the journal alone, nobody can write, unless it isn't known yet.
+        assert_eq!(writable(root), journal.state == State::Done, "{at}");
+        assert_eq!(mover(root).view().unwrap().is_some_and(|v| v.items.len() == 12), journal.state == State::Moving, "{at}");
+        if step % 5 == 0 && journal.state == State::Moving {
+            // Back from the middle of it, which may be cut off as well.
+            cut::after(step % 40, how);
+            restore(root);
+            cut::not_reached();
+            match mover(root).journal().unwrap().unwrap().state {
+                State::Restored => {}
+                State::Restoring => assert!(matches!(run(root), Outcome::Restored(_)), "{at}"),
+                _ => drop(mover(root).restore().unwrap()),
+            }
+            assert!(FOUR.iter().all(|f| live(root)[*f] == before[*f]), "{at}");
+        }
+        cut::after(step * 7 % 50, how);
+        start(root);
+        cut::not_reached();
+        assert!(matches!(run(root), Outcome::Moved(_) | Outcome::Done), "{at}");
+        assert!(by_order(root) == whole && writable(root), "{at}");
+        true
+    });
+}
+
+#[test]
+fn older_items_that_cannot_be_moved_stop_all_writing() {
+    let t = copy(&everything(), "move-again-damaged");
+    let root = &t.0;
+    assert!(matches!(run(root), Outcome::Moved(_)));
+    let good = text(root, INI);
+    let list = text(root, INDEX);
+    add_line(root, "saved_item={\"name\":\"hush");
+    let now = live(root);
+    for _ in 0..2 {
+        let o = run(root);
+        assert_eq!(button(&o), Some(Button::ShowFile(root.join(INI))));
+        assert!(o.notice().unwrap().0.text.contains("can't be changed"));
+        assert_eq!(kind(o), "saved items damaged");
+        assert!(live(root) == now && !writable(root));
+    }
+    // Once it's mended by hand, there's one more; or none, if it's taken out.
+    fs::write(root.join(INI), format!("{good}\r\nsaved_item={{\"name\":\"hush\"}}")).unwrap();
+    assert!(matches!(run(root), Outcome::Moved(m) if m.items == 1) && writable(root));
+    assert!(text(root, INI) == format!("{good}\r\n") && text(root, INDEX).lines().count() == list.lines().count() + 1);
+    let (now, backup) = (live(root), mover(root).journal().unwrap().unwrap().backup);
+    add_line(root, "saved_item=");
+    add_line(root, "saved_item={");
+    assert_eq!(kind(run(root)), "saved items damaged");
+    fs::write(root.join(INI), &now[INI]).unwrap();
+    assert!(matches!(run(root), Outcome::Done) && live(root) == now && writable(root));
+    assert_eq!(mover(root).journal().unwrap().unwrap().backup, backup);
+
+    // Without a look at drawer.ini there's no telling, but it was done.
+    let held = File::options().read(true).share_mode(0).open(root.join(INI)).unwrap();
+    let o = run(root);
+    assert!(!o.notice().unwrap().0.text.contains("can't be changed") && matches!(o, Outcome::Blocked { open: true, .. }));
+    drop(held);
+    assert!(matches!(run(root), Outcome::Done) && live(root) == now);
+}
+
+/// Only drawer.ini went back, so the rest already has ids: of items that are
+/// there, and of one that's gone. And one in the list lost its file.
+#[test]
+fn moving_again_goes_by_the_ids_there_are() {
+    let t = copy(&everything(), "move-again-mixed");
+    let root = &t.0;
+    assert!(matches!(run(root), Outcome::Moved(_)));
+    let mut s = Store::open(root.join(SAVED), store::Saved).unwrap();
+    let ids: Vec<_> = s.entries().iter().map(|t| t.id.clone()).collect();
+    s.remove(ids[5].as_str()).outcome.whole().unwrap();
+    drop(s);
+    let png = everything().into_keys().find(|f| f.ends_with(".png") && !f.contains(".view") && !f.contains(".icon")).unwrap();
+    fs::remove_file(root.join(png)).unwrap();
+    let (bias, ranks) = (text(root, BIAS), text(root, HISTORY));
+    add_line(root, "saved_text=notes\tnotes and key=a=b");
+    let Outcome::Moved(m) = run(root) else { panic!() };
+    // Those that were missing before, and the rank of the one that's gone.
+    assert_eq!((m.items, m.missing), (1, 4));
+    assert!(text(root, BIAS) == bias && text(root, HISTORY) == ranks);
+    assert_eq!(store::read(&root.join(SAVED)).unwrap().unwrap().len(), 8);
+}
+
+/// It's what keeps the move from beginning, so it can be mended before that.
+#[test]
+fn damaged_ranks_can_be_reset_before_the_move() {
+    let mut before = everything();
+    before.insert(HISTORY.into(), b"many\t\ttext:notes\n".to_vec());
+    let t = copy(&before, "move-reset");
+    assert_eq!(kind(run(&t.0)), "file damaged");
+    REQUIRED.set(true);
+    let aside = storage::reset(&t.0.join(HISTORY), |_| true);
+    let edit = storage::edit(&t.0.join(HISTORY), |_| panic!());
+    REQUIRED.set(false);
+    assert_eq!(fs::read(aside.unwrap().unwrap()).unwrap(), before[HISTORY]);
+    assert!(matches!(edit, Err(StorageError::Refused(_))));
+    assert!(matches!(run(&t.0), Outcome::Moved(_)));
+}
+
+#[test]
+fn a_restored_backup_says_where_the_rest_is() {
+    for at_end in [true, false] {
+        let t = part_moved(3);
+        let Replaced(kept) = if at_end {
+            mover(&t.0).restore().unwrap()
+        } else {
+            // Cut off once it's begun, so the next start does it.
+            for step in 0.. {
+                cut::after(step, How::Kill);
+                assert!(restore(&t.0).is_none());
+                if mover(&t.0).journal().unwrap().unwrap().state == State::Restoring {
+                    break;
+                }
+            }
+            let Outcome::Restored(replaced) = run(&t.0) else { panic!() };
+            replaced
+        };
+        let notice = Replaced(kept.clone()).notice();
+        let name = kept.file_name().unwrap().to_str().unwrap();
+        assert!(name.contains("before restoring") && notice.text.contains(&format!("drawer-backup\\{name}.")), "{}", notice.text);
+        assert_eq!(notice.button, Some(Button::ShowFile(kept.clone())));
+        assert!(kept.join("manifest.json").exists());
+    }
 }
 
 #[test]
@@ -654,13 +888,13 @@ fn the_backup_goes_back() {
             let result = restore(root);
             let reached = !cut::not_reached();
             let at = format!("{at_end}, {how:?} at {step}");
-            assert_eq!(matches!(result, Some(Ok(()))), !reached, "{at}");
+            assert_eq!(matches!(result, Some(Ok(_))), !reached, "{at}");
             // A start goes on with it, also of a build that moves nothing,
             // and so does asking for it again.
             match mover(root).journal().unwrap().unwrap().state {
                 State::Restored => {}
-                State::Restoring if step % 3 < 2 => assert!(matches!(mover(root).run(step % 3 == 0, || true), Outcome::Restored), "{at}"),
-                _ => mover(root).restore().unwrap(),
+                State::Restoring if step % 3 < 2 => assert!(matches!(mover(root).run(step % 3 == 0, || true), Outcome::Restored(_)), "{at}"),
+                _ => drop(mover(root).restore().unwrap()),
             }
             let mut now = live(root);
             assert!(!now.contains_key(INDEX));

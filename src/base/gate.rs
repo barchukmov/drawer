@@ -31,7 +31,8 @@ pub const INDEX: &str = "clipboard/saved/items.jsonl";
 
 /// How far it is, in the journal. Anything else there is unfinished.
 pub const DONE: &str = "done";
-/// The backup was put back: all is as if nothing had been moved.
+/// Nothing is moved, and the next start begins: the backup was put back, or an
+/// older build has saved items in drawer.ini again.
 pub const RESTORED: &str = "restored";
 
 const CLOSED: &str = "Drawer hasn't finished moving your saved items, so nothing was changed. Restart Drawer to try again.";
@@ -58,16 +59,27 @@ fn root(path: &Path) -> Option<&Path> {
 /// Whether the file may be written now, or what to tell the user. Only with the
 /// file's lock held is that still so when it's written.
 pub(super) fn check(path: &Path) -> Result<(), String> {
+    allowed(path, required())
+}
+
+/// The same for a reset the user asked for. That's fine also before a move, as
+/// it's what mends a damaged file that keeps it from beginning.
+pub(super) fn check_reset(path: &Path) -> Result<(), String> {
+    allowed(path, false)
+}
+
+/// `required`: not before it's done, either.
+fn allowed(path: &Path, required: bool) -> Result<(), String> {
     let Some(root) = root(path) else { return Ok(()) };
     #[derive(Deserialize)]
     struct Journal {
         state: String,
     }
     let open = match storage::bytes(&root.join(JOURNAL)) {
-        Ok(None) => !required(),
+        Ok(None) => !required,
         Ok(Some(text)) => match serde_json::from_slice::<Journal>(&text) {
             Ok(j) if j.state == DONE => true,
-            Ok(j) if j.state == RESTORED => !required(),
+            Ok(j) if j.state == RESTORED => !required,
             _ => false,
         },
         Err(_) => false,
@@ -139,6 +151,7 @@ pub(crate) mod tests {
         assert!(open());
         REQUIRED.set(true);
         assert!(!open()); // not begun
+        assert!(ours.iter().all(|f| check_reset(f).is_ok()));
         REQUIRED.set(false);
         for (journal, off, on) in [
             (r#"{"state":"done","more":1}"#, true, true),
@@ -154,6 +167,8 @@ pub(crate) mod tests {
             assert_eq!(open(), off, "{journal}");
             REQUIRED.set(true);
             assert_eq!(open(), on, "{journal}");
+            // A reset only has to wait for a move that has begun.
+            assert!(ours.iter().all(|f| check_reset(f).is_ok() == off), "{journal}");
             REQUIRED.set(false);
         }
         fs::remove_file(t.join(JOURNAL)).unwrap();

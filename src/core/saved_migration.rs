@@ -56,6 +56,7 @@ struct Index<'a> {
     assignments: &'a [(String, String)],
     first: HashMap<String, &'a str>,
     ids: HashSet<&'a str>,
+    others: Option<&'a HashSet<String>>,
 }
 
 impl<'a> Index<'a> {
@@ -69,18 +70,22 @@ impl<'a> Index<'a> {
             // Match saved_texts::find, including its first match for duplicates.
             first.entry(name.to_lowercase()).or_insert(id.as_str());
         }
-        Ok(Self { assignments, first, ids })
+        Ok(Self { assignments, first, ids, others: None })
     }
 }
 
 /// Assignments are (legacy name, opaque id without the "saved:" prefix).
 /// Use the same assignments for every retry, including on already migrated files.
-pub fn migrate(assignments: &[(String, String)], input: Files<&[u8]>) -> Result<Migration, Error> {
-    rewrite(assignments, input, false)
+///
+/// `others` are the ids of the items that have moved before, if any have: what
+/// points at one stays so, and at one that's gone since is only counted. In a
+/// first move there can't be such a reference.
+pub fn migrate(assignments: &[(String, String)], others: Option<&HashSet<String>>, input: Files<&[u8]>) -> Result<Migration, Error> {
+    rewrite(assignments, others, input, false)
 }
 
-fn rewrite(assignments: &[(String, String)], input: Files<&[u8]>, require_legacy: bool) -> Result<Migration, Error> {
-    let index = Index::new(assignments)?;
+fn rewrite(assignments: &[(String, String)], others: Option<&HashSet<String>>, input: Files<&[u8]>, require_legacy: bool) -> Result<Migration, Error> {
+    let index = Index { others, ..Index::new(assignments)? };
     let mut missing = Missing::default();
     let transform = |file, bytes, count| rewrite_file(file, bytes, &index, count, require_legacy);
     let files = Files {
@@ -94,9 +99,9 @@ fn rewrite(assignments: &[(String, String)], input: Files<&[u8]>, require_legacy
 /// Verify the bytes read back against the backup, not just against themselves.
 /// Exact comparison also verifies the identity and position of every dangling
 /// reference. Reparse the result to check that all remaining targets are final.
-pub fn validate(assignments: &[(String, String)], backup: Files<&[u8]>, actual: Files<&[u8]>, missing: Missing) -> Result<(), Error> {
+pub fn validate(assignments: &[(String, String)], others: Option<&HashSet<String>>, backup: Files<&[u8]>, actual: Files<&[u8]>, missing: Missing) -> Result<(), Error> {
     for (source, require_legacy) in [(backup, true), (actual, false)] {
-        let expected = rewrite(assignments, source, require_legacy)?;
+        let expected = rewrite(assignments, others, source, require_legacy)?;
         let files = expected.files.as_bytes();
         if files.ini != actual.ini {
             return Err(Error::Changed(File::Ini));
@@ -228,7 +233,10 @@ fn rewrite_file(file: File, bytes: &[u8], index: &Index, missing: &mut usize, re
             }
         } else if let Some(target) = id.strip_prefix("saved:") {
             if !index.ids.contains(target) {
-                return Err(Error::UnknownId(file, number));
+                let others = index.others.ok_or(Error::UnknownId(file, number))?;
+                *missing += usize::from(!others.contains(target));
+                out.extend_from_slice(raw);
+                continue;
             }
             (target, false)
         } else {

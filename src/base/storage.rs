@@ -77,9 +77,13 @@ pub fn edit(path: &Path, change: impl FnOnce(Option<&str>) -> Result<String, Str
 /// Waits until nobody edits the file, and keeps others from it until the result
 /// is dropped: what every edit does, and who writes files that belong to it.
 pub fn enter(path: &Path) -> Result<File, StorageError> {
+    enter_if(path, gate::check)
+}
+
+fn enter_if(path: &Path, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<File, StorageError> {
     let lock = lock(path).map_err(|error| StorageError::Write { path: path.into(), error })?;
     // Who moves the files has all their locks, so this can't change now.
-    gate::check(path).map_err(StorageError::Refused)?;
+    check(path).map_err(StorageError::Refused)?;
     Ok(lock)
 }
 
@@ -171,9 +175,12 @@ pub fn create_folder(path: &Path) -> io::Result<()> {
 /// For an explicit reset only. Check again under the edit lock. If the
 /// file can't be read or parsed, moving it aside gives us both a backup
 /// and the same fresh start as on first run, in a single rename.
+///
+/// Also before the saved items move, which a damaged file may be keeping them
+/// from; not while they do.
 pub fn reset(path: &Path, damaged: impl FnOnce(&str) -> bool) -> Result<Option<PathBuf>, StorageError> {
     let failed = |error| StorageError::Write { path: path.into(), error };
-    let _lock = enter(path)?;
+    let _lock = enter_if(path, gate::check_reset)?;
     match patiently(|| text(path)) {
         Ok(None) => Ok(None),
         Ok(Some(t)) if !damaged(&t) => replace(path, b"").map(|()| None).map_err(failed),
