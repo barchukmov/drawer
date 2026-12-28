@@ -1,10 +1,10 @@
 //! The spotlight bar: a floating search box, like macOS Spotlight.
 //!
 //! What finds and orders the results is `crate::search`; the sources it has are
-//! listed in `sources`. Here is what's seen of it: a [`view::ItemView`] draws an
-//! item's row (`view`, `views/`), picked by `Item::kind`. `bar` is the Search
-//! mode of the search window (`shell`), whose others are the History
-//! (`ui::history`) and Convert; `chrome` is the look they share.
+//! listed in `sources`. Here is what's seen of it: `views` draws a result's row.
+//! `bar` is the Search mode of the search window (`shell`), whose others are the
+//! History (`ui::history`) and Convert; `chrome` is the look they share. What the
+//! bar needs of the disk is in `edits`.
 //!
 //! Search and Settings share one GPUI process
 //! (`drawer.exe --spotlight`), so GPUI never shares a thread with the tray's
@@ -18,6 +18,7 @@ pub(crate) mod chrome;
 pub(crate) mod control;
 pub mod convert;
 mod documents;
+mod edits;
 mod watch;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
@@ -30,7 +31,6 @@ pub(crate) mod preview;
 pub(crate) mod recent;
 pub(crate) mod shell;
 pub(crate) mod sources;
-pub(crate) mod view;
 pub(crate) mod views;
 
 pub use shell::{run, session};

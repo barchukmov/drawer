@@ -140,12 +140,12 @@ const LAYERS: &[(&str, Layer)] = &[
     ("spotlight::bar", Ui),
     ("spotlight::chrome", Ui),
     ("spotlight::control", Ui),
+    ("spotlight::edits", Ui),
     ("spotlight::convert", Ui),
     ("spotlight::keys", Ui),
     ("spotlight::offers", Ui),
     ("spotlight::preview", Ui),
     ("spotlight::shell", Ui),
-    ("spotlight::view", Ui),
     ("spotlight::views::**", Ui),
     ("spotlight::watch", Ui),
 ];

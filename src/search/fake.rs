@@ -3,7 +3,7 @@
 //! does what, however busy the computer is.
 
 use super::engine::{Answers, Progress, Runner, Search};
-use super::item::{Item, Query, PLAIN};
+use super::item::{Item, Query};
 use super::source::{Activation, Answer, Source, Unanswered, Weight, ADMIN, COPY_URL, OPEN, REVEAL};
 use crate::core::commands::{Command, Does, Meta};
 use crate::core::refs::Place;
@@ -20,7 +20,7 @@ use std::time::Duration;
 
 /// An item of a fake source. Its id is `<source>:<title>`.
 pub fn item(source: &str, title: &str) -> Item {
-    Item::new(source, PLAIN, format!("{source}:{title}"), title.into(), String::new(), 0, Arc::new(()))
+    Item::new(source, format!("{source}:{title}"), title.into(), String::new(), 0, Arc::new(()))
 }
 
 pub fn items(source: &str, titles: &[&str]) -> Vec<Item> {

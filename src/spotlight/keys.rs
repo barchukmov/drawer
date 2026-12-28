@@ -128,8 +128,9 @@ pub fn work(meta: &Meta, work: Arc<dyn Fn() -> Result<After, Problem> + Send + S
     }
 }
 
-/// What one window asks of the tray, on one thread and in the order it was asked
-/// for: a Delete must not get ahead of the "Transcribe again" before it. Not for
+/// What one window asks of the tray, or changes in the user's files, on one thread
+/// and in the order it was asked for: a Delete must not get ahead of the
+/// "Transcribe again" before it. Not for
 /// what opens something: that has a thread of its own ([`work`]).
 pub struct Asks(OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>>);
 
@@ -140,6 +141,17 @@ impl Asks {
 
     /// As [`work`], after what was asked before it.
     pub fn work(&self, meta: &Meta, work: Arc<dyn Fn() -> Result<After, Problem> + Send + Sync>) -> impl Future<Output = Result<After, Problem>> + use<> {
+        let what = meta.id.clone();
+        let done = self.run(move || {
+            let since = std::time::Instant::now();
+            work().map_err(|e| crate::jobs::failed(&what, since, e))
+        });
+        async move { done.await? }
+    }
+
+    /// Does this after what was asked before it, also if nobody waits for what it
+    /// gives.
+    pub fn run<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(&self, what: F) -> impl Future<Output = Result<T, Problem>> + use<T, F> {
         let line = self.0.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
             // If the thread can't start, `rx` is dropped and each request says so.
@@ -152,12 +164,8 @@ impl Asks {
             tx
         });
         let (tell, told) = futures::channel::oneshot::channel();
-        let what = meta.id.clone();
-        let _ = line.send(Box::new(move || {
-            let since = std::time::Instant::now();
-            let _ = tell.send(work().map_err(|e| crate::jobs::failed(&what, since, e)));
-        }));
-        async move { told.await.unwrap_or_else(|_| Err("Could not ask for it.".into())) }
+        let _ = line.send(Box::new(move || _ = tell.send(what())));
+        async move { told.await.map_err(|_| "Could not ask for it.".into()) }
     }
 }
 

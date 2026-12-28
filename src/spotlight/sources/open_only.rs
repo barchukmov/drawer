@@ -6,7 +6,7 @@
 use crate::platform::shell::LaunchOutcome;
 use crate::search::engine::{self, Outcome};
 use crate::search::fake::{Clock, Fake};
-use crate::search::item::{Icon, Item, Query, PLAIN};
+use crate::search::item::{Icon, Item, Query};
 use crate::search::rank::Relevance;
 use crate::search::registry::Sources;
 use crate::search::source::{Activation, Answer, Source};
@@ -43,7 +43,7 @@ impl Source for OpenOnly {
         if !TYPED.starts_with(query.text.trim()) || query.text.len() < 3 {
             return Ok(Vec::new());
         }
-        let mut it = Item::new(self.name(), PLAIN, "chore/17".into(), TYPED.into(), "In the garden".into(), 0, Arc::new(()));
+        let mut it = Item::new(self.name(), "chore/17".into(), TYPED.into(), "In the garden".into(), 0, Arc::new(()));
         it.icon = Some(Icon::Sign("sprout".into()));
         Ok(vec![it])
     }
@@ -76,7 +76,7 @@ mod tests {
         assert_eq!((out.items.len(), row.title.as_str(), &*row.source), (2, TYPED, "plugin-7"));
         assert!(row.score > out.items[1].score && !row.highlights.is_empty());
         assert!(!row.is_sure()); // Enter waits for the rest
-        assert_eq!(row.kind, PLAIN);
+        assert_eq!(row.icon, Some(Icon::Sign("sprout".into())));
     }
 
     /// A pin or a shortcut has a reference, which leads nowhere meanwhile.

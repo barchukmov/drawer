@@ -347,8 +347,8 @@ pub fn run(show: Option<Mode>) {
         return;
     }
     crate::settings::set(crate::settings::load());
-    // Read the installed apps now, so they're ready by the first search.
-    super::sources::apps::prewarm();
+    // What takes long to read (the installed apps) is ready by the first search.
+    super::sources::registered().prepare_search();
     let mode = show.unwrap_or(Mode::Search);
     application().with_assets(crate::icons::Assets).run(move |cx| {
         init(cx);

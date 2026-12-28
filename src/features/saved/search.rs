@@ -9,7 +9,7 @@ use crate::core::content::{self, Body};
 use crate::core::registry::Registry;
 use crate::platform::shell::LaunchOutcome;
 use crate::saved_texts::{self as texts, Now, SavedId, SavedItem};
-use crate::search::item::{Evidence, Icon, Item, Query, ACTION};
+use crate::search::item::{Evidence, Icon, Item, Query};
 use crate::search::source::{only_open, only_opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
 use crate::spotlight::links;
@@ -53,12 +53,12 @@ fn item(t: &SavedItem) -> Item {
         }),
     };
     let held = Held { link: t.content().link().map(LinkMark::of), files: t.content().files() };
-    let mut it = Item::new(texts::SOURCE, ACTION, t.id.to_ref(), t.name.clone(), format!("Copy {what}"), 0, Arc::new(held));
+    let mut it = Item::new(texts::SOURCE, t.id.to_ref(), t.name.clone(), format!("Copy {what}"), 0, Arc::new(held));
     it.boost = BOOST;
     // What it looks like, until a nickname says otherwise.
     it.icon = Some(match t.whole().map(|e| e.content.icon()) {
         Some(content::Icon::Picture(f) | content::Icon::OfFile(f)) => Icon::Shell(f.to_string_lossy().into_owned()),
-        _ => Icon::Sign(sign.into()),
+        _ => Icon::Own(sign.into()),
     });
     it
 }
@@ -161,7 +161,6 @@ fn copying(id: &SavedId, link: LinkMark, now: Result<Now, String>) -> Result<(Do
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::item::PLAIN;
     use crate::saved_texts::tests::now_with;
     use crate::search::engine;
     use crate::search::fake::{self, Fake};
@@ -173,8 +172,8 @@ mod tests {
     fn a_name_typed_brings_its_text_first() {
         let commands = Registry::default();
         let texts = Texts::new(Ok(now_with(&[("work mail", "me@example.com"), ("notes", "https://example.com/?key=1"), ("notes old", "")])), &commands);
-        let file = Item::new("everything", PLAIN, r"C:\notes".into(), "notes".into(), String::new(), 0, Arc::new(()));
-        let mut app = Item::new("apps", PLAIN, "Notes".into(), "Notes".into(), String::new(), 0, Arc::new(()));
+        let file = Item::new("everything", r"C:\notes".into(), "notes".into(), String::new(), 0, Arc::new(()));
+        let mut app = Item::new("apps", "Notes".into(), "Notes".into(), String::new(), 0, Arc::new(()));
         app.boost = 15.;
         let sources = Sources::new([texts::SOURCE, "apps"].map(|name| Fake::new(name).weight(Weight::Launch).source()));
         let out = engine::merge("notes", &[Ok(vec![file, app]), Ok(texts.find("notes"))], &sources, &Relevance, 9, |_| true);
@@ -194,7 +193,7 @@ mod tests {
         let site = texts.resolve("saved:2-1").unwrap();
         assert_eq!(site.data::<Held>().unwrap().link, Some(LinkMark::of("https://a.b/?key=1")));
         assert!(texts.files(&site).is_empty() && texts.preview(&site).is_none());
-        assert_eq!(site.icon, Some(Icon::Sign("copy".into())));
+        assert_eq!(site.icon, Some(Icon::Own("copy".into())));
         // What isn't a saved item is offered nothing.
         assert!(texts.offers(&fake::item(texts::SOURCE, "x"), "").unwrap().is_empty());
     }

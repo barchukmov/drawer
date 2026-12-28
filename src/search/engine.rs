@@ -108,6 +108,8 @@ pub struct Search<R> {
     /// after the first wouldn't.
     settled: Option<BoxFuture<'static, ()>>,
     pub answers: Answers,
+    /// Why those that have only their `first` answer among `answers` found no more.
+    pub failed: Vec<Unanswered>,
     started: bool,
     left: usize,
     time_up: bool,
@@ -129,6 +131,7 @@ impl<R: Runner> Search<R> {
             firsts: sources.all().iter().map(|_| Vec::new()).collect(),
             settled: Some(bg.timer(SETTLE)),
             left: sources.all().len(),
+            failed: Vec::new(),
             sources,
             text,
             candidates,
@@ -193,8 +196,9 @@ impl<R: Runner> Search<R> {
                 let first = std::mem::take(&mut self.firsts[i]);
                 self.answers[i] = Some(match answer {
                     Ok(items) => Ok(join(items, first)),
-                    Err(_) if !first.is_empty() => {
+                    Err(e) if !first.is_empty() => {
                         crate::log!("search: a source returned partial results");
+                        self.failed.push(e);
                         Ok(first)
                     }
                     Err(e) => Err(e),
@@ -411,6 +415,16 @@ mod tests {
         }
         assert!(before.of(&found.items.iter().find(|r| *r.source == *"made up 3").unwrap().item).is_none());
         assert_eq!(SourceName::from("one"), SourceName::from(&String::from("one")));
+    }
+
+    #[test]
+    fn what_takes_long_is_begun_before_the_first_search() {
+        static BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let r = Registry::default();
+        r.before_search(|| _ = BEGUN.fetch_add(1, Ordering::Relaxed));
+        assert_eq!(BEGUN.load(Ordering::Relaxed), 0);
+        r.prepare_search();
+        assert_eq!(BEGUN.load(Ordering::Relaxed), 1);
     }
 
     #[test]

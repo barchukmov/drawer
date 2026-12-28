@@ -26,6 +26,8 @@ pub struct Registry {
     makes: RwLock<Vec<Make>>,
     /// By the names of their sources (see [`Registry::before_shortcuts`]).
     ahead: RwLock<Vec<(&'static str, fn())>>,
+    /// See [`Registry::before_search`].
+    before: RwLock<Vec<fn()>>,
 }
 
 impl Registry {
@@ -48,6 +50,19 @@ impl Registry {
             if items.clone().any(|i| i.source == *name) {
                 read();
             }
+        }
+    }
+
+    /// For a source that needs long to answer the first time: `read` begins that
+    /// ahead, on a thread of its own, as the process with the search in it starts.
+    pub fn before_search(&self, read: fn()) {
+        self.before.write().unwrap_or_else(|p| p.into_inner()).push(read);
+    }
+
+    /// There will be searches in this process. Instant: it makes no source.
+    pub fn prepare_search(&self) {
+        for read in self.before.read().unwrap_or_else(|p| p.into_inner()).iter() {
+            read();
         }
     }
 

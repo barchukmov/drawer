@@ -12,7 +12,7 @@ use crate::core::content::size_text;
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
 use crate::programs::EVERYTHING;
-use crate::search::item::{Evidence, Icon, Item, Query, PLAIN};
+use crate::search::item::{Evidence, Icon, Item, Query};
 use crate::search::source::{elevates, only_opens, opens, Activation, Answer as Found, Preview, Source, Unanswered};
 use crate::spotlight::links::{self, Read};
 use std::cell::RefCell;
@@ -66,7 +66,7 @@ struct FileHit {
 
 /// `id`: its path, unless that's from before it moved.
 fn item(id: String, title: String, subtitle: String, hit: FileHit) -> Item {
-    let mut it = Item::new(NAME, PLAIN, id, title, subtitle, 0, Arc::new(()));
+    let mut it = Item::new(NAME, id, title, subtitle, 0, Arc::new(()));
     it.icon = Some(Icon::File { path: hit.path.clone(), is_dir: hit.is_dir, modified: hit.modified });
     it.detail = hit.size.map(size_text).unwrap_or_default();
     it.data = Arc::new(hit);
@@ -966,7 +966,7 @@ mod tests {
         let file = |p: &str| {
             let path = PathBuf::from(p);
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            Item::new(NAME, PLAIN, p.into(), name, String::new(), 0, Arc::new(()))
+            Item::new(NAME, p.into(), name, String::new(), 0, Arc::new(()))
         };
         let titles = |n: Option<Narrowed>| n.unwrap().items.into_iter().map(|i| i.title).collect::<Vec<_>>();
         remember("zqxnarrowtest", &[file(r"C:\a\zqxnarrowtest-one.txt"), file(r"C:\src\zqxnarrowtest-two.rs"), file(r"C:\b\zqxnarrowtest-three.txt")], false);
