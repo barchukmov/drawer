@@ -11,7 +11,7 @@
 
 use crate::platform::wide;
 pub use crate::base::notices::Kind;
-use crate::base::notices::{Button, Notice, Problem, TaskId};
+use crate::base::notices::{Button, Notice, Problem};
 use gpui_kit::AssetSource as _;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -82,8 +82,6 @@ thread_local! {
     static GOING: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The mouse is on the button.
     static HOVER: Cell<bool> = const { Cell::new(false) };
-    /// The task shown, if the toast is one's.
-    static TASK: Cell<u64> = const { Cell::new(0) };
     static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// How loud it was, a bar for each moment, newest last.
     static LOUD: Cell<[f32; BARS]> = const { Cell::new([0.; BARS]) };
@@ -530,13 +528,14 @@ pub fn listening(text: &str, since: Instant) {
 
 /// How far a task is. A `new` one takes the toast; after that only while the
 /// toast is still its own, so a click or another message puts it away.
-pub fn task(id: u64, text: &str, new: bool) {
-    if new {
-        TASK.set(id);
-    } else if TASK.get() != id || kind() != Some(Kind::Task) || GOING.get().is_some() {
+pub fn task(snapshot: &crate::tasks::Snapshot, new: bool) {
+    let button = Button::CancelTask(snapshot.id());
+    if !new && (GOING.get().is_some() || !CARD.with_borrow(|card| {
+        card.as_ref().is_some_and(|c| c.kind == Kind::Task && c.button.as_ref().is_some_and(|(_, b)| *b == button))
+    })) {
         return;
     }
-    show(Problem::new(text, Button::CancelTask(TaskId(id))), Kind::Task);
+    show(Problem::new(snapshot.text(), button), Kind::Task);
 }
 
 /// A result with an optional action.
@@ -649,7 +648,7 @@ mod tests {
         for button in [
             Button::Settings(Page::Shortcuts),
             Button::Windows("ms-settings:privacy-microphone"),
-            Button::CancelTask(TaskId(42)),
+            Button::CancelTask(crate::base::notices::TaskId(42)),
             Button::ShowFile(r"C:\folder\name.txt".into()),
         ] {
             for wording in [text, "Another wording"] {

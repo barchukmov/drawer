@@ -6,7 +6,8 @@
 
 use crate::ui::{self, Kind};
 use crate::base::messages::WM_TASK;
-use crate::base::notices::{Button, Problem};
+use crate::base::notices::{Button, Problem, TaskId};
+use crate::base::redact;
 use crate::{log, toast};
 use std::os::windows::io::AsRawHandle as _;
 use std::process::Child;
@@ -42,13 +43,31 @@ impl Drop for Stop {
     }
 }
 
-/// A task that runs.
+/// The tray and toast only need the ID and the last display line(s). A snapshot
+/// stays valid when the worker reports again, or finishes while a menu is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    id: TaskId,
+    text: Arc<str>,
+}
+
+impl Snapshot {
+    pub(crate) fn new(id: TaskId, text: &str) -> Self {
+        Self { id, text: redact::text(text).into() }
+    }
+
+    pub fn id(&self) -> TaskId {
+        self.id
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 struct Record {
-    id: u64,
-    /// What it does: one at a time does the same.
     key: String,
-    /// The last it said.
-    text: String,
+    latest: Snapshot,
     stop: Arc<Stop>,
 }
 
@@ -60,11 +79,11 @@ impl Record {
 
 /// Locked only to look something up: never while anything is shown.
 static RUNNING: Mutex<Vec<Record>> = Mutex::new(Vec::new());
-static NEWS: Mutex<Vec<(u64, News)>> = Mutex::new(Vec::new());
+static NEWS: Mutex<Vec<(TaskId, News)>> = Mutex::new(Vec::new());
 
 /// A task's way to say how far it is.
 pub struct Task {
-    id: u64,
+    id: TaskId,
     tray: isize,
     stop: Arc<Stop>,
 }
@@ -77,7 +96,7 @@ impl Task {
 
     #[cfg(test)]
     pub fn alone() -> Task {
-        Task { id: u64::MAX - 1, tray: 0, stop: Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize }) }
+        Task { id: TaskId(u64::MAX - 1), tray: 0, stop: Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize }) }
     }
 
     /// Takes a program the task started: Cancel ends it.
@@ -112,32 +131,37 @@ fn records() -> MutexGuard<'static, Vec<Record>> {
 }
 
 /// What can be canceled: each task's number, and the last it said.
-pub fn running() -> Vec<(u64, String)> {
-    records().iter().filter(|r| !r.canceled()).map(|r| (r.id, r.text.clone())).collect()
+pub fn running() -> Vec<Snapshot> {
+    records().iter().filter(|r| !r.canceled()).map(|r| r.latest.clone()).collect()
 }
 
 /// The Cancel button, and the tray menu's. The task ends by itself, soon
 /// after. Nothing if it ended already.
-pub fn cancel(id: u64) {
-    if let Some(r) = records().iter().find(|r| r.id == id) {
+pub fn cancel(id: TaskId) {
+    let stop = {
+        let running = records();
+        let Some(r) = running.iter().find(|r| r.latest.id == id && !r.canceled()) else { return };
         r.stop.asked.store(true, Ordering::SeqCst);
-        unsafe { TerminateJobObject(r.stop.job as _, 1) };
+        r.stop.clone()
+    };
+    unsafe {
+        TerminateJobObject(stop.job as _, 1);
     }
 }
 
 /// Records a new task. If one with its `key` runs already, that one's number,
 /// and the last it said. One that's being canceled doesn't count: it's
 /// started again.
-fn enter(key: String, text: &str) -> Result<(u64, Arc<Stop>), (u64, String)> {
+fn enter(key: String, text: &str) -> Result<(Snapshot, Arc<Stop>), Snapshot> {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let mut running = records();
     if let Some(r) = running.iter().find(|r| r.key == key && !r.canceled()) {
-        return Err((r.id, r.text.clone()));
+        return Err(r.latest.clone());
     }
-    let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    let latest = Snapshot::new(TaskId(LAST.fetch_add(1, Ordering::Relaxed) + 1), text);
     let stop = Arc::new(Stop { asked: AtomicBool::new(false), job: crate::platform::new_job() as isize });
-    running.push(Record { id, key, text: text.into(), stop: stop.clone() });
-    Ok((id, stop))
+    running.push(Record { key, latest: latest.clone(), stop: stop.clone() });
+    Ok((latest, stop))
 }
 
 /// Runs `f`, unless a task with the same `key` runs already: then its toast
@@ -145,11 +169,12 @@ fn enter(key: String, text: &str) -> Result<(u64, Arc<Stop>), (u64, String)> {
 /// a `title` may be anyone's.
 pub fn start(tray: HWND, key: String, kind: &'static str, title: impl Into<String>, f: impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static) {
     let text = format!("{}\nStarting", title.into());
-    let (id, text, stop) = match enter(key, &text) {
-        Ok((id, stop)) => (id, text, Some(stop)),
-        Err((id, text)) => (id, text, None),
+    let (latest, stop) = match enter(key, &text) {
+        Ok((latest, stop)) => (latest, Some(stop)),
+        Err(latest) => (latest, None),
     };
-    toast::task(id, &text, true);
+    let id = latest.id;
+    toast::task(&latest, true);
     let Some(stop) = stop else { return };
     let task = Task { id, tray: tray as isize, stop };
     let spawned = std::thread::Builder::new().name("task".into()).spawn(move || {
@@ -179,27 +204,27 @@ fn logged(kind: &'static str, end: &Result<Finished, Problem>, secs: u64) -> Str
     }
 }
 
-fn ended(id: u64) -> Option<Record> {
+fn ended(id: TaskId) -> Option<Record> {
     let mut running = records();
-    let at = running.iter().position(|r| r.id == id)?;
+    let at = running.iter().position(|r| r.latest.id == id)?;
     Some(running.remove(at))
 }
 
 /// What a task's news comes to, once its record is brought up to date.
 enum Shown {
-    Step(String),
+    Step(Snapshot),
     Canceled,
     End(Result<Finished, Problem>),
 }
 
 /// None for what isn't worth saying: how far a canceled task still got.
-fn take_in(id: u64, news: News) -> Option<Shown> {
+fn take_in(id: TaskId, news: News) -> Option<Shown> {
     match news {
         News::Step(text) => {
             let mut running = records();
-            let r = running.iter_mut().find(|r| r.id == id && !r.canceled())?;
-            r.text.clone_from(&text);
-            Some(Shown::Step(text))
+            let r = running.iter_mut().find(|r| r.latest.id == id && !r.canceled())?;
+            r.latest = Snapshot::new(id, &text);
+            Some(Shown::Step(r.latest.clone()))
         }
         // Canceled as it finished, it's still what was asked for.
         News::End(end) => match ended(id) {
@@ -219,7 +244,7 @@ pub fn show_news() {
     for (id, news) in news {
         match take_in(id, news) {
             None => {}
-            Some(Shown::Step(text)) => toast::task(id, &text, false),
+            Some(Shown::Step(text)) => toast::task(&text, false),
             Some(Shown::Canceled) => ui::notify("Canceled", Kind::Hint),
             Some(Shown::End(Ok(f))) => toast::done(&f.text, f.button),
             Some(Shown::End(Err(e))) => ui::notify(e, Kind::Error),
@@ -235,8 +260,8 @@ mod tests {
     #[test]
     fn cancel_ends_its_programs() {
         let ping = || std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let (id, stop) = enter("programs".into(), "").ok().unwrap();
-        let task = Task { id, tray: 0, stop };
+        let (snapshot, stop) = enter("programs".into(), "").ok().unwrap();
+        let task = Task { id: snapshot.id, tray: 0, stop };
         let t = Instant::now();
         let mut child = ping();
         task.own(&child);
@@ -260,8 +285,8 @@ mod tests {
     }
 
     /// Of the test's own: others run at the same time.
-    fn listed(ids: &[u64]) -> Vec<(u64, String)> {
-        running().into_iter().filter(|r| ids.contains(&r.0)).collect()
+    fn listed(ids: &[TaskId]) -> Vec<(TaskId, String)> {
+        running().into_iter().filter(|r| ids.contains(&r.id)).map(|r| (r.id, r.text.to_string())).collect()
     }
 
     #[test]
@@ -290,9 +315,9 @@ mod tests {
 
     #[test]
     fn each_running_task_has_its_own_cancel() {
-        let start = |key: &str| enter(key.into(), "Starting").ok().unwrap().0;
+        let start = |key: &str| enter(key.into(), "Starting").ok().unwrap().0.id;
         let (a, b) = (start("list a"), start("list b"));
-        assert!(busy() && matches!(take_in(b, step("50%")), Some(Shown::Step(t)) if t == "50%"));
+        assert!(busy() && matches!(take_in(b, step("50%")), Some(Shown::Step(t)) if t.text() == "50%"));
         assert_eq!(listed(&[a, b]), [(a, "Starting".into()), (b, "50%".into())]);
         cancel(b);
         assert_eq!(listed(&[a, b]), [(a, "Starting".into())]);
@@ -312,7 +337,7 @@ mod tests {
 
     #[test]
     fn the_same_task_again_brings_its_toast_back() {
-        let enter = || enter("twice".into(), "Starting").map(|(id, _)| id);
+        let enter = || enter("twice".into(), "Starting").map(|(s, _)| s.id).map_err(|s| (s.id, s.text.to_string()));
         let id = enter().unwrap();
         assert_eq!(enter(), Err((id, "Starting".into())));
         take_in(id, step("Converting, 40%\na.mp4"));

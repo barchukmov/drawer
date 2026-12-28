@@ -259,7 +259,8 @@ pub fn set_busy(text: Option<&str>) {
 }
 
 pub use crate::base::notices::Kind;
-use crate::base::notices::{Button, HeldId, Problem};
+use crate::base::notices::{Button, HeldId, Problem, TaskId};
+use crate::tasks::Snapshot;
 use crate::core::held;
 
 /// A result or error. A line break ends the title.
@@ -302,7 +303,7 @@ pub fn on_tray(hwnd: HWND, lp: LPARAM) {
 /// What the menu offers, in its order.
 #[derive(Clone, Debug, PartialEq)]
 enum Pick {
-    Cancel(u64),
+    Cancel(TaskId),
     CopyHeld(HeldId),
     /// Those listed: more may come while the menu is open.
     ForgetHeld(Vec<HeldId>),
@@ -317,8 +318,8 @@ enum Row {
 
 /// Every running task with its Cancel and every held result with its Copy, as
 /// their toasts may be gone, and Settings.
-fn menu_rows(tasks: Vec<(u64, String)>, held: Vec<(HeldId, String)>) -> Vec<Row> {
-    let mut rows: Vec<Row> = tasks.iter().map(|(id, text)| Row::Item(cancel_label(text), Pick::Cancel(*id))).collect();
+fn menu_rows(tasks: Vec<Snapshot>, held: Vec<(HeldId, String)>) -> Vec<Row> {
+    let mut rows: Vec<Row> = tasks.iter().map(|task| Row::Item(cancel_label(task.text()), Pick::Cancel(task.id()))).collect();
     if let Some((newest, what)) = held.first() {
         rows.push(Row::Item(format!("Copy last result: {what}"), Pick::CopyHeld(*newest)));
         let mut all: Vec<Row> = held.iter().map(|(id, what)| Row::Item(format!("Copy: {what}"), Pick::CopyHeld(*id))).collect();
@@ -373,7 +374,7 @@ fn show_menu(hwnd: HWND) {
     match picked.checked_sub(1).and_then(|i| picks.get(i)) {
         None => {}
         Some(Pick::Settings) => open_settings(),
-        Some(Pick::Cancel(id)) => crate::tasks::cancel(*id),
+        Some(Pick::Cancel(id)) => activate(Button::CancelTask(*id)),
         Some(Pick::CopyHeld(id)) => crate::copy_held(hwnd, *id),
         Some(Pick::ForgetHeld(ids)) => held::forget(ids),
     }
@@ -413,10 +414,10 @@ mod menu_tests {
     fn held_results_are_offered_the_last_first() {
         assert_eq!(shown(&menu_rows(vec![], vec![])), [("Settings…".into(), Some(Pick::Settings))]);
         let held = vec![(HeldId(2), "Dictation, just now".to_string()), (HeldId(1), "Cleaned text, 3 min ago".into())];
-        let rows = menu_rows(vec![(7, "Converting".into())], held);
+        let rows = menu_rows(vec![Snapshot::new(TaskId(7), "Converting")], held);
         let (first, second) = (Some(Pick::CopyHeld(HeldId(2))), Some(Pick::CopyHeld(HeldId(1))));
         assert_eq!(shown(&rows), [
-            ("Cancel: Converting".to_string(), Some(Pick::Cancel(7))),
+            ("Cancel: Converting".to_string(), Some(Pick::Cancel(TaskId(7)))),
             ("Copy last result: Dictation, just now".into(), first.clone()),
             ("Results not copied yet".into(), None),
             ("> Copy: Dictation, just now".into(), first.clone()),
@@ -451,7 +452,7 @@ impl Button {
 
 pub fn activate(button: Button) {
     match button {
-        Button::CancelTask(id) => crate::tasks::cancel(id.0),
+        Button::CancelTask(id) => crate::tasks::cancel(id),
         Button::Settings(page) => show_settings(Some(page)),
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),
