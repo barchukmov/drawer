@@ -3,6 +3,7 @@
 //! more than that.
 
 use super::item::{Item, Query};
+use crate::base::notices::Problem;
 use crate::core::commands::{Act, Offer};
 use crate::core::registry::Registry;
 use crate::platform::shell::LaunchOutcome;
@@ -11,10 +12,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 /// The commands of the search bar that a source does: what Enter does, and the
-/// other two ways to open an item (`spotlight::offers`).
+/// other two ways to open an item, and copying its web address, if it has one
+/// (`spotlight::offers`).
 pub const OPEN: &str = "search:open";
 pub const REVEAL: &str = "search:reveal";
 pub const ADMIN: &str = "search:admin";
+pub const COPY_URL: &str = "search:copy-url";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Activation {
@@ -60,8 +63,9 @@ pub type Answer = Result<Vec<Item>, Unanswered>;
 #[derive(Clone)]
 pub struct Unanswered {
     pub text: String,
-    /// What would help, as a button by the text: start a program, say.
-    #[allow(dead_code)] // the windows show only the text so far
+    /// What would help, as a button by the text: start a program, say. No
+    /// command that's registered, as there's no item to do it with. Once it's
+    /// done the window searches again.
     pub fix: Option<Offer>,
 }
 
@@ -77,12 +81,12 @@ impl<T: Into<String>> From<T> for Unanswered {
     }
 }
 
-/// A file with something to see, as it was when it was found. Whether it can be
-/// shown, and how, is up to who shows it.
+/// The file or folder an item is, as it was when it was found. Whether there's
+/// something to show of it, or to convert, is up to who does that.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // the bar still asks the file source's own data
 pub struct Preview {
     pub path: PathBuf,
+    pub is_dir: bool,
     pub modified: Option<SystemTime>,
     pub size: Option<u64>,
 }
@@ -131,6 +135,11 @@ pub trait Source: Send + Sync {
     fn resolve(&self, _id: &str) -> Option<Item> {
         None
     }
+    /// Why [`resolve`](Source::resolve) has nothing for an id, if there's more
+    /// to say than that it's gone. For a worker thread.
+    fn missing(&self, _id: &str) -> Option<Problem> {
+        None
+    }
     /// What can be done with one of this source's items, for a menu and a key
     /// alike: only what makes sense for it, and it's instant, never reading the
     /// disk (`core::commands`). `query`: the search it was found with, for the
@@ -139,13 +148,12 @@ pub trait Source: Send + Sync {
     fn offers(&self, _item: &Item, _query: &str) -> Option<Vec<Offer>> {
         None
     }
-    /// The files an item is dragged out as. May read the disk.
-    #[allow(dead_code)] // the bar still asks the sources' own data
+    /// The files an item is dragged out as. Instant, by what's loaded already:
+    /// the mouse is on its way.
     fn files(&self, _item: &Item) -> Vec<PathBuf> {
         Vec::new()
     }
     /// The file to show beside an item. Instant, by what's loaded already.
-    #[allow(dead_code)]
     fn preview(&self, _item: &Item) -> Option<Preview> {
         None
     }
@@ -153,14 +161,19 @@ pub trait Source: Send + Sync {
 
 // ------------------------------------------------------ for sources to use ----
 
+/// The offer of one of the bar's commands. None if that isn't registered.
+pub fn offer(commands: &Registry, id: &str, act: Act) -> Option<Offer> {
+    Some(Offer { meta: commands.find(id)?.meta, label: None, act })
+}
+
 /// The offers of an item that can be opened in these `ways`.
 pub fn opens(commands: &Registry, ways: &[Activation], act: impl Fn(Activation) -> Act) -> Vec<Offer> {
-    ways.iter().filter_map(|&how| Some(Offer { meta: commands.find(how.id())?.meta, label: None, act: act(how) })).collect()
+    ways.iter().filter_map(|&how| offer(commands, how.id(), act(how))).collect()
 }
 
 /// The offer of an item that Enter does something with, and that's all.
 pub fn only_open(commands: &Registry, act: Act) -> Vec<Offer> {
-    commands.find(OPEN).map(|c| Offer { meta: c.meta, label: None, act }).into_iter().collect()
+    offer(commands, OPEN, act).into_iter().collect()
 }
 
 /// The same for `Source::activate`: these are in no folder, and no program to

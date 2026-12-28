@@ -4,7 +4,10 @@
 
 use super::engine::{Answers, Progress, Runner, Search};
 use super::item::{Item, Query, PLAIN};
-use super::source::{Activation, Answer, Source, Unanswered, Weight};
+use super::source::{Activation, Answer, Source, Unanswered, Weight, ADMIN, COPY_URL, OPEN, REVEAL};
+use crate::core::commands::{Command, Does, Meta};
+use crate::core::refs::Place;
+use crate::core::registry::Registry;
 use crate::platform::shell::LaunchOutcome;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -22,6 +25,16 @@ pub fn item(source: &str, title: &str) -> Item {
 
 pub fn items(source: &str, titles: &[&str]) -> Vec<Item> {
     titles.iter().enumerate().map(|(rank, title)| Item { source_rank: rank, ..item(source, title) }).collect()
+}
+
+/// The bar's commands that a source does.
+pub fn commands() -> Registry {
+    let r = Registry::default();
+    for id in [OPEN, REVEAL, ADMIN, COPY_URL] {
+        let meta = Meta { id: id.into(), title: id.into(), subtitle: String::new(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search };
+        r.register(Command { meta: Arc::new(meta), late: false, does: Does::Offered }).unwrap();
+    }
+    r
 }
 
 type At = (Duration, Box<dyn FnOnce() + Send>);
@@ -136,6 +149,11 @@ impl Fake {
 
     pub fn finds(self, titles: &[&str]) -> Fake {
         Fake { answer: Ok(items(&self.name, titles)), ..self }
+    }
+
+    /// These, as they are.
+    pub fn has(self, items: Vec<Item>) -> Fake {
+        Fake { answer: Ok(items), ..self }
     }
 
     pub fn fails(self, why: impl Into<Unanswered>) -> Fake {

@@ -22,19 +22,13 @@ mod watch;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
 pub(crate) mod keys;
-mod links;
+pub(crate) mod links;
 #[allow(dead_code)]
 pub(crate) mod names;
 pub(crate) mod offers;
 pub(crate) mod preview;
-// Their old names, for the tests in `features/saved.rs`. Here until those use the
-// new ones.
-#[cfg(test)]
-pub(crate) mod rank;
 pub(crate) mod recent;
 pub(crate) mod shell;
-#[cfg(test)]
-pub(crate) mod source;
 pub(crate) mod sources;
 pub(crate) mod view;
 pub(crate) mod views;
@@ -44,8 +38,6 @@ pub use shell::{run, session};
 use crate::base::messages::{to_window, SendResult, ToWindow};
 use crate::platform::shell::LaunchOutcome;
 use crate::platform::wide;
-use crate::search::source::Activation;
-use sources::everything;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -236,31 +228,13 @@ pub fn give_focus_back(before: HWND) -> bool {
 /// as Enter in the bar would. In the tray, on a launch thread: finding the
 /// item may read the app list or touch the disk, and the shell takes its time.
 pub fn open(saved: &crate::core::refs::ItemRef) -> Result<LaunchOutcome, crate::base::notices::Problem> {
-    let cfg = crate::settings::get();
-    let all = sources::all(&cfg);
-    let Some(src) = all.find(&saved.source) else {
-        return Err(format!("{} can't be opened by a shortcut.", saved.title).into());
-    };
-    let Some(item) = src.resolve(&saved.id) else {
-        if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
-            crate::programs::EVERYTHING.find(&cfg)?;
-        }
-        if saved.source == crate::base::refs::SAVED {
-            // Not gone, if that can't be told.
-            crate::saved_texts::now()?;
-        }
-        return Err(format!("{} is gone, so its shortcut does nothing.", saved.title).into());
-    };
-    Ok(src.activate(&item, Activation::Open))
+    sources::all(&crate::settings::get()).open(saved)
 }
 
-/// In the tray, whenever the shortcuts change: the app list is read ahead
-/// if a shortcut opens an app (without icons: the tray draws none).
+/// In the tray, whenever the shortcuts change: what needs long to find an item
+/// begins to read ahead.
 pub fn prepare_shortcuts(bindings: &[crate::bindings::Binding]) {
-    sources::apps::skip_icons();
-    if bindings.iter().any(|b| b.item.source == sources::apps::NAME) {
-        sources::apps::prewarm();
-    }
+    sources::registered().prepare_shortcuts(bindings.iter().map(|b| &b.item));
 }
 
 /// In the bar's process, when one of its windows shows: reads its keys

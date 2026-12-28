@@ -5,7 +5,7 @@
 
 use super::chrome::{self, LIST_PAD, PAGE};
 use super::preview::{self, Content};
-use super::sources::everything::{self, FileHit};
+use super::sources::everything;
 use super::view::Views;
 use super::watch::{Form, Watch, EDIT_AREA};
 use crate::convert::{Format, Goal, Job, Kind, Size};
@@ -311,7 +311,7 @@ impl Convert {
     }
 
     fn path(item: &Item) -> PathBuf {
-        item.data::<FileHit>().map_or_else(|| item.id.clone().into(), |h| h.path.clone())
+        everything::path_of(item)
     }
 
     /// The ticked files, else the selected one.

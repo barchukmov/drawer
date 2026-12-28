@@ -4,8 +4,8 @@
 //! maker holds up nothing but previews; only the newest request is read.
 
 use super::documents::{self, Found};
-use super::sources::everything::FileHit;
 use crate::media;
+use crate::search::source;
 use futures::channel::oneshot;
 use gpui_kit::*;
 use std::io::Read as _;
@@ -46,13 +46,13 @@ pub struct Preview {
     pub content: Content,
 }
 
-pub fn key(hit: &FileHit) -> Key {
+pub fn key(hit: &source::Preview) -> Key {
     (hit.path.clone(), hit.modified)
 }
 
 /// Whether a file may have a preview, by its name. Those without an extension
 /// (LICENSE, .gitignore) often are texts; reading tells.
-pub fn could(hit: &FileHit) -> bool {
+pub fn could(hit: &source::Preview) -> bool {
     !hit.is_dir && (super::views::is_image(&hit.path) || extension(&hit.path).is_none_or(|e| TEXTS.contains(&e.as_str()) || documents::is_document(&e) || is_media(&e)))
 }
 
@@ -175,7 +175,7 @@ fn text_of(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{could, mpsc, oneshot, serve, start_of, text_of, Content, FileHit, TEXT_CHARS, TEXT_LINES};
+    use super::{could, mpsc, oneshot, serve, source, start_of, text_of, Content, TEXT_CHARS, TEXT_LINES};
     use crate::platform::process::fake::{until, LIMIT};
 
     /// As when another file is selected while one is read.
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn only_texts_and_pictures() {
-        let hit = |p: &str, is_dir| FileHit { path: p.into(), is_dir, size: None, modified: None };
+        let hit = |p: &str, is_dir| source::Preview { path: p.into(), is_dir, size: None, modified: None };
         for p in ["a.TXT", "a.rs", "a.png", "a.svg", "LICENSE", ".gitignore"] {
             assert!(could(&hit(p, false)), "{p}");
         }

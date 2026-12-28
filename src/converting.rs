@@ -5,7 +5,7 @@
 use crate::base::messages::{to_tray, Conversion, ToTray};
 use crate::convert::{self, Job};
 use crate::pdf::{self, Split};
-use crate::spotlight::views::size_text;
+use crate::core::content::size_text;
 use crate::tasks::{self, Finished, Task};
 use crate::base::notices::{Button, Problem};
 use crate::media::{self, Info};

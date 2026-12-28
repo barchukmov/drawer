@@ -3,7 +3,9 @@
 use std::any::Any;
 use std::fmt;
 use std::ops::{Deref, Range};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub struct Query {
     pub text: String,
@@ -39,7 +41,6 @@ impl fmt::Debug for SourceName {
 
 /// What a row shows before its title, whatever it is of.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // the built-in sources still have theirs in `Item::data`
 pub enum Icon {
     /// A Lucide icon by its name. One that isn't bundled gets another.
     Sign(String),
@@ -48,6 +49,9 @@ pub enum Icon {
     Shell(String),
     /// This image.
     Image(Arc<gpui_kit::Image>),
+    /// A file or folder: the sign of its type, or what's in it if it's an image.
+    /// With a nickname, what Windows has for it.
+    File { path: PathBuf, is_dir: bool, modified: Option<SystemTime> },
 }
 
 /// How a source found an item, for what its title doesn't tell the ranker.
@@ -84,6 +88,8 @@ pub struct Item {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    /// At the end of its row, in a word: a file's size.
+    pub detail: String,
     pub icon: Option<Icon>,
     pub evidence: Evidence,
     /// Position in the source's own order (0 = its best).
@@ -100,11 +106,13 @@ pub struct Item {
 
 /// The kind of an item with nothing more to it than its icon and two lines.
 pub const PLAIN: &str = "plain";
+/// Something Drawer does itself: its sign is tinted.
+pub const ACTION: &str = "action";
 
 impl Item {
     /// An item with no icon, evidence or boost yet.
     pub fn new(source: impl Into<SourceName>, kind: &'static str, id: String, title: String, subtitle: String, source_rank: usize, data: Arc<dyn Any + Send + Sync>) -> Item {
-        Item { source: source.into(), kind, id, title, subtitle, icon: None, evidence: Evidence::default(), source_rank, boost: 0., cached: false, data }
+        Item { source: source.into(), kind, id, title, subtitle, detail: String::new(), icon: None, evidence: Evidence::default(), source_rank, boost: 0., cached: false, data }
     }
 
     pub fn data<T: 'static>(&self) -> Option<&T> {

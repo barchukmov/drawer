@@ -6,10 +6,15 @@
 
 use crate::platform::shell::{self, LaunchOutcome};
 use crate::platform::wide;
-use crate::core::commands::{after_launch, Act, Offer};
+use crate::base::notices::Problem;
+use crate::core::commands::{after_launch, Act, After, Meta, Offer};
+use crate::core::content::size_text;
+use crate::core::refs::Place;
 use crate::core::registry::Registry;
-use crate::search::item::{Evidence, Item, Query, PLAIN};
-use crate::search::source::{elevates, only_opens, opens, Activation, Answer as Found, Source};
+use crate::programs::EVERYTHING;
+use crate::search::item::{Evidence, Icon, Item, Query, PLAIN};
+use crate::search::source::{elevates, only_opens, opens, Activation, Answer as Found, Preview, Source, Unanswered};
+use crate::spotlight::links::{self, Read};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -21,8 +26,6 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// The view that draws these items.
-pub const KIND: &str = "file";
 pub const NAME: &str = "everything";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Everything returns this many candidates, newest first, which the ranker
@@ -53,12 +56,33 @@ const ITEM_DRIVE: u32 = 0x2;
 /// Our id on replies, so a stray WM_COPYDATA isn't taken for one.
 const REPLY_ID: usize = 0x4452_5752;
 
-/// What the view shows about a hit.
-pub struct FileHit {
-    pub path: PathBuf,
-    pub is_dir: bool,
-    pub size: Option<u64>,
-    pub modified: Option<SystemTime>,
+/// One file or folder, as it was when it was found.
+struct FileHit {
+    path: PathBuf,
+    is_dir: bool,
+    size: Option<u64>,
+    modified: Option<SystemTime>,
+}
+
+/// `id`: its path, unless that's from before it moved.
+fn item(id: String, title: String, subtitle: String, hit: FileHit) -> Item {
+    let mut it = Item::new(NAME, PLAIN, id, title, subtitle, 0, Arc::new(()));
+    it.icon = Some(Icon::File { path: hit.path.clone(), is_dir: hit.is_dir, modified: hit.modified });
+    it.detail = hit.size.map(size_text).unwrap_or_default();
+    it.data = Arc::new(hit);
+    it
+}
+
+/// Where it is, for one that [`list`] found.
+pub(crate) fn path_of(item: &Item) -> PathBuf {
+    item.data::<FileHit>().map_or_else(|| item.id.clone().into(), |h| h.path.clone())
+}
+
+/// One that's nowhere, by its name.
+#[cfg(test)]
+pub(crate) fn sample(path: &str, is_dir: bool) -> Item {
+    let title = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+    item(path.into(), title, String::new(), FileHit { path: path.into(), is_dir, size: None, modified: None })
 }
 
 /// Below a file's name: its folder. Not for what's in the Start menu, which
@@ -66,11 +90,6 @@ pub struct FileHit {
 fn folder_line(path: &Path) -> String {
     let folder = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
     if folder.to_lowercase().contains(r"\microsoft\windows\start menu") { String::new() } else { folder }
-}
-
-/// A row that isn't a file: something to do about Everything itself.
-enum Fix {
-    Start(PathBuf),
 }
 
 /// Whether a path is the Everything program: the one in Settings, or one
@@ -94,12 +113,19 @@ fn focus_window() -> bool {
 pub struct Everything<'a> {
     exe: PathBuf,
     commands: &'a Registry,
+    /// How an internet shortcut is read, to copy its address.
+    read: Read,
 }
 
 impl<'a> Everything<'a> {
     /// `exe` is Everything.exe, to start it when it isn't running.
     pub fn new(exe: &str, commands: &'a Registry) -> Self {
-        Everything { exe: exe.trim().trim_matches('"').into(), commands }
+        Everything { exe: exe.trim().trim_matches('"').into(), commands, read: links::from_disk }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reading(self, read: Read) -> Self {
+        Everything { read, ..self }
     }
 }
 
@@ -108,7 +134,6 @@ fn ways(item: &Item) -> Vec<Activation> {
     match item.data::<FileHit>() {
         Some(hit) if !hit.is_dir && elevates(&hit.path.to_string_lossy()) => vec![Activation::Open, Activation::Reveal, Activation::Admin],
         Some(_) => vec![Activation::Open, Activation::Reveal],
-        None if item.data::<Fix>().is_some() => vec![Activation::Open],
         None => Vec::new(),
     }
 }
@@ -119,14 +144,6 @@ fn launch(exe: &Path, item: &Item, how: Activation) -> LaunchOutcome {
         if let Err(e) = only_opens(how) {
             return LaunchOutcome::Failed(e);
         }
-    }
-    if let Some(Fix::Start(exe)) = item.data::<Fix>() {
-        if !exe.is_file() {
-            if let Err(e) = crate::programs::EVERYTHING.locate() {
-                return LaunchOutcome::Failed(e.to_string());
-            }
-        }
-        return shell::open_file(None, exe, Some("-startup"));
     }
     let Some(hit) = item.data::<FileHit>() else { return LaunchOutcome::Failed("not a file".into()) };
     let done = match how {
@@ -400,39 +417,52 @@ fn split_path(text: &str) -> Option<(PathBuf, String)> {
 }
 
 /// Lists a folder directly; much faster than asking Everything for
-/// `parent:` (which still scans the whole index).
-fn list_dir(dir: &Path, filter: &str, cancel: &AtomicBool) -> Result<Vec<Item>, String> {
+/// `parent:` (which still scans the whole index). At most `most`.
+fn list_dir(dir: &Path, filter: &str, most: usize, cancel: &AtomicBool) -> Result<Vec<Item>, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("Can't read {}: {e}", dir.display()))?;
-    let mut items = Vec::new();
+    let mut found = Vec::new();
     for e in entries.flatten() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let name = e.file_name().to_string_lossy().into_owned();
-        let hl = if filter.trim().is_empty() {
-            Vec::new()
+        let (score, marks) = if filter.trim().is_empty() {
+            (0., Vec::new())
         } else {
             match crate::spotlight::fuzzy::fuzzy(filter, &name) {
-                Some(m) => m.ranges,
+                Some(m) => (m.score, m.ranges),
                 None => continue,
             }
         };
         let meta = e.metadata().ok(); // from the directory listing; no extra disk read
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let path = e.path();
-        let mut item = Item::new(NAME, KIND, path.display().to_string(), name, dir.display().to_string(), 0, Arc::new(()));
-        item.evidence = Evidence::marked(hl);
+        let hit = FileHit { size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()), modified: meta.as_ref().and_then(|m| m.modified().ok()), is_dir, path: path.clone() };
+        let mut item = item(path.display().to_string(), name, dir.display().to_string(), hit);
+        item.evidence = Evidence::marked(marks);
         // folders first, then newest first (the ranker sees an empty title
         // score when there's no filter)
         item.boost = if is_dir { 10. } else { 0. };
-        item.data = Arc::new(FileHit { size: meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()), modified: meta.as_ref().and_then(|m| m.modified().ok()), is_dir, path });
-        items.push(item);
+        found.push((score, item));
     }
-    items.sort_by_key(|i| std::cmp::Reverse(i.data::<FileHit>().and_then(|h| h.modified)));
+    Ok(at_most(found, most))
+}
+
+/// Newest first. If there are more, those that match best, or else the newest;
+/// folders among them, as they come first, but never only those: as many files
+/// if there are.
+fn at_most(mut found: Vec<(f32, Item)>, most: usize) -> Vec<Item> {
+    let modified = |i: &Item| i.data::<FileHit>().and_then(|h| h.modified);
+    found.sort_by(|(a, x), (b, y)| b.total_cmp(a).then_with(|| modified(y).cmp(&modified(x))));
+    let (mut items, mut files): (Vec<Item>, Vec<Item>) = found.into_iter().map(|(_, i)| i).partition(|i| i.data::<FileHit>().is_some_and(|h| h.is_dir));
+    items.truncate((most / 2).max(most.saturating_sub(files.len())));
+    files.truncate(most - items.len());
+    items.append(&mut files);
+    items.sort_by_key(|i| std::cmp::Reverse(modified(i)));
     for (rank, it) in items.iter_mut().enumerate() {
         it.source_rank = rank;
     }
-    Ok(items)
+    items
 }
 
 fn boost(path: &str, run_count: u32) -> f32 {
@@ -583,7 +613,7 @@ pub(crate) fn list(search: &str, max: u32) -> Result<Vec<Item>, String> {
     let Some(_turn) = turn(&AtomicBool::new(false)) else { return Ok(Vec::new()) };
     match ask(search, 0, SORT_DATE_MODIFIED_DESCENDING, max)? {
         Asked::Reply(b) => Ok(read(&b)?.0),
-        Asked::NotRunning => Err("Everything isn't running, so files can't be found".into()),
+        Asked::NotRunning => Err(NOT_RUNNING.into()),
     }
 }
 
@@ -595,14 +625,14 @@ fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
         let path = PathBuf::from(&raw.path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| raw.path.clone());
         let subtitle = folder_line(&path);
-        let mut item = Item::new(NAME, KIND, raw.path.clone(), title, subtitle, rank, Arc::new(()));
+        let mut item = item(raw.path.clone(), title, subtitle, FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified });
+        item.source_rank = rank;
         if let Some((plain, marks)) = raw.highlighted_name.as_deref().map(highlights) {
             if plain == item.title {
                 item.evidence = Evidence::marked(marks);
             }
         }
         item.boost = boost(&raw.path, raw.run_count);
-        item.data = Arc::new(FileHit { path, is_dir: raw.is_dir, size: raw.size, modified: raw.modified });
         items.push(item);
     }
     Ok((items, total))
@@ -620,7 +650,7 @@ impl Source for Everything<'_> {
         }
         // A path lists that folder; `@pattern` = regex, as in Flow Launcher.
         if let Some((dir, filter)) = split_path(text) {
-            return Ok(list_dir(&dir, &filter, cancel)?);
+            return Ok(list_dir(&dir, &filter, query.candidates, cancel)?);
         }
         // One letter matches most of a big index: slow for Everything, and
         // the next keystroke replaces it anyway.
@@ -649,9 +679,7 @@ impl Source for Everything<'_> {
         let flags = if regex { SEARCH_REGEX } else { 0 };
         let bytes = match ask(&search, flags, sort, CANDIDATES.max(query.candidates as u32))? {
             Asked::Reply(b) => b,
-            Asked::NotRunning => {
-                return Ok(vec![start(&self.exe)]);
-            }
+            Asked::NotRunning => return Err(not_running(&self.exe)),
         };
         let (items, total) = read(&bytes)?;
         if !regex {
@@ -703,10 +731,21 @@ impl Source for Everything<'_> {
     }
 
     fn offers(&self, item: &Item, _query: &str) -> Option<Vec<Offer>> {
-        Some(opens(self.commands, &ways(item), |how| {
+        let open = |how| {
             let (exe, item) = (self.exe.clone(), item.clone());
             Act::Work(Arc::new(move || after_launch(launch(&exe, &item, how))))
-        }))
+        };
+        let url = item.data::<FileHit>().filter(|h| !h.is_dir).and_then(|h| links::copy_in(self.commands, &h.path, &item.title, self.read));
+        Some(opens(self.commands, &ways(item), open).into_iter().chain(url).collect())
+    }
+
+    fn files(&self, item: &Item) -> Vec<PathBuf> {
+        item.data::<FileHit>().map(|h| h.path.clone()).into_iter().collect()
+    }
+
+    fn preview(&self, item: &Item) -> Option<Preview> {
+        let FileHit { path, is_dir, size, modified } = item.data()?;
+        Some(Preview { path: path.clone(), is_dir: *is_dir, modified: *modified, size: *size })
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
@@ -717,21 +756,61 @@ impl Source for Everything<'_> {
         let meta = std::fs::metadata(&path).ok()?;
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| id.to_string());
         let subtitle = folder_line(&path);
-        let mut item = Item::new(NAME, KIND, id.to_string(), title, subtitle, 0, Arc::new(()));
-        item.boost = boost(id, 0);
         let is_dir = meta.is_dir();
-        item.data = Arc::new(FileHit { size: (!is_dir).then(|| meta.len()), modified: meta.modified().ok(), is_dir, path });
+        let mut item = item(id.to_string(), title, subtitle, FileHit { size: (!is_dir).then(|| meta.len()), modified: meta.modified().ok(), is_dir, path });
+        item.boost = boost(id, 0);
         Some(item)
+    }
+
+    /// Everything itself: Settings has a place for where it is.
+    fn missing(&self, id: &str) -> Option<Problem> {
+        is_everything(id.as_ref(), &self.exe.to_string_lossy()).then(|| EVERYTHING.locate().err())?
     }
 }
 
-/// The row there is while Everything isn't running.
-pub const START: &str = "everything:start";
+const NOT_RUNNING: &str = "Everything isn't running, so files and folders can't be found";
 
-pub(crate) fn start(exe: &Path) -> Item {
-    let mut fix = Item::new(NAME, PLAIN, START.into(), "Everything isn't running".into(), "Open this to start it; the search bar needs it for files and folders".into(), 0, Arc::new(Fix::Start(exe.into())));
-    fix.boost = 500.; // above everything else
-    fix
+fn not_running(exe: &Path) -> Unanswered {
+    let meta = Meta {
+        id: "everything:start".into(),
+        title: "Start Everything".into(),
+        subtitle: "The search needs it for files and folders".into(),
+        keywords: String::new(),
+        icon: "play".into(),
+        default_key: None,
+        place: Place::Search,
+    };
+    let exe = exe.to_path_buf();
+    let act = Act::Work(Arc::new(move || start(&exe, || EVERYTHING.locate(), |exe| shell::open_file(None, exe, Some("-startup")), wait_until_up)));
+    Unanswered { text: NOT_RUNNING.into(), fix: Some(Offer { meta: Arc::new(meta), label: None, act }) }
+}
+
+/// Starts it, for a launch thread. `up`: waits until it can answer.
+fn start(exe: &Path, locate: impl FnOnce() -> Result<PathBuf, Problem>, open: impl FnOnce(&Path) -> LaunchOutcome, up: impl FnOnce()) -> Result<After, Problem> {
+    let exe = if exe.is_file() { exe.to_path_buf() } else { locate()? };
+    Ok(match after_launch(open(&exe))? {
+        After::Opened => {
+            up();
+            After::Changed
+        }
+        other => other,
+    })
+}
+
+/// It reads its index first, and finds nothing until it has. If it takes longer
+/// than this, the search says again that it isn't there.
+fn wait_until_up() {
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(10) && !is_up() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn is_up() -> bool {
+    const IS_DB_LOADED: WPARAM = 401;
+    let everything = ipc_window();
+    let mut loaded = 0usize;
+    !everything.is_null() && unsafe { SendMessageTimeoutW(everything, WM_USER, IS_DB_LOADED, 0, SMTO_NORMAL, 500, &mut loaded) } != 0 && loaded != 0
 }
 
 /// Tells Everything a file was opened, so it ranks higher next time.
@@ -766,6 +845,97 @@ fn count_open(outcome: &LaunchOutcome, how: Activation, increment: impl FnOnce()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::fake::commands;
+    use crate::search::source::{ADMIN, COPY_URL, OPEN, REVEAL};
+
+    fn ids(offers: &[Offer]) -> Vec<&str> {
+        offers.iter().map(|o| o.meta.id.as_str()).collect()
+    }
+
+    /// None of it reads the disk.
+    #[test]
+    fn a_file_is_dragged_shown_and_opened_by_what_it_is() {
+        let r = commands();
+        let all = Everything::new(r"C:\nowhere\Everything.exe", &r).reading(|_| panic!("read"));
+        for (path, is_dir, want) in [
+            (r"C:\none\a.txt", false, vec![OPEN, REVEAL]),
+            (r"C:\none\a.exe", false, vec![OPEN, REVEAL, ADMIN]),
+            (r"C:\none\a.URL", false, vec![OPEN, REVEAL, COPY_URL]),
+            (r"C:\none\a.url", true, vec![OPEN, REVEAL]),
+            (r"C:\none\a.exe", true, vec![OPEN, REVEAL]),
+        ] {
+            let it = sample(path, is_dir);
+            assert_eq!(ids(&all.offers(&it, "").unwrap()), want, "{path} {is_dir}");
+            assert_eq!(all.files(&it), [PathBuf::from(path)]);
+            assert_eq!(all.preview(&it), Some(Preview { path: path.into(), is_dir, modified: None, size: None }));
+            assert_eq!(it.icon, Some(Icon::File { path: path.into(), is_dir, modified: None }));
+        }
+        // What another source made isn't a file.
+        let other = crate::search::fake::item(NAME, "x");
+        assert!(all.offers(&other, "").unwrap().is_empty() && all.files(&other).is_empty() && all.preview(&other).is_none());
+    }
+
+    #[test]
+    fn a_file_has_its_size_at_the_end() {
+        let hit = |size| FileHit { path: "a".into(), is_dir: false, size, modified: None };
+        let detail = |size| item("a".into(), "a".into(), String::new(), hit(size)).detail;
+        assert_eq!((detail(None), detail(Some(2048))), (String::new(), size_text(2048)));
+    }
+
+    /// The address is read when it's asked for.
+    #[test]
+    fn a_file_with_no_address_says_so_when_asked() {
+        let r = commands();
+        for (read, why) in [((|_| Ok(b"[InternetShortcut]\nURL=steam://run/1".to_vec())) as Read, "a.url has no URL."), (|_| Err(std::io::ErrorKind::NotFound.into()), "Could not read a.url")] {
+            let offers = Everything::new("", &r).reading(read).offers(&sample(r"C:\none\a.url", false), "").unwrap();
+            let Act::Work(work) = &offers.iter().find(|o| o.meta.id == COPY_URL).unwrap().act else { panic!() };
+            let said = work().unwrap_err().text;
+            assert!(said.starts_with(why), "{said}");
+        }
+    }
+
+    #[test]
+    fn while_it_is_not_running_it_offers_to_start() {
+        let why = not_running(Path::new(r"C:\nowhere\Everything.exe"));
+        assert_eq!(why.text, NOT_RUNNING);
+        let fix = why.fix.unwrap();
+        assert_eq!((fix.label(), matches!(fix.act, Act::Work(_))), ("Start Everything", true));
+        // It's for no row, so it's no command of the bar's.
+        assert!(crate::core::registry::shared().find(&fix.meta.id).is_none());
+    }
+
+    #[test]
+    fn it_is_started_where_it_is_and_waited_for() {
+        let (here, gone) = (std::env::current_exe().unwrap(), PathBuf::from(r"C:\nowhere\Everything.exe"));
+        let run = |exe: &Path, found: Result<PathBuf, Problem>, outcome| {
+            let (mut opened, mut waited) = (None, false);
+            let after = start(exe, || found, |exe| { opened = Some(exe.to_path_buf()); outcome }, || waited = true);
+            (after.map_err(|p| p.text), opened, waited)
+        };
+        let no = || Err("Everything isn't found.".into());
+        // Afterwards the bar searches again.
+        assert_eq!(run(&here, no(), LaunchOutcome::Opened), (Ok(After::Changed), Some(here.clone()), true));
+        assert_eq!(run(&gone, Ok(here.clone()), LaunchOutcome::Opened), (Ok(After::Changed), Some(here.clone()), true));
+        assert_eq!(run(&gone, no(), LaunchOutcome::Opened), (Err("Everything isn't found.".into()), None, false));
+        assert_eq!(run(&here, no(), LaunchOutcome::Declined), (Ok(After::Stay), Some(here.clone()), false));
+        assert_eq!(run(&here, no(), LaunchOutcome::Failed("blocked".into())), (Err("blocked".into()), Some(here.clone()), false));
+    }
+
+    /// Of a big folder, the newest of both, or the best matches.
+    #[test]
+    fn a_folder_s_list_has_its_folders_and_its_newest_files() {
+        let one = |score, name: String, is_dir, age| (score, item(name.clone(), name.clone(), String::new(), FileHit { path: name.into(), is_dir, size: None, modified: Some(UNIX_EPOCH + Duration::from_secs(1000 - age)) }));
+        let all = |folders: u64, files: u64| (0..folders).map(|n| one(0., format!("d{n}"), true, 500 + n)).chain((0..files).map(|n| one(0., format!("f{n}"), false, n))).collect::<Vec<_>>();
+        let names = |found, most| at_most(found, most).into_iter().map(|i| i.title).collect::<Vec<_>>();
+        assert_eq!(names(all(9, 9), 4), ["f0", "f1", "d0", "d1"]);
+        assert_eq!(names(all(1, 9), 4), ["f0", "f1", "f2", "d0"]);
+        assert_eq!(names(all(9, 1), 4), ["f0", "d0", "d1", "d2"]);
+        assert_eq!(names(all(1, 1), 4), ["f0", "d0"]);
+        assert_eq!(at_most(all(2, 2), 4).iter().map(|i| i.source_rank).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        // An old one that matches better isn't lost among newer ones.
+        assert_eq!(names(vec![one(50., "new".into(), false, 1), one(60., "newer".into(), false, 0), one(90., "old".into(), false, 9)], 2), ["newer", "old"]);
+        assert!(names(all(3, 3), 0).is_empty());
+    }
 
     #[test]
     fn only_opened_files_increment_everything_run_count() {
@@ -796,7 +966,7 @@ mod tests {
         let file = |p: &str| {
             let path = PathBuf::from(p);
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            Item::new(NAME, KIND, p.into(), name, String::new(), 0, Arc::new(()))
+            Item::new(NAME, PLAIN, p.into(), name, String::new(), 0, Arc::new(()))
         };
         let titles = |n: Option<Narrowed>| n.unwrap().items.into_iter().map(|i| i.title).collect::<Vec<_>>();
         remember("zqxnarrowtest", &[file(r"C:\a\zqxnarrowtest-one.txt"), file(r"C:\src\zqxnarrowtest-two.rs"), file(r"C:\b\zqxnarrowtest-three.txt")], false);
@@ -833,6 +1003,8 @@ mod tests {
         assert_eq!(found.id, gone);
         assert_eq!(found.data::<FileHit>().unwrap().path, me);
         assert!(Everything::new(r"C:\gone\too.exe", crate::core::registry::shared()).resolve(gone).is_none());
+        // Of any other file there's no more to say than that it's gone.
+        assert!(Everything::new("", crate::core::registry::shared()).missing(r"C:\gone\a.txt").is_none());
     }
 
     #[test]
@@ -842,8 +1014,9 @@ mod tests {
         assert_eq!(split_path(r"C:\"), Some((r"C:\".into(), String::new())));
         assert_eq!(split_path("report"), None);
         assert_eq!(split_path(r"C:\no-such-dir-here\x"), None);
-        let found = list_dir(Path::new(r"C:\Windows"), "notep", &AtomicBool::new(false)).unwrap();
+        let found = list_dir(Path::new(r"C:\Windows"), "notep", 300, &AtomicBool::new(false)).unwrap();
         assert!(found.iter().any(|i| i.title.eq_ignore_ascii_case("notepad.exe")));
+        assert_eq!(list_dir(Path::new(r"C:\Windows"), "", 9, &AtomicBool::new(false)).unwrap().len(), 9);
     }
 
     /// Typing as the bar sees it: a keystroke every `gap`, each one

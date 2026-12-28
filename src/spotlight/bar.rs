@@ -7,7 +7,6 @@ use super::bias::{self, Bias};
 use super::chrome::{self, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
 use super::preview::{self, Content, Preview};
 use super::watch::Watch;
-use super::sources::everything::FileHit;
 use crate::base::notices::Problem;
 use crate::core::commands::{Act, After, Meta, Offer};
 use crate::core::refs::Place;
@@ -20,7 +19,7 @@ use super::keys;
 use crate::ui::list::{Change, List, Owner, Policy};
 use super::names::NameBox;
 use super::offers::{self, name_box, saved, Target};
-use crate::features::saved::{self as saved_items, still_there};
+use crate::features::saved::still_there;
 use crate::saved_texts::now as saved_now;
 use crate::search::engine;
 use crate::search::item::Item;
@@ -28,7 +27,8 @@ use crate::search::rank::{Ranked, Ranker, Relevance};
 use crate::search::registry::Sources;
 use crate::search::source::{ADMIN, OPEN, REVEAL};
 use super::view::Views;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,15 +58,6 @@ pub(crate) fn height(rows: usize, footer: bool) -> f32 {
     h
 }
 
-/// The files a result is dragged out as; none if it isn't any.
-fn dragged(item: &Item) -> Vec<std::path::PathBuf> {
-    match item.data::<FileHit>() {
-        Some(hit) => vec![hit.path.clone()],
-        None if *item.source == *crate::base::refs::SAVED => saved_items::files(&item.id),
-        None => Vec::new(),
-    }
-}
-
 /// A nickname being typed.
 struct Naming {
     name: NameBox,
@@ -82,6 +73,8 @@ pub(crate) struct Bar {
     /// the results.
     sources: Sources,
     errors: Vec<String>,
+    /// What would help a source that couldn't answer, as a button.
+    fix: Option<Offer>,
     /// The query the shown results are for.
     shown_for: String,
     /// Some sources haven't answered yet.
@@ -145,6 +138,7 @@ impl Bar {
             views: super::views::standard(),
             sources: Sources::default(),
             errors: Vec::new(),
+            fix: None,
             shown_for: String::new(),
             pending: false,
             held: None,
@@ -366,6 +360,7 @@ impl Bar {
             crate::log!("spotlight: {} search errors", outcome.errors.len());
         }
         let errors = outcome.says();
+        self.fix = outcome.fix().cloned();
         let change = if query == self.shown_for { Change::Refresh } else { Change::Reset(None) };
         self.list.results(outcome.items, &errors, change);
         self.shown = bias::current(); // they're ordered by it
@@ -384,8 +379,8 @@ impl Bar {
     /// What's looked at may have changed: opens, changes or closes the preview.
     /// `again`: also if it's of this file already.
     fn look(&mut self, again: bool, cx: &mut Context<Self>) {
-        let hit = self.looked_at().and_then(|i| i.data::<FileHit>()).filter(|h| preview::could(h));
-        let Some((key, size)) = hit.map(|h| (preview::key(h), h.size)) else {
+        let hit = self.looked_at().and_then(|i| self.sources.preview(i)).filter(preview::could);
+        let Some((key, size)) = hit.map(|h| (preview::key(&h), h.size)) else {
             self.looking = None;
             self._look = None;
             if self.list.all().is_empty() {
@@ -461,8 +456,13 @@ impl Bar {
     /// A key, or a click that stands for one: does this to the selected result,
     /// as it's shown.
     fn act(&mut self, command: &Meta, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.list.current().cloned() else { return };
-        let target = Target::new(row.item, self.shown.clone());
+        let Some(row) = self.list.current().cloned() else {
+            if command.id == OPEN {
+                self.mend(window, cx);
+            }
+            return;
+        };
+        let target = Target::new(row.item, self.shown.clone(), &self.sources);
         let offer = keys::by_key(&self.offers(&target), command);
         self.perform(offer, target, window, cx);
     }
@@ -531,6 +531,35 @@ impl Bar {
         }
     }
 
+    /// Does what would help the source that couldn't answer (start its program,
+    /// say), and then searches again. The results that are there stay in use.
+    fn mend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list.focus(window, cx);
+        let Some(fix) = self.fix.take() else { return };
+        let Act::Work(work) = fix.act.clone() else { return };
+        self.errors.clear();
+        self.notice = Some("One moment…".into());
+        cx.notify();
+        let (done, session) = (keys::work(&fix.meta, work), super::session());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = done.await;
+            if !session.is_current() {
+                return; // it searches when it opens
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.notice = None;
+                match next(result) {
+                    Next::Refresh | Next::Hide => return this.search(window, cx),
+                    Next::Stay => {}
+                    Next::Say(why) => this.show_error(why, cx),
+                }
+                this.fix = Some(fix); // to try again
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// What's known of the results is another: a pin, a nickname, a rank.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.errors.clear();
@@ -557,8 +586,8 @@ impl Bar {
         }
         let done = match id {
             offers::CONVERT => {
-                if let Some(h) = target.item.data::<FileHit>() {
-                    super::shell::convert_file(h.path.clone(), window, cx);
+                if let Some(file) = target.file {
+                    super::shell::convert_file(file.path, window, cx);
                 }
                 return;
             }
@@ -753,7 +782,7 @@ impl Bar {
     /// The same result as it is by now, with what the user saw of it.
     fn now(&self, target: &Target) -> Option<Target> {
         let row = self.list.all().iter().find(|i| i.id == target.item.id && i.source == target.item.source)?;
-        Some(Target { item: row.item.clone(), ..target.clone() })
+        Some(Target { item: row.item.clone(), file: self.sources.preview(row), ..target.clone() })
     }
 
     /// At the end of a row: its shortcut if it has one, the pin, and the menu
@@ -783,14 +812,12 @@ impl Bar {
             .items_center()
             .flex_shrink_0()
             .children(bound.map(|h| div().px_1p5().rounded(px(4.)).bg(cx.theme().secondary).text_xs().text_color(muted).child(describe(h))))
-            .children(offers::pin_label(item, b).map(|label| {
-                button("pin", "pin", pinned, keys::tip(label, offers::PIN)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    if this.select(&pin_id, cx) {
-                        this.click(offers::PIN, window, cx);
-                    }
-                    cx.stop_propagation();
-                }))
-            }))
+            .child(button("pin", "pin", pinned, keys::tip(offers::pin_label(item, b), offers::PIN)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if this.select(&pin_id, cx) {
+                    this.click(offers::PIN, window, cx);
+                }
+                cx.stop_propagation();
+            })))
             .child(button("more", "ellipsis", false, "More".into()).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 this.open_menu(&menu_id, ev.position(), cx);
                 cx.stop_propagation();
@@ -844,10 +871,10 @@ impl Bar {
     }
 
     /// The footer: what went wrong or happened, else what the keys do.
-    fn footer(&self, cx: &App) -> Div {
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
         use super::views::key_hint;
         let say = |text: &'static str| h_flex().child(text);
-        let hints: Vec<Div> = if self.naming.is_some() {
+        let mut hints: Vec<Div> = if self.naming.is_some() {
             vec![say("Enter saves · Esc cancels")]
         } else if self.recording.is_some() {
             vec![say("Press the keys · Backspace removes · Esc cancels")]
@@ -855,13 +882,17 @@ impl Bar {
             vec![]
         } else {
             // Only what this result has.
-            let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&Target::new(i.item.clone(), self.shown.clone())));
+            let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&Target::new(i.item.clone(), self.shown.clone(), &self.sources)));
             [(OPEN, "Open"), (REVEAL, "Show in folder"), (ADMIN, "As admin"), (offers::PIN, "Pin"), (offers::NICKNAME, "Nickname")]
                 .into_iter()
                 .filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id))
                 .filter_map(|(c, what)| key_hint(c, what, cx))
                 .collect()
         };
+        if let Some(fix) = self.fix.as_ref().filter(|_| self.naming.is_none() && self.recording.is_none()) {
+            let button = Button::new("fix").xsmall().outline().label(fix.label().to_string()).tooltip(fix.meta.subtitle.clone());
+            hints.insert(0, h_flex().flex_shrink_0().child(button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.mend(window, cx)))));
+        }
         // In a narrow bar with no results only the footer is drawn.
         let warning = if self.panel { self.list.warning() } else { self.list.read_error() };
         let said = if !self.errors.is_empty() {
@@ -898,7 +929,7 @@ impl Owner for Bar {
     }
 
     fn menu(&self) -> Option<(Target, Vec<Offer>)> {
-        let target = Target::new(self.list.current()?.item.clone(), self.shown.clone());
+        let target = Target::new(self.list.current()?.item.clone(), self.shown.clone(), &self.sources);
         let offers = self.offers(&target);
         Some((target, offers))
     }
@@ -941,8 +972,8 @@ impl Owner for Bar {
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 window.prevent_default(); // Keep the query focused after a cancelled drag.
                 let Some(item) = this.list.rows().find(&drag_id).cloned() else { return };
-                let this = cx.weak_entity();
-                crate::drag::press(ev.position, move || dragged(&item), move |e, cx| {
+                let (this, sources) = (cx.weak_entity(), this.sources.clone());
+                crate::drag::press(ev.position, move || sources.files(&item), move |e, cx| {
                     crate::log!("spotlight: could not drag a result");
                     let _ = this.update(cx, |this, cx| this.show_error(e, cx));
                 });
@@ -1016,12 +1047,11 @@ fn next(result: Result<After, Problem>) -> Next {
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::offers::offers;
-    use super::{chosen, counts, dragged, height, next, After, Bias, FileHit, Item, Next, Sources, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::{chosen, counts, height, next, After, Bias, Item, Next, Sources, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
     use crate::core::registry::Registry;
     use crate::saved_texts::tests::now_with;
     use crate::search::source::Source;
-    use crate::spotlight::sources::texts::Texts;
-    use std::path::PathBuf;
+    use crate::features::saved::search::Texts;
     use std::sync::Arc;
 
     /// Declined, failed, or only taken on by the tray, it's no pick; only a
@@ -1045,7 +1075,7 @@ mod tests {
     fn a_menu_is_checked_again_when_picked() {
         let r: &'static Registry = Box::leak(Box::new(crate::spotlight::keys::tests::commands()));
         let texts = Texts::new(Ok(now_with(&[("site", "https://a.b")])), r);
-        let target = |item: Item| Target::new(item, Arc::new(Bias::default()));
+        let target = |item: Item| Target::new(item, Arc::new(Bias::default()), &Sources::default());
         let site = target(texts.resolve("saved:1-1").unwrap());
         let sources = Sources::new([Arc::new(texts) as Arc<dyn Source>]);
         let menu = offers(r, &sources, &site, "");
@@ -1071,15 +1101,6 @@ mod tests {
             let body = source.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
             assert!(!body.contains("bias::"), "{drawn}");
         }
-    }
-
-    #[test]
-    fn files_and_folders_drag_and_the_rest_does_not() {
-        let hit = |path: &str, is_dir| FileHit { path: path.into(), is_dir, size: None, modified: None };
-        let item = |data| Item::new("everything", "file", "x".into(), "x".into(), String::new(), 0, data);
-        assert_eq!(dragged(&item(Arc::new(hit(r"C:\a\b.txt", false)))), [PathBuf::from(r"C:\a\b.txt")]);
-        assert_eq!(dragged(&item(Arc::new(hit(r"C:\a", true)))), [PathBuf::from(r"C:\a")]);
-        assert!(dragged(&item(Arc::new(()))).is_empty());
     }
 
     #[test]

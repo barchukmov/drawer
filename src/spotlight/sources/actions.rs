@@ -7,28 +7,17 @@ use crate::actions;
 use crate::base::messages::Mode;
 use crate::core::commands::{Act, After, Command, Does, How, Offer};
 use crate::core::registry::Registry;
-use crate::search::item::{Evidence, Item, Query};
+use crate::search::item::{Evidence, Icon, Item, Query, ACTION};
 use crate::search::source::{only_open, only_opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-/// The view that draws these items.
-pub const KIND: &str = "action";
 /// Like apps: above files that match as well (the ranker adds the same
 /// priority on top for good title matches).
 const BOOST: f32 = 15.;
 /// Weaker matches (scattered letters) are noise for a dozen short titles.
 const MIN_MATCH: f32 = 45.;
-
-/// What the view needs, and what else there is to one of these.
-pub struct ActionHit {
-    /// A Lucide icon, which may not be bundled (`icons::bundled`).
-    pub icon: String,
-    /// What a command for texts was found by, tidied; of a saved item, the link
-    /// if it is one, which may hold a key.
-    pub text: Option<String>,
-}
 
 /// The mode of the search window that a command shows: no need to ask the tray.
 pub fn mode_of(id: &str) -> Option<Mode> {
@@ -50,7 +39,9 @@ pub struct Actions<'a>(pub &'a Registry);
 
 fn item(c: &Command) -> Item {
     let m = &c.meta;
-    Item::new(actions::SOURCE, KIND, m.id.clone(), m.title.clone(), m.subtitle.clone(), 0, Arc::new(ActionHit { icon: m.icon.clone(), text: None }))
+    let mut it = Item::new(actions::SOURCE, ACTION, m.id.clone(), m.title.clone(), m.subtitle.clone(), 0, Arc::new(()));
+    it.icon = Some(Icon::Sign(m.icon.clone()));
+    it
 }
 
 impl Source for Actions<'_> {
@@ -186,7 +177,7 @@ pub mod tests {
         assert!(find(&r, "water").is_empty() && Actions(&r).resolve("action:late").is_none());
         r.register(late).unwrap();
         assert_eq!(find(&r, "water")[0].id, "action:late");
-        assert_eq!(Actions(&r).resolve("action:late").unwrap().data::<ActionHit>().unwrap().icon, "no-such-icon");
+        assert_eq!(Actions(&r).resolve("action:late").unwrap().icon, Some(Icon::Sign("no-such-icon".into())));
     }
 
     #[test]
@@ -206,6 +197,7 @@ pub mod tests {
             let it = source.resolve(id).unwrap();
             let offers = source.offers(&it, "q").unwrap();
             assert_eq!(offers.iter().map(|o| o.meta.id.as_str()).collect::<Vec<_>>(), [OPEN], "{id}");
+            assert!(source.files(&it).is_empty() && source.preview(&it).is_none());
             match &offers[0].act {
                 Act::Switch(m) => assert_eq!(Some(*m), mode, "{id}"),
                 Act::Work(_) => assert_eq!(mode, None, "{id}"),
@@ -216,7 +208,7 @@ pub mod tests {
             }
         }
         // Gone since it was found.
-        let gone = Item::new(actions::SOURCE, KIND, "action:gone".into(), "X".into(), String::new(), 0, Arc::new(()));
+        let gone = Item::new(actions::SOURCE, ACTION, "action:gone".into(), "X".into(), String::new(), 0, Arc::new(()));
         assert!(source.offers(&gone, "q").unwrap().is_empty());
     }
 

@@ -5,16 +5,13 @@
 use super::bias::Bias;
 use super::history;
 use super::keys::{key, offers as of_table, Can, Row};
-use super::links::{self, Read};
 use super::names::NameBox;
-use super::sources::everything::{FileHit, START};
-use crate::core::commands::{After, Offer};
+use crate::core::commands::Offer;
 use crate::core::refs::{ItemRef, Place};
 use crate::core::registry::Registry;
-use crate::saved_texts;
 use crate::search::item::Item;
 use crate::search::registry::Sources;
-use crate::search::source::{ADMIN, OPEN, REVEAL};
+use crate::search::source::{Preview, ADMIN, COPY_URL, OPEN, REVEAL};
 use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -26,14 +23,14 @@ pub struct Target {
     pub shown: Arc<Bias>,
     /// Whether the user ever picked it.
     pub picked: bool,
-    /// How an internet shortcut is read, to copy its address.
-    pub read: Read,
+    /// The file or folder it is, if it's one.
+    pub file: Option<Preview>,
 }
 
 impl Target {
-    pub fn new(item: Item, shown: Arc<Bias>) -> Target {
-        let picked = history::picked(&item.id);
-        Target { item, shown, picked, read: links::from_disk }
+    pub fn new(item: Item, shown: Arc<Bias>, sources: &Sources) -> Target {
+        let (picked, file) = (history::picked(&item.id), sources.preview(&item));
+        Target { item, shown, picked, file }
     }
 }
 
@@ -86,25 +83,17 @@ pub static ROWS: [Row<Target>; 11] = [
         icon: "refresh-cw",
         key: None,
         late: true,
-        offer: |t| file(&t.item).is_some_and(|h| !h.is_dir && super::convert::takes(&h.path)).then(Can::host),
+        offer: |t| t.file.as_ref().is_some_and(|f| !f.is_dir && super::convert::takes(&f.path)).then(Can::host),
     },
     Row {
-        id: "search:copy-url",
+        id: COPY_URL,
         title: "Copy URL",
         subtitle: "The web address the result opens",
         keywords: "link address clipboard",
         icon: "link",
         key: key(MOD_CONTROL | MOD_SHIFT, VK_C),
         late: true,
-        offer: |t| {
-            let (address, title, read) = (links::of(&t.item)?, t.item.title.clone(), t.read);
-            // The tray copies it, as it does everything.
-            Some(Can::work(move || {
-                let (what, which) = address.copying(&title, read, saved_texts::now)?;
-                crate::clipboard::ask(what, &which)?;
-                Ok(After::Hide)
-            }))
-        },
+        offer: |_| None,
     },
     Row {
         id: PIN,
@@ -114,7 +103,7 @@ pub static ROWS: [Row<Target>; 11] = [
         icon: "pin",
         key: key(MOD_CONTROL, VK_P),
         late: false,
-        offer: |t| Some(Can::host().called(pin_label(&t.item, &t.shown)?)),
+        offer: |t| Some(Can::host().called(pin_label(&t.item, &t.shown))),
     },
     Row {
         id: NICKNAME,
@@ -124,7 +113,7 @@ pub static ROWS: [Row<Target>; 11] = [
         icon: "tag",
         key: key(MOD_CONTROL, VK_N),
         late: false,
-        offer: |t| result(t).then(|| Can::host().called(if t.shown.nicks_of(&t.item.id).next().is_some() { "Change nickname" } else { "Give a nickname" })),
+        offer: |t| Some(Can::host().called(if t.shown.nicks_of(&t.item.id).next().is_some() { "Change nickname" } else { "Give a nickname" })),
     },
     Row {
         id: SHORTCUT,
@@ -134,7 +123,7 @@ pub static ROWS: [Row<Target>; 11] = [
         icon: "keyboard",
         key: key(MOD_CONTROL, VK_K),
         late: false,
-        offer: |t| result(t).then(|| Can::host().called("Set a shortcut")),
+        offer: |_| Some(Can::host().called("Set a shortcut")),
     },
     Row {
         id: FAVORITE,
@@ -145,7 +134,7 @@ pub static ROWS: [Row<Target>; 11] = [
         key: key(MOD_CONTROL, VK_F),
         late: false,
         offer: |t| {
-            let folder = folder_of(&t.item)?;
+            let folder = folder_of(t)?;
             Some(Can::host().called(if t.shown.is_favorite_folder(&folder) { "Stop favoring its folder" } else { "Favor its folder" }))
         },
     },
@@ -157,7 +146,7 @@ pub static ROWS: [Row<Target>; 11] = [
         icon: "arrow-down",
         key: key(MOD_CONTROL, VK_B),
         late: false,
-        offer: |t| result(t).then(|| Can::host().called(if t.shown.is_buried(&t.item.id) { "Stop pushing down" } else { "Push to the back" })),
+        offer: |t| Some(Can::host().called(if t.shown.is_buried(&t.item.id) { "Stop pushing down" } else { "Push to the back" })),
     },
     Row {
         id: RESET,
@@ -181,30 +170,16 @@ pub fn offers(commands: &Registry, sources: &Sources, target: &Target, query: &s
     all
 }
 
-fn file(item: &Item) -> Option<&FileHit> {
-    item.data()
-}
-
-/// Not the row that's there while Everything isn't running: that one is no
-/// result, and nothing said of it would ever show.
-fn is_result(item: &Item) -> bool {
-    item.id != START
-}
-
-fn result(t: &Target) -> bool {
-    is_result(&t.item)
-}
-
-/// What the row's own button says, too. None: it can't be pinned.
-pub fn pin_label(item: &Item, shown: &Bias) -> Option<&'static str> {
-    is_result(item).then(|| if shown.pin_index(&item.id).is_some() { "Unpin" } else { "Pin to the top" })
+/// What the row's own button says, too.
+pub fn pin_label(item: &Item, shown: &Bias) -> &'static str {
+    if shown.pin_index(&item.id).is_some() { "Unpin" } else { "Pin to the top" }
 }
 
 /// The folder a result's "favorite folder" means: a folder itself, or a
 /// file's parent. None for things that aren't files.
-fn folder_of(item: &Item) -> Option<String> {
-    let hit = file(item)?;
-    let dir = if hit.is_dir { Some(hit.path.as_path()) } else { hit.path.parent() };
+fn folder_of(t: &Target) -> Option<String> {
+    let file = t.file.as_ref()?;
+    let dir = if file.is_dir { Some(file.path.as_path()) } else { file.path.parent() };
     dir.map(|d| d.display().to_string())
 }
 
@@ -214,12 +189,12 @@ pub fn saved(item: &Item) -> ItemRef {
 
 /// Pins it, pushes it down or favors its folder, or undoes that: the opposite of
 /// what the user saw, so what the label said, whatever the file (`b`) says.
-pub fn flip(b: &mut Bias, id: &str, Target { item, shown, .. }: &Target) -> Result<(), String> {
+pub fn flip(b: &mut Bias, id: &str, target @ Target { item, shown, .. }: &Target) -> Result<(), String> {
     match id {
         PIN => b.set_pinned(saved(item), shown.pin_index(&item.id).is_none()),
         PUSH_DOWN => b.set_buried(saved(item), !shown.is_buried(&item.id)),
         FAVORITE => {
-            let folder = folder_of(item).ok_or("It isn't in a folder.")?;
+            let folder = folder_of(target).ok_or("It isn't in a folder.")?;
             b.set_favorite_folder(&folder, !shown.is_favorite_folder(&folder));
         }
         _ => return Err("The search bar can't do that.".into()),
@@ -235,35 +210,29 @@ pub fn name_box(item: &Item, b: &Bias) -> NameBox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::commands::{offered, Act};
+    use crate::core::commands::{offered, Act, After};
     use crate::features::saved::still_there;
     use crate::saved_texts::tests::now_with;
     use crate::saved_texts::{Now, SOURCE};
+    use crate::features::saved::search::Texts;
+    use crate::search::item::ACTION;
     use crate::platform::shell::LaunchOutcome;
     use crate::spotlight::keys::tests::{commands, ids, keys_agree};
     use crate::search::source::{Activation, Source as _};
-    use crate::spotlight::sources::actions::{ActionHit, Actions};
-    use crate::spotlight::sources::apps::{AppHit, Apps};
-    use crate::spotlight::sources::everything::{start, Everything};
+    use crate::spotlight::sources::actions::Actions;
+    use crate::spotlight::sources::apps::{sample as app, Apps};
+    use crate::spotlight::sources::everything::{sample as file, Everything};
     use crate::spotlight::sources::open_only;
     use crate::spotlight::sources::patterns::Patterns;
-    use crate::spotlight::sources::texts::Texts;
-    use std::path::Path;
 
-    /// An offer never reads: this fails the test.
-    const NO_DISK: Read = |_| panic!("an offer read the disk");
+    /// The source of files, which fails the test if an offer reads one.
+    fn files(commands: &'static Registry) -> Everything<'static> {
+        Everything::new(r"C:\nowhere\Everything.exe", commands).reading(|_| panic!("an offer read the disk"))
+    }
 
     fn target(item: Item) -> Target {
-        Target { item, shown: Arc::default(), picked: false, read: NO_DISK }
-    }
-
-    fn file(path: &str, is_dir: bool) -> Item {
-        Item::new("everything", "file", path.into(), "x".into(), String::new(), 0, Arc::new(FileHit { path: path.into(), is_dir, size: None, modified: None }))
-    }
-
-    fn app(target: Option<&str>, store: bool) -> Item {
-        let hit = AppHit { parsing: "Some.App".into(), target: target.map(Into::into), package_dir: store.then(|| r"C:\Program Files\WindowsApps\X".into()), store, icon: None };
-        Item::new("apps", "app", "app".into(), "X".into(), String::new(), 0, Arc::new(hit))
+        let file = files(crate::core::registry::shared()).preview(&item);
+        Target { item, shown: Arc::default(), picked: false, file }
     }
 
     /// The commands, for sources to keep.
@@ -273,9 +242,8 @@ mod tests {
 
     /// The ids without "search:", and that keys agree.
     fn offered_for(commands: &'static Registry, item: Item) -> Vec<String> {
-        let everything = Everything::new(r"C:\nowhere\Everything.exe", commands);
         let texts = Texts::new(Ok(now_with(&[("note", "x"), ("site", "https://a.b/?key=1")])), commands);
-        let sources = Sources::new([Arc::new(everything) as _, Arc::new(Apps(commands)) as _, Arc::new(Actions(commands)) as _, Arc::new(Patterns(commands)) as _, Arc::new(texts) as _]);
+        let sources = Sources::new([Arc::new(files(commands)) as _, Arc::new(Apps(commands)) as _, Arc::new(Actions(commands)) as _, Arc::new(Patterns(commands)) as _, Arc::new(texts) as _]);
         let source = sources.of(&item).unwrap();
         let t = target(item);
         let offers = offers(commands, &sources, &t, "q");
@@ -315,17 +283,6 @@ mod tests {
             let mut want: Vec<_> = own.into_iter().chain(all).map(String::from).collect();
             want.sort_by_key(|id| ROWS.iter().position(|r| r.id.strip_prefix("search:") == Some(id)));
             assert_eq!(offered_for(r, item), want, "{what}");
-        }
-        // Not a result.
-        assert_eq!(offered_for(r, start(Path::new(r"C:\nowhere\Everything.exe"))), ["open"]);
-    }
-
-    #[test]
-    fn every_saved_kind_opens_and_no_more() {
-        let r = kept();
-        for icon in ["copy", "file-image", "file", "file-text"] {
-            let item = Item::new(SOURCE, "action", "saved:1-1".into(), "note".into(), String::new(), 0, Arc::new(ActionHit { icon: icon.into(), text: None }));
-            assert_eq!(offered_for(r, item), ["open", "pin", "nickname", "shortcut", "push-down"], "{icon}");
         }
     }
 
@@ -405,20 +362,6 @@ mod tests {
         assert!(offered(&now, &convert.meta).is_err());
     }
 
-    /// The address is read when it's asked for, by the reader the target has.
-    #[test]
-    fn a_file_with_no_address_says_so_when_asked() {
-        let r = commands();
-        let mut t = target(file(r"C:\none\a.url", false));
-        for (read, why) in [((|_| Ok(b"[InternetShortcut]\nURL=steam://run/1".to_vec())) as Read, "x has no URL."), (|_| Err(std::io::ErrorKind::NotFound.into()), "Could not read x")] {
-            t.read = read;
-            let offers = offers(&r, &Sources::default(), &t, "");
-            let Act::Work(work) = &offers.iter().find(|o| o.meta.id == "search:copy-url").unwrap().act else { panic!() };
-            let said = work().unwrap_err().text;
-            assert!(said.starts_with(why), "{said}");
-        }
-    }
-
     /// The bar shows an item, and Settings removes it or gives it another name.
     #[test]
     fn a_saved_item_that_was_removed_is_refused_and_one_that_was_renamed_is_the_same() {
@@ -436,7 +379,7 @@ mod tests {
 
         // As the bar does it, in the edit itself.
         let dir = Fixture::new("renamed");
-        let item = |of: &ItemRef| Item::new(SOURCE, "action", of.id.clone(), of.title.clone(), String::new(), 0, Arc::new(()));
+        let item = |of: &ItemRef| Item::new(SOURCE, ACTION, of.id.clone(), of.title.clone(), String::new(), 0, Arc::new(()));
         let flipped = |stale: &Target, id| {
             dir.try_update::<String>(|b| {
                 still_there(&saved(&stale.item), list)?;
