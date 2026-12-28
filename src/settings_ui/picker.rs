@@ -49,6 +49,7 @@ pub(super) trait Choices: Sized + 'static {
     fn id(row: &Self::Row) -> &String;
     fn search(picker: &mut Picker<Self>, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>);
     fn row(&self, item: &Self::Row, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement;
+    fn selected(&mut self) {}
     fn confirm(&mut self, _list: &List<Self::Row>, _window: &mut Window, _cx: &mut App) {}
 }
 
@@ -68,7 +69,13 @@ impl<D: Choices> Owner for Picker<D> {
 
     fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.list.rows().get(ix) else { return div().into_any_element() };
+        // The ranking stays open after a click. Its keys need the input focused.
+        let row = row.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
         self.choices.row(item, row, cx)
+    }
+
+    fn selected(&mut self, _: &mut Context<Self>) {
+        self.choices.selected();
     }
 
     fn clicked(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -247,6 +254,10 @@ impl Choices for Items {
         row.child(h_flex().w_full().child(self.views.get(item.kind).row(item, cx))).into_any_element()
     }
 
+    fn selected(&mut self) {
+        self.enter = false;
+    }
+
     fn confirm(&mut self, list: &List<Item>, window: &mut Window, cx: &mut App) {
         if self.stale && !list.moved() {
             self.enter = true;
@@ -355,7 +366,22 @@ fn window_owners() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::programs;
+    use super::{programs, views, Choices, Items, Rc};
+
+    #[test]
+    fn moving_the_selection_cancels_enter_while_results_are_pending() {
+        let mut items = Items {
+            views: views::standard(),
+            accept: |_| true,
+            stale: true,
+            enter: true,
+            cancel: Default::default(),
+            done: Rc::new(|_, _, _| unreachable!()),
+        };
+        items.selected();
+        assert!(!items.enter);
+        assert!(items.stale);
+    }
 
     #[test]
     fn programs_are_offered_once() {

@@ -301,6 +301,8 @@ impl Clipboard {
         };
         if result.is_ok() {
             self.error = None;
+        } else {
+            crate::log!("clipboard window: reading the history failed");
         }
         self.list.read(result, change, |all| matching(all, self.filter, &query));
         cx.notify();

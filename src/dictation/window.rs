@@ -195,7 +195,12 @@ fn offers(t: &Target) -> Vec<Offer> {
 /// What a button does, shown when the dictation was as it was. `now`: what's
 /// offered for that one, None if it's gone.
 fn chosen(now: Option<Vec<Offer>>, shown: &Offer) -> Result<Offer, Problem> {
-    keys::by_label(&now.ok_or("That dictation is gone.")?, shown)
+    let now = now.ok_or("That dictation is gone.")?;
+    // Play and Stop share a host action that toggles the current state.
+    if crate::core::commands::offered(&now, &shown.meta)?.label() != shown.label() {
+        return Err("Playback has changed.".into());
+    }
+    Ok(shown.clone())
 }
 
 fn when(e: &Entry) -> Option<SystemTime> {
@@ -295,6 +300,8 @@ impl Dictation {
             if self.playing.as_ref().is_some_and(|(id, _)| !all.iter().any(|e| &e.id == id)) {
                 self.stop();
             }
+        } else {
+            crate::log!("dictation window: reading the history failed");
         }
         self.list.read(result, change, |all| matching(all, &query));
         cx.notify();
@@ -613,6 +620,17 @@ mod tests {
         }
         let play = |playing| offered(&entry("a", "", "", State::Done), playing).into_iter().find(|o| o.meta.id == "dictation:play").unwrap().label().to_string();
         assert_eq!((play(false), play(true)), ("Play the recording".into(), "Stop".into()));
+    }
+
+    #[test]
+    fn a_stale_stop_cannot_restart_playback() {
+        let e = entry("a", "", "", State::Done);
+        let playback = |playing| offered(&e, playing).into_iter().find(|o| o.meta.id == super::PLAY).unwrap();
+        let stop = playback(true);
+        assert_eq!(stop.label(), "Stop");
+        assert!(chosen(Some(offered(&e, true)), &stop).is_ok());
+        assert!(chosen(Some(offered(&e, false)), &stop).is_err());
+        assert!(chosen(Some(offered(&e, true)), &playback(false)).is_err());
     }
 
     #[test]
