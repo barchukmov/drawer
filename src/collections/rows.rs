@@ -62,6 +62,11 @@ impl<R: Record> Rows<R> {
         back.records.iter().map(R::id).eq(self.records.iter().map(R::id)).then_some(text)
     }
 
+    /// Drops a field that `R` doesn't have, or doesn't write now.
+    pub fn forget(&mut self, id: &str, field: &str) -> bool {
+        self.unknown.get_mut(id).is_some_and(|row| row.remove(field).is_some())
+    }
+
     pub fn get(&self, id: &str) -> Option<&R> {
         self.records.iter().find(|r| r.id() == id)
     }
@@ -129,6 +134,10 @@ mod tests {
         let back: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         row["text"] = json!("changed");
         assert_eq!(back, [Note::new("2-2", "").to_json(), row]);
+        // One that's not true any more can go on its own.
+        assert!(!rows.forget("2-2", "origin") && !rows.forget("1-1", "text"));
+        let mut other = rows.clone();
+        assert!(other.forget("1-1", "origin") && !other.write(Path::new("")).unwrap().contains("origin"));
         // An entry that's gone takes them with it.
         rows.records.remove(1);
         assert!(!rows.write(Path::new("")).unwrap().contains("origin"));

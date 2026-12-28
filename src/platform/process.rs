@@ -13,7 +13,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{SetLastError, HANDLE};
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_SYNCHRONIZE};
+
+/// The most a run can go past its deadline or cancellation, waiting for
+/// Windows to finish ending the job. Normally takes a few milliseconds.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How much of a diagnostic or line-by-line stream is kept, and the longest
+/// line a callback gets.
+const TEXT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// The most stdout taken as data. More fails the run.
+const DATA_LIMIT: usize = 256 * 1024 * 1024;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -55,6 +66,52 @@ impl Job {
         unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
     }
 
+    // ActiveProcesses can reach zero before Windows closes the file handles.
+    // Take waitable handles before killing the shim and its descendants.
+    fn members(&self) -> Vec<OwnedHandle> {
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST has a variable-length array. Bound
+        // the snapshot and use job accounting below even if it doesn't fit.
+        #[repr(C)]
+        struct ProcessList {
+            assigned: u32,
+            count: u32,
+            ids: [usize; 64],
+        }
+        let mut list = ProcessList { assigned: 0, count: 0, ids: [0; 64] };
+        unsafe {
+            QueryInformationJobObject(self.0.as_raw_handle(), JobObjectBasicProcessIdList,
+                &mut list as *mut _ as _, std::mem::size_of_val(&list) as u32, std::ptr::null_mut());
+        }
+        list.ids.iter().take(list.count as usize).filter_map(|&pid| {
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32) };
+            (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+        }).collect()
+    }
+
+    // Keep this wait off the player's nonblocking terminate path.
+    fn terminate_and_wait(&self) {
+        let until = Instant::now() + CLEANUP_TIMEOUT;
+        let members = self.members();
+        self.terminate();
+        for member in members {
+            let left = until.saturating_duration_since(Instant::now());
+            unsafe { WaitForSingleObject(member.as_raw_handle(), left.as_millis() as u32) };
+        }
+        // Also cover processes created between the snapshot and termination.
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        loop {
+            let ok = unsafe {
+                QueryInformationJobObject(self.0.as_raw_handle(), JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as _, std::mem::size_of_val(&info) as u32, std::ptr::null_mut())
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if ok == 0 || info.ActiveProcesses == 0 || left.is_zero() {
+                return;
+            }
+            thread::sleep(left.min(Duration::from_millis(5)));
+        }
+    }
+
     /// The optional outer owner (e.g. a task) gets first claim while the
     /// child is suspended. Our job then nests inside it, even for a shim.
     pub fn spawn(&self, command: &mut Command, canceled: &dyn Fn() -> bool, spawned: impl FnOnce(&Child)) -> Result<Child, HelperError> {
@@ -78,7 +135,8 @@ impl Job {
         let status = resume(process);
         // A concurrent stop may have missed assignment, or raced resume.
         if canceled() {
-            self.terminate();
+            self.terminate_and_wait();
+            drop(pending.release());
             return Err(HelperError::Canceled);
         }
         if status < 0 {
@@ -102,7 +160,7 @@ impl Drop for Pending {
     fn drop(&mut self) {
         if let Some(child) = &mut self.0 {
             let _ = child.kill();
-            let _ = child.wait();
+            unsafe { WaitForSingleObject(child.as_raw_handle(), CLEANUP_TIMEOUT.as_millis() as u32) };
         }
     }
 }
@@ -172,7 +230,9 @@ impl<'a> Helper<'a> {
 
     /// Called on the thread running the helper. Lines omit LF or CRLF,
     /// replace invalid UTF-8, and include a final unterminated line.
-    /// Keep callbacks short. Break stops the whole job.
+    /// Callbacks get every line, each cut at 4 MiB, but Output keeps only
+    /// the end of this stream (see `run`). Keep callbacks short. Break stops
+    /// the whole job.
     pub fn on_line(mut self, stream: Stream, f: impl FnMut(&str) -> ControlFlow<()> + 'a) -> Self {
         self.lines[stream as usize] = Some(Box::new(f));
         self
@@ -180,61 +240,72 @@ impl<'a> Helper<'a> {
 
     /// Blocks the calling worker. Both pipes are drained independently,
     /// including when a shim exits before its children finish writing.
+    ///
+    /// Output is bounded. Stderr, and stdout with a line callback, keep
+    /// their last 4 MiB: a failure's reason comes last. Stdout without one
+    /// is data, so it's never cut: past 256 MiB the run fails instead.
+    ///
+    /// A timeout or cancellation returns within `CLEANUP_TIMEOUT`, even if
+    /// a process outside the job still holds a pipe open. By then the job's
+    /// processes have normally let go of their files.
     pub fn run(mut self, canceled: &dyn Fn() -> bool) -> Result<Output, HelperError> {
         check_cancel(canceled)?;
         let start = Instant::now();
-        thread::scope(|scope| {
-            // On every exit drop the receiver and close the job BEFORE the
-            // scope joins the readers. Either a send or a read may be blocked.
-            let job = Job::new()?;
-            let child = job.spawn(&mut self.command, canceled, |child| {
-                if let Some(take) = self.spawned {
-                    take(child);
-                }
-            })?;
-            let mut held = Pending(Some(child));
-            let child = held.0.as_mut().unwrap();
-            let (tx, rx) = sync_channel(16);
-            let stdout = child.stdout.take().expect("piped");
-            let stderr = child.stderr.take().expect("piped");
-            let out = tx.clone();
-            thread::Builder::new().spawn_scoped(scope, move || drain(stdout, Stream::Stdout, out))?;
-            thread::Builder::new().spawn_scoped(scope, move || drain(stderr, Stream::Stderr, tx))?;
-
-            let mut pipes = self.lines.map(Capture::new);
-            let mut open = 2;
-            loop {
-                check_cancel(canceled)?;
-                let mut wait = Duration::from_millis(5);
-                if let Some(timeout) = self.timeout {
-                    let left = timeout.saturating_sub(start.elapsed());
-                    if left.is_zero() {
-                        return Err(HelperError::TooLong);
-                    }
-                    wait = wait.min(left);
-                }
-                if open == 0 {
-                    if let Some(status) = child.try_wait()? {
-                        check_cancel(canceled)?;
-                        let [stdout, stderr] = pipes.map(|p| p.bytes);
-                        return Ok(Output { status, stdout, stderr });
-                    }
-                    thread::sleep(wait);
-                    continue;
-                }
-                match rx.recv_timeout(wait) {
-                    Ok((stream, chunk)) => {
-                        let chunk = chunk?;
-                        if chunk.is_empty() {
-                            open -= 1;
-                        }
-                        pipes[stream as usize].push(&chunk)?;
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Helper reader stopped").into()),
-                }
+        let job = Job::new()?;
+        let child = job.spawn(&mut self.command, canceled, |child| {
+            if let Some(take) = self.spawned {
+                take(child);
             }
-        })
+        })?;
+        let result = self.collect(child, start, canceled);
+        job.terminate_and_wait();
+        result
+    }
+
+    fn collect(self, mut child: Child, start: Instant, canceled: &dyn Fn() -> bool) -> Result<Output, HelperError> {
+        // An unrelated process can inherit a writer, so never join on EOF.
+        // Dropping rx on return releases readers blocked on a full channel.
+        let (tx, rx) = sync_channel(16);
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let out = tx.clone();
+        thread::Builder::new().spawn(move || drain(stdout, Stream::Stdout, out))?;
+        thread::Builder::new().spawn(move || drain(stderr, Stream::Stderr, tx))?;
+
+        let [out, err] = self.lines;
+        let mut pipes = [Capture::new(Stream::Stdout, out), Capture::new(Stream::Stderr, err)];
+        let mut open = 2;
+        loop {
+            check_cancel(canceled)?;
+            let mut wait = Duration::from_millis(5);
+            if let Some(timeout) = self.timeout {
+                let left = timeout.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(HelperError::TooLong);
+                }
+                wait = wait.min(left);
+            }
+            if open == 0 {
+                if let Some(status) = child.try_wait()? {
+                    check_cancel(canceled)?;
+                    let [stdout, stderr] = pipes.map(|p| p.bytes);
+                    return Ok(Output { status, stdout, stderr });
+                }
+                thread::sleep(wait);
+                continue;
+            }
+            match rx.recv_timeout(wait) {
+                Ok((stream, chunk)) => {
+                    let chunk = chunk?;
+                    if chunk.is_empty() {
+                        open -= 1;
+                    }
+                    pipes[stream as usize].push(&chunk)?;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Helper reader stopped").into()),
+            }
+        }
     }
 }
 
@@ -259,29 +330,44 @@ fn drain(mut pipe: impl Read, stream: Stream, tx: SyncSender<(Stream, io::Result
 
 struct Capture<'a> {
     bytes: Vec<u8>,
-    line_start: usize,
+    /// Going over it is an error, instead of dropping what came first.
+    whole: bool,
+    limit: usize,
+    line: Vec<u8>,
     callback: Option<OnLine<'a>>,
 }
 
 impl<'a> Capture<'a> {
-    fn new(callback: Option<OnLine<'a>>) -> Self {
-        Self { bytes: Vec::new(), line_start: 0, callback }
+    fn new(stream: Stream, callback: Option<OnLine<'a>>) -> Self {
+        let whole = matches!(stream, Stream::Stdout) && callback.is_none();
+        let limit = if whole { DATA_LIMIT } else { TEXT_LIMIT };
+        Self { bytes: Vec::new(), whole, limit, line: Vec::new(), callback }
     }
 
     fn push(&mut self, chunk: &[u8]) -> Result<(), HelperError> {
-        let offset = self.bytes.len();
         self.bytes.extend_from_slice(chunk);
+        let over = self.bytes.len().saturating_sub(self.limit);
+        if self.whole {
+            if over > 0 {
+                return Err(io::Error::other("Helper wrote too much output").into());
+            }
+        } else if over > self.limit || chunk.is_empty() {
+            // Trimmed only now and then, as it moves everything kept.
+            self.bytes.drain(..over);
+        }
         let Some(callback) = &mut self.callback else { return Ok(()) };
-        for (i, &byte) in chunk.iter().enumerate() {
-            if byte == b'\n' {
-                let line = &self.bytes[self.line_start..offset + i];
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            let data = part.strip_suffix(b"\n").unwrap_or(part);
+            self.line.extend_from_slice(&data[..data.len().min(TEXT_LIMIT - self.line.len())]);
+            if part.ends_with(b"\n") {
+                let line = self.line.as_slice();
                 if callback(&String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line))).is_break() {
                     return Err(HelperError::Stopped);
                 }
-                self.line_start = offset + i + 1;
+                self.line.clear();
             }
         }
-        if chunk.is_empty() && self.line_start < offset && callback(&String::from_utf8_lossy(&self.bytes[self.line_start..])).is_break() {
+        if chunk.is_empty() && !self.line.is_empty() && callback(&String::from_utf8_lossy(&self.line)).is_break() {
             return Err(HelperError::Stopped);
         }
         Ok(())

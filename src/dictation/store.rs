@@ -56,11 +56,11 @@ impl Entry {
     }
 
     /// Of a recording that no entry has: Drawer was stopped between writing it
-    /// and the list. It can still be transcribed.
-    fn found(id: String, recording: &Path) -> Entry {
+    /// and the list, or the list is gone. It can still be transcribed.
+    fn found(id: String, recording: &Path, kept: bool) -> Entry {
         let time = id.split('-').next().and_then(|ms| ms.parse::<u64>().ok()).unwrap_or(0) / 1000;
         let ms = recording.metadata().map_or(0, |m| m.len().saturating_sub(44) * 1000 / (wav::RATE as u64 * 2));
-        Entry { id, time, ms, state: State::Failed(INTERRUPTED.into()), ..Default::default() }
+        Entry { id, time, ms, state: State::Failed(INTERRUPTED.into()), kept, ..Default::default() }
     }
 
     fn untouched_since_found(&self) -> bool {
@@ -137,12 +137,15 @@ impl Policy for Dictations {
     }
 
     /// What Drawer was in the middle of when it stopped: recordings come back
-    /// into the list, and nothing is being transcribed any more.
+    /// into the list, and nothing is being transcribed any more. Only the list
+    /// says which ones the user wants kept: without one it may be any of them,
+    /// so all are, and none is trimmed.
     fn recover(&self, tx: &mut Tx<Self>) -> Result<(), Refusal> {
         remove_halves(tx.dir()).map_err(Refusal::File)?;
         let strays = tx.strays()?;
+        let kept = !tx.has_list();
         for (id, what) in &strays {
-            let found = Entry::found(id.clone(), &tx.file(id, what));
+            let found = Entry::found(id.clone(), &tx.file(id, what), kept);
             tx.insert_last(found)?;
         }
         if !strays.is_empty() {
@@ -486,6 +489,33 @@ mod tests {
         let next = add(&mut s, 1);
         assert_eq!(ids(&s), [&next]);
         assert!(!recording(s.dir(), &first).exists());
+    }
+
+    /// Which ones were kept went with the list, and there may be more of them
+    /// than the limit.
+    #[test]
+    fn without_the_list_no_recording_is_trimmed() {
+        let (_t, mut s) = temp("kept-list-gone");
+        let all: Vec<String> = (0..3).map(|_| add(&mut s, 10)).collect();
+        all.iter().for_each(|id| done(&mut s, id));
+        keep(&mut s, &all[0], true);
+        fs::remove_file(list(s.dir())).unwrap();
+        s = again(s);
+        assert!(s.entries().len() == 3 && s.entries().iter().all(|e| e.kept));
+        let new = add(&mut s, 1);
+        done(&mut s, &new);
+        // Also at the next start, when there's a list again.
+        s = again(s);
+        let newer = add(&mut s, 1);
+        assert!(all.iter().all(|id| s.get(id).is_some_and(|e| e.kept) && recording(s.dir(), id).exists()));
+        assert!(s.get(&new).is_none() && !s.get(&newer).unwrap().kept);
+        // Beside a list, one without an entry was only cut off.
+        let stray = "5-5";
+        record(&s, stray, 3);
+        s = again(s);
+        assert!(!s.get(stray).unwrap().kept);
+        add(&mut s, 1);
+        assert!(!recording(s.dir(), stray).exists() && recording(s.dir(), &all[0]).exists());
     }
 
     #[test]

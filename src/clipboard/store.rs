@@ -248,7 +248,7 @@ impl Handles for Copies {
         match what {
             Edit::Pin | Edit::Unpin => store.update(id, |e| e.pinned = what == Edit::Pin),
             Edit::Remove => store.remove(id),
-            Edit::Clear => store.clear().map(|_| ()),
+            Edit::Clear => store.clear().told(),
         }
     }
 }
@@ -272,6 +272,8 @@ impl Store {
                 }
                 (Some((id, _)), _) => {
                     tx.update(&id, |e| (e.time, e.content.origin) = (now(), from))?;
+                    // Another build's word on an earlier copy says nothing of this one.
+                    tx.forget(&id, "origin");
                     tx.to_front(&id)?;
                 }
                 (None, new) => {
@@ -720,6 +722,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// It was about an earlier copy: what's written is of this one.
+    #[test]
+    fn an_origin_left_by_another_build_goes_when_copied_again() {
+        let (t, mut s) = temp("origin-stale");
+        add(&mut s, text("a"), DRAWER, 10).unwrap();
+        let good = s.entries()[0].to_json();
+        for (app, made) in [("Zed", "cleaned-text"), (DRAWER, "translation")] {
+            for (from, says) in [(DRAWER.into(), None), ("Blender".into(), None), (Origin::Unknown, None), (Origin::Screen, Some("screen-text"))] {
+                let mut row = good.clone();
+                (row["app"], row["origin"], row["later"]) = (app.into(), made.into(), json!(1));
+                fs::write(list(&t.0), format!("{row}\n")).unwrap();
+                // Used again, it's the same copy still.
+                let id = id(&s, 0);
+                s.touch(&id).outcome.whole().unwrap();
+                let saved = || serde_json::from_str::<Value>(&fs::read_to_string(list(&t.0)).unwrap()).unwrap();
+                assert_eq!(saved()["origin"], made);
+                s.copied(text("a"), from.clone(), Some(10)).outcome.whole().unwrap();
+                assert_eq!((saved().get("origin").and_then(Value::as_str), &saved()["later"]), (says, &json!(1)), "{app} {made} {from:?}");
+                assert_eq!(read(&t.0).unwrap()[0].content.origin, from);
+            }
+        }
+    }
+
     /// The saved items' rows are read by who knows of no origin.
     #[test]
     fn an_origin_stays_in_the_history() {
@@ -743,7 +768,14 @@ pub(crate) mod tests {
         let cleared = |gone| Cleared { gone, kept: 1, ..Default::default() };
         assert!(matches!(s.clear().outcome, Outcome::Committed(c) if c == cleared(2)));
         assert!(matches!(s.clear().outcome, Outcome::Unchanged(c) if c == cleared(0)));
+        // Who asked for it hears that nothing came of it, but not of an empty list.
+        assert_eq!(edit(&mut s, Edit::Clear, "").unwrap_err().about(&Copies::NAMES), "Nothing was cleared: everything there is kept.");
         assert_eq!(texts(&s), ["pin"]);
+        add(&mut s, text("3"), "X", 10).unwrap();
+        edit(&mut s, Edit::Clear, "").unwrap();
+        edit(&mut s, Edit::Remove, &pin).unwrap();
+        edit(&mut s, Edit::Clear, "").unwrap();
+        assert!(s.entries().is_empty());
     }
 
     #[test]

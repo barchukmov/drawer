@@ -80,7 +80,7 @@ impl Handles for Dictations {
             Do::Again => session::start_again(store, id),
             Do::Keep | Do::Unkeep => store.keep(id, what == Do::Keep),
             Do::Remove => store.remove(id),
-            Do::Clear => store.clear().map(|_| ()),
+            Do::Clear => store.clear().told(),
         }
     }
 }
@@ -227,7 +227,17 @@ mod tests {
             assert_eq!(store::read(&t.0).unwrap()[0].kept, kept);
         }
         tray.ask(Do::Keep, &id);
-        assert_eq!(tray.ask(Do::Clear, ""), Some((Ok(()), false))); // that it stays is no problem
+        let nothing = |why: &str| Some((Err(format!("Nothing was cleared: everything there is {why}.")), false));
+        assert_eq!(tray.ask(Do::Clear, ""), nothing("kept"));
+        let working = tray.worker.change(|s| Change::none(add(s, State::Working, None))).wait().whole().unwrap();
+        assert_eq!(tray.ask(Do::Clear, ""), nothing("kept or still being worked on"));
+        tray.ask(Do::Unkeep, &id);
+        assert_eq!(tray.ask(Do::Clear, ""), Some((Ok(()), true))); // that one stays is no problem
+        assert_eq!(tray.ask(Do::Clear, ""), nothing("still being worked on"));
+        tray.worker.change(move |s| s.update(&working, |e| e.state = State::Done)).wait().whole().unwrap();
+        assert_eq!(tray.ask(Do::Clear, ""), Some((Ok(()), true)));
+        let id = tray.worker.change(|s| Change::none(add(s, State::Done, None))).wait().whole().unwrap();
+        tray.ask(Do::Keep, &id);
         assert_eq!(tray.ask(Do::Remove, &id), Some((Ok(()), true)));
     }
 
