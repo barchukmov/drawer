@@ -83,6 +83,16 @@ long to appear doesn't take the focus from a window you've gone to meanwhile.
 Any shortcut that works anywhere can be off while a given program is focused. Drawer lets go
 of the keys there, so the program gets them itself.
 
+You can press Enter before the results are there: it waits for the ones for what you typed, and opens the
+first as soon as it's sure which that is. The rows of what you typed before stay until then; Enter opens one of
+those only if you went to it with the arrow keys after typing. Typing on, or closing the window, calls the
+Enter off.
+
+Files come from Everything, so it has to be running. While it isn't, the search says so beside the results of
+the other sources and offers **Start Everything**, which starts it and searches again (Enter does that
+too, if there's no result to open). It's the same in the picker in Settings and in
+[Convert files](#convert-files).
+
 **Settings → Search** has separate controls for search history. **Clear recent searches**
 erases Up-arrow recall from `drawer-searches.txt`. **Show ranking…** lists what you
 picked and how often, to reset one or all of it: that erases the learned query and item counts from
@@ -104,8 +114,8 @@ Drawer starts, and `drawer-backup\` has the files as they were, so keep that pri
 
 ## Convert files
 
-Search for *Convert files*, or pick **Convert** in a file's menu. Tick one or more files (Ctrl+Space, or
-Shift+click for a range), choose, and press Enter:
+Search for *Convert files*, or pick **Convert** in the menu of a file the search found or of files in the
+History. Tick one or more files (Ctrl+Space, or Shift+click for a range), choose, and press Enter:
 
 - **Videos, images and sound** become MP4 (H.264 or H.265), WebM, ProRes, GIF, MP3, M4A, WAV, JPG, PNG or
   WebP, at a quality, a file size or a bitrate, and at a resolution or exact pixels. Give only a width or

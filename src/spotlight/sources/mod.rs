@@ -71,45 +71,4 @@ mod tests {
         assert_eq!(names, ["patterns", "texts", "actions", "apps", "everything", "plugin-1"]);
         assert_eq!(with_pinned(all.clone()).all()[0].name(), "pinned");
     }
-
-    /// The user's files name a source with each shortcut, pin and nickname. One that
-    /// no source has would lead nowhere, and one that's also the name of a window's
-    /// keys would be taken for those.
-    #[test]
-    fn what_the_files_name_is_a_source() {
-        use crate::base::refs::{Place, ACTIONS, PATTERNS, SAVED};
-        let (r, commands) = (Registry::default(), crate::spotlight::keys::tests::commands());
-        register(&r);
-        let all = r.open(&Settings::default());
-        for name in [ACTIONS, PATTERNS, SAVED, crate::bindings::FILES, apps::NAME, everything::NAME] {
-            assert!(all.find(name).is_some(), "{name}");
-        }
-        for source in all.all() {
-            let name = source.name();
-            assert!(Place::of(name) == Place::Anywhere, "{name}");
-            assert!(!name.is_empty() && name.trim() == name && !name.contains(char::is_control), "{name:?}"); // a field of a line
-        }
-        // What Drawer itself puts in them: the shortcuts there are at first, and
-        // every command that can have one.
-        let first = crate::settings::read_with("", &commands).bindings;
-        assert!(first.len() > 5);
-        for item in first.into_iter().map(|b| b.item).chain(commands.all().iter().map(|c| c.item())) {
-            assert!(Place::of(&item.source) != Place::Anywhere || all.find(&item.source).is_some(), "{} is from {}", item.id, item.source);
-        }
-    }
-
-    /// The ranks have only ids, so whose each is has to be plain from it.
-    #[test]
-    fn an_id_is_of_one_source() {
-        let r = Registry::default();
-        let commands: &'static crate::core::registry::Registry = Box::leak(Box::new(crate::spotlight::keys::tests::commands()));
-        r.register(|_| Arc::new(patterns::Patterns(commands)));
-        r.register(|_| Arc::new(actions::Actions(commands)));
-        r.register(|_| Arc::new(everything::Everything::new("", commands)));
-        let all = r.open(&Settings::default());
-        for (id, whose) in [("action:settings", "actions"), ("pattern:youtube-video:https://youtu.be/dQw4w9WgXcQ", "patterns"), (r"C:\Windows", "everything")] {
-            let owners: Vec<&str> = all.all().iter().filter(|s| s.resolve(id).is_some()).map(|s| s.name()).collect();
-            assert_eq!(owners, [whose], "{id}");
-        }
-    }
 }

@@ -1,13 +1,14 @@
 //! The commands and what the files keep of them, together: every registry here
 //! is filled as each process fills its own. (The settings alone are below them.)
 
-use crate::base::refs::{ItemRef, Place, ACTIONS, CLIPBOARD, DICTATION, SEARCH};
+use crate::base::refs::{ItemRef, Place, ACTIONS, CLIPBOARD, DICTATION, PATTERNS, SAVED, SEARCH};
 use crate::bindings::{self, known_as, Binding};
 use crate::core::commands::{Command, Does, How, Meta, Run};
 use crate::core::registry::{missing, Registry};
 use crate::programs;
 use crate::settings::{is_off, read_with, to_text, Hotkey, OffRule, Settings};
 use crate::spotlight::bias::Bias;
+use crate::spotlight::sources;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -45,7 +46,7 @@ fn item(source: &str, id: &str, title: &str) -> ItemRef {
 fn the_registry_has_every_command() {
     let r = commands();
     let count = |place| (r.of(place).len(), r.defaults(place).len());
-    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (11, 10), (9, 9), (6, 6)]);
+    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (11, 10), (10, 9), (6, 6)]);
     let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
     assert_eq!(late.iter().map(|b| known_as(&b.item.id)).collect::<Vec<_>>(), ["screenshot", "dictate", "clipboard", "search:copy-url", "clipboard:copy-cleaned", "clipboard:save", "dictation:keep"]);
     // What the sources and `bindings` take for granted.
@@ -420,4 +421,42 @@ fn off_rules_migrate_and_round_trip() {
     // emptied stays empty
     s.shortcuts_off.clear();
     assert!(parse(&to_text(&s)).shortcuts_off.is_empty());
+}
+
+/// The user's files name a source with each shortcut, pin and nickname. One that
+/// no source has would lead nowhere, and one that's also the name of a window's
+/// keys would be taken for those.
+#[test]
+fn what_the_files_name_is_a_source() {
+    let all = sources::registered().open(&Settings::default());
+    for name in [ACTIONS, PATTERNS, SAVED, bindings::FILES, sources::apps::NAME, sources::everything::NAME] {
+        assert!(all.find(name).is_some(), "{name}");
+    }
+    for source in all.all() {
+        let name = source.name();
+        assert!(Place::of(name) == Place::Anywhere, "{name}");
+        assert!(!name.is_empty() && name.trim() == name && !name.contains(char::is_control), "{name:?}"); // a field of a line
+    }
+    // What Drawer itself puts in them: the shortcuts there are at first, and
+    // every command that can have one.
+    let first = parse("").bindings;
+    assert!(first.len() > 5);
+    for item in first.into_iter().map(|b| b.item).chain(commands().all().iter().map(|c| c.item())) {
+        assert!(Place::of(&item.source) != Place::Anywhere || all.find(&item.source).is_some(), "{} is from {}", item.id, item.source);
+    }
+}
+
+/// The ranks have only ids, so whose each is has to be plain from it.
+#[test]
+fn an_id_is_of_one_source() {
+    let r = crate::search::registry::Registry::default();
+    let commands: &'static Registry = Box::leak(Box::new(commands()));
+    r.register(|_| Arc::new(sources::patterns::Patterns(commands)));
+    r.register(|_| Arc::new(sources::actions::Actions(commands)));
+    r.register(|_| Arc::new(sources::everything::Everything::new("", commands)));
+    let all = r.open(&Settings::default());
+    for (id, whose) in [("action:settings", "actions"), ("pattern:youtube-video:https://youtu.be/dQw4w9WgXcQ", "patterns"), (r"C:\Windows", "everything")] {
+        let owners: Vec<&str> = all.all().iter().filter(|s| s.resolve(id).is_some()).map(|s| s.name()).collect();
+        assert_eq!(owners, [whose], "{id}");
+    }
 }
