@@ -18,17 +18,14 @@ mod wav;
 use crate::actions::Ctx;
 use crate::core::delivery::Baseline;
 pub use crate::base::messages::DictationVerb as Do;
-use crate::base::messages::{changed, to_tray, List, Mode, Request, ToTray};
+use crate::base::messages::{changed, to_tray, List, Request, ToTray};
 use crate::collections::{About, Change, Handles, Owned, Refusal};
 use session::Picked;
 use std::fmt;
 use store::{Dictations, Store};
 use windows_sys::Win32::Foundation::HWND;
 
-/// Starts the search window's process showing the dictations.
-pub const SHOW: &str = "--show-dictation";
-
-/// The list has a thread of its own, as the clipboard history does: the tray
+/// The list has a thread of its own, as the copies do: the tray
 /// never waits for the disk. Only the threads of `session` wait for what it
 /// does, not the tray's, nor its own.
 static HISTORY: Owned<Dictations> = Owned::new();
@@ -37,14 +34,14 @@ static HISTORY: Owned<Dictations> = Owned::new();
 /// can't be opened, what's asked of it later says why.
 pub fn open_store() {
     if let Err(why) = HISTORY.open(store::dir(), Dictations, || changed(List::Dictations)) {
-        crate::log!("could not open dictation history: {why:?}");
+        crate::log!("could not open the dictations: {why:?}");
     }
 }
 
 /// From the window (or Settings): asks the tray. Only that it's accepted: the
 /// list says how it went, and the tray shows what didn't.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Dictation(Request { what, id: id.into() })).or_refused("The dictation history isn't available.")
+    to_tray(&ToTray::Dictation(Request { what, id: id.into() })).or_refused("That didn't work; the dictation may be gone already.")
 }
 
 /// What the window asks for, and the user's last copy as they did.
@@ -93,7 +90,7 @@ pub fn asked(tray: HWND, Request { what, id }: Request<Do>) -> bool {
 }
 
 /// The text to copy, and whether the window is to read the list again. The
-/// clipboard history needn't have it only if the list on disk does: if that
+/// copies needn't have it only if the list on disk does: if that
 /// can't be read now, all there is of the text may be what's in memory here.
 fn picked(s: &mut Store, id: &str, raw: bool, since: Baseline) -> (Result<Picked, Refusal>, bool) {
     let read = s.reload();
@@ -111,12 +108,6 @@ fn text_of(s: &Store, id: &str, raw: bool) -> Result<String, Refusal> {
 /// The action: starts recording, or stops and turns it into text.
 pub fn toggle(c: &Ctx) -> Result<(), crate::base::notices::Problem> {
     session::toggle(c)
-}
-
-/// The action: shows the History on the dictations, or hides it if it shows
-/// them already.
-pub fn toggle_window(_: &Ctx) -> Result<(), String> {
-    crate::spotlight::toggle_mode(Mode::Dictation)
 }
 
 #[cfg(test)]
@@ -241,7 +232,7 @@ mod tests {
         assert_eq!(tray.ask(Do::Remove, &id), Some((Ok(()), true)));
     }
 
-    /// The clipboard history leaves a copy out only if this one has the text on
+    /// The copies leave one out only if this one has the text on
     /// disk, whatever is in memory.
     #[test]
     fn a_picked_text_is_saved_only_if_the_list_on_disk_has_it() {

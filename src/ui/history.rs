@@ -175,15 +175,15 @@ impl Filter {
     /// The one the History opens with. Its shortcuts are from when each list had
     /// a window of its own, and still say which one is wanted.
     pub fn of(mode: Mode) -> Filter {
-        if mode == Mode::Dictation { Filter::Dictations } else { Filter::Copies }
+        if mode == Mode::Dictations { Filter::Dictations } else { Filter::Copies }
     }
 
     /// Whether what `mode` is for shows already, so its shortcut hides the
     /// window. All of the filters but the dictations' show copies.
     pub fn shows(self, mode: Mode) -> bool {
         match mode {
-            Mode::Clipboard => self != Filter::Dictations,
-            Mode::Dictation => self == Filter::Dictations,
+            Mode::History => self != Filter::Dictations,
+            Mode::Dictations => self == Filter::Dictations,
             Mode::Search | Mode::Convert => false,
         }
     }
@@ -625,16 +625,16 @@ mod tests {
     fn each_way_in_opens_its_filter() {
         use crate::spotlight::sources::actions::mode_of;
         for (id, mode, flag, filter) in [
-            ("action:clipboard", Mode::Clipboard, "--show-clipboard", Filter::Copies),
-            ("action:dictations", Mode::Dictation, "--show-dictation", Filter::Dictations),
+            ("action:clipboard", Mode::History, "--show-clipboard", Filter::Copies),
+            ("action:dictations", Mode::Dictations, "--show-dictation", Filter::Dictations),
         ] {
             assert_eq!((mode_of(id), mode.flag(), Filter::of(mode)), (Some(mode), flag, filter));
             assert!(filter.shows(mode));
         }
         // From one to the other, it changes the filter; it doesn't hide.
-        assert!(!Filter::Copies.shows(Mode::Dictation) && !Filter::Dictations.shows(Mode::Clipboard));
+        assert!(!Filter::Copies.shows(Mode::Dictations) && !Filter::Dictations.shows(Mode::History));
         for (filter, name) in FILTERS {
-            assert!(!(filter.shows(Mode::Clipboard) && filter.shows(Mode::Dictation)), "{name}");
+            assert!(!(filter.shows(Mode::History) && filter.shows(Mode::Dictations)), "{name}");
             assert!(![Mode::Search, Mode::Convert].iter().any(|m| filter.shows(*m)), "{name}");
         }
         assert_eq!(Filter::Dictations.nothing(Some("Ctrl+Alt+D")), "Nothing dictated yet. Press Ctrl+Alt+D to dictate.");
