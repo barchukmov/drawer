@@ -173,12 +173,20 @@ pub fn leave(cx: &mut App) {
     let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.left(window, cx)));
 }
 
-/// From Search: shows Convert with this file ticked.
-pub fn convert_file(file: std::path::PathBuf, window: &mut Window, cx: &mut App) {
-    if let Some(shell) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) {
-        shell.read(cx).convert.clone().update(cx, |c, _| c.give(file));
-        switch_to(Mode::Convert, window, cx);
-    }
+/// The Convert command, on files: shows Convert with these ticked, in this order.
+/// Deferred as [`switch_to`], whatever shows now.
+pub fn convert_files(files: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut App) {
+    let Some(shell) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) else { return };
+    window.defer(cx, move |window, cx| {
+        shell.update(cx, |s, cx| {
+            s.convert.update(cx, |c, _| c.give(files));
+            if s.mode == Mode::Convert && window.is_window_active() {
+                s.opened(window, cx); // it shows, so there's nothing to switch
+            } else {
+                s.switch(Mode::Convert, window, cx);
+            }
+        });
+    });
 }
 
 impl Shell {

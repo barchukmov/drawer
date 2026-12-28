@@ -12,7 +12,7 @@ use crate::core::content::size_text;
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
 use crate::programs::EVERYTHING;
-use crate::search::item::{Evidence, Icon, Item, Query};
+use crate::search::item::{Evidence, Icon, Item, Kinds, Query};
 use crate::search::source::{elevates, only_opens, opens, Activation, Answer as Found, Preview, Source, Unanswered};
 use crate::spotlight::links::{self, Read};
 use std::cell::RefCell;
@@ -71,11 +71,6 @@ fn item(id: String, title: String, subtitle: String, hit: FileHit) -> Item {
     it.detail = hit.size.map(size_text).unwrap_or_default();
     it.data = Arc::new(hit);
     it
-}
-
-/// Where it is, for one that [`list`] found.
-pub(crate) fn path_of(item: &Item) -> PathBuf {
-    item.data::<FileHit>().map_or_else(|| item.id.clone().into(), |h| h.path.clone())
 }
 
 /// One that's nowhere, by its name.
@@ -608,13 +603,15 @@ pub(crate) fn newest(ext: &str, n: u32) -> Vec<PathBuf> {
     read(&b).map(|(items, _)| items.into_iter().map(|i| i.id.into()).collect()).unwrap_or_default()
 }
 
-/// The newest files that match, for a list of its own. Waits its turn.
-pub(crate) fn list(search: &str, max: u32) -> Result<Vec<Item>, String> {
-    let Some(_turn) = turn(&AtomicBool::new(false)) else { return Ok(Vec::new()) };
-    match ask(search, 0, SORT_DATE_MODIFIED_DESCENDING, max)? {
-        Asked::Reply(b) => Ok(read(&b)?.0),
-        Asked::NotRunning => Err(NOT_RUNNING.into()),
+/// How Everything is asked for files of these kinds.
+fn files_like(kinds: &Kinds, text: &str) -> String {
+    let mut s = format!("ext:{} !\"\\$Recycle.Bin\\\" !\"\\AppData\\\"", kinds.extensions().join(";"));
+    match text.trim() {
+        // What programs keep for themselves isn't what one looks for.
+        "" => s += " !\"\\Program Files\" !\"\\ProgramData\\\" !\"C:\\Windows\\\" !\"\\node_modules\\\" !\"\\.\"",
+        text => s += &format!(" <{text}>"),
     }
+    s
 }
 
 /// The items in a reply, and how many matched in all.
@@ -724,6 +721,15 @@ impl Source for Everything<'_> {
 
     fn quick(&self) -> bool {
         false
+    }
+
+    fn browse(&self, query: &Query, kinds: &Kinds, cancel: &AtomicBool) -> Option<Found> {
+        let _turn = turn(cancel)?;
+        let answer = ask(&files_like(kinds, &query.text), 0, SORT_DATE_MODIFIED_DESCENDING, query.candidates as u32);
+        Some(answer.map_err(Unanswered::from).and_then(|answer| match answer {
+            Asked::Reply(bytes) => Ok(read(&bytes)?.0),
+            Asked::NotRunning => Err(not_running(&self.exe)),
+        }))
     }
 
     fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
@@ -873,6 +879,27 @@ mod tests {
         // What another source made isn't a file.
         let other = crate::search::fake::item(NAME, "x");
         assert!(all.offers(&other, "").unwrap().is_empty() && all.files(&other).is_empty() && all.preview(&other).is_none());
+    }
+
+    #[test]
+    fn files_are_listed_by_their_kinds() {
+        assert!(files_like(&Kinds::new(["pdf"]), "").starts_with("ext:pdf !"));
+        let all = files_like(&Kinds::new(["png", "jpg"]), " cat | dog ");
+        assert!(all.starts_with("ext:png;jpg !") && all.ends_with(" <cat | dog>") && !all.contains("Program Files"));
+    }
+
+    /// How long a list of files takes: cargo test lists_in_time -- --ignored --nocapture
+    #[test]
+    #[ignore = "asks Everything"]
+    fn lists_in_time() {
+        let r = commands();
+        let all = Everything::new("", &r);
+        let kinds = Kinds::new(crate::media::VIDEOS.iter().chain(crate::media::SOUNDS).copied().chain(["png", "jpg", "pdf"]));
+        for text in ["", "a", "clip"] {
+            let t = Instant::now();
+            let n = all.browse(&Query { text: text.into(), candidates: 200 }, &kinds, &AtomicBool::new(false)).unwrap().map(|l| l.len());
+            println!("{:>5} ms {n:?} {text:?}", t.elapsed().as_millis());
+        }
     }
 
     #[test]

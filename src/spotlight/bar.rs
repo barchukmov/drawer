@@ -477,7 +477,7 @@ impl Bar {
         self.select(&row, cx);
         if id == offers::CONVERT {
             if let Some(file) = target.file {
-                super::shell::convert_file(file.path, window, cx);
+                super::shell::convert_files(vec![file.path], window, cx);
             }
             return;
         }

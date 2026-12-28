@@ -2,29 +2,43 @@
 //! and beside them what to make of the ticked ones. Videos, images and sounds
 //! become other formats or sizes, cropped and trimmed; PDFs are combined and
 //! separated. The tray does the work (`crate::converting`).
+//!
+//! It's opened by a command on files ([`Convert::give`]), or with none. Which
+//! there are to choose from is found by the same session as the search bar's
+//! (`search::session`), only that it lists files with nothing typed, too.
 
 use super::chrome::{self, LIST_PAD, PAGE};
 use super::preview::{self, Content};
-use super::sources::everything;
 use super::watch::{Form, Watch, EDIT_AREA};
+use crate::base::notices::Problem;
+use crate::base::redact;
+use crate::core::commands::After;
+use crate::core::content::size_text;
+use crate::core::cursor::{Cursor, Policy};
 use crate::convert::{Format, Goal, Job, Kind, Size};
 use crate::converting::{ask_tray, Request};
-use crate::search::item::Item;
-use crate::search::source::Source as _;
+use crate::search::item::{Icon, Item, Kinds};
+use crate::search::rank::Ranked;
+use crate::search::registry::Sources;
+use crate::search::session::{Eligible, Session, Show, Step};
+use crate::ui::searching::{bottom, Bottom, Searcher};
 use crate::{media, pdf};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const HEIGHT: f32 = 670.;
-const FOUND: u32 = 200;
+/// How many files are listed.
+const FOUND: usize = 200;
 /// Opened again within this, it goes on with what was ticked and chosen.
 const KEPT: Duration = Duration::from_secs(600);
-/// Typing, or moving through the list, goes on: wait for the last.
+/// Moving through the list goes on: wait for the last.
 const SETTLE: Duration = Duration::from_millis(120);
 
 /// Those ffmpeg reads.
@@ -76,23 +90,137 @@ enum Filter {
 
 const FILTERS: [(Filter, &str); 5] = [(Filter::All, "All"), (Filter::Videos, "Videos"), (Filter::Images, "Images"), (Filter::Sound, "Sound"), (Filter::Pdfs, "PDFs")];
 
-/// The search for Everything.
-fn search(filter: Filter, query: &str) -> String {
+/// The files to list.
+fn kinds(filter: Filter) -> Kinds {
     let videos = || media::VIDEOS.iter().chain(&["gif"]);
-    let all: Vec<&str> = match filter {
-        Filter::All => videos().chain(IMAGES).chain(media::SOUNDS).chain(&["pdf"]).copied().collect(),
-        Filter::Videos => videos().copied().collect(),
-        Filter::Images => IMAGES.to_vec(),
-        Filter::Sound => media::SOUNDS.to_vec(),
-        Filter::Pdfs => vec!["pdf"],
-    };
-    let mut s = format!("ext:{} !\"\\$Recycle.Bin\\\" !\"\\AppData\\\"", all.join(";"));
-    match query.trim() {
-        // What programs keep for themselves isn't what one looks for.
-        "" => s += " !\"\\Program Files\" !\"\\ProgramData\\\" !\"C:\\Windows\\\" !\"\\node_modules\\\" !\"\\.\"",
-        q => s += &format!(" <{q}>"),
+    match filter {
+        Filter::All => Kinds::new(videos().chain(IMAGES).chain(media::SOUNDS).chain(&["pdf"]).copied()),
+        Filter::Videos => Kinds::new(videos().copied()),
+        Filter::Images => Kinds::new(IMAGES.iter().copied()),
+        Filter::Sound => Kinds::new(media::SOUNDS.iter().copied()),
+        Filter::Pdfs => Kinds::new(["pdf"]),
     }
-    s
+}
+
+/// A file in the list: where it is, and its row, made once.
+#[derive(Clone)]
+struct File {
+    path: PathBuf,
+    row: Ranked,
+}
+
+impl File {
+    /// One that a search found. None if its source doesn't say where it is.
+    fn found(row: Ranked, sources: &Sources) -> Option<File> {
+        Some(File { path: sources.preview(&row)?.path, row })
+    }
+
+    /// One that was handed over, by its name alone: the disk may be slow.
+    fn named(path: PathBuf) -> File {
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let folder = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        // No source found it, and none is asked about it.
+        let mut item = Item::new("", path.display().to_string(), title, folder, 0, Arc::new(()));
+        item.icon = Some(Icon::Sign("file".into()));
+        File { path, row: item.into() }
+    }
+
+    /// The same with what the disk says of it. None if it's no file, or gone. For
+    /// a worker thread.
+    fn read(path: PathBuf) -> Option<File> {
+        let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        let mut file = File::named(path);
+        file.row.item.icon = Some(Icon::File { path: file.path.clone(), is_dir: false, modified: meta.modified().ok() });
+        file.row.item.detail = size_text(meta.len());
+        Some(file)
+    }
+}
+
+/// The list, and what's chosen of it.
+struct Files {
+    /// The ticked ones that aren't among the found, then the found.
+    all: Vec<File>,
+    /// In the order they were ticked, which is a combined PDF's.
+    ticked: Vec<File>,
+    cursor: Cursor<PathBuf>,
+}
+
+impl Files {
+    fn new() -> Files {
+        Files { all: Vec::new(), ticked: Vec::new(), cursor: Cursor::new(Policy::Stay) }
+    }
+
+    /// Puts these in place of the ones found before. The selection stays on its
+    /// file, if that's still there.
+    fn show(&mut self, found: Vec<File>) {
+        let others = self.ticked.iter().filter(|t| !found.iter().any(|f| f.path == t.path)).cloned();
+        self.all = others.chain(found.iter().cloned()).collect();
+        let was = self.cursor.selected().cloned();
+        self.cursor.reset(self.all.iter().map(|f| f.path.clone()), was.as_ref());
+    }
+
+    /// Starts over with only these, ticked.
+    fn give(&mut self, files: impl IntoIterator<Item = PathBuf>) {
+        let mut seen = HashSet::new();
+        self.ticked = files.into_iter().filter(|f| seen.insert(f.clone())).map(File::named).collect();
+        self.cursor.reset([], None);
+        self.show(Vec::new());
+    }
+
+    /// More is known of a file, wherever it's shown.
+    fn know(&mut self, file: File) {
+        for old in self.all.iter_mut().chain(&mut self.ticked).filter(|f| f.path == file.path) {
+            *old = file.clone();
+        }
+    }
+
+    fn selected(&self) -> Option<&PathBuf> {
+        self.cursor.selected()
+    }
+
+    /// To the first, which isn't the user's choice.
+    fn start_over(&mut self) {
+        self.cursor.first();
+        self.cursor.follow();
+    }
+
+    fn select(&mut self, ix: usize) -> bool {
+        self.all.get(ix).is_some_and(|f| self.cursor.select(&f.path))
+    }
+
+    fn place(&self, file: &Path) -> Option<usize> {
+        self.ticked.iter().position(|t| t.path == file)
+    }
+
+    fn tick(&mut self, ix: usize) {
+        let Some(file) = self.all.get(ix) else { return };
+        match self.place(&file.path) {
+            Some(at) => drop(self.ticked.remove(at)),
+            None => self.ticked.push(file.clone()),
+        }
+    }
+
+    /// Ticks all from the selected one to this.
+    fn tick_to(&mut self, ix: usize) {
+        let from = self.cursor.index().unwrap_or(ix);
+        let range: Vec<usize> = if from <= ix { (from..=ix).collect() } else { (ix..=from).rev().collect() };
+        for file in range.into_iter().filter_map(|i| self.all.get(i)) {
+            if !self.ticked.iter().any(|t| t.path == file.path) {
+                self.ticked.push(file.clone());
+            }
+        }
+    }
+
+    /// The ticked files, else the selected one.
+    fn targets(&self) -> Vec<PathBuf> {
+        if self.ticked.is_empty() { self.selected().cloned().into_iter().collect() } else { self.ticked.iter().map(|f| f.path.clone()).collect() }
+    }
+
+    /// Whether the user means what's chosen now, also while other files are
+    /// looked for.
+    fn is_chosen(&self) -> bool {
+        !self.ticked.is_empty() || self.cursor.moved()
+    }
 }
 
 /// What to make of files of one kind.
@@ -168,12 +296,10 @@ fn megabytes(n: u64) -> String {
 
 pub(crate) struct Convert {
     input: Entity<InputState>,
-    /// The ticked ones that aren't among the found, then the found.
-    items: Vec<Item>,
-    /// In the order they were ticked, which is a combined PDF's.
-    ticked: Vec<Item>,
+    /// What's looked for, and an Enter pressed before it was there.
+    session: Session<()>,
+    files: Files,
     filter: Filter,
-    selected: usize,
     scroll: UniformListScrollHandle,
     watch: Entity<Watch>,
     /// For video, image and sound, each with its own boxes.
@@ -181,12 +307,13 @@ pub(crate) struct Convert {
     /// Which pages to separate: "1-3, 5". Empty: each.
     pages: Entity<InputState>,
     count: Option<(PathBuf, Result<usize, String>)>,
-    /// A file to begin with, from Search.
-    given: Option<PathBuf>,
+    /// The files to begin with.
+    given: Option<Vec<PathBuf>>,
     left: Option<Instant>,
-    looked: bool,
     error: Option<String>,
     _find: Option<Task<()>>,
+    /// Reads what there's to know of the files it was given.
+    _read: Option<Task<()>>,
     _look: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -197,9 +324,9 @@ impl Convert {
         let input = small("Convert videos, images, sound and PDFs", window, cx);
         let pages = small("1-3, 5", window, cx);
         let mut subs = vec![
-            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::Change = ev {
-                    this.find(true, cx);
+                    this.find(true, window, cx);
                 }
             }),
             cx.subscribe(&pages, |_, _, _: &InputEvent, cx| cx.notify()),
@@ -217,10 +344,9 @@ impl Convert {
         });
         Convert {
             input,
-            items: Vec::new(),
-            ticked: Vec::new(),
+            session: Session::new(FOUND, Eligible::All),
+            files: Files::new(),
             filter: Filter::All,
-            selected: 0,
             scroll: UniformListScrollHandle::new(),
             watch: cx.new(|_| Watch::new(true)),
             choices,
@@ -228,20 +354,21 @@ impl Convert {
             count: None,
             given: None,
             left: None,
-            looked: false,
             error: None,
             _find: None,
+            _read: None,
             _look: None,
             _subs: subs,
         }
     }
 
-    /// Opens with this file ticked, the next time it does.
-    pub(crate) fn give(&mut self, file: PathBuf) {
-        self.given = Some(file);
+    /// Opens with these files ticked, in this order, the next time it does.
+    pub(crate) fn give(&mut self, files: Vec<PathBuf>) {
+        self.given = Some(files);
     }
 
     pub(crate) fn closed(&mut self, cx: &mut Context<Self>) {
+        self.session.close();
         (self._find, self._look) = (None, None);
         self.watch.update(cx, |w, cx| w.pause(cx));
         self.left = Some(Instant::now());
@@ -252,22 +379,46 @@ impl Convert {
         if given.is_some() || self.left.is_none_or(|t| t.elapsed() > KEPT) {
             self.reset(window, cx);
         }
-        if let Some(item) = given.and_then(|f| everything::Everything::new("", crate::core::registry::shared()).resolve(&f.to_string_lossy())) {
-            self.ticked = vec![item.clone()];
-            self.items = vec![item];
-        }
         self.error = None;
+        if let Some(files) = given {
+            self.begin(files, cx);
+        }
         self.focus(window, cx);
-        self.find(false, cx);
+        self.find(false, window, cx);
         self.look(cx);
+    }
+
+    /// Ticks the files it was given, and reads their sizes and dates meanwhile.
+    fn begin(&mut self, given: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (files, others): (Vec<_>, Vec<_>) = given.into_iter().partition(|f| takes(f));
+        if !others.is_empty() {
+            self.error = Some("Only videos, images, sounds and PDFs can be converted".into());
+        }
+        self.files.give(files.clone());
+        let read = cx.background_executor().spawn(async move { files.into_iter().map(|f| File::read(f.clone()).ok_or(f)).collect::<Vec<_>>() });
+        self._read = Some(cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |this, cx| {
+                for file in read {
+                    match file {
+                        Ok(file) => this.files.know(file),
+                        // It stays ticked: Enter mustn't be for another file.
+                        Err(gone) => this.error = Some(redact::text(&format!("{} can't be read", gone.display()))),
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for input in [&self.input, &self.pages] {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        (self.filter, self.selected) = (Filter::All, 0);
-        self.ticked.clear();
+        self.filter = Filter::All;
+        self._read = None;
+        self.files.start_over();
+        self.files.ticked.clear();
         self.watch.update(cx, |w, cx| {
             w.clear(cx);
             w.forget_edits(cx);
@@ -278,81 +429,64 @@ impl Convert {
         self.input.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn find(&mut self, typing: bool, cx: &mut Context<Self>) {
-        let search = search(self.filter, &self.input.read(cx).value());
-        self._find = Some(cx.spawn(async move |this, cx| {
-            if typing {
-                cx.background_executor().timer(SETTLE).await;
-            }
-            let found = cx.background_executor().spawn(async move { everything::list(&search, FOUND) }).await;
-            let _ = this.update(cx, |this, cx| this.found(found, cx));
-        }));
-    }
-
-    fn found(&mut self, found: Result<Vec<Item>, String>, cx: &mut Context<Self>) {
-        self.looked = true;
-        let found = match found {
-            Ok(f) => f,
-            Err(e) => {
-                self.error = Some(crate::base::redact::text(&e));
-                return cx.notify();
-            }
-        };
-        let was = self.items.get(self.selected).map(|i| i.id.clone());
-        let others = self.ticked.iter().filter(|t| !found.iter().any(|f| f.id == t.id)).cloned();
-        self.items = others.chain(found.iter().cloned()).collect();
-        self.selected = was.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
-        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
-        self.look(cx);
+    /// `typing`: more letters may come.
+    fn find(&mut self, typing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        self._find = Some(self.browse(text, kinds(self.filter), typing, window, cx));
+        if self.session.is_stale() {
+            self.files.cursor.follow();
+        }
         cx.notify();
     }
 
-    fn path(item: &Item) -> PathBuf {
-        everything::path_of(item)
+    fn show(&mut self, Show { rows, fresh, .. }: Show, cx: &mut Context<Self>) {
+        let sources = self.session.sources();
+        let found: Vec<File> = rows.into_iter().filter_map(|row| File::found(row, sources)).collect();
+        // Those there already are as good, if this time they couldn't be asked for.
+        if fresh || !found.is_empty() || self.session.says().is_empty() {
+            self.files.show(found);
+            self.reveal();
+            self.look(cx);
+        }
+        cx.notify();
     }
 
-    /// The ticked files, else the selected one.
-    fn targets(&self) -> Vec<PathBuf> {
-        if self.ticked.is_empty() { self.items.get(self.selected).map(Self::path).into_iter().collect() } else { self.ticked.iter().map(Self::path).collect() }
+    fn reveal(&self) {
+        if let Some(ix) = self.files.cursor.index() {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Moves the selection, if there is any.
+    fn go_to(&mut self, to: impl FnOnce(&mut Files) -> bool, cx: &mut Context<Self>) {
+        if !to(&mut self.files) {
+            return;
+        }
+        self.session.chose();
+        self.error = None;
+        self.reveal();
+        self.look(cx);
+        cx.notify();
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.items.is_empty() {
-            return;
-        }
-        self.selected = ix.min(self.items.len() - 1);
-        self.error = None;
-        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
-        self.look(cx);
-        cx.notify();
+        self.go_to(|f| f.select(ix), cx);
     }
 
     fn tick(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(item) = self.items.get(ix).cloned() else { return };
-        match self.ticked.iter().position(|t| t.id == item.id) {
-            Some(i) => {
-                self.ticked.remove(i);
-            }
-            None => self.ticked.push(item),
-        }
+        self.files.tick(ix);
         self.select(ix, cx);
     }
 
     /// Shift+click: ticks all from the selected one to this.
     fn tick_to(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let from = self.selected;
-        let range: Vec<usize> = if from <= ix { (from..=ix).collect() } else { (ix..=from).rev().collect() };
-        for i in range {
-            if let Some(item) = self.items.get(i).filter(|i| !self.ticked.iter().any(|t| t.id == i.id)) {
-                self.ticked.push(item.clone());
-            }
-        }
+        self.files.tick_to(ix);
         self.select(ix, cx);
     }
 
     /// Shows the selected file.
     fn look(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.items.get(self.selected).map(Self::path) else {
+        let Some(path) = self.files.selected().cloned() else {
             self._look = None;
             return self.watch.update(cx, |w, cx| w.clear(cx));
         };
@@ -382,11 +516,10 @@ impl Convert {
         }));
     }
 
-    fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+    fn set_filter(&mut self, filter: Filter, window: &mut Window, cx: &mut Context<Self>) {
         self.filter = filter;
-        self.selected = 0;
-        self.find(false, cx);
-        cx.notify();
+        self.files.start_over();
+        self.find(false, window, cx);
     }
 
     fn choice(&self, kind: Kind) -> &(Kind, Choice, Boxes) {
@@ -444,25 +577,29 @@ impl Convert {
         let m = &ks.modifiers;
         let number = self.typing_a_number(window, cx);
         match ks.key.as_str() {
-            "enter" if !m.modified() => self.go(cx),
+            "enter" if !m.modified() => self.enter(number, window, cx),
             "escape" if number => self.focus(window, cx),
             _ if number => return,
-            "space" if m.control => self.tick(self.selected, cx),
-            "down" => self.select(self.selected + 1, cx),
-            "up" => self.select(self.selected.saturating_sub(1), cx),
-            "pagedown" => self.select(self.selected + PAGE, cx),
-            "pageup" => self.select(self.selected.saturating_sub(PAGE), cx),
+            "space" if m.control => {
+                if let Some(ix) = self.files.cursor.index() {
+                    self.tick(ix, cx);
+                }
+            }
+            "down" => self.go_to(|f| f.cursor.move_by(1), cx),
+            "up" => self.go_to(|f| f.cursor.move_by(-1), cx),
+            "pagedown" => self.go_to(|f| f.cursor.page(1, PAGE), cx),
+            "pageup" => self.go_to(|f| f.cursor.page(-1, PAGE), cx),
             "tab" => {
                 let at = FILTERS.iter().position(|f| f.0 == self.filter).unwrap_or(0);
-                self.set_filter(FILTERS[(at + 1) % FILTERS.len()].0, cx);
+                self.set_filter(FILTERS[(at + 1) % FILTERS.len()].0, window, cx);
             }
             // The first Esc clears, the next ones untick and close.
             "escape" if !self.input.read(cx).value().is_empty() => {
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.find(false, cx);
+                self.find(false, window, cx);
             }
-            "escape" if !self.ticked.is_empty() => {
-                self.ticked.clear();
+            "escape" if !self.files.ticked.is_empty() => {
+                self.files.ticked.clear();
                 cx.notify();
             }
             "escape" => super::hide(),
@@ -473,7 +610,7 @@ impl Convert {
 
     /// What Convert would ask for.
     fn request(&self, cx: &App) -> Result<Request, String> {
-        let files = self.targets();
+        let files = self.files.targets();
         let kind = together(files.iter().filter_map(|f| what(f))).ok_or(if files.is_empty() { "Nothing to convert" } else { "These can't be converted together" })?;
         let What::Media(kind) = kind else {
             if files.len() > 1 {
@@ -496,6 +633,13 @@ impl Convert {
         Ok(Request::Files(jobs.collect()))
     }
 
+    /// Enter, which may come before the files that were typed for: then it waits,
+    /// unless the user chose what's there. `number`: that's typed for what shows.
+    fn enter(&mut self, number: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let step = self.session.enter((), number || self.files.is_chosen());
+        self.step(step, window, cx);
+    }
+
     fn go(&mut self, cx: &mut Context<Self>) {
         match self.request(cx).and_then(|r| ask_tray(&r)) {
             Ok(()) => {
@@ -503,16 +647,16 @@ impl Convert {
                 super::hide();
             }
             Err(e) => {
-                self.error = Some(crate::base::redact::text(&e));
+                self.error = Some(redact::text(&e));
                 cx.notify();
             }
         }
     }
 
     fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.items.get(ix) else { return div().into_any_element() };
+        let Some(file) = self.files.all.get(ix) else { return div().into_any_element() };
         let (primary, on_primary, border) = (cx.theme().primary, cx.theme().primary_foreground, cx.theme().border);
-        let place = self.ticked.iter().position(|t| t.id == item.id);
+        let place = self.files.place(&file.path);
         let tick = div()
             .id(("tick", ix))
             .size(px(18.))
@@ -532,10 +676,10 @@ impl Convert {
                 this.focus(window, cx);
                 cx.stop_propagation();
             }));
-        let row = chrome::row(ix == self.selected, cx)
+        let row = chrome::row(self.files.cursor.index() == Some(ix), cx)
             .id(ix)
             .child(tick)
-            .child(super::views::row(&item.clone().into(), cx))
+            .child(super::views::row(&file.row, cx))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 match ev.modifiers() {
                     m if m.control => this.tick(ix, cx),
@@ -584,7 +728,7 @@ impl Convert {
     }
 
     fn panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let files = self.targets();
+        let files = self.files.targets();
         let first = files.first()?;
         let kind = together(files.iter().filter_map(|f| what(f)));
         let muted = cx.theme().muted_foreground;
@@ -595,7 +739,7 @@ impl Convert {
             Some(What::Pdf) => {
                 let pages = match self.count.as_ref().filter(|c| c.0 == *first) {
                     Some((_, Ok(n))) => format!("{n} page{}. Tick more PDFs to combine them.", if *n == 1 { "" } else { "s" }),
-                    Some((_, Err(e))) => crate::base::redact::text(e),
+                    Some((_, Err(e))) => redact::text(e),
                     None => String::new(),
                 };
                 let each = "Empty: each page on its own.";
@@ -647,18 +791,50 @@ fn field(input: &Entity<InputState>, unit: &'static str, on: bool, cx: &App) -> 
     h_flex().gap_1().items_center().child(div().w(px(42.)).rounded(px(6.)).when(on, |d| d.bg(theme.primary.opacity(0.18))).child(Input::new(input).xsmall())).child(div().text_color(theme.muted_foreground).child(unit)).into_any_element()
 }
 
+impl Searcher for Convert {
+    type Press = ();
+
+    fn session(&mut self) -> &mut Session<()> {
+        &mut self.session
+    }
+
+    fn step(&mut self, Step { show, act }: Step<()>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(show) = show {
+            self.show(show, cx);
+        }
+        // With nothing to convert, as there's no asking for files: what would help.
+        if act.is_some() && (!self.files.targets().is_empty() || !self.mend(window, cx)) {
+            self.go(cx);
+        }
+    }
+
+    fn mended(&mut self, result: Result<After, Problem>, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(After::Stay) => {}
+            Ok(_) => self.find(false, window, cx),
+            Err(e) => self.error = Some(redact::text(&e.text)),
+        }
+    }
+}
+
 impl Render for Convert {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let list = uniform_list("files", self.items.len(), move |range, _, cx| {
+        let list = uniform_list("files", self.files.all.len(), move |range, _, cx| {
             let rows = this.update(cx, |this, cx| range.map(|ix| this.row(ix, cx)).collect());
             rows.unwrap_or_default()
         })
         .track_scroll(&self.scroll)
         .size_full();
-        let list = match (self.items.is_empty(), self.looked) {
-            (true, looked) => chrome::message("refresh-cw", if looked { "No files" } else { "Finding files" }, cx).into_any_element(),
-            _ => div().size_full().py(px(LIST_PAD)).child(list).into_any_element(),
+        let mut warning = Some(self.session.says()).filter(|s| !s.is_empty()).map(|s| redact::text(&s.join(" · ")));
+        let list = if !self.files.all.is_empty() {
+            div().size_full().py(px(LIST_PAD)).child(list).into_any_element()
+        } else if self.session.is_searching() {
+            chrome::message("refresh-cw", "Finding files", cx).into_any_element()
+        } else if let Some(why) = warning.take() {
+            chrome::message("triangle-alert", why, cx).into_any_element()
+        } else {
+            chrome::message("refresh-cw", "No files", cx).into_any_element()
         };
         let filters = FILTERS.map(|(f, name)| {
             let on = f == self.filter;
@@ -673,13 +849,15 @@ impl Render for Convert {
                 .when(!on, |d| d.text_color(theme.muted_foreground).hover(|s| s.bg(theme.accent.opacity(0.5))))
                 .child(name)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_filter(f, cx);
+                    this.set_filter(f, window, cx);
                     this.focus(window, cx);
                 }))
         });
         let panel = self.panel(cx);
         let hint = |keys: &'static str, what: &'static str| h_flex().gap_1().child(div().text_color(cx.theme().foreground).child(keys)).child(what);
         let hints = vec![hint("Enter", "Convert"), hint("Ctrl+Space", "Tick"), hint("Tab", "Next type")];
+        let Bottom { says, hints: keys, fix } = bottom(&self.session, self.error.clone(), warning, false);
+        let fix = fix.map(|fix| self.fix_button(fix, cx));
         chrome::frame(cx)
             .child(chrome::header("refresh-cw", &self.input, vec![], cx))
             .child(chrome::line(cx))
@@ -687,39 +865,17 @@ impl Render for Convert {
             .child(chrome::line(cx))
             .child(chrome::body(list, panel, cx))
             .child(chrome::line(cx))
-            .child(chrome::footer(self.error.as_deref(), hints, cx))
+            .child(chrome::footer(says.as_deref(), if keys { hints } else { vec![] }, cx).children(fix))
     }
 }
 
 #[cfg(test)]
 pub mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{megabytes, search, together, what, Filter, Kind, What};
-    use std::path::Path;
-
-    /// How long the lists take. Run: cargo test lists_in_time -- --ignored --nocapture
-    #[test]
-    #[ignore = "asks Everything"]
-    fn lists_in_time() {
-        use crate::spotlight::sources::everything::list;
-        let time = |s: &str| {
-            let t = std::time::Instant::now();
-            let n = list(s, 200).map(|l| l.len());
-            println!("{:>5} ms {n:?} {}", t.elapsed().as_millis(), &s[s.find('!').unwrap_or(0)..]);
-        };
-        for (f, _) in super::FILTERS {
-            time(&search(f, ""));
-        }
-        time(&search(Filter::All, "a"));
-        time(&search(Filter::All, "clip"));
-        let all = search(Filter::All, "");
-        let ext = &all[..all.find(" !").unwrap()];
-        time(ext);
-        time(&format!("{ext} !\"\\AppData\\\""));
-        time(&format!("{ext} !path:AppData"));
-        time(&format!("dm:last90days {all}"));
-        time(&format!("dm:last90days {ext}"));
-    }
+    use super::{kinds, megabytes, takes, together, what, File, Files, Filter, Kind, What, FILTERS};
+    use crate::search::fake::Fake;
+    use crate::search::registry::Sources;
+    use std::path::{Path, PathBuf};
 
     /// Pictures of the mode in a window off the screen, that never gets the
     /// focus. SHOTS is where to; FILES the files to show, split by `|`.
@@ -761,7 +917,7 @@ pub mod tests {
                 for (n, f) in files.iter().enumerate() {
                     let f = f.clone();
                     let _ = handle.update(cx, |_, window, cx| c.update(cx, |c, cx| {
-                        c.give(f);
+                        c.give(vec![f]);
                         c.opened(window, cx);
                     }));
                     wait(2500).await;
@@ -826,10 +982,130 @@ pub mod tests {
         assert_eq!(all(&["a.txt"]), None);
     }
 
+    /// Each file that's listed can be converted, and is under its own filter.
     #[test]
-    fn searches_for_files_of_a_kind() {
-        assert!(search(Filter::Pdfs, "").starts_with("ext:pdf !"));
-        assert!(search(Filter::Images, " cat | dog ").ends_with(" <cat | dog>"));
+    fn the_filters_are_for_what_can_be_converted() {
+        let of = |filter| kinds(filter).extensions().iter().map(|e| what(Path::new(&format!("a.{e}"))).unwrap()).collect::<Vec<_>>();
+        for (filter, is) in [(Filter::Videos, What::Media(Kind::Video)), (Filter::Images, What::Media(Kind::Image)), (Filter::Sound, What::Media(Kind::Sound)), (Filter::Pdfs, What::Pdf)] {
+            assert!(of(filter).into_iter().all(|w| w == is));
+        }
+        let some = FILTERS.iter().filter(|f| f.0 != Filter::All).map(|f| of(f.0).len()).sum::<usize>();
+        assert_eq!(of(Filter::All).len(), some);
+        assert!(takes(Path::new("a.PDF")) && !takes(Path::new("a.txt")) && !takes(Path::new("pdf")));
+    }
+
+    #[test]
+    fn megabytes_are_short() {
         assert_eq!((megabytes(10_000_000), megabytes(2_500_000)), ("10".into(), "2.5".into()));
+    }
+
+    // -------------------------------------------------------------- the list ----
+
+    fn found(names: &[&str]) -> Vec<File> {
+        names.iter().map(|n| File::named(n.into())).collect()
+    }
+
+    fn names(files: &[File]) -> Vec<String> {
+        files.iter().map(|f| f.path.display().to_string()).collect()
+    }
+
+    fn selected(f: &Files) -> &str {
+        f.selected().unwrap().to_str().unwrap()
+    }
+
+    #[test]
+    fn ticked_files_stay_above_the_ones_that_are_found_next() {
+        let mut f = Files::new();
+        f.show(found(&["a", "b", "c"]));
+        assert_eq!(f.targets(), [PathBuf::from("a")]);
+        for ix in [2, 1] {
+            f.tick(ix);
+            f.select(ix);
+        }
+        f.show(found(&["x", "b"]));
+        assert_eq!((names(&f.all), names(&f.ticked), selected(&f)), (vec!["c".to_string(), "x".into(), "b".into()], vec!["c".to_string(), "b".into()], "b"));
+        // As a PDF is put together: in the order they were ticked.
+        assert_eq!(f.targets(), [PathBuf::from("c"), PathBuf::from("b")]);
+        f.tick(0);
+        assert_eq!(names(&f.ticked), ["b"]);
+        f.show(found(&["y"])); // the selected one is still there
+        assert_eq!((names(&f.all), selected(&f)), (vec!["b".to_string(), "y".into()], "b"));
+    }
+
+    #[test]
+    fn a_range_is_ticked_from_the_selected_one() {
+        let mut f = Files::new();
+        f.show(found(&["a", "b", "c", "d"]));
+        f.select(2);
+        f.tick(1);
+        f.tick_to(0);
+        assert_eq!(names(&f.ticked), ["b", "c", "a"]);
+        f.tick_to(3);
+        assert_eq!(names(&f.ticked), ["b", "c", "a", "d"]);
+        f.tick_to(9);
+        assert_eq!(f.ticked.len(), 4);
+        Files::new().tick_to(0); // nothing there
+    }
+
+    /// Enter waits for the files that are looked for, unless it's for these.
+    #[test]
+    fn only_a_choice_of_the_user_counts_while_others_are_looked_for() {
+        let mut f = Files::new();
+        f.show(found(&["a", "b"]));
+        assert!(!f.is_chosen());
+        f.cursor.move_by(1);
+        assert!(f.is_chosen());
+        f.start_over(); // another filter
+        assert!(!f.is_chosen() && selected(&f) == "a");
+        f.tick(1);
+        assert!(f.is_chosen());
+        f.show(found(&["z"]));
+        assert!(f.is_chosen()); // the ticked one is still meant
+    }
+
+    /// They're there at once, in the order they came, before the disk is asked.
+    #[test]
+    fn given_files_are_ticked_by_their_names() {
+        let mut f = Files::new();
+        f.show(found(&["old"]));
+        f.tick(0);
+        f.give([r"C:\none\b.pdf", r"C:\none\a.pdf", r"C:\none\b.pdf"].map(PathBuf::from));
+        assert_eq!((names(&f.ticked), names(&f.all)), (vec![r"C:\none\b.pdf".to_string(), r"C:\none\a.pdf".into()], names(&f.ticked)));
+        assert_eq!((selected(&f), f.is_chosen()), (r"C:\none\b.pdf", true));
+        let row = &f.all[0].row;
+        assert_eq!((row.title.as_str(), row.subtitle.as_str(), row.detail.as_str()), ("b.pdf", r"C:\none", ""));
+        assert!(File::read(r"C:\none\b.pdf".into()).is_none());
+    }
+
+    #[test]
+    fn what_is_read_of_a_given_file_is_shown_and_ticks_nothing() {
+        let (file, folder) = (PathBuf::from("Cargo.toml"), PathBuf::from("src"));
+        let mut f = Files::new();
+        f.give([file.clone(), folder.clone()]);
+        f.tick(1);
+        f.know(File::read(file.clone()).unwrap());
+        assert!(!f.all[0].row.detail.is_empty() && !f.ticked[0].row.detail.is_empty());
+        assert!(matches!(&f.all[0].row.icon, Some(super::Icon::File { modified: Some(_), .. })));
+        assert_eq!(names(&f.ticked), ["Cargo.toml"]);
+        f.ticked.clear(); // meanwhile
+        f.know(File::read(file).unwrap());
+        assert!(f.ticked.is_empty() && File::read(folder).is_none());
+    }
+
+    #[test]
+    fn a_found_file_is_where_its_source_says() {
+        let rows = |sources: &Sources| crate::search::fake::items("files", &["a.mp4", "b.png"]).into_iter().filter_map(|i| File::found(i.into(), sources)).collect::<Vec<_>>();
+        assert_eq!(names(&rows(&Sources::new([Fake::new("files").browses().source()]))), ["a.mp4", "b.png"]);
+        assert!(rows(&Sources::new([Fake::new("files").source()])).is_empty());
+    }
+
+    /// Asking for files, and reading them, is for worker threads.
+    #[test]
+    fn the_window_s_thread_never_reads_a_file() {
+        let code = include_str!("convert.rs").split("mod tests {").next().unwrap();
+        for (reads, at) in [("std::fs::", 1), ("File::read(", 1), ("sources::", 0), (".resolve(", 0), (".exists(", 0), (".is_file(", 0)] {
+            assert_eq!(code.matches(reads).count(), at, "{reads}");
+        }
+        assert!(code.contains("background_executor().spawn(async move { files.into_iter().map(|f| File::read("));
     }
 }

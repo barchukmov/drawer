@@ -14,12 +14,8 @@ const NAMES: &[&str] = &["\"everything\"", "\"apps\"", "\"texts\"", "\"patterns\
 /// the commands, which are in the user's files by these names.
 const OWNERS: &[&str] = &["spotlight/sources/", "features/saved.rs", "features/saved/", "core/registry.rs"];
 
-/// Who still uses one source itself. This may only shrink.
-#[rustfmt::skip]
-const USERS: &[(&str, &str)] = &[
-    // Convert lists files of its own, from Everything.
-    ("spotlight/convert.rs", "everything"),
-];
+/// Who still uses one source itself: nobody, and it stays so.
+const USERS: &[(&str, &str)] = &[];
 
 fn is_name(c: char) -> bool {
     c.is_alphanumeric() || c == '_'

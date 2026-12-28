@@ -6,7 +6,7 @@
 //! until every source has something, for `HOLD` at most. A slow source has a
 //! cheaper `first` answer for that; the rest of its results join later.
 
-use super::item::{Item, Query};
+use super::item::{Item, Kinds, Query};
 use super::rank::{Ranked, Ranker};
 use super::registry::Sources;
 use super::source::{Answer, Unanswered};
@@ -26,6 +26,9 @@ const HOLD: Duration = Duration::from_millis(400);
 /// A slow source's whole search waits this long after the keystroke: once
 /// asked, Everything can't be stopped, and would hold up the next one's.
 const SETTLE: Duration = Duration::from_millis(200);
+/// The pause before files are listed. There's no first answer that would give the
+/// typing time to settle, so it's longer than [`DEBOUNCE`].
+const BROWSE_PAUSE: Duration = Duration::from_millis(120);
 
 /// A slot per source, empty until it has something.
 pub type Answers = Vec<Option<Answer>>;
@@ -97,6 +100,10 @@ pub struct Search<R> {
     sources: Sources,
     quick: Vec<bool>,
     text: String,
+    /// Only files of these kinds are asked for ([`Source::browse`](super::source::Source::browse)).
+    files: Option<Kinds>,
+    /// Before anyone is asked: something more may be typed.
+    pause: Duration,
     candidates: usize,
     cancel: Arc<AtomicBool>,
     bg: R,
@@ -133,6 +140,8 @@ impl<R: Runner> Search<R> {
             failed: Vec::new(),
             sources,
             text,
+            files: None,
+            pause: DEBOUNCE,
             candidates,
             cancel,
             bg,
@@ -142,16 +151,28 @@ impl<R: Runner> Search<R> {
         }
     }
 
+    /// The same for a list of files: each source that has any is asked once, as
+    /// there's no quicker answer to show meanwhile. `typing`: there may be more to
+    /// come.
+    pub fn browse(self, files: Kinds, typing: bool) -> Search<R> {
+        Search { files: Some(files), pause: if typing { BROWSE_PAUSE } else { Duration::ZERO }, ..self }
+    }
+
     /// Waits for the next change. None once it's over or cancelled.
     pub async fn next(&mut self) -> Option<Progress> {
         if !self.started {
             self.started = true;
-            self.bg.timer(DEBOUNCE).await;
+            self.bg.timer(self.pause).await;
             if self.cancel.load(Ordering::Relaxed) {
                 return None;
             }
             for (i, src) in self.sources.all().iter().cloned().enumerate() {
                 let query = Query { text: self.text.clone(), candidates: self.candidates };
+                if let Some(files) = self.files.clone() {
+                    let cancel = self.cancel.clone();
+                    self.running.push(self.bg.spawn(async move { Event::Answer(i, src.browse(&query, &files, &cancel).unwrap_or_else(|| Ok(Vec::new()))) }));
+                    continue;
+                }
                 // An earlier search narrowed down will do to show until the
                 // real answer comes, unless nothing is left of it.
                 self.answers[i] = src.provisional(&query).filter(|items| !items.is_empty()).map(Ok);
@@ -256,7 +277,7 @@ mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::{candidates, merge, progress, sure, Answer, Answers, Outcome, Progress, Search};
     use crate::search::fake::{item, items, Clock, Fake};
-    use crate::search::item::{Item, SourceName};
+    use crate::search::item::{Item, Kinds, SourceName};
     use crate::search::rank::{Ranked, Ranker as _, Relevance};
     use crate::search::registry::{Registry, Sources};
     use crate::search::source::Weight;
@@ -386,6 +407,32 @@ mod tests {
         let found = merge("zed", [&brought], &s, &Relevance, 9, |_| true);
         assert_eq!(found.items.iter().map(|r| (&*r.source, r.weight)).collect::<Vec<_>>(), [("apps", Weight::Launch), ("files", Weight::Ordinary), ("gone", Weight::Ordinary)]);
         assert!(sure(&found.items));
+    }
+
+    // ----------------------------------------------------------- lists of files ----
+
+    /// Everyone has files here, and the source of files only is asked for them,
+    /// once: at once, or when the typing has paused.
+    #[test]
+    fn files_are_asked_of_those_that_have_some() {
+        for (typing, at_ms) in [(false, 0), (true, 120)] {
+            let clock = Clock::default();
+            let all = [apps().on(&clock), files().browses().provisional(&["notes old.txt"]).first(100, Some(&["x"])).takes(150).on(&clock)];
+            let search = Search::new(sources(all), "notes".into(), 9, Arc::default(), clock.clone()).browse(Kinds::new(["txt"]), typing);
+            let mut found = Vec::new();
+            clock.follow(search, |ms, p, answers| found.push((ms, p.done, answers.iter().flatten().flatten().flatten().count())));
+            assert_eq!(asked(&clock), [at(at_ms, "files browse")]);
+            assert_eq!((found.first().unwrap().2, *found.last().unwrap()), (0, (at_ms + 150, true, 2)));
+        }
+    }
+
+    #[test]
+    fn a_list_of_files_replaced_within_the_pause_never_starts() {
+        let (clock, cancel) = (Clock::default(), Arc::new(AtomicBool::new(false)));
+        let search = Search::new(sources([files().browses().on(&clock)]), "n".into(), 9, cancel.clone(), clock.clone()).browse(Kinds::new(["txt"]), true);
+        clock.at(119, move || cancel.store(true, Ordering::Relaxed));
+        clock.follow(search, |_, _, _| panic!());
+        assert!(asked(&clock).is_empty());
     }
 
     // -------------------------------------------------------- which there are ----

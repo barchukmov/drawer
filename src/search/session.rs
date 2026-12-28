@@ -1,6 +1,7 @@
 //! One search box and what it found, as its window sees it: which query is in
 //! it, which one the rows are for, and an Enter that came before the right rows.
-//! The search bar and the item picker of Settings each have one.
+//! The search bar, the item picker of Settings and the list of files to convert
+//! each have one.
 //!
 //! It draws nothing and waits for nothing. A window tells it what happened
 //! ([`search`](Session::search), [`arrived`](Session::arrived),
@@ -14,8 +15,8 @@
 //! ([`chose`](Session::chose)): Enter is for that one then.
 
 use super::engine::{self, Answers, Outcome, Progress, Runner};
-use super::item::Item;
-use super::rank::{Ranked, Ranker as _, Relevance};
+use super::item::{Item, Kinds};
+use super::rank::{AsFound, Ranked, Ranker, Relevance};
 use super::registry::Sources;
 use super::source::Unanswered;
 use crate::core::commands::{Act, Offer};
@@ -38,6 +39,14 @@ pub enum Eligible {
     Lasting(fn(&str) -> bool),
 }
 
+/// What the sources are asked.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Question {
+    text: String,
+    /// Only files of these kinds, as they come ([`Session::browse`]).
+    files: Option<Kinds>,
+}
+
 /// `W`: what was asked of the top result before it was there; the key's command,
 /// say.
 pub struct Session<W> {
@@ -46,7 +55,7 @@ pub struct Session<W> {
     /// Of the last search. What an earlier one finds is dropped, also if that was
     /// for the same text.
     id: u64,
-    query: String,
+    question: Question,
     cancel: Arc<AtomicBool>,
     searching: bool,
     /// Found, but some sources haven't answered and it may change yet.
@@ -56,7 +65,7 @@ pub struct Session<W> {
     changed: bool,
 
     // Of the rows that are shown.
-    shown_for: String,
+    shown_for: Question,
     /// There may be more of them.
     partial: bool,
     sources: Sources,
@@ -68,7 +77,9 @@ pub struct Session<W> {
 /// A search to do ([`Asked::run`]).
 pub struct Asked {
     id: u64,
-    text: String,
+    question: Question,
+    /// Something more may be typed.
+    typing: bool,
     visible: usize,
     eligible: Eligible,
     cancel: Arc<AtomicBool>,
@@ -117,13 +128,13 @@ impl<W> Session<W> {
             visible,
             eligible,
             id: 0,
-            query: String::new(),
+            question: Question::default(),
             cancel: Arc::default(),
             searching: false,
             held: None,
             enter: None,
             changed: false,
-            shown_for: String::new(),
+            shown_for: Question::default(),
             partial: false,
             sources: Sources::default(),
             unanswered: Vec::new(),
@@ -136,17 +147,32 @@ impl<W> Session<W> {
     /// This is in the box now, or it's to be searched for once more. The one under
     /// way is over. With nothing in the box there's no search, and no rows.
     pub fn search(&mut self, text: String) -> (Step<W>, Option<Asked>) {
-        self.stop();
-        self.query = text;
-        self.changed = false;
-        if self.query.trim().is_empty() {
+        self.ask(Question { text, files: None });
+        if self.question.text.trim().is_empty() {
             let nothing = Found { id: self.id, sources: Sources::default(), outcome: Outcome::empty(), progress: Progress { show: true, quick: true, done: true }, bias: Arc::default() };
             return (self.show(nothing), None);
         }
+        (Step::nothing(), Some(self.begin(true)))
+    }
+
+    /// The same for a window that lists files of some `kinds`: newest first, and
+    /// with nothing in the box, too. `typing`: the text just changed, so more may
+    /// come; else they're looked for at once.
+    pub fn browse(&mut self, text: String, kinds: Kinds, typing: bool) -> Asked {
+        self.ask(Question { text, files: Some(kinds) });
+        self.begin(typing)
+    }
+
+    fn ask(&mut self, question: Question) {
+        self.stop();
+        self.question = question;
+        self.changed = false;
+    }
+
+    fn begin(&mut self, typing: bool) -> Asked {
         self.searching = true;
         self.cancel = Arc::default();
-        let asked = Asked { id: self.id, text: self.query.clone(), visible: self.visible, eligible: self.eligible, cancel: self.cancel.clone() };
-        (Step::nothing(), Some(asked))
+        Asked { id: self.id, question: self.question.clone(), typing, visible: self.visible, eligible: self.eligible, cancel: self.cancel.clone() }
     }
 
     /// Shows what was found, or holds it until the slower sources answer.
@@ -218,17 +244,18 @@ impl<W> Session<W> {
 
     /// What was last searched for.
     pub fn query(&self) -> &str {
-        &self.query
+        &self.question.text
     }
 
     /// What the rows are for.
     pub fn shown_for(&self) -> &str {
-        &self.shown_for
+        &self.shown_for.text
     }
 
-    /// Whether the rows are for another query than the one in the box.
+    /// Whether the rows are for another query than the one in the box, or for other
+    /// kinds of files.
     pub fn is_stale(&self) -> bool {
-        self.query != self.shown_for
+        self.question != self.shown_for
     }
 
     /// Whether more is to come for what's in the box.
@@ -238,7 +265,7 @@ impl<W> Session<W> {
 
     /// Whether there are no more rows than those shown, if any was asked for.
     pub fn is_all(&self) -> bool {
-        !self.partial && !self.shown_for.trim().is_empty()
+        !self.partial && (self.shown_for.files.is_some() || !self.shown_for.text.trim().is_empty())
     }
 
     /// Those that found the rows shown. They open them, and offer what can be done
@@ -267,7 +294,7 @@ impl<W> Session<W> {
         let ready = found.progress.done || found.is_sure();
         let fresh = self.is_stale();
         self.held = None;
-        self.shown_for.clone_from(&self.query);
+        self.shown_for.clone_from(&self.question);
         self.partial = !found.progress.done;
         self.sources = found.sources;
         self.unanswered = found.outcome.errors;
@@ -317,7 +344,13 @@ impl Asked {
         let (mut search, sources, mut looked) = match stage {
             Stage::Begins(open) => {
                 let sources = open();
-                (engine::Search::new(sources.clone(), self.text.clone(), engine::candidates(self.visible), self.cancel.clone(), bg), sources, LookedUp::new())
+                let search = |candidates| engine::Search::new(sources.clone(), self.question.text.clone(), candidates, self.cancel.clone(), bg);
+                let search = match &self.question.files {
+                    None => search(engine::candidates(self.visible)),
+                    // They come in order, and only of those kinds: no more than are shown.
+                    Some(kinds) => search(self.visible).browse(kinds.clone(), self.typing),
+                };
+                (search, sources, LookedUp::new())
             }
             Stage::Runs(search, sources, looked) => (search, sources, looked),
         };
@@ -341,7 +374,10 @@ impl Asked {
     /// The best of what the sources answered so far that can be used.
     fn best(&self, answered: &Answers, sources: &Sources, looked: &mut LookedUp) -> Outcome {
         let looked = RefCell::new(looked);
+        let kinds = self.question.files.as_ref();
+        let is_one = |i: &Item| kinds.is_none_or(|kinds| sources.preview(i).is_some_and(|f| !f.is_dir && kinds.has(&f.path)));
         let wanted = |i: &Item| match self.eligible {
+            _ if !is_one(i) => false,
             Eligible::All => true,
             Eligible::Lasting(accept) => {
                 if self.cancel.load(Ordering::Relaxed) || !accept(&i.id) {
@@ -350,7 +386,8 @@ impl Asked {
                 *looked.borrow_mut().entry(i.id.clone()).or_insert_with(|| sources.is_lasting(i))
             }
         };
-        engine::merge(&self.text, answered.iter().flatten(), sources, &Relevance, self.visible, wanted)
+        let ranker: &dyn Ranker = if kinds.is_some() { &AsFound } else { &Relevance };
+        engine::merge(&self.question.text, answered.iter().flatten(), sources, ranker, self.visible, wanted)
     }
 }
 
@@ -368,6 +405,7 @@ mod tests {
     use crate::core::commands::{Act, After, Offer};
     use crate::core::cursor::{Cursor, Policy};
     use crate::search::fake::{commands, Clock, Fake};
+    use crate::search::item::Kinds;
     use crate::search::registry::Sources;
     use crate::search::source::{Unanswered, Weight, OPEN};
     use futures::StreamExt as _;
@@ -681,6 +719,66 @@ mod tests {
         let sources = w.sources.clone();
         let found = asked.best(&vec![Some(Ok(crate::search::fake::items("files", &["a1", "a2"])))], &sources, &mut Default::default());
         assert!(found.items.is_empty() && looked.lock().unwrap().is_empty());
+    }
+
+    // --------------------------------------------------------- lists of files ----
+
+    fn texts() -> Kinds {
+        Kinds::new(["txt", "md"])
+    }
+
+    /// In the order they come, whatever their names, and only files of the kinds
+    /// that were asked for.
+    #[test]
+    fn with_nothing_typed_the_files_are_listed_as_they_come() {
+        let listed = Fake::new("files").finds(&["z.txt", "folder", "a.png", "a.MD", "b.txt"]).browses().takes(150);
+        let mut w = Window::new(&Clock::default(), vec![apps(), listed]);
+        assert!(!w.session.is_stale());
+        for (text, typing) in [("", false), ("a", true)] {
+            let asked = w.session.browse(text.into(), texts(), typing);
+            assert!(w.session.is_stale() && w.session.is_searching());
+            w.follow(Some(asked), |_| {});
+            assert_eq!(w.titles, ["z.txt", "a.MD", "b.txt"]);
+            assert!(w.session.is_all() && !w.session.is_searching() && w.session.query() == text);
+        }
+        assert_eq!(w.shown.iter().map(|s| s.0).collect::<Vec<_>>(), [150, 150 + 120 + 150]);
+        assert_eq!(w.clock.asked().iter().filter(|(_, what)| what != "files browse").count(), 0);
+    }
+
+    /// The text is the same, and yet the rows are for something else.
+    #[test]
+    fn enter_waits_for_the_files_of_another_kind() {
+        let mut w = Window::new(&Clock::default(), vec![Fake::new("files").finds(&["a.txt", "b.png"]).browses().takes(50)]);
+        let asked = w.session.browse(String::new(), texts(), false);
+        w.follow(Some(asked), |_| {});
+        let asked = w.session.browse(String::new(), Kinds::new(["png"]), false);
+        w.cursor.follow();
+        w.enter();
+        assert!(w.opened.is_empty());
+        w.follow(Some(asked), |_| {});
+        assert_eq!(w.opened, [(100, "enter", Some("b.png".into()))]);
+        // The same again, as when the window opens: those there are still right.
+        w.session.browse(String::new(), Kinds::new(["png"]), false);
+        assert!(!w.session.is_stale());
+        w.enter();
+        assert_eq!(w.opened.len(), 2);
+    }
+
+    #[test]
+    fn a_list_that_was_replaced_never_shows() {
+        let mut w = Window::new(&Clock::default(), vec![Fake::new("files").finds(&["a.txt", "b.png"]).browses()]);
+        let asked = w.session.browse(String::new(), texts(), false);
+        let old = w.found(Some(asked));
+        w.session.browse(String::new(), Kinds::new(["png"]), false);
+        assert!(!old.is_empty() && old.into_iter().all(|f| w.session.arrived(f).show.is_none()));
+    }
+
+    #[test]
+    fn without_the_source_of_files_there_is_only_a_notice() {
+        let mut w = Window::new(&Clock::default(), vec![apps(), Fake::new("files").browses().fails(down())]);
+        let asked = w.session.browse(String::new(), texts(), false);
+        w.follow(Some(asked), |_| {});
+        assert!(w.titles.is_empty() && w.session.says() == ["It isn't running."] && w.session.fix().is_some());
     }
 
     // ------------------------------------------------------ what couldn't answer ----

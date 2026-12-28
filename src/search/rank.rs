@@ -128,6 +128,17 @@ impl Ranker for Relevance {
     }
 }
 
+/// As the sources have them, for a list of files: they're newest first, and that
+/// says more than their names. Nothing the user pinned, named or picked counts.
+pub struct AsFound;
+
+impl Ranker for AsFound {
+    fn rank(&self, _query: &str, items: &mut Vec<Ranked>) {
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|i| seen.insert(i.id.clone()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

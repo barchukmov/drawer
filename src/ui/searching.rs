@@ -1,10 +1,11 @@
 //! What a window with a search in it does the same as the others: it begins one
 //! (`search::session`), hears what's found, and helps a source that couldn't
-//! answer. The search bar and the item picker of Settings are the two.
+//! answer. The search bar, the item picker of Settings and Convert are those.
 
 use crate::base::notices::Problem;
 use crate::core::commands::{Act, After, Offer};
-use crate::search::session::{Session, Step};
+use crate::search::item::Kinds;
+use crate::search::session::{Asked, Session, Step};
 use crate::spotlight::{keys, sources};
 use futures::StreamExt as _;
 use gpui_kit::component::button::Button;
@@ -27,19 +28,14 @@ pub trait Searcher: Sized + 'static {
     fn find(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<()>> {
         let (step, asked) = self.session().search(text);
         self.step(step, window, cx);
-        let asked = asked?;
-        Some(cx.spawn_in(window, async move |this, cx| {
-            let mut found = asked.run(sources::now, cx.background_executor().clone());
-            while let Some(found) = found.next().await {
-                let heard = this.update_in(cx, |this, window, cx| {
-                    let step = this.session().arrived(found);
-                    this.step(step, window, cx);
-                });
-                if heard.is_err() {
-                    return; // the window is gone
-                }
-            }
-        }))
+        Some(hear(asked?, window, cx))
+    }
+
+    /// The same for files of some kinds ([`Session::browse`]).
+    #[must_use]
+    fn browse(&mut self, text: String, kinds: Kinds, typing: bool, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let asked = self.session().browse(text, kinds, typing);
+        hear(asked, window, cx)
     }
 
     /// Does what would help the source that couldn't answer (start its program,
@@ -66,6 +62,22 @@ pub trait Searcher: Sized + 'static {
         let button = button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| _ = this.mend(window, cx)));
         div().flex_shrink_0().on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()).child(button).into_any_element()
     }
+}
+
+/// Does a search, and tells its window what's found.
+fn hear<S: Searcher>(asked: Asked, window: &mut Window, cx: &mut Context<S>) -> Task<()> {
+    cx.spawn_in(window, async move |this, cx| {
+        let mut found = asked.run(sources::now, cx.background_executor().clone());
+        while let Some(found) = found.next().await {
+            let heard = this.update_in(cx, |this, window, cx| {
+                let step = this.session().arrived(found);
+                this.step(step, window, cx);
+            });
+            if heard.is_err() {
+                return; // the window is gone
+            }
+        }
+    })
 }
 
 /// What's under the results.
