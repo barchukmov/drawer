@@ -5,6 +5,7 @@
 //! removing rows, and change references without round-tripping any settings.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// Keep an absent optional file distinct from a present, empty one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,7 +46,6 @@ pub enum File {
 pub enum Error {
     InvalidAssignment(usize),
     Damaged(File, usize),
-    Collision(File, usize),
     UnknownId(File, usize),
     WrongMap,
     Changed(File),
@@ -53,6 +53,7 @@ pub enum Error {
 }
 
 struct Index<'a> {
+    assignments: &'a [(String, String)],
     first: HashMap<String, &'a str>,
     ids: HashSet<&'a str>,
 }
@@ -68,20 +69,24 @@ impl<'a> Index<'a> {
             // Match saved_texts::find, including its first match for duplicates.
             first.entry(name.to_lowercase()).or_insert(id.as_str());
         }
-        Ok(Self { first, ids })
+        Ok(Self { assignments, first, ids })
     }
 }
 
 /// Assignments are (legacy name, opaque id without the "saved:" prefix).
 /// Use the same assignments for every retry, including on already migrated files.
 pub fn migrate(assignments: &[(String, String)], input: Files<&[u8]>) -> Result<Migration, Error> {
+    rewrite(assignments, input, false)
+}
+
+fn rewrite(assignments: &[(String, String)], input: Files<&[u8]>, require_legacy: bool) -> Result<Migration, Error> {
     let index = Index::new(assignments)?;
     let mut missing = Missing::default();
-    let rewrite = |file, bytes, count| rewrite_file(file, bytes, assignments, &index, count);
+    let transform = |file, bytes, count| rewrite_file(file, bytes, &index, count, require_legacy);
     let files = Files {
-        ini: rewrite(File::Ini, input.ini, &mut missing.ini)?,
-        bias: input.bias.map(|b| rewrite(File::Bias, b, &mut missing.bias)).transpose()?,
-        history: input.history.map(|b| rewrite(File::History, b, &mut missing.history)).transpose()?,
+        ini: transform(File::Ini, input.ini, &mut missing.ini)?,
+        bias: input.bias.map(|b| transform(File::Bias, b, &mut missing.bias)).transpose()?,
+        history: input.history.map(|b| transform(File::History, b, &mut missing.history)).transpose()?,
     };
     Ok(Migration { files, missing })
 }
@@ -90,8 +95,8 @@ pub fn migrate(assignments: &[(String, String)], input: Files<&[u8]>) -> Result<
 /// Exact comparison also verifies the identity and position of every dangling
 /// reference. Reparse the result to check that all remaining targets are final.
 pub fn validate(assignments: &[(String, String)], backup: Files<&[u8]>, actual: Files<&[u8]>, missing: Missing) -> Result<(), Error> {
-    for source in [backup, actual] {
-        let expected = migrate(assignments, source)?;
+    for (source, require_legacy) in [(backup, true), (actual, false)] {
+        let expected = rewrite(assignments, source, require_legacy)?;
         let files = expected.files.as_bytes();
         if files.ini != actual.ini {
             return Err(Error::Changed(File::Ini));
@@ -117,12 +122,57 @@ enum Row<'a> {
 }
 
 enum Kind<'a> {
-    Shortcut(u32, u32),
-    Rank(&'a [u8]),
+    Rank(&'a [u8], u32),
+    PinOrBury,
     Other,
 }
 
-fn rewrite_file(file: File, bytes: &[u8], assignments: &[(String, String)], index: &Index, missing: &mut usize) -> Result<Vec<u8>, Error> {
+#[derive(PartialEq, Eq, Hash)]
+enum Key<'a> {
+    Rank(&'a [u8], &'a str),
+    // Keep the operation, source and title distinct, even for the same id.
+    Bias(&'a [u8], &'a str, &'a [u8]),
+}
+
+#[derive(Default)]
+struct Group {
+    first: usize,
+    rewritten: bool,
+    total: u32,
+    later: Vec<Range<usize>>,
+}
+
+// A rewritten row can come after several already-final rows. Wait until
+// we know the whole group before dropping any of them or changing a count.
+fn merge(out: Vec<u8>, groups: HashMap<Key<'_>, Group>) -> Vec<u8> {
+    let mut edits = Vec::new();
+    for (key, group) in groups {
+        if !group.rewritten || group.later.is_empty() {
+            continue;
+        }
+        if let Key::Rank(..) = key {
+            // The first tab ends the count, regardless of its original width.
+            let width = out[group.first..].iter().take_while(|&&b| b != b'\t').count();
+            edits.push((group.first..group.first + width, group.total.to_string()));
+        }
+        edits.extend(group.later.into_iter().map(|row| (row, String::new())));
+    }
+    if edits.is_empty() {
+        return out;
+    }
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let mut merged = Vec::with_capacity(out.len());
+    let mut pos = 0;
+    for (span, replacement) in edits {
+        merged.extend_from_slice(&out[pos..span.start]);
+        merged.extend_from_slice(replacement.as_bytes());
+        pos = span.end;
+    }
+    merged.extend_from_slice(&out[pos..]);
+    merged
+}
+
+fn rewrite_file(file: File, bytes: &[u8], index: &Index, missing: &mut usize, require_legacy: bool) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut body = bytes;
     while let Some(rest) = body.strip_prefix(b"\xef\xbb\xbf") {
@@ -134,9 +184,7 @@ fn rewrite_file(file: File, bytes: &[u8], assignments: &[(String, String)], inde
     }
 
     let mut removed = 0;
-    let mut shortcuts = HashSet::new();
-    let mut hotkeys = HashSet::new();
-    let mut ranks = HashSet::new();
+    let mut groups = HashMap::<Key, Group>::new();
     for (i, raw) in body.split_inclusive(|&b| b == b'\n').enumerate() {
         let number = i + 1;
         let line = raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw);
@@ -158,7 +206,7 @@ fn rewrite_file(file: File, bytes: &[u8], assignments: &[(String, String)], inde
                 continue;
             }
             Row::Legacy(name) => {
-                if assignments.get(removed).is_none_or(|(expected, _)| *expected != name) {
+                if index.assignments.get(removed).is_none_or(|(expected, _)| *expected != name) {
                     return Err(Error::WrongMap);
                 }
                 removed += 1;
@@ -167,50 +215,56 @@ fn rewrite_file(file: File, bytes: &[u8], assignments: &[(String, String)], inde
             Row::Reference(id, kind) => (id, kind),
         };
 
-        let mut replacement = None;
-        if let Some(name) = id.strip_prefix("text:") {
+        let (target, rewritten) = if let Some(name) = id.strip_prefix("text:") {
             if name.trim().is_empty() {
                 return Err(damaged);
             }
-            if let Some(target) = index.first.get(&name.to_lowercase()) {
-                replacement = Some(format!("saved:{target}"));
+            if let Some(&target) = index.first.get(&name.to_lowercase()) {
+                (target, true)
             } else {
                 *missing += 1;
+                out.extend_from_slice(raw);
+                continue;
             }
         } else if let Some(target) = id.strip_prefix("saved:") {
             if !index.ids.contains(target) {
                 return Err(Error::UnknownId(file, number));
             }
-        }
-
-        // Assignment and ranking would silently pick a winner on reload.
-        // There is no lossless way to merge these rows or their counts.
-        let final_id = replacement.as_deref().unwrap_or(id);
-        let unique = match kind {
-            Kind::Shortcut(mods, vk) => shortcuts.insert(final_id.to_owned()) && hotkeys.insert((mods, vk)),
-            Kind::Rank(query) => ranks.insert((query, final_id.to_owned())),
-            Kind::Other => true,
+            (target, false)
+        } else {
+            out.extend_from_slice(raw);
+            continue;
         };
-        if !unique {
-            return Err(Error::Collision(file, number));
-        }
 
-        if let Some(new) = replacement {
-            // Use the field's position, never a substring search. A title,
-            // nickname or query can contain the very same bytes.
-            let start = id.as_ptr().addr() - raw.as_ptr().addr();
+        // Use the field's position, never a substring search. A title,
+        // nickname or query can contain the very same bytes.
+        let start = id.as_ptr().addr() - raw.as_ptr().addr();
+        let row_start = out.len();
+        if rewritten {
             out.extend_from_slice(&raw[..start]);
-            out.extend_from_slice(new.as_bytes());
+            out.extend_from_slice(b"saved:");
+            out.extend_from_slice(target.as_bytes());
             out.extend_from_slice(&raw[start + id.len()..]);
         } else {
             out.extend_from_slice(raw);
         }
+        let (key, count) = match kind {
+            Kind::Rank(query, count) => (Key::Rank(query, target), count),
+            Kind::PinOrBury => (Key::Bias(&line[..start], target, &line[start + id.len()..]), 0),
+            Kind::Other => continue,
+        };
+        let group = groups.entry(key).or_insert_with(|| Group { first: row_start, ..Group::default() });
+        group.rewritten |= rewritten;
+        group.total = group.total.saturating_add(count);
+        if row_start != group.first {
+            group.later.push(row_start..out.len());
+        }
     }
-    // Zero legacy rows is also the result of an earlier successful pass.
-    if removed != 0 && removed != assignments.len() {
+    // Only a retry may have already removed all the legacy rows.
+    if file == File::Ini && (require_legacy || removed != 0) && removed != index.assignments.len() {
         return Err(Error::WrongMap);
     }
-    Ok(out)
+    Ok(merge(out, groups))
 }
 
 // Normal settings parsing drops malformed rows, fills in defaults and trims
@@ -235,7 +289,7 @@ fn ini(line: &[u8]) -> Option<Row<'_>> {
         // A broken delimiter or unreadable key can hide a reference.
         let broken_key =
             KEYS.iter().any(|k| key.strip_prefix(k).is_some_and(|tail| tail.starts_with(char::is_whitespace) || tail.starts_with([':', '\u{fffd}'])));
-        let unclassified = value.is_none() || key.contains('\u{fffd}') || key.is_empty();
+        let unclassified = value.is_some() && (key.contains('\u{fffd}') || key.is_empty());
         if broken_key || (unclassified && (line.windows(5).any(|s| s == b"text:") || line.windows(6).any(|s| s == b"saved:"))) {
             return None;
         }
@@ -243,8 +297,11 @@ fn ini(line: &[u8]) -> Option<Row<'_>> {
     }
     let value = value?;
     if key == "saved_text" {
-        let (name, _) = std::str::from_utf8(value).ok()?.split_once('\t')?;
-        return (!name.trim().is_empty()).then(|| Row::Legacy(name.trim().into()));
+        // Settings trims the whole value before saved_texts::parse splits it.
+        let value = std::str::from_utf8(value).ok()?.trim();
+        let (name, _) = value.split_once('\t').unwrap_or((value, ""));
+        let name = name.trim();
+        return Some(if name.is_empty() { Row::Keep } else { Row::Legacy(name.into()) });
     }
     if key == "saved_item" {
         // The saved collection decoder owns validation of the nested entry
@@ -252,8 +309,9 @@ fn ini(line: &[u8]) -> Option<Row<'_>> {
         #[derive(serde::Deserialize)]
         struct Legacy {
             name: String,
-            #[serde(rename = "text")]
+            #[serde(default, rename = "text")]
             _text: String,
+            #[serde(default)]
             copy: serde_json::Value,
         }
         let item: Legacy = serde_json::from_slice(value).ok()?;
@@ -281,7 +339,7 @@ fn ini(line: &[u8]) -> Option<Row<'_>> {
         // Window shortcuts refer only to local commands.
         return (!id.starts_with("text:") && !id.starts_with("saved:")).then_some(Row::Keep);
     }
-    Some(Row::Reference(id, Kind::Shortcut(hotkey.mods, hotkey.vk)))
+    Some(Row::Reference(id, Kind::Other))
 }
 
 fn bias(line: &[u8], first: bool) -> Option<Row<'_>> {
@@ -313,7 +371,8 @@ fn bias(line: &[u8], first: bool) -> Option<Row<'_>> {
     if kind == b"nick" {
         fields.next(); // optional icon
     }
-    fields.next().is_none().then_some(Row::Reference(id, Kind::Other))
+    let reference = if kind == b"nick" { Kind::Other } else { Kind::PinOrBury };
+    fields.next().is_none().then_some(Row::Reference(id, reference))
 }
 
 fn history(line: &[u8]) -> Option<Row<'_>> {
@@ -321,11 +380,11 @@ fn history(line: &[u8]) -> Option<Row<'_>> {
         return Some(Row::Keep);
     }
     // Match history::parse: the query may be empty and the id is the
-    // entire remainder. Do not normalize queries, regenerate counts or prune.
+    // entire remainder. Do not normalize queries or prune.
     let mut fields = line.splitn(3, |&b| b == b'\t');
-    field(fields.next()?)?.parse::<u32>().ok()?;
+    let count = field(fields.next()?)?.parse::<u32>().ok()?;
     let query = fields.next()?;
-    Some(Row::Reference(field(fields.next()?)?, Kind::Rank(query)))
+    Some(Row::Reference(field(fields.next()?)?, Kind::Rank(query, count)))
 }
 
 #[cfg(test)]
