@@ -245,6 +245,7 @@ mod tests {
     use crate::spotlight::sources::actions::{ActionHit, Actions};
     use crate::spotlight::sources::apps::{AppHit, Apps};
     use crate::spotlight::sources::everything::{start, Everything};
+    use crate::spotlight::sources::open_only;
     use crate::spotlight::sources::patterns::Patterns;
     use crate::spotlight::sources::texts::Texts;
     use std::path::Path;
@@ -326,6 +327,31 @@ mod tests {
             let item = Item::new(SOURCE, "action", "saved:1-1".into(), "note".into(), String::new(), 0, Arc::new(ActionHit { icon: icon.into(), text: None }));
             assert_eq!(offered_for(r, item), ["open", "pin", "nickname", "shortcut", "push-down"], "{icon}");
         }
+    }
+
+    /// Of a source that says no more than how to open (`sources::open_only`).
+    #[test]
+    fn enter_asks_the_owner_and_the_outcome_is_heard() {
+        let r = commands();
+        for (outcome, then) in [(LaunchOutcome::Opened, Ok(After::Opened)), (LaunchOutcome::Declined, Ok(After::Stay)), (LaunchOutcome::Failed("no water".into()), Err("no water"))] {
+            let sources = open_only::some(outcome);
+            let it = open_only::searched(&sources).items.remove(0).item;
+            let offers = offers(&r, &sources, &target(it), "");
+            keys_agree(&r, Place::Search, &offers);
+            let Act::Work(open) = &offers.iter().find(|o| o.meta.id == OPEN).unwrap().act else { panic!() };
+            assert_eq!(open().map_err(|p| p.text), then.map_err(String::from));
+        }
+    }
+
+    #[test]
+    fn nothing_is_made_up_for_a_source_that_only_opens() {
+        let (r, sources) = (commands(), open_only::some(LaunchOutcome::Opened));
+        let it = open_only::searched(&sources).items.remove(0).item;
+        assert!(!sources.is_lasting(&it)); // so it's refused a shortcut, and isn't in the picker
+        assert!(sources.files(&it).is_empty() && sources.preview(&it).is_none());
+        assert_eq!(ids(&offers(&r, &sources, &target(it.clone()), "")), [OPEN, PIN, NICKNAME, SHORTCUT, PUSH_DOWN]);
+        // Without it, only what the bar does.
+        assert_eq!(ids(&offers(&r, &Sources::default(), &target(it), "")), [PIN, NICKNAME, SHORTCUT, PUSH_DOWN]);
     }
 
     #[test]

@@ -362,10 +362,10 @@ impl Bar {
         if query != self.query(cx) {
             return;
         }
-        let errors = outcome.says();
-        if !errors.is_empty() {
-            crate::log!("spotlight: {} search errors", errors.len());
+        if !outcome.errors.is_empty() {
+            crate::log!("spotlight: {} search errors", outcome.errors.len());
         }
+        let errors = outcome.says();
         let change = if query == self.shown_for { Change::Refresh } else { Change::Reset(None) };
         self.list.results(outcome.items, &errors, change);
         self.shown = bias::current(); // they're ordered by it

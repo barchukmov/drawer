@@ -92,6 +92,7 @@ mod tests {
     use super::*;
     use crate::core::registry::Registry;
     use crate::saved_texts::tests::now_with;
+    use crate::search::fake::{item, Fake};
     use crate::spotlight::links;
     use crate::spotlight::sources::texts::Texts;
     use std::sync::Arc;
@@ -120,5 +121,18 @@ mod tests {
         let renamed = pinned("ideas", "x");
         assert_eq!(ids(&renamed, "ide"), [(item.id.clone(), "ideas".to_string())]);
         assert!(ids(&renamed, "pinned").is_empty());
+    }
+
+    /// Its row comes back as soon as its source does.
+    #[test]
+    fn one_whose_source_is_missing_has_no_row() {
+        let back = item("made up", "pinned elsewhere");
+        let mut bias = Bias::default();
+        bias.set_pinned(ItemRef { source: back.source.to_string(), id: back.id.clone(), title: back.title.clone() }, true);
+        let found = |all: Vec<Arc<dyn Source>>| Pinned::new(Sources::new(all)).found_in(&bias, "pinned else");
+        assert!(found(vec![Fake::new("files").source()]).is_empty());
+        let there = found(vec![Fake::new("made up").finds(&["pinned elsewhere"]).source()]);
+        assert_eq!((there.len(), &*there[0].source), (1, "made up")); // its owner's, not "pinned"
+        assert!(there[0].cached);
     }
 }

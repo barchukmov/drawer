@@ -4,7 +4,7 @@ pub mod actions;
 pub mod apps;
 pub mod everything;
 #[cfg(test)]
-mod open_only;
+pub mod open_only;
 pub mod patterns;
 pub mod pinned;
 pub mod texts;
