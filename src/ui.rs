@@ -259,7 +259,7 @@ pub fn set_busy(text: Option<&str>) {
 }
 
 pub use crate::base::notices::Kind;
-use crate::base::notices::{Button, HeldId, Problem, TaskId};
+use crate::base::notices::{Button, HeldId, Problem};
 use crate::tasks::{self, News, Snapshot};
 use crate::core::held;
 
@@ -315,7 +315,7 @@ pub fn on_tray(hwnd: HWND, lp: LPARAM) {
 /// What the menu offers, in its order.
 #[derive(Clone, Debug, PartialEq)]
 enum Pick {
-    Cancel(TaskId),
+    Action(Button),
     CopyHeld(HeldId),
     /// Those listed: more may come while the menu is open.
     ForgetHeld(Vec<HeldId>),
@@ -331,7 +331,7 @@ enum Row {
 /// Every running task with its Cancel and every held result with its Copy, as
 /// their toasts may be gone, and Settings.
 fn menu_rows(tasks: Vec<Snapshot>, held: Vec<(HeldId, String)>) -> Vec<Row> {
-    let mut rows: Vec<Row> = tasks.iter().map(|task| Row::Item(cancel_label(task.text()), Pick::Cancel(task.id()))).collect();
+    let mut rows: Vec<Row> = tasks.iter().map(|task| Row::Item(cancel_label(task.text()), Pick::Action(task.cancel_button()))).collect();
     if let Some((newest, what)) = held.first() {
         rows.push(Row::Item(format!("Copy last result: {what}"), Pick::CopyHeld(*newest)));
         let mut all: Vec<Row> = held.iter().map(|(id, what)| Row::Item(format!("Copy: {what}"), Pick::CopyHeld(*id))).collect();
@@ -386,7 +386,7 @@ fn show_menu(hwnd: HWND) {
     match picked.checked_sub(1).and_then(|i| picks.get(i)) {
         None => {}
         Some(Pick::Settings) => open_settings(),
-        Some(Pick::Cancel(id)) => activate(Button::CancelTask(*id)),
+        Some(Pick::Action(button)) => activate(button.clone()),
         Some(Pick::CopyHeld(id)) => crate::copy_held(hwnd, *id),
         Some(Pick::ForgetHeld(ids)) => held::forget(ids),
     }
@@ -403,6 +403,7 @@ fn cancel_label(text: &str) -> String {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
+    use crate::base::notices::TaskId;
 
     #[test]
     fn a_task_is_one_plain_line_in_the_menu() {
@@ -429,7 +430,7 @@ mod menu_tests {
         let rows = menu_rows(vec![Snapshot::new(TaskId(7), "Converting")], held);
         let (first, second) = (Some(Pick::CopyHeld(HeldId(2))), Some(Pick::CopyHeld(HeldId(1))));
         assert_eq!(shown(&rows), [
-            ("Cancel: Converting".to_string(), Some(Pick::Cancel(TaskId(7)))),
+            ("Cancel: Converting".to_string(), Some(Pick::Action(Button::CancelTask(TaskId(7))))),
             ("Copy last result: Dictation, just now".into(), first.clone()),
             ("Results not copied yet".into(), None),
             ("> Copy: Dictation, just now".into(), first.clone()),

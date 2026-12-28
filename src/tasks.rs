@@ -62,6 +62,10 @@ impl Snapshot {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    pub fn cancel_button(&self) -> Button {
+        Button::CancelTask(self.id())
+    }
 }
 
 struct Record {
@@ -246,16 +250,35 @@ pub fn start(tray: HWND, key: String, kind: &'static str, title: impl Into<Strin
 pub(crate) fn work(task: &Task, kind: &'static str, f: impl FnOnce(&Task) -> Result<Finished, Problem>) -> Result<Finished, Problem> {
     let t = Instant::now();
     let end = f(task);
-    log!("{}", logged(kind, &end, t.elapsed().as_secs()));
+    let outcome = Outcome::of(&end, task.canceled());
+    log!("{}", logged(kind, outcome, t.elapsed().as_secs()));
     end
 }
 
-/// A task's end, for the log. Not what it made or why it failed: both can name
-/// the user's files, and only the toast says them.
-fn logged(kind: &'static str, end: &Result<Finished, Problem>, secs: u64) -> String {
-    match end {
-        Ok(_) => format!("{kind}: done in {secs} s"),
-        Err(_) => format!("{kind}: failed after {secs} s"),
+enum Outcome {
+    Done,
+    Failed,
+    Canceled,
+}
+
+impl Outcome {
+    fn of(end: &Result<Finished, Problem>, canceled: bool) -> Self {
+        if canceled {
+            Self::Canceled
+        } else if end.is_ok() {
+            Self::Done
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Neither the request nor the result text can reach the log formatter.
+fn logged(kind: &'static str, outcome: Outcome, secs: u64) -> String {
+    match outcome {
+        Outcome::Done => format!("{kind}: done in {secs} s"),
+        Outcome::Failed => format!("{kind}: failed after {secs} s"),
+        Outcome::Canceled => format!("{kind}: canceled after {secs} s"),
     }
 }
 
@@ -291,9 +314,11 @@ mod tests {
     #[test]
     fn the_log_names_no_file() {
         let why = "Could not separate Tax 2025.pdf\nUnfinished files are left in C:\\Users\\me\\Tax 2025 pages";
-        assert_eq!(logged("Separating", &Err(why.into()), 3), "Separating: failed after 3 s");
+        let failed = Err(why.into());
+        assert_eq!(logged("Separating", Outcome::of(&failed, false), 3), "Separating: failed after 3 s");
+        assert_eq!(logged("Separating", Outcome::of(&failed, true), 5), "Separating: canceled after 5 s");
         let made = Finished { text: "PDF separated\nTax 2025 1.pdf".into(), button: None };
-        assert_eq!(logged("Separating", &Ok(made), 4), "Separating: done in 4 s");
+        assert_eq!(logged("Separating", Outcome::of(&Ok(made), false), 4), "Separating: done in 4 s");
     }
 
     /// Reads the code: no line logged by a task, or by what starts one, is
@@ -323,7 +348,7 @@ mod tests {
         assert!(tasks.cancel(b).is_some());
         assert_eq!(tasks.snapshots(), [menu[0].clone()]);
         assert!(!tasks.step(Snapshot::new(b, "90%")));
-        tasks.finish(b, Err("Stopped".into()));
+        tasks.finish(b, finished());
         assert!(matches!(tasks.pending.pop(), Some(News::Canceled)));
         let (c, _) = tasks.enter("list b".into(), "C");
         assert_ne!(b, c);
@@ -332,6 +357,8 @@ mod tests {
         tasks.finish(a, finished());
         tasks.finish(c, Err("No".into()));
         assert!(tasks.snapshots().is_empty());
+        // A stale menu cannot turn an already finished result into "Canceled".
+        assert!(tasks.cancel(a).is_none());
         assert!(matches!(&tasks.pending[..], [News::End(Ok(f)), News::End(Err(e))] if f.text == "Done" && e.text == "No"));
     }
 
