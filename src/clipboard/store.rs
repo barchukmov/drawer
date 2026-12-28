@@ -200,7 +200,9 @@ impl Policy for Copies {
 /// What the window may change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Edit {
+    /// Not "the other way around": so already, it stays so.
     Pin,
+    Unpin,
     Remove,
     /// Everything but the pinned.
     Clear,
@@ -211,14 +213,14 @@ impl Handles for Copies {
 
     fn about(what: Edit) -> About {
         match what {
-            Edit::Pin | Edit::Remove => About::Entry,
+            Edit::Pin | Edit::Unpin | Edit::Remove => About::Entry,
             Edit::Clear => About::All,
         }
     }
 
     fn run(store: &mut Store, what: Edit, id: &str) -> Change<()> {
         match what {
-            Edit::Pin => store.update(id, |e| e.pinned = !e.pinned),
+            Edit::Pin | Edit::Unpin => store.update(id, |e| e.pinned = what == Edit::Pin),
             Edit::Remove => store.remove(id),
             Edit::Clear => store.clear(),
         }
@@ -553,8 +555,13 @@ pub(crate) mod tests {
         // Written again, with one row different and then the same.
         let id = id(&s, 0);
         edit(&mut s, Edit::Pin, &id).unwrap();
-        assert_ne!(files(&t.0), before);
-        edit(&mut s, Edit::Pin, &id).unwrap();
+        let pinned = files(&t.0);
+        assert_ne!(pinned, before);
+        edit(&mut s, Edit::Pin, &id).unwrap(); // it's so already
+        assert_eq!(files(&t.0), pinned);
+        edit(&mut s, Edit::Unpin, &id).unwrap();
+        assert_eq!(files(&t.0), before);
+        edit(&mut s, Edit::Unpin, &id).unwrap();
         assert_eq!(files(&t.0), before);
     }
 

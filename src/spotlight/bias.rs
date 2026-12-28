@@ -246,24 +246,6 @@ impl Bias {
         }
     }
 
-    /// Only for tests by now: what the user types goes through `names`, which
-    /// refuses a taken nickname. Here it moves.
-    #[cfg(test)]
-    pub fn set_nick(&mut self, nick: &str, item: ItemRef) -> Result<(), String> {
-        let nick = tidy(nick);
-        if nick.is_empty() {
-            return Err("A nickname can't be empty.".into());
-        }
-        if nick.contains(['\t', '\n']) {
-            return Err("A nickname can't have tabs or line breaks.".into());
-        }
-        let key = nick.to_lowercase();
-        let icon = self.nicks.iter().find(|n| n.nick.to_lowercase() == key && n.item.id == item.id).and_then(|n| n.icon.clone());
-        self.nicks.retain(|n| n.nick.to_lowercase() != key);
-        self.nicks.push(Nick { nick, item, icon });
-        Ok(())
-    }
-
     /// Sets a nickname's icon (see [`Nick::icon`]), or removes it.
     pub fn set_nick_icon(&mut self, nick: &str, icon: Option<String>) {
         let key = norm(nick);
@@ -645,6 +627,11 @@ pub(crate) mod tests {
         ItemRef { source: "t".into(), id: id.into(), title: title.into() }
     }
 
+    /// Typed in the box for a new nickname of the item.
+    fn nick(b: &mut Bias, name: &str, item: ItemRef) {
+        crate::spotlight::names::NameBox::new(item, None).save(name, |edit| edit(b)).unwrap();
+    }
+
     #[test]
     fn folders() {
         let mut b = Bias::defaults();
@@ -694,7 +681,7 @@ pub(crate) mod tests {
     fn nicknames() {
         let mut b = Bias::default();
         let launcher = saved(r"C:\Apps\Blender 3.1\blender-launcher.exe", "blender-launcher.exe");
-        b.set_nick("B3.1", launcher.clone()).unwrap();
+        nick(&mut b, "B3.1", launcher.clone());
         let id = launcher.id.as_str();
         assert_eq!(b.score("b3.1", id, "blender-launcher.exe"), NICK_EXACT);
         assert_eq!(b.score("b3", id, "blender-launcher.exe"), NICK_PREFIX);
@@ -703,8 +690,8 @@ pub(crate) mod tests {
         assert_eq!(b.nick_for("b3", id), Some(("B3.1".to_string(), vec![0..2]))); // kept as typed
         assert_eq!(b.nick_for("blender", id), None);
         let mut two = Bias::default();
-        two.set_nick("b3.1", launcher.clone()).unwrap();
-        two.set_nick("b3", launcher.clone()).unwrap();
+        nick(&mut two, "b3.1", launcher.clone());
+        nick(&mut two, "b3", launcher.clone());
         assert_eq!(two.nick_for("b3", id), Some(("b3".to_string(), vec![0..2]))); // the one it spells
         assert_eq!(b.wanted("b3")[0].id, id);
     }
@@ -719,10 +706,10 @@ pub(crate) mod tests {
     #[test]
     fn order_of_the_tiers() {
         let mut b = Bias::default();
-        b.set_nick("bl", saved("exact", "Blender")).unwrap();
-        b.set_nick("blx", saved("prefix", "Zed")).unwrap(); // starts with "bl"
-        b.set_nick("my tool", saved("titled", "Blender 2.79")).unwrap();
-        b.set_nick("other", saved("titled2", "Blender Foundation")).unwrap();
+        nick(&mut b, "bl", saved("exact", "Blender"));
+        nick(&mut b, "blx", saved("prefix", "Zed")); // starts with "bl"
+        nick(&mut b, "my tool", saved("titled", "Blender 2.79"));
+        nick(&mut b, "other", saved("titled2", "Blender Foundation"));
         b.set_pinned(saved("pin", "Blender Pin"), true);
         let t = |id: &str, title: &str| total(&b, "bl", id, title, false);
         let (exact, pin, prefix) = (t("exact", "Blender"), t("pin", "Blender Pin"), t("prefix", "Zed"));
@@ -734,12 +721,12 @@ pub(crate) mod tests {
         // title match tells the nicknamed apart
         assert!(titled.max(titled2) > titled.min(titled2));
         // a buried item with a nickname only rises when the nickname is typed
-        b.set_nick("hidden", saved("buried", "Blender Old")).unwrap();
+        nick(&mut b, "hidden", saved("buried", "Blender Old"));
         b.buried_items.push(saved("buried", "Blender Old"));
         assert!(total(&b, "bl", "buried", "Blender Old", false) < plain);
         assert!(total(&b, "hid", "buried", "Blender Old", false) > plain);
         // a nickname beats a buried folder
-        b.set_nick("nm", saved(r"C:\app\node_modules\x", "x")).unwrap();
+        nick(&mut b, "nm", saved(r"C:\app\node_modules\x", "x"));
         assert!(b.score("nm", r"C:\app\node_modules\x", "x") > NICK_EXACT - 100.);
         // those items come up at once, too
         let ids: Vec<_> = b.wanted("bl").into_iter().map(|s| s.id).collect();
@@ -750,8 +737,8 @@ pub(crate) mod tests {
     #[test]
     fn nickname_found_inside() {
         let mut b = Bias::default();
-        b.set_nick("Debug Blender", saved("d", "blender.exe")).unwrap();
-        b.set_nick("Blender 2.79", saved("o", "b279.exe")).unwrap();
+        nick(&mut b, "Debug Blender", saved("d", "blender.exe"));
+        nick(&mut b, "Blender 2.79", saved("o", "b279.exe"));
         assert_eq!(b.score("debug bl", "d", "zzz"), NICK_PREFIX);
         assert_eq!(b.score("blender", "d", "zzz"), NICK_INSIDE);
         assert_eq!(b.nick_for("2.79", "o"), Some(("Blender 2.79".to_string(), vec![8..12])));
@@ -766,8 +753,8 @@ pub(crate) mod tests {
     fn highlight_ranges_with_non_ascii() {
         let mut b = Bias::default();
         // "İ" lowercases to two chars and "ß" stays one: byte offsets of the typed name must hold
-        b.set_nick("İstanbul Çay", saved("a", "tea")).unwrap();
-        b.set_nick("Straße 2", saved("b", "street")).unwrap();
+        nick(&mut b, "İstanbul Çay", saved("a", "tea"));
+        nick(&mut b, "Straße 2", saved("b", "street"));
         let (nick, r) = b.nick_for("ist", "a").unwrap();
         assert_eq!(&nick[r[0].clone()], "İst");
         let (nick, r) = b.nick_for("çay", "a").unwrap();
@@ -783,8 +770,8 @@ pub(crate) mod tests {
     fn icons() {
         let mut b = Bias::default();
         let it = saved("x", "x");
-        b.set_nick("one", it.clone()).unwrap();
-        b.set_nick("two", it).unwrap();
+        nick(&mut b, "one", it.clone());
+        nick(&mut b, "two", it);
         assert_eq!(b.icon_for("tw", "x"), None);
         b.set_nick_icon("two", Some(r"shell:AppsFolder\Star".into()));
         b.set_nick_icon("one", Some(r"C:\pics\a b.png".into()));
@@ -794,7 +781,7 @@ pub(crate) mod tests {
         assert_eq!(b.icon_for("", "x"), Some(r"C:\pics\a b.png"));
         // the file keeps it, and reads old lines without the column
         let mut c = Bias::default();
-        c.set_nick("one", saved("x", "x")).unwrap();
+        nick(&mut c, "one", saved("x", "x"));
         c.set_nick_icon("one", Some(r"shell:AppsFolder\Star".into()));
         assert_eq!(Bias::parse(&c.to_text()), c);
         let old = Bias::parse("nick\tone\tsrc\tx\tX\nnick\ttwo\tsrc\ty\tY\t\n");
@@ -816,9 +803,9 @@ pub(crate) mod tests {
     fn everything_follows_an_item() {
         let mut b = Bias::default();
         b.set_pinned(saved("x", "X"), true);
-        b.set_nick("one", saved("x", "X")).unwrap();
+        nick(&mut b, "one", saved("x", "X"));
         b.set_nick_icon("one", Some("i".into()));
-        b.set_nick("two", saved("y", "Y")).unwrap();
+        nick(&mut b, "two", saved("y", "Y"));
         b.set_buried(saved("down", "Down"), true);
         b.follow("x", Some(&saved("z", "Z")));
         b.follow("down", Some(&saved("low", "Low")));
@@ -858,7 +845,7 @@ pub(crate) mod tests {
     fn nothing_typed_can_damage_the_file() {
         let mut b = Bias::default();
         b.set_pinned(saved("a\0b", "one\0two\tthree\r\nfour"), true);
-        b.set_nick("n\0", saved("c", "\0")).unwrap();
+        b.nicks.push(Nick { nick: "n\0".into(), item: saved("c", "\0"), icon: None }); // refused by now
         b.set_nick_icon("n\0", Some("i\0".into()));
         b.set_favorite_folder("f\0", true);
         b.add_buried_folder("g\0");
@@ -870,7 +857,7 @@ pub(crate) mod tests {
     fn round_trip() {
         let mut b = Bias::defaults();
         b.set_pinned(saved(r"shell:AppsFolder\Adobe.AE", "After Effects"), true);
-        b.set_nick("b3.1", saved(r"C:\b\l.exe", "l.exe")).unwrap();
+        nick(&mut b, "b3.1", saved(r"C:\b\l.exe", "l.exe"));
         b.set_buried(saved(r"C:\junk.txt", "junk.txt"), true);
         b.set_favorite_folder(r"C:\Users\me\Projects", true);
         assert_eq!(Bias::parse(&b.to_text()), b);
@@ -912,7 +899,7 @@ pub(crate) mod tests {
         fn filled(&self) -> Vec<u8> {
             edit_at(&self.path(), |b| {
                 b.set_pinned(saved("ae", "After Effects"), true);
-                b.set_nick("b3.1", saved("bl", "Blender")).unwrap();
+                nick(b, "b3.1", saved("bl", "Blender"));
                 b.set_buried(saved("junk", "junk.txt"), true);
             })
             .unwrap();
@@ -1074,7 +1061,7 @@ pub(crate) mod tests {
                 let id = format!("{who}-{i}");
                 edit_at(path, |b| match i % 3 {
                     0 => b.set_pinned(saved(&id, &id), true),
-                    1 => b.set_nick(&id, saved(&id, &id)).unwrap(),
+                    1 => nick(b, &id, saved(&id, &id)),
                     _ => b.set_buried(saved(&id, &id), true),
                 })
                 .unwrap();

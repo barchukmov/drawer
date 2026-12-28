@@ -45,7 +45,7 @@ fn item(source: &str, id: &str, title: &str) -> ItemRef {
 fn the_registry_has_every_command() {
     let r = commands();
     let count = |place| (r.of(place).len(), r.defaults(place).len());
-    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (10, 10), (9, 9), (5, 5)]);
+    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (11, 10), (9, 9), (5, 5)]);
     let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
     assert_eq!(late.iter().map(|b| known_as(&b.item.id)).collect::<Vec<_>>(), ["screenshot", "dictate", "clipboard", "search:copy-url", "clipboard:copy-cleaned", "clipboard:save"]);
     // What the sources and `bindings` take for granted.
@@ -248,22 +248,22 @@ fn bindings_round_trip() {
 
 #[test]
 fn search_keys_are_shortcuts_too() {
-    let key = |i: usize| defaults(Place::Search)[i].item.clone();
+    let key = |id: &str| commands().find(&format!("search:{id}")).unwrap().item();
     let ctrl = |c: char| Hotkey { mods: MOD_CONTROL, vk: c as u32 };
     let mut s = parse("shortcuts_saved=1\nshortcuts_known=clipboard,screenshot,dictate\n"); // from before they could change
     assert_eq!(s.search_bindings, defaults(Place::Search));
-    assert_eq!(s.shortcut_of(&key(3).id), Some(ctrl('P')));
+    assert_eq!(s.shortcut_of(&key("pin").id), Some(ctrl('P')));
     // one key takes another's, as anywhere
-    assert_eq!(s.bind(ctrl('N'), key(3)), Ok(Some(key(4))));
-    s.unbind(&key(8));
+    assert_eq!(s.bind(ctrl('N'), key("pin")), Ok(Some(key("nickname"))));
+    s.unbind(&key("reset-rank"));
     let again = parse(&to_text(&s));
     assert_eq!(again.search_bindings, s.search_bindings);
-    assert_eq!((again.shortcut_of(&key(3).id), again.shortcut_of(&key(4).id), again.shortcut_of(&key(8).id)), (Some(ctrl('N')), None, None));
+    assert_eq!((again.shortcut_of(&key("pin").id), again.shortcut_of(&key("nickname").id), again.shortcut_of(&key("reset-rank").id)), (Some(ctrl('N')), None, None));
     assert!(again.bindings.is_empty()); // the tray doesn't get them
     // one that works anywhere takes a search key's, but not the reverse
     let app = item("apps", "x", "X");
-    assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(Some(key(7))));
-    assert!(s.bind(ctrl('F'), key(7)).is_err());
+    assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(Some(key("favorite-folder"))));
+    assert!(s.bind(ctrl('F'), key("favorite-folder")).is_err());
     assert_eq!(s.shortcut_of("x"), Some(ctrl('F')));
 }
 

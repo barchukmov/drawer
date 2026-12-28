@@ -115,11 +115,6 @@ fn of_item(id: &str) -> Option<SavedText> {
     find(&crate::settings::load().saved_texts, name_of(id)?).cloned()
 }
 
-/// The link a search item is, if it's a saved link.
-pub fn link(id: &str) -> Option<String> {
-    of_item(id)?.content().link().map(String::from)
-}
-
 /// The files a search item stands for, if it's a saved image or files.
 pub fn files(id: &str) -> Vec<PathBuf> {
     of_item(id).map_or(Vec::new(), |t| t.content().files())

@@ -3,9 +3,13 @@
 
 use super::store::{self, Entry, State};
 use super::{ask, Do};
-use crate::icons::icon;
+use crate::base::notices::Problem;
+use crate::core::commands::{Act, After, Meta, Offer};
+use crate::core::refs::Place;
+use crate::core::registry;
+use crate::icons::{bundled, icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
-use crate::spotlight::keys::{self, Command};
+use crate::spotlight::keys::{self, key, Can, Row};
 use crate::spotlight::views::{ago, key_hint};
 use crate::{actions, bindings};
 use futures::channel::oneshot;
@@ -20,6 +24,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Of a text, only so much is drawn in the preview.
 const SHOWN_CHARS: usize = 20_000;
@@ -99,6 +104,98 @@ fn sections(e: &Entry) -> (Vec<Section<'_>>, Option<String>) {
     (shown, note)
 }
 
+/// What the commands are for: the selected dictation.
+pub struct Target {
+    entry: Entry,
+    /// Its recording is.
+    playing: bool,
+}
+
+impl Target {
+    fn asks(&self, what: Do, then: After) -> Can {
+        let id = self.entry.id.clone();
+        Can::work(move || {
+            ask(what, &id)?;
+            Ok(then)
+        })
+    }
+
+    /// Whether it's still being made into text: the tray refuses changes to it.
+    fn working(&self) -> bool {
+        self.entry.state == State::Working
+    }
+}
+
+const COPY: &str = "dictation:copy";
+const COPY_RAW: &str = "dictation:copy-raw";
+const AGAIN: &str = "dictation:again";
+const PLAY: &str = "dictation:play";
+const REMOVE: &str = "dictation:remove";
+
+/// The window goes after a copy: the text is wanted in the one below it.
+pub static ROWS: [Row<Target>; 5] = [
+    Row {
+        id: COPY,
+        title: "Copy",
+        subtitle: "The corrected text, or the raw one if there's none",
+        keywords: "use again",
+        icon: "copy",
+        key: key(0, VK_RETURN),
+        late: false,
+        offer: |t| (!best(&t.entry).is_empty()).then(|| t.asks(Do::Copy, After::Hide)),
+    },
+    Row {
+        id: COPY_RAW,
+        title: "Copy the raw text",
+        subtitle: "As it was heard, before it was corrected",
+        keywords: "original uncorrected",
+        icon: "file-text",
+        key: key(MOD_SHIFT, VK_RETURN),
+        late: false,
+        offer: |t| (!t.entry.raw.trim().is_empty()).then(|| t.asks(Do::CopyRaw, After::Hide)),
+    },
+    Row {
+        id: PLAY,
+        title: "Play the recording",
+        subtitle: "Or stop it",
+        keywords: "listen hear sound audio stop",
+        icon: "play",
+        key: key(MOD_CONTROL, VK_P),
+        late: false,
+        offer: |t| Some(if t.playing { Can::host().called("Stop") } else { Can::host() }),
+    },
+    Row {
+        id: AGAIN,
+        title: "Transcribe again",
+        subtitle: "From the recording",
+        keywords: "retry redo repeat",
+        icon: "refresh-cw",
+        key: key(MOD_CONTROL, VK_R),
+        late: false,
+        offer: |t| (!t.working()).then(|| t.asks(Do::Again, After::Changed)),
+    },
+    Row {
+        id: REMOVE,
+        title: "Remove",
+        subtitle: "The text and its recording",
+        keywords: "delete forget",
+        icon: "x",
+        key: key(0, VK_DELETE),
+        late: false,
+        offer: |t| (!t.working()).then(|| t.asks(Do::Remove, After::Changed)),
+    },
+];
+
+fn offers(t: &Target) -> Vec<Offer> {
+    keys::offers(registry::shared(), &ROWS, t)
+}
+
+/// What a button does, shown when the dictation was as it was. `now`: what's
+/// offered for that one, None if it's gone.
+fn chosen(now: Option<Vec<Offer>>, shown: &Offer) -> Result<Offer, Problem> {
+    keys::by_label(&now.ok_or("That dictation is gone.")?, shown)
+}
+
 fn when(e: &Entry) -> Option<SystemTime> {
     (e.time > 0).then(|| UNIX_EPOCH + Duration::from_secs(e.time))
 }
@@ -150,8 +247,9 @@ pub(crate) struct Dictation {
     selected: Option<String>,
     scroll: UniformListScrollHandle,
     error: Option<String>,
-    /// What a small copy button last copied, to show that it did.
-    copied: Option<(String, Do)>,
+    /// What a small copy button last did (the entry's id, the command's), to
+    /// show that it did.
+    copied: Option<(String, String)>,
     /// The id of the recording playing, and the wait for its end.
     playing: Option<(String, Task<()>)>,
     /// The `dictate` shortcut, for the empty list.
@@ -265,58 +363,65 @@ impl Dictation {
         cx.notify();
     }
 
-    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+    fn target(&self, entry: Entry) -> Target {
+        let playing = self.playing.as_ref().is_some_and(|(id, _)| id == &entry.id);
+        Target { entry, playing }
+    }
+
+    /// A key, or a click that stands for one: does this to the selected entry.
+    fn run(&mut self, command: &Meta, window: &mut Window, cx: &mut Context<Self>) {
         let Some(e) = self.current().cloned() else { return };
-        match command {
-            // The window goes: the text is wanted in the one below it.
-            Command::CopyDictation => {
-                if self.copy(Do::Copy, &e, cx) {
-                    hide();
-                }
-            }
-            Command::CopyRaw => {
-                if self.copy(Do::CopyRaw, &e, cx) {
-                    hide();
-                }
-            }
-            Command::Again if e.state != State::Working => self.change(Do::Again, &e.id, window, cx),
-            Command::RemoveDictation => {
-                // The file can't go while it's being played.
-                if self.playing.as_ref().is_some_and(|(id, _)| id == &e.id) {
-                    self.stop();
-                }
-                self.change(Do::Remove, &e.id, window, cx);
-            }
-            Command::Play => self.play(&e, cx),
-            _ => {}
-        }
+        let target = self.target(e);
+        self.perform(keys::by_key(&offers(&target), command), target, false, window, cx);
     }
 
-    /// Puts an entry's text on the clipboard. Whether it did.
-    fn copy(&mut self, what: Do, e: &Entry, cx: &mut Context<Self>) -> bool {
-        let text = if what == Do::CopyRaw { e.raw.trim() } else { best(e) };
-        if text.is_empty() {
-            self.fail("There's no text to copy.".into(), cx);
-            return false;
-        }
-        match ask(what, &e.id) {
-            Ok(()) => true,
-            Err(e) => {
-                self.fail(e, cx);
-                false
-            }
-        }
+    /// A button of this entry. `stays`: the window does, after a copy.
+    fn press_tool(&mut self, id: &str, shown: &Offer, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        let Some(now) = self.all.iter().find(|e| e.id == id).cloned() else {
+            return self.perform(chosen(None, shown), Target { entry: Entry::default(), playing: false }, stays, window, cx);
+        };
+        let target = self.target(now);
+        self.perform(chosen(Some(offers(&target)), shown), target, stays, window, cx);
     }
 
-    /// Asks for a change to the list; [`changed`](Self::changed) shows it.
-    fn change(&mut self, what: Do, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match ask(what, id) {
-            Ok(()) => {
-                self.error = None;
-                self.input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            Err(e) => self.fail(e, cx),
+    /// Does it, or says why it can't be done.
+    fn perform(&mut self, offer: Result<Offer, Problem>, target: Target, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Offer { meta, act, .. } = match offer {
+            Ok(offer) => offer,
+            Err(e) => return self.fail(e.text, cx),
+        };
+        let work = match act {
+            Act::Host if meta.id == PLAY => return self.play(&target.entry, cx),
+            Act::Host => return self.fail("The dictations can't do that.".into(), cx),
+            Act::Switch(mode) => return crate::spotlight::shell::switch_to(mode, window, cx),
+            Act::Work(work) => work,
+        };
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        if meta.id == REMOVE && target.playing {
+            self.stop(); // the file can't go while it's being played
+            cx.notify();
         }
+        let session = crate::spotlight::session();
+        let done = keys::work(&meta, work);
+        cx.spawn(async move |this, cx| {
+            let result = done.await;
+            if !session.is_current() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(After::Opened | After::Hide) if !stays => hide(),
+                Ok(_) => {
+                    this.error = None;
+                    if stays {
+                        this.copied = Some((target.entry.id, meta.id.clone()));
+                    }
+                    cx.notify(); // of a change, the tray says so (`changed`)
+                }
+                Err(e) => this.fail(e.text, cx),
+            });
+        })
+        .detach();
     }
 
     /// Plays the entry's recording, or stops it if it's the one playing.
@@ -363,9 +468,12 @@ impl Dictation {
         let typed = !self.input.read(cx).value().is_empty();
         // In a query, Delete alone edits it.
         let edits = typed && ks.key == "delete" && !m.modified();
-        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(keys::DICTATION, h));
+        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(Place::Dictation, h));
         if let Some(command) = command.filter(|_| !edits) {
-            self.run(command, window, cx);
+            match command {
+                Ok(command) => self.run(&command.meta, window, cx),
+                Err(missing) => self.fail(missing.text, cx),
+            }
             cx.stop_propagation();
             return;
         }
@@ -408,7 +516,9 @@ impl Dictation {
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.select(ix, cx);
                 if ev.click_count() >= 2 {
-                    this.run(Command::CopyDictation, window, cx);
+                    if let Some(copy) = keys::meta(COPY) {
+                        this.run(&copy, window, cx);
+                    }
                 } else {
                     this.input.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -417,56 +527,48 @@ impl Dictation {
     }
 
     /// A labelled text with its own copy button.
-    fn section(&self, id: &str, s: &Section, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn section(&self, id: &str, s: &Section, offers: &[Offer], cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (accent, muted) = (theme.primary, theme.muted_foreground);
-        let (label, what) = (s.label, s.copy);
-        let done = self.copied.as_ref().is_some_and(|(of, w)| of == id && *w == what);
-        let (command, name) = if what == Do::CopyRaw { (Command::CopyRaw, "Copy the raw text") } else { (Command::CopyDictation, "Copy") };
-        let tip = SharedString::from(keys::hint(command).map_or(name.to_string(), |keys| format!("{name} ({keys} closes too)")));
-        let button = div()
-            .id(label)
-            .p_1()
-            .rounded(px(6.))
-            .hover(|s| s.bg(accent.opacity(0.12)))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(icon(if done { "check" } else { "copy" }).size(px(14.)).text_color(muted))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                let Some(e) = this.current().cloned() else { return };
-                if this.copy(what, &e, cx) {
-                    this.error = None;
-                    this.copied = Some((e.id, what));
-                    cx.notify();
-                }
-                this.input.update(cx, |s, cx| s.focus(window, cx));
-            }));
+        let command = if s.copy == Do::CopyRaw { COPY_RAW } else { COPY };
+        let done = self.copied.as_ref().is_some_and(|(of, w)| of == id && w == command);
+        let button = offers.iter().find(|o| o.meta.id == command).map(|offer| {
+            let name = offer.label();
+            let tip = SharedString::from(keys::hint(command).map_or(name.to_string(), |keys| format!("{name} ({keys} closes too)")));
+            let (offer, id) = (offer.clone(), id.to_string());
+            div()
+                .id(s.label)
+                .p_1()
+                .rounded(px(6.))
+                .hover(|s| s.bg(accent.opacity(0.12)))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(icon(if done { "check" } else { "copy" }).size(px(14.)).text_color(muted))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.press_tool(&id, &offer, true, window, cx)))
+        });
         v_flex()
             .w_full()
             .gap_1()
-            .child(h_flex().gap_2().items_center().child(div().flex_1().text_xs().text_color(muted).child(label)).child(button))
+            .child(h_flex().gap_2().items_center().child(div().flex_1().text_xs().text_color(muted).child(s.label)).children(button))
             .child(div().w_full().child(s.text.chars().take(SHOWN_CHARS).collect::<String>()))
     }
 
     fn preview(&self, e: &Entry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (texts, note) = sections(e);
+        let target = self.target(e.clone());
+        let offers = offers(&target);
         let mut body = div().id(SharedString::from(e.id.clone())).flex_1().min_h_0().p_3().text_sm().overflow_y_scroll();
         let mut column = v_flex().w_full().gap_4();
         if let Some(note) = note {
             column = column.child(div().w_full().text_xs().text_color(cx.theme().muted_foreground).child(note));
         }
         for s in &texts {
-            column = column.child(self.section(&e.id, s, cx));
+            column = column.child(self.section(&e.id, s, &offers, cx));
         }
         body = body.child(column);
         let about = if best(e).is_empty() { length(e.ms) } else { format!("{} · {}", length(e.ms), words(best(e))) };
-        let playing = self.playing.as_ref().is_some_and(|(id, _)| id == &e.id);
-        let (play, play_what) = if playing { ("square", "Stop") } else { ("play", "Play the recording") };
-        let tools = h_flex()
-            .gap_1()
-            .flex_shrink_0()
-            .child(tool(play, play_what, Command::Play, playing, true, cx))
-            .child(tool("refresh-cw", "Transcribe again", Command::Again, false, e.state != State::Working, cx))
-            .child(tool("x", "Remove", Command::RemoveDictation, false, true, cx));
+        // The texts have the copy buttons.
+        let tools: Vec<_> = offers.into_iter().filter(|o| ![COPY, COPY_RAW].contains(&o.meta.id.as_str())).map(|o| tool(&target, o, cx)).collect();
+        let tools = h_flex().gap_1().flex_shrink_0().children(tools);
         v_flex().size_full().min_w_0().child(body).child(
             h_flex()
                 .px_3()
@@ -485,28 +587,23 @@ impl Dictation {
     }
 }
 
-/// A button for one of the window's commands; its keys show on hover.
-fn tool(name: &'static str, what: &'static str, command: Command, on: bool, ready: bool, cx: &mut Context<Dictation>) -> impl IntoElement {
+/// A button for something this dictation has; its keys show on hover.
+fn tool(t: &Target, offer: Offer, cx: &mut Context<Dictation>) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let (accent, muted) = (theme.primary, theme.muted_foreground);
-    let tip = SharedString::from(keys::hint(command).map_or(what.to_string(), |keys| format!("{what} ({keys})")));
-    let color = match (on, ready) {
-        (true, _) => accent,
-        (_, true) => muted,
-        _ => muted.opacity(0.4),
-    };
+    let on = t.playing && offer.meta.id == PLAY;
+    let tip = SharedString::from(keys::tip(offer.label(), &offer.meta.id));
+    let sign = icon(if on { "square" } else { bundled(&offer.meta.icon) });
+    let id = t.entry.id.clone();
     div()
-        .id(what)
+        .id(SharedString::from(offer.meta.id.clone()))
         .p_1p5()
         .rounded(px(6.))
         .when(on, |d| d.bg(accent.opacity(0.18)))
-        .when(ready, |d| d.hover(|s| s.bg(accent.opacity(0.12))))
+        .hover(|s| s.bg(accent.opacity(0.12)))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .child(icon(name).size(px(16.)).text_color(color))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.run(command, window, cx);
-            this.input.update(cx, |s, cx| s.focus(window, cx));
-        }))
+        .child(sign.size(px(16.)).text_color(if on { accent } else { muted }))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.press_tool(&id, &offer, false, window, cx)))
 }
 
 fn hide() {
@@ -531,9 +628,13 @@ impl Render for Dictation {
         })
         .track_scroll(&self.scroll)
         .size_full();
-        let play = if self.playing.as_ref().is_some_and(|(id, _)| self.selected.as_ref() == Some(id)) { "Stop" } else { "Play" };
-        let hints = [(Command::CopyDictation, "Copy"), (Command::CopyRaw, "Copy raw"), (Command::Again, "Transcribe again"), (Command::Play, play), (Command::RemoveDictation, "Remove")];
-        let hints: Vec<_> = hints.into_iter().filter_map(|(c, what)| key_hint(c, what, cx)).collect();
+        // Only what the selected one has.
+        let target = self.current().cloned().filter(|_| !self.shown.is_empty()).map(|e| self.target(e));
+        let offers = target.as_ref().map_or(Vec::new(), offers);
+        let play = if target.is_some_and(|t| t.playing) { "Stop" } else { "Play" };
+        let hints = [(COPY, "Copy"), (COPY_RAW, "Copy raw"), (AGAIN, "Transcribe again"), (PLAY, play), (REMOVE, "Remove")];
+        let hints = hints.into_iter().filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id));
+        let hints: Vec<_> = hints.filter_map(|(c, what)| key_hint(c, what, cx)).collect();
         let list = match empty {
             Some(text) => chrome::message("mic", text, cx).into_any_element(),
             None => div().size_full().py(px(LIST_PAD)).child(list).into_any_element(),
@@ -550,7 +651,10 @@ impl Render for Dictation {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{length, matching, sections, title, words, Do, Entry, State};
+    use super::{chosen, length, matching, sections, title, words, Do, Entry, State, Target, ROWS};
+    use crate::core::commands::Offer;
+    use crate::core::refs::Place;
+    use crate::spotlight::keys::{self, tests::{commands, ids, keys_agree}};
 
     fn entry(raw: &str, text: &str, app: &str, state: State) -> Entry {
         Entry { raw: raw.into(), text: text.into(), app: app.into(), state, ..Entry::default() }
@@ -566,6 +670,42 @@ mod tests {
         assert_eq!(matching(&all, "HELLO um zed"), [0]);
         assert_eq!(matching(&all, "שלום. chrome"), [] as [usize; 0]);
         assert_eq!(matching(&all, "file chrome"), [1]);
+    }
+
+    fn offered(entry: &Entry, playing: bool) -> Vec<Offer> {
+        keys::offers(&commands(), &ROWS, &Target { entry: entry.clone(), playing })
+    }
+
+    #[test]
+    fn what_can_be_done_with_each_dictation() {
+        let r = commands();
+        let all = vec!["copy", "copy-raw", "play", "again", "remove"];
+        for (what, e, has) in [
+            ("done", entry("um yes", "Yes.", "", State::Done), all.clone()),
+            ("not corrected", entry("yes", " ", "", State::Done), all.clone()),
+            ("failed with a text", entry("yes", "", "", State::Failed("No key.".into())), all),
+            ("failed", entry("", "", "", State::Failed("No model.".into())), vec!["play", "again", "remove"]),
+            ("empty", entry(" ", "\n", "", State::Done), vec!["play", "again", "remove"]),
+            ("cancelled", entry("", "", "", State::Cancelled), vec!["play", "again", "remove"]),
+            ("working", entry("", "", "", State::Working), vec!["play"]),
+            ("working again", entry("um yes", "Yes.", "", State::Working), vec!["copy", "copy-raw", "play"]),
+        ] {
+            let offers = offered(&e, false);
+            keys_agree(&r, Place::Dictation, &offers);
+            assert_eq!(ids(&offers).iter().map(|id| id.strip_prefix("dictation:").unwrap()).collect::<Vec<_>>(), has, "{what}");
+        }
+        let play = |playing| offered(&entry("a", "", "", State::Done), playing).into_iter().find(|o| o.meta.id == "dictation:play").unwrap().label().to_string();
+        assert_eq!((play(false), play(true)), ("Play the recording".into(), "Stop".into()));
+    }
+
+    #[test]
+    fn a_button_of_a_dictation_that_changed_or_went_is_refused() {
+        let done = entry("a", "", "", State::Done);
+        let again = offered(&done, false).into_iter().find(|o| o.meta.id == "dictation:again").unwrap();
+        assert!(chosen(Some(offered(&done, false)), &again).is_ok());
+        let working = offered(&Entry { state: State::Working, ..done }, false);
+        assert_eq!(chosen(Some(working), &again).err().unwrap().text, "\"Transcribe again\" can't be done here.");
+        assert_eq!(chosen(None, &again).err().unwrap().text, "That dictation is gone.");
     }
 
     #[test]

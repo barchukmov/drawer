@@ -5,13 +5,17 @@ use crate::platform::shell::LaunchOutcome;
 use super::store::{self, Entry};
 use super::{ask, Do};
 use crate::base::messages::NOT_APPLIED;
+use crate::base::notices::Problem;
 use crate::bindings;
+use crate::core::commands::{after_launch, Act, After, Meta, Offer};
 use crate::core::content::{file_name, Body, Content, Icon, Look};
+use crate::core::refs::Place;
+use crate::core::registry;
 use crate::core::steps;
 use crate::settings::{self, Settings};
-use crate::icons::{icon, nick_icon};
+use crate::icons::{bundled, icon, nick_icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
-use crate::spotlight::keys::{self, Command};
+use crate::spotlight::keys::{self, key, Can, Row};
 use crate::spotlight::views::{ago, key_hint, size_text};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _,
@@ -21,6 +25,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Of a text, only so much is drawn in the preview.
 const SHOWN_CHARS: usize = 6000;
@@ -77,6 +82,153 @@ fn matching(all: &[Entry], filter: Filter, query: &str) -> Vec<usize> {
     let mut found: Vec<usize> = (0..all.len()).filter(|&i| filter.takes(&all[i]) && has(&all[i])).collect();
     found.sort_by_key(|&i| !all[i].pinned);
     found
+}
+
+/// What the commands are for: the selected entry, if there is one.
+pub struct Target {
+    entry: Option<Entry>,
+    /// See [`clean_up`].
+    clean: Option<&'static str>,
+}
+
+impl Target {
+    fn new(entry: Option<Entry>, cfg: &Settings) -> Target {
+        let clean = entry.as_ref().and_then(|e| clean_up(&e.content, cfg));
+        Target { entry, clean }
+    }
+
+    /// Asks the tray for something about the entry.
+    fn asks(&self, what: Do, then: After) -> Option<Can> {
+        let id = self.entry.as_ref()?.id.clone();
+        Some(Can::work(move || {
+            ask(what.clone(), &id)?;
+            Ok(then)
+        }))
+    }
+}
+
+const COPY: &str = "clipboard:copy";
+const COPY_PLAIN: &str = "clipboard:copy-plain";
+const COPY_CLEANED: &str = "clipboard:copy-cleaned";
+const PIN: &str = "clipboard:pin";
+const REMOVE: &str = "clipboard:remove";
+const SAVE: &str = "clipboard:save";
+const NEXT_TYPE: &str = "clipboard:next-type";
+
+/// Nothing is pasted: a copy, then out of the way. In the toolbar's order, and
+/// Settings'.
+pub static ROWS: [Row<Target>; 9] = [
+    Row {
+        id: COPY,
+        title: "Copy",
+        subtitle: "The copy as it was, back on the clipboard",
+        keywords: "again use",
+        icon: "copy",
+        key: key(0, VK_RETURN),
+        late: false,
+        offer: |t| t.asks(Do::Copy, After::Hide),
+    },
+    Row {
+        id: COPY_PLAIN,
+        title: "Copy as plain text",
+        subtitle: "Without formatting; files as their paths, an image's text",
+        keywords: "unformatted paths ocr",
+        icon: "file-text",
+        key: key(MOD_SHIFT, VK_RETURN),
+        late: false,
+        offer: |t| t.asks(Do::CopyPlain, After::Hide),
+    },
+    Row {
+        id: "clipboard:read-image",
+        title: "Copy text from image",
+        subtitle: "Reads the text in it",
+        keywords: "ocr scan",
+        icon: "scan-text",
+        key: key(MOD_CONTROL, VK_T),
+        late: false,
+        offer: |t| matches!(t.entry.as_ref()?.content.body, Body::Image(_)).then(|| t.asks(Do::ReadImage, After::Hide)).flatten(),
+    },
+    Row {
+        id: COPY_CLEANED,
+        title: "Copy cleaned text",
+        subtitle: "Its mistakes corrected; the copy stays as it is",
+        keywords: "fix correct spelling clean ai",
+        icon: "sparkles",
+        key: key(MOD_CONTROL, VK_E),
+        late: true,
+        offer: |t| {
+            let how = t.clean?;
+            let label = if how.is_empty() { "Copy cleaned text".into() } else { format!("Copy cleaned text, {how}") };
+            Some(t.asks(Do::Step(steps::CLEAN.into()), After::Hide)?.called(label))
+        },
+    },
+    Row {
+        id: "clipboard:open",
+        title: "Open link or folder",
+        subtitle: "In the browser, or where the files are",
+        keywords: "browser explorer reveal show",
+        icon: "external-link",
+        key: key(MOD_CONTROL, VK_RETURN),
+        late: false,
+        offer: |t| {
+            let content = &t.entry.as_ref()?.content;
+            let open = opener(content)?;
+            Some(Can::work(move || after_launch(open())).called(if content.link().is_some() { "Open link" } else { "Show in folder" }))
+        },
+    },
+    Row {
+        id: SAVE,
+        title: "Save",
+        subtitle: "Under a name, among the saved items",
+        keywords: "keep snippet bookmark name",
+        icon: "bookmark",
+        key: key(MOD_CONTROL, VK_S),
+        late: true,
+        offer: |t| t.entry.as_ref().map(|_| Can::host()),
+    },
+    Row {
+        id: PIN,
+        title: "Pin",
+        subtitle: "Above the others, and never cleared",
+        keywords: "keep top unpin favorite",
+        icon: "pin",
+        key: key(MOD_CONTROL, VK_P),
+        late: false,
+        offer: |t| {
+            let (what, label) = if t.entry.as_ref()?.pinned { (Do::Unpin, "Unpin") } else { (Do::Pin, "Pin") };
+            Some(t.asks(what, After::Changed)?.called(label))
+        },
+    },
+    Row {
+        id: REMOVE,
+        title: "Remove",
+        subtitle: "From the history",
+        keywords: "delete forget",
+        icon: "x",
+        key: key(0, VK_DELETE),
+        late: false,
+        offer: |t| t.asks(Do::Remove, After::Changed),
+    },
+    Row {
+        id: NEXT_TYPE,
+        title: "Next type",
+        subtitle: "All, text, links, files, images, pinned",
+        keywords: "filter kind tab",
+        icon: "chevron-right",
+        key: key(0, VK_TAB),
+        late: false,
+        offer: |_| Some(Can::host()),
+    },
+];
+
+fn offers(t: &Target) -> Vec<Offer> {
+    keys::offers(registry::shared(), &ROWS, t)
+}
+
+/// What a button does, shown when the entry was as it was. `now`: what's offered
+/// for that entry, None if it's gone.
+fn chosen(now: Option<Vec<Offer>>, shown: &Offer) -> Result<Offer, Problem> {
+    keys::by_label(&now.ok_or("That copy is gone.")?, shown)
 }
 
 pub(crate) struct Clipboard {
@@ -281,53 +433,58 @@ impl Clipboard {
         .detach();
     }
 
-    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if command == Command::NextType {
-            let at = FILTERS.iter().position(|f| f.0 == self.filter).unwrap_or(0);
-            return self.set_filter(FILTERS[(at + 1) % FILTERS.len()].0, cx);
+    /// A key, or a click that stands for one: does this to the selected entry.
+    fn run(&mut self, command: &Meta, window: &mut Window, cx: &mut Context<Self>) {
+        let target = Target::new(self.current().cloned(), &settings::get());
+        if target.entry.is_none() && command.id != NEXT_TYPE {
+            return; // an empty list says so itself
         }
-        let Some(e) = self.current().cloned() else { return };
-        if command == Command::SaveCopy {
-            return self.start_naming(e, window, cx);
-        }
-        // Nothing is pasted: a copy, then out of the way.
-        let (what, hides) = match command {
-            Command::CopyAgain => (Do::Copy, true),
-            Command::CopyPlain => (Do::CopyPlain, true),
-            Command::ReadImage if matches!(e.content.body, Body::Image(_)) => (Do::ReadImage, true),
-            Command::CopyCleaned if clean_up(&e.content, &settings::get()).is_some() => (Do::Step(steps::CLEAN.into()), true),
-            Command::PinCopy => (Do::Pin, false),
-            Command::Remove => (Do::Remove, false),
-            Command::OpenCopy => {
-                // On a launch thread: the shell may pump this thread's messages.
-                let Some(open) = opener(&e.content) else { return };
+        self.perform(keys::by_key(&offers(&target), command), target, window, cx);
+    }
+
+    /// A button of this entry.
+    fn press_tool(&mut self, id: &str, shown: &Offer, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.all.iter().find(|e| e.id == id).cloned();
+        let target = Target::new(now, &settings::get());
+        let offer = chosen(target.entry.is_some().then(|| offers(&target)), shown);
+        self.perform(offer, target, window, cx);
+    }
+
+    /// Does it, or says why it can't be done.
+    fn perform(&mut self, offer: Result<Offer, Problem>, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let Offer { meta, act, .. } = match offer {
+            Ok(offer) => offer,
+            Err(e) => return self.show_error(e.text, cx),
+        };
+        match (act, meta.id.as_str(), target.entry) {
+            (Act::Host, NEXT_TYPE, _) => {
+                let at = FILTERS.iter().position(|f| f.0 == self.filter).unwrap_or(0);
+                self.set_filter(FILTERS[(at + 1) % FILTERS.len()].0, cx);
+            }
+            (Act::Host, SAVE, Some(e)) => self.start_naming(e, window, cx),
+            (Act::Host, ..) => self.show_error("The clipboard history can't do that.".into(), cx),
+            (Act::Switch(mode), ..) => crate::spotlight::shell::switch_to(mode, window, cx),
+            (Act::Work(work), ..) => {
+                self.input.update(cx, |s, cx| s.focus(window, cx));
                 let session = crate::spotlight::session();
-                let done = crate::jobs::launch_then("Open from the clipboard history".into(), open);
+                let done = keys::work(&meta, work);
                 cx.spawn(async move |this, cx| {
-                    let result = crate::jobs::launched(done.await);
+                    let result = done.await;
                     if !session.is_current() {
                         return;
                     }
                     match result {
-                        LaunchOutcome::Opened => hide(),
-                        LaunchOutcome::Declined => {}
-                        // Not logged: it names the copied file or link.
-                        LaunchOutcome::Failed(e) => {
-                            let _ = this.update(cx, |this, cx| this.show_error(e, cx));
+                        Ok(After::Opened | After::Hide) => hide(),
+                        // The tray says when it has changed (`changed`).
+                        Ok(After::Changed | After::Stay) => {}
+                        // Not logged: it may name the copied file or link.
+                        Err(e) => {
+                            let _ = this.update(cx, |this, cx| this.show_error(e.text, cx));
                         }
                     }
                 })
                 .detach();
-                return;
             }
-            _ => return,
-        };
-        match ask(what, &e.id) {
-            Ok(()) if hides => hide(),
-            Ok(()) => {
-                self.input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            Err(e) => self.fail("asking the tray", e, cx),
         }
     }
 
@@ -355,13 +512,16 @@ impl Clipboard {
         let typed = !self.input.read(cx).value().is_empty();
         // In a query, Delete alone edits it.
         let edits = typed && ks.key == "delete" && !m.modified();
-        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(keys::CLIPBOARD, h));
+        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(Place::Clipboard, h)).map(|c| c.map(|c| c.meta));
         // Ctrl+C copies the entry, unless it's bound to something else or
         // there's text selected in the query to copy.
         let ctrl_c = ks.key == "c" && m.control && !m.alt && !m.shift && !m.platform;
-        let command = command.or_else(|| (ctrl_c && self.input.read(cx).selected_value().is_empty()).then_some(Command::CopyAgain));
+        let command = command.or_else(|| (ctrl_c && self.input.read(cx).selected_value().is_empty()).then(|| keys::meta(COPY)).flatten().map(Ok));
         if let Some(command) = command.filter(|_| !edits) {
-            self.run(command, window, cx);
+            match command {
+                Ok(command) => self.run(&command, window, cx),
+                Err(missing) => self.show_error(missing.text, cx),
+            }
             cx.stop_propagation();
             return;
         }
@@ -415,7 +575,9 @@ impl Clipboard {
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.select(ix, cx);
                 if ev.click_count() >= 2 {
-                    this.run(Command::CopyAgain, window, cx);
+                    if let Some(copy) = keys::meta(COPY) {
+                        this.run(&copy, window, cx);
+                    }
                 } else {
                     this.input.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -459,24 +621,10 @@ impl Clipboard {
                 )
             }
         };
-        let mut tools = h_flex().gap_1().flex_shrink_0();
-        if matches!(c.body, Body::Image(_)) {
-            tools = tools.child(tool("scan-text", "Copy text from image", Command::ReadImage, false, cx));
-        }
-        if let Some(how) = clean_up(c, &settings::get()) {
-            let tip = if how.is_empty() { "Copy cleaned text".into() } else { format!("Copy cleaned text, {how}") };
-            tools = tools.child(tool("sparkles", tip, Command::CopyCleaned, false, cx));
-        }
-        if matches!(c.body, Body::Files(_)) {
-            tools = tools.child(tool("folder", "Show in folder", Command::OpenCopy, false, cx));
-        }
-        if c.link().is_some() {
-            tools = tools.child(tool("external-link", "Open link", Command::OpenCopy, false, cx));
-        }
-        tools = tools
-            .child(tool("bookmark", "Save", Command::SaveCopy, false, cx))
-            .child(tool("pin", if e.pinned { "Unpin" } else { "Pin" }, Command::PinCopy, e.pinned, cx))
-            .child(tool("x", "Remove", Command::Remove, false, cx));
+        // Copying has the row and Enter, and is no more than a click there.
+        let shown = offers(&Target::new(Some(e.clone()), &settings::get())).into_iter().filter(|o| ![COPY, COPY_PLAIN, NEXT_TYPE].contains(&o.meta.id.as_str()));
+        let tools: Vec<_> = shown.map(|o| tool(e, o, cx)).collect();
+        let tools = h_flex().gap_1().flex_shrink_0().children(tools);
         v_flex().size_full().min_w_0().child(body).child(
             h_flex()
                 .px_3()
@@ -495,24 +643,24 @@ impl Clipboard {
     }
 }
 
-/// A button for one of the window's commands; its keys show on hover.
-fn tool(name: &'static str, what: impl Into<String>, command: Command, on: bool, cx: &mut Context<Clipboard>) -> impl IntoElement {
+/// A button for something this entry has; its keys show on hover.
+fn tool(e: &Entry, offer: Offer, cx: &mut Context<Clipboard>) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let (accent, muted) = (theme.primary, theme.muted_foreground);
-    let what = what.into();
-    let tip = SharedString::from(match keys::hint(command) {
-        Some(keys) => format!("{what} ({keys})"),
-        None => what,
-    });
+    let on = e.pinned && offer.meta.id == PIN;
+    let tip = SharedString::from(keys::tip(offer.label(), &offer.meta.id));
+    // Files open in their folder.
+    let sign = if offer.label() == "Show in folder" { "folder" } else { bundled(&offer.meta.icon) };
+    let (sign, id) = (icon(sign), e.id.clone());
     div()
-        .id(name)
+        .id(SharedString::from(offer.meta.id.clone()))
         .p_1p5()
         .rounded(px(6.))
         .when(on, |d| d.bg(accent.opacity(0.18)))
         .hover(|s| s.bg(accent.opacity(0.12)))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .child(icon(name).size(px(16.)).text_color(if on { accent } else { muted }))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.run(command, window, cx)))
+        .child(sign.size(px(16.)).text_color(if on { accent } else { muted }))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.press_tool(&id, &offer, window, cx)))
 }
 
 /// Before a row's title: the image itself, the files' icon, a colour, or an
@@ -531,7 +679,7 @@ pub fn lead(c: &Content, cx: &App) -> AnyElement {
 }
 
 /// What opens a link, or the folder the files are in. None for anything else.
-fn opener(c: &Content) -> Option<impl FnOnce() -> LaunchOutcome + Send + 'static> {
+fn opener(c: &Content) -> Option<impl Fn() -> LaunchOutcome + Send + Sync + 'static> {
     let link = c.link().map(String::from);
     let first = match &c.body {
         Body::Files(files) => files.first().cloned(),
@@ -540,10 +688,10 @@ fn opener(c: &Content) -> Option<impl FnOnce() -> LaunchOutcome + Send + 'static
     if link.is_none() && first.is_none() {
         return None;
     }
-    Some(move || match (link, first) {
-        (Some(url), _) => crate::platform::shell::open(&url),
+    Some(move || match (&link, &first) {
+        (Some(url), _) => crate::platform::shell::open(url),
         (None, Some(f)) if !f.exists() => LaunchOutcome::Failed(format!("{} is gone.", f.display())),
-        (None, Some(f)) => crate::platform::shell::reveal(&f),
+        (None, Some(f)) => crate::platform::shell::reveal(f),
         (None, None) => unreachable!(),
     })
 }
@@ -605,10 +753,12 @@ impl Render for Clipboard {
                     this.input.update(cx, |s, cx| s.focus(window, cx));
                 }))
         });
-        let clean = self.current().filter(|_| !self.shown.is_empty()).and_then(|e| clean_up(&e.content, &settings::get()));
-        let clean = clean.map(|how| (Command::CopyCleaned, if how.is_empty() { "Copy cleaned" } else { "Copy cleaned (cloud)" }));
-        let hints = [(Command::CopyAgain, "Copy"), (Command::CopyPlain, "Copy as plain text")];
-        let hints = hints.into_iter().chain(clean).chain([(Command::PinCopy, "Pin"), (Command::Remove, "Remove")]);
+        // Only what the selected entry has.
+        let target = Target::new(self.current().filter(|_| !self.shown.is_empty()).cloned(), &settings::get());
+        let offers = offers(&target);
+        let cleaned = if target.clean.is_none_or(str::is_empty) { "Copy cleaned" } else { "Copy cleaned (cloud)" };
+        let hints = [(COPY, "Copy"), (COPY_PLAIN, "Copy as plain text"), (COPY_CLEANED, cleaned), (PIN, if target.entry.as_ref().is_some_and(|e| e.pinned) { "Unpin" } else { "Pin" }), (REMOVE, "Remove")];
+        let hints = hints.into_iter().filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id));
         let hints: Vec<_> = match &self.naming {
             Some(_) => vec![h_flex().child("Enter saves · Esc cancels")],
             None => hints.filter_map(|(c, what)| key_hint(c, what, cx)).collect(),
@@ -639,8 +789,11 @@ impl Render for Clipboard {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{clean_up, failed, matching, Entry, Filter, Settings};
+    use super::{chosen, clean_up, failed, matching, Entry, Filter, Settings, Target, ROWS};
     use crate::clipboard::store;
+    use crate::core::commands::Offer;
+    use crate::core::refs::Place;
+    use crate::spotlight::keys::{self, tests::{commands, ids, keys_agree}};
 
     fn entries() -> Vec<Entry> {
         let lines = [
@@ -682,6 +835,47 @@ mod tests {
             t.full = Some("x.txt".into());
         }
         assert_eq!((clean_up(&long, &auto), clean_up(&long, &local)), (Some("maybe with a cloud service"), Some("")));
+    }
+
+    fn offered(e: Option<&Entry>) -> Vec<Offer> {
+        keys::offers(&commands(), &ROWS, &Target::new(e.cloned(), &Settings::default()))
+    }
+
+    /// The files of these entries aren't there: an offer that reads one would
+    /// miss it.
+    #[test]
+    fn what_can_be_done_with_each_kind_of_copy() {
+        let all = entries();
+        let r = commands();
+        for (what, e, has) in [
+            ("a text", Some(&all[0]), vec!["copy", "copy-plain", "copy-cleaned", "save", "pin", "remove", "next-type"]),
+            ("an image", Some(&all[1]), vec!["copy", "copy-plain", "read-image", "save", "pin", "remove", "next-type"]),
+            ("files", Some(&all[2]), vec!["copy", "copy-plain", "open", "save", "pin", "remove", "next-type"]),
+            ("a link", Some(&all[3]), vec!["copy", "copy-plain", "open", "save", "pin", "remove", "next-type"]),
+            ("nothing", None, vec!["next-type"]),
+        ] {
+            let offers = offered(e);
+            keys_agree(&r, Place::Clipboard, &offers);
+            assert_eq!(ids(&offers).iter().map(|id| id.strip_prefix("clipboard:").unwrap()).collect::<Vec<_>>(), has, "{what}");
+        }
+        let label = |i: usize, id: &str| offered(Some(&all[i])).into_iter().find(|o| o.meta.id == id).unwrap().label().to_string();
+        assert_eq!((label(2, "clipboard:open"), label(3, "clipboard:open")), ("Show in folder".into(), "Open link".into()));
+        assert_eq!((label(0, "clipboard:pin"), label(3, "clipboard:pin")), ("Pin".into(), "Unpin".into()));
+        assert_eq!(label(0, "clipboard:copy-cleaned"), "Copy cleaned text");
+    }
+
+    #[test]
+    fn a_button_of_a_copy_that_changed_or_went_is_refused() {
+        let all = entries();
+        let open = offered(Some(&all[3])).into_iter().find(|o| o.meta.id == "clipboard:open").unwrap();
+        assert_eq!(chosen(Some(offered(Some(&all[3]))), &open).unwrap().label(), "Open link");
+        assert_eq!(chosen(Some(offered(Some(&all[0]))), &open).err().unwrap().text, "\"Open link or folder\" can't be done here.");
+        assert_eq!(chosen(None, &open).err().unwrap().text, "That copy is gone.");
+        // It was pinned meanwhile: "Pin" still pins, and doesn't undo that.
+        let pin = offered(Some(&all[0])).into_iter().find(|o| o.meta.id == "clipboard:pin").unwrap();
+        let mut pinned = all[0].clone();
+        pinned.pinned = true;
+        assert_eq!(chosen(Some(offered(Some(&pinned))), &pin).unwrap().label(), "Pin");
     }
 
     #[test]
