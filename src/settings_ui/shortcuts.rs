@@ -4,13 +4,16 @@
 
 use super::fields::button_row;
 use super::rows::{chips, tool};
-use super::{cfg, picker, reveal, update};
+use super::{cfg, picker, reveal, texts, update};
 use crate::base::messages::{self, to_tray, ToTray};
+use crate::base::refs::SAVED;
 use crate::bindings::{self, Binding, Recorded};
 use crate::core::commands::{Command, Does};
 use crate::core::refs::{ItemRef, Place};
 use crate::core::registry::{self, Registry};
+use crate::features::saved::pointed_at;
 use crate::icons::icon;
+use crate::saved_texts::Now;
 use crate::settings::{self, Hotkey, OffRule, Settings};
 use crate::spotlight::find_titled;
 use crate::ui::history::commands::conflicts;
@@ -216,6 +219,7 @@ fn hotkey_box(item: &ItemRef, current: Option<Hotkey>, cx: &App) -> impl IntoEle
 
 /// Says why a row has no shortcut box, or what's wrong with its shortcut.
 const MISSING: &str = "Missing. The shortcut is kept for when it's back.";
+const REMOVED: &str = "Missing. This saved item was removed.";
 const BY_TEXT: &str = "Found by its text";
 
 /// What the keys of one of the History's commands do on its other kind of
@@ -239,7 +243,7 @@ struct Row {
     item: ItemRef,
     /// More that the search in Settings finds it by.
     keywords: Vec<String>,
-    /// It's a command that isn't there.
+    /// It's a command that isn't there, or a saved item that was removed.
     missing: bool,
     /// False for a command that needs a text: a shortcut has none to give it.
     takes_key: bool,
@@ -252,6 +256,12 @@ impl Row {
             Some(c) => Row { item: ItemRef { title: c.meta.title.clone(), ..item }, ..Row::command(&c) },
             None => Row { item, keywords: Vec::new(), missing, takes_key: true },
         }
+    }
+
+    /// A saved item's row by what it is now, as far as that's known (`now`).
+    fn with_saved(self, now: Option<&Now>) -> Row {
+        let (item, gone) = pointed_at(self.item, now);
+        Row { item, missing: self.missing || gone, ..self }
     }
 
     /// By its title now: the file has the one from when it was bound.
@@ -280,7 +290,7 @@ fn hotkey_row(row: Row) -> SettingItem {
             .min_w_0()
             .gap_1()
             .child(div().text_sm().truncate().child(item.title.clone()))
-            .when(missing, |d| d.child(div().text_xs().text_color(cx.theme().muted_foreground).child(MISSING)))
+            .when(missing, |d| d.child(div().text_xs().text_color(cx.theme().muted_foreground).child(if item.source == SAVED { REMOVED } else { MISSING })))
             .children(clash(registry::shared(), s, &item).map(|why| div().text_xs().text_color(cx.theme().warning).child(why)))
             .children(chips(off, "Enable in this program", move |exe, _, cx| update(cx, |s| remove_rule(&mut s.shortcuts_off, &chip_id, exe)), cx));
         let disable = tool("off-add", "ban", "Disable while a program is focused").on_click(move |_, window, cx| {
@@ -356,7 +366,7 @@ fn add_commands(rows: &mut Vec<Row>, commands: &Registry, place: Place) {
 }
 
 fn anywhere_group(cx: &App) -> SettingGroup {
-    let rows = anywhere(registry::shared(), &cfg(cx).bindings, cx.global::<Recorder>().item.as_ref()).into_iter().map(hotkey_row);
+    let rows = anywhere(registry::shared(), &cfg(cx).bindings, cx.global::<Recorder>().item.as_ref()).into_iter().map(|r| hotkey_row(r.with_saved(texts::known(cx))));
     let add = SettingItem::render(|_, _, _| {
         button_row(Button::new("shortcut-add").outline().icon(icon("plus")).label("Add shortcut").on_click(|_, window, cx| {
             picker::pick_item(|_| true, window, cx, |item, window, cx| {
@@ -486,6 +496,19 @@ mod tests {
             // Recorded again after its shortcut was removed, it's still there.
             assert_eq!(in_window(&r, &[first], place, Some(&gone)), rows);
         }
+    }
+
+    #[test]
+    fn a_removed_saved_item_is_missing_and_a_renamed_one_goes_by_its_name() {
+        let r = commands();
+        let now = crate::saved_texts::tests::now_with(&[("post", "x")]);
+        let (renamed, gone) = (item("texts", "saved:1-1"), item("texts", "saved:2-1"));
+        let [renamed, gone] = [renamed, gone].map(|i| ItemRef { source: crate::base::refs::SAVED.into(), ..i });
+        let list = [bound(renamed.clone()), bound(gone.clone()), bound(app("x"))];
+        let rows = |now: Option<&crate::saved_texts::Now>| anywhere(&r, &list, None).into_iter().take(3).map(|r| r.with_saved(now)).map(|r| (r.item.title, r.missing)).collect::<Vec<_>>();
+        assert_eq!(rows(Some(&now)), [("post".into(), false), (gone.title.clone(), true), ("X".into(), false)]);
+        // Nothing is missing because the items couldn't be read.
+        assert_eq!(rows(None), [(renamed.title, false), (gone.title, false), ("X".into(), false)]);
     }
 
     #[test]

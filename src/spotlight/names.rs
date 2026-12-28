@@ -11,6 +11,7 @@
 use super::bias::{self, Bias, Nick};
 use crate::core::refs::ItemRef;
 use std::fmt;
+use std::sync::OnceLock;
 
 /// Its text may name an item, so it's never logged.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +21,8 @@ pub enum NameError {
     /// seen. Not tabs and line breaks, which become spaces.
     Invalid,
     Taken { by: ItemRef },
+    /// The one that has it was removed, so no search finds that one.
+    TakenByRemoved { by: ItemRef },
     /// The nickname to rename isn't the item's any more.
     Gone,
     /// The file couldn't be read or saved: why.
@@ -32,6 +35,7 @@ impl fmt::Display for NameError {
             NameError::Empty => f.write_str("A nickname can't be empty."),
             NameError::Invalid => f.write_str("A nickname can't have control characters."),
             NameError::Taken { by } => write!(f, "That's already the nickname of {}.", by.title),
+            NameError::TakenByRemoved { by } => write!(f, "That's still the nickname of {}, which was removed. You can remove the nickname in Settings → Search.", by.title),
             NameError::Gone => f.write_str("That nickname has changed meanwhile."),
             NameError::File(why) => f.write_str(why),
         }
@@ -42,6 +46,17 @@ impl From<String> for NameError {
     fn from(why: String) -> Self {
         NameError::File(why)
     }
+}
+
+/// Gives an item as it's called now, or None if it was removed.
+type LookUp = fn(&ItemRef) -> Option<ItemRef>;
+
+static LOOK_UP: OnceLock<LookUp> = OnceLock::new();
+
+/// How to look up whose nickname it is, when one is refused. It's given from
+/// above, as saved items can't be seen from here.
+pub fn look_up_with(f: LookUp) {
+    let _ = LOOK_UP.set(f);
 }
 
 /// Gives the item one more nickname, after the others.
@@ -147,7 +162,17 @@ impl NameBox {
 }
 
 fn free(b: &Bias, nick: &str) -> Result<(), NameError> {
-    b.nicks.iter().find(|n| same(&n.nick, nick)).map_or(Ok(()), |n| Err(NameError::Taken { by: n.item.clone() }))
+    match b.nicks.iter().find(|n| same(&n.nick, nick)) {
+        Some(n) => Err(taken(&n.item, |item| LOOK_UP.get().map_or_else(|| Some(item.clone()), |f| f(item)))),
+        None => Ok(()),
+    }
+}
+
+fn taken(by: &ItemRef, now: impl FnOnce(&ItemRef) -> Option<ItemRef>) -> NameError {
+    match now(by) {
+        Some(by) => NameError::Taken { by },
+        None => NameError::TakenByRemoved { by: by.clone() },
+    }
 }
 
 /// As it's kept: with single spaces, its case as typed.
@@ -289,6 +314,15 @@ pub(crate) mod tests {
                 assert!(!line.contains(private), "{private} in log!({line})");
             }
         }
+    }
+
+    #[test]
+    fn a_removed_items_nickname_is_said_to_be_that() {
+        let old = item("mail");
+        let said = taken(&old, |_| None).to_string();
+        assert!(said.contains("MAIL, which was removed") && said.contains("Settings → Search"), "{said}");
+        // One that's there goes by its name now.
+        assert_eq!(taken(&old, |_| Some(item("post"))), NameError::Taken { by: item("post") });
     }
 
     #[test]

@@ -4,11 +4,11 @@
 
 use super::rows::{chips, row, tool};
 use super::search::{name_input, problem_row, remove_nick, save_nick};
+use crate::base::gate;
 use crate::clipboard::{capture, store::Copied, window::lead};
 use crate::core::content::{Body, Content};
-use crate::collections::Refusal;
-use crate::features::saved::{self, Listed, Row, Stands};
-use crate::saved_texts::store::{check, Store};
+use crate::features::saved::{self, Asked, Listed, Row, Stands};
+use crate::saved_texts::store::check;
 use crate::saved_texts::{Now, SavedId, SavedItem};
 use crate::spotlight::bias::{self, Bias};
 use crate::spotlight::names::NameBox;
@@ -41,8 +41,12 @@ struct Shown {
     turn: u64,
     /// Why they can't be read. What's in `now` is from before.
     unread: Option<String>,
-    /// Why the last change wasn't made.
-    unsaved: Option<String>,
+    /// Whether that's all of them: they were read, and are moved.
+    known: bool,
+    /// Why a change wasn't made. With the row, if it's one that has to be made
+    /// again there: that stays until it is. What's typed and not saved is in
+    /// [`saved::unsaved`].
+    unmade: Vec<(Option<u64>, String)>,
 }
 impl Global for Shown {}
 
@@ -52,10 +56,13 @@ fn shown(cx: &App) -> &Shown {
 
 pub(super) fn init(cx: &mut App) {
     cx.set_global(Shown::default());
+    saved::settle();
     load(cx);
 }
 
 pub(super) fn closed(cx: &mut App) {
+    // What can't be saved now either is kept, and shown when it's opened again.
+    again(cx);
     cx.remove_global::<Shown>();
     GO_ON.set(None);
 }
@@ -63,7 +70,7 @@ pub(super) fn closed(cx: &mut App) {
 /// What's wrong with them, for the top of the window.
 pub(super) fn problems(cx: &App) -> Vec<String> {
     let s = shown(cx);
-    s.unread.iter().cloned().chain(s.unsaved.iter().map(|e| format!("Change not saved. {e}"))).collect()
+    s.unread.iter().cloned().chain(s.unmade.iter().map(|(_, e)| format!("Change not saved. {e}"))).chain(saved::unsaved()).collect()
 }
 
 /// The items to show, which may be of an older build while they can't be moved.
@@ -71,18 +78,27 @@ pub(super) fn now(cx: &App) -> &Now {
     &shown(cx).now
 }
 
-/// Reads them again: another start of Drawer may have moved them by now.
+/// The items, if it's known which there are now: only then is one that's not
+/// among them gone.
+pub(super) fn known(cx: &App) -> Option<&Now> {
+    let s = shown(cx);
+    (s.known && s.unread.is_none()).then_some(&s.now)
+}
+
+/// Reads them again: another start of Drawer may have moved them by now. Then
+/// what couldn't be saved may work too.
 pub(super) fn load(cx: &mut App) {
-    let look = cx.background_spawn(async { saved::look() });
+    again(cx);
+    let look = cx.background_spawn(async { (saved::look(), gate::closed().is_none()) });
     cx.spawn(async move |cx| {
-        let (now, turn) = look.await;
+        let ((now, turn), known) = look.await;
         cx.update(|cx| {
             if !cx.has_global::<Shown>() || shown(cx).turn > turn {
                 return; // closed, or changed since
             }
             let s = cx.global_mut::<Shown>();
             match now {
-                Ok(now) => (s.now, s.turn, s.unread) = (now, turn, None),
+                Ok(now) => (s.now, s.turn, s.unread, s.known) = (now, turn, None, known),
                 Err(e) => s.unread = Some(e),
             }
             super::retitle(cx);
@@ -93,42 +109,86 @@ pub(super) fn load(cx: &mut App) {
 
 /// After a change, by any of this process's windows.
 pub(super) fn changed(listed: Option<Listed>, problem: Option<String>, cx: &mut App) {
-    if !cx.has_global::<Shown>() {
-        return;
+    let works = listed.is_some() && problem.is_none();
+    heard(None, listed, problem, cx);
+    if works {
+        again(cx);
     }
-    let s = cx.global_mut::<Shown>();
-    s.unsaved = problem;
-    if let Some(new) = listed.filter(|l| l.turn > s.turn) {
-        (s.now, s.turn, s.unread) = (Now::listed(new.items), new.turn, None);
-    }
-    super::retitle(cx);
 }
 
-/// Changes them, after what was asked for before. `then` hears what became of
-/// it before the page shows it.
-fn change<T: Send + 'static>(
-    f: impl FnOnce(&mut Store) -> Result<T, Refusal> + Send + 'static,
+/// Shows how a change went. `key`: the row it was made in, for [`Shown::unmade`].
+fn heard(key: Option<u64>, listed: Option<Listed>, problem: Option<String>, cx: &mut App) {
+    if cx.has_global::<Shown>() {
+        let s = cx.global_mut::<Shown>();
+        // Another row's stays: what it's about still isn't saved.
+        s.unmade.retain(|(of, _)| of.is_some() && *of != key);
+        s.unmade.extend(problem.map(|e| (key, e)));
+        if let Some(new) = listed.filter(|l| l.turn > s.turn) {
+            (s.now, s.turn, s.unread, s.known) = (Now::listed(new.items), new.turn, None, true);
+        }
+        super::retitle(cx);
+    }
+    saved::settle(); // the page has them now
+}
+
+/// Tries again to save what couldn't be, in rows that may not be shown any more.
+fn again(cx: &mut App) {
+    for asked in saved::again() {
+        let key = asked.row().key();
+        let done = cx.background_spawn(async move { asked.wait() });
+        cx.spawn(async move |cx| {
+            let (result, listed) = done.await;
+            cx.update(|cx| {
+                let item = result.ok().flatten().and_then(|now| now.item.map(|(id, _)| (id, now.bad_name)));
+                let bad_name = item.and_then(|(id, bad_name)| {
+                    keys(|k| k.is_now(key, &id));
+                    bad_name
+                });
+                heard(Some(key), listed, bad_name, cx);
+            });
+        })
+        .detach();
+    }
+}
+
+/// After what was asked for before, which `wait` waits for. `then` hears what
+/// became of it before the page shows it. An error of None is told elsewhere.
+fn after<T: Send + 'static>(
+    key: Option<u64>,
+    wait: impl FnOnce() -> (Result<T, Option<String>>, Option<Listed>) + Send + 'static,
     window: &mut Window,
     cx: &mut App,
     then: impl FnOnce(T, &mut Window, &mut App) + 'static,
 ) {
-    let asked = saved::change(f);
-    let done = cx.background_spawn(async move { asked.wait() });
+    let done = cx.background_spawn(async move { wait() });
     window
         .spawn(cx, async move |cx| {
             let (result, listed) = done.await;
             let _ = cx.update(|window, cx| {
+                let works = result.is_ok();
                 let problem = match result {
                     Ok(value) => {
                         then(value, window, cx);
                         None
                     }
-                    Err(e) => Some(e),
+                    Err(e) => e,
                 };
-                changed(listed, problem, cx);
+                heard(key, listed, problem, cx);
+                if works {
+                    again(cx);
+                }
             });
         })
         .detach();
+}
+
+/// A change, for [`heard`] with this key.
+fn change<T: Send + 'static>(key: Option<u64>, asked: Asked<T>, window: &mut Window, cx: &mut App, then: impl FnOnce(T, &mut Window, &mut App) + 'static) {
+    let wait = move || {
+        let (result, listed) = asked.wait();
+        (result.map_err(Some), listed)
+    };
+    after(key, wait, window, cx, then);
 }
 
 /// Which row is which. The empty one keeps its key when it becomes a saved one,
@@ -163,6 +223,11 @@ impl Keys {
         key
     }
 
+    /// Whether it's the empty row, not known to be saved yet.
+    fn is_draft(&self, key: u64) -> bool {
+        self.draft == Some(key)
+    }
+
     /// The row is this item's. If it was the empty one, another takes its place.
     fn is_now(&mut self, key: u64, id: &SavedId) {
         self.saved.retain(|(x, _)| x != id);
@@ -189,13 +254,9 @@ fn keys<R>(f: impl FnOnce(&mut Keys) -> R) -> R {
 /// A row's two boxes.
 #[derive(Clone)]
 struct Boxes {
-    key: u64,
     name: Entity<InputState>,
     text: Entity<TextareaState>,
     row: Row,
-    /// The name it's saved under, as far as is known here. None: the empty row,
-    /// not saved yet.
-    saved: Rc<RefCell<Option<String>>>,
     /// The name when its box got the focus, for Esc.
     before: Rc<RefCell<String>>,
 }
@@ -205,17 +266,21 @@ impl Boxes {
     /// box until it's left (`leaving`): then that's said, and it goes back.
     fn changed(&self, leaving: bool, window: &mut Window, cx: &mut App) {
         let (typed, text) = (self.name.read(cx).value().to_string(), self.text.read(cx).value().replace("\r\n", "\n").trim().to_string());
-        if leaving && (self.saved.borrow().as_ref() == Some(&typed) || self.row.is_untouched()) {
-            return; // all of it is saved, or on its way
+        if leaving && (self.row.is_saved_as(&typed) || self.row.is_untouched()) {
+            return; // all of it is saved
         }
         // Nothing to say if it never had one.
         let silent = typed.trim().is_empty() && self.before.borrow().trim().is_empty();
-        let (turn, save) = self.row.typed(typed, text);
-        let this = self.clone();
-        change(save, window, cx, move |stands, window, cx| {
+        let asked = saved::typed(&self.row, typed, text);
+        let (this, turn) = (self.clone(), asked.turn());
+        let wait = move || {
+            let (result, listed) = asked.wait();
+            (result.map_err(|_| None), listed) // the row has it
+        };
+        after(Some(self.row.key()), wait, window, cx, move |stands, window, cx| {
             let Some(Stands { item, bad_name }) = stands else { return };
-            if let Some((id, name)) = item {
-                this.is_now(&id, name);
+            if let Some((id, _)) = item {
+                this.is_now(&id);
             }
             if !leaving || !this.row.is_last(turn) {
                 return;
@@ -223,8 +288,7 @@ impl Boxes {
             if let Some(why) = bad_name.filter(|_| !silent) {
                 failed(why, window, cx);
             }
-            let saved = this.saved.borrow().clone();
-            if let Some(name) = saved.filter(|_| !this.name.read(cx).focus_handle(cx).is_focused(window)) {
+            if let Some(name) = this.row.name().filter(|_| !this.name.read(cx).focus_handle(cx).is_focused(window)) {
                 this.name.update(cx, |s, cx| s.set_value(name, window, cx));
             }
         });
@@ -233,20 +297,19 @@ impl Boxes {
     /// Enter in the text: on to the next one, or back for the name this one needs.
     fn go_on(&self, window: &mut Window, cx: &mut App) {
         let (typed, text) = (self.name.read(cx).value().to_string(), self.text.read(cx).value().to_string());
-        let next = if self.saved.borrow().is_some() {
+        let next = if !keys(|k| k.is_draft(self.row.key())) {
             DRAFT.with_borrow(|d| d.as_ref().and_then(|d| d.upgrade()))
         } else if !text.trim().is_empty() && check(&now(cx).items, &typed, None).is_ok() {
             // Its last letter is being saved. The next row comes after that.
-            return GO_ON.set(Some(self.key));
+            return GO_ON.set(Some(self.row.key()));
         } else {
             None
         };
         next.unwrap_or_else(|| self.name.clone()).update(cx, |s, cx| s.focus(window, cx));
     }
 
-    fn is_now(&self, id: &SavedId, name: String) {
-        keys(|k| k.is_now(self.key, id));
-        *self.saved.borrow_mut() = Some(name);
+    fn is_now(&self, id: &SavedId) {
+        keys(|k| k.is_now(self.row.key(), id));
     }
 
     /// Whether an image or files can go here: not over a text.
@@ -254,29 +317,14 @@ impl Boxes {
         self.text.read(cx).value().trim().is_empty()
     }
 
-    /// Saves an image or files here, once `read` has them: under the name
-    /// typed, else one of their own, to type over.
+    /// Saves an image or files here, which `read` gets: under the name typed,
+    /// else one of their own, to type over.
     fn fill(&self, read: impl FnOnce() -> Option<Copied> + Send + 'static, window: &mut Window, cx: &mut App) {
-        let this = self.clone();
-        let new = cx.background_spawn(async move { read().filter(|new| !matches!(new, Copied::Text { .. })) });
-        window
-            .spawn(cx, async move |cx| {
-                let new = new.await;
-                let _ = cx.update(|window, cx| {
-                    if let Some(new) = new.filter(|_| this.takes(cx)) {
-                        this.filled(new, window, cx);
-                    }
-                });
-            })
-            .detach();
-    }
-
-    fn filled(&self, new: Copied, window: &mut Window, cx: &mut App) {
         let (this, typed) = (self.clone(), self.name.read(cx).value().to_string());
-        change(self.row.filled(typed.clone(), new), window, cx, move |done, window, cx| {
+        change(Some(self.row.key()), saved::fill(&self.row, typed.clone(), read), window, cx, move |done, window, cx| {
             let Some((id, name)) = done else { return };
-            let was_new = this.saved.borrow().is_none();
-            this.is_now(&id, name.clone());
+            let was_new = keys(|k| k.is_draft(this.row.key()));
+            this.is_now(&id);
             if this.name.read(cx).value() != typed.as_str() {
                 return this.changed(false, window, cx); // it has another name by now
             }
@@ -298,17 +346,18 @@ fn pasted(item: &ClipboardItem) -> bool {
 }
 
 fn boxes(key: u64, t: Option<&SavedItem>, window: &mut Window, cx: &mut App) -> Boxes {
-    let (name, text) = t.map(|t| (t.name.clone(), t.text.0.clone())).unwrap_or_default();
-    let id = t.map(|t| t.id.clone());
+    let t = t.cloned();
     let state = window.use_keyed_state(SharedString::from(format!("boxes-{key}")), cx, move |window, cx| {
-        let saved = Rc::new(RefCell::new(id.is_some().then(|| name.clone())));
+        // What was typed here before and isn't saved yet, else what is.
+        let (row, name, text) = saved::kept(key).unwrap_or_else(|| {
+            let (name, text) = t.as_ref().map(|t| (t.name.clone(), t.text.0.clone())).unwrap_or_default();
+            (Row::of(key, t.map(|t| (t.id, t.name))), name, text)
+        });
         let b = Boxes {
-            key,
-            row: Row::of(id),
+            row,
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name").default_value(name)),
             // Enter goes on; Shift+Enter is a new line, and Tab leaves.
             text: cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, LINES).submit_on_enter(true).indent_with_tab(false).placeholder("Text, image or files").default_value(text)),
-            saved,
             before: Rc::default(),
         };
         let (on_name, on_text) = (b.clone(), b.clone());
@@ -441,7 +490,12 @@ fn text_row(i: usize, t: &SavedItem, bias: &Bias) -> SettingItem {
         let gone = t.id.clone();
         let remove = tool("remove", "x", "Remove").on_click(move |_, window, cx| {
             let id = gone.clone();
-            change(move |s| s.remove(id.as_str()).outcome.whole(), window, cx, |_, _, _| {});
+            change(None, saved::change(move |s| s.remove(id.as_str()).outcome.whole()), window, cx, move |_, _, cx| {
+                // Nothing is to be made again in a row that's gone.
+                if cx.has_global::<Shown>() {
+                    cx.global_mut::<Shown>().unmade.retain(|(of, _)| *of != Some(key));
+                }
+            });
         });
         let line = h_flex().w_full().gap_2().items_start().children(drawn(&b, t.whole().map(|e| &e.content), cx)).child(h_flex().h(LINE).gap_2().child(more).child(remove));
         let content = v_flex().flex_1().min_w_0().gap_2().child(line).children(other_names(key, &t, nicks.clone(), window, cx));
@@ -453,7 +507,7 @@ fn text_row(i: usize, t: &SavedItem, bias: &Bias) -> SettingItem {
 
 fn moved(from: usize, to: usize, window: &mut Window, cx: &mut App) {
     let Some(id) = now(cx).items.get(from).map(|t| t.id.clone()) else { return };
-    change(move |s| s.move_to(&id, to).outcome.whole(), window, cx, |_, _, _| {});
+    change(None, saved::change(move |s| s.move_to(&id, to).outcome.whole()), window, cx, |_, _, _| {});
 }
 
 /// The empty row at the end. Once it has a name and a text it's saved, and
