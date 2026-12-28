@@ -28,8 +28,9 @@ use crate::base::notices::Problem;
 use crate::bindings::Binding;
 use crate::core::commands::{Command, Does, Global};
 use crate::core::refs::{ItemRef, Place};
-use crate::settings::Hotkey;
+use crate::settings::{Hotkey, Rekeyed};
 use std::sync::RwLock;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, VK_K, VK_P};
 
 /// Ids that start so are for plugins, whenever there are any.
 pub const RESERVED: &str = "plugin:";
@@ -37,9 +38,17 @@ pub const RESERVED: &str = "plugin:";
 /// Ids that changed: old, new. `action:everything` isn't here, as it became a
 /// program (`bindings::OLD_EVERYTHING`).
 pub const RENAMED: &[(&str, &str)] = &[
-    // From when the clipboard history could paste.
+    // From when the History could paste.
     ("clipboard:paste", "clipboard:copy"),
     ("clipboard:paste-plain", "clipboard:copy-plain"),
+];
+
+/// Commands whose default key changed, and the one they had. One that has it in
+/// a file from before gets the new one, in this order; whatever else the user
+/// gave it stays. In the History, Ctrl+P keeps a row of either kind.
+const REKEYED: &[(&str, Hotkey)] = &[
+    ("dictation:play", Hotkey { mods: MOD_CONTROL, vk: VK_P as u32 }),
+    ("dictation:keep", Hotkey { mods: MOD_CONTROL, vk: VK_K as u32 }),
 ];
 
 #[derive(Default)]
@@ -133,21 +142,22 @@ impl Registry {
     }
 
     /// Saved keys, with those of commands that were [renamed](RENAMED) now for
-    /// the new ones. What isn't known stays as it is.
+    /// the new ones, and each command by the title it has now. What isn't known
+    /// stays as it is.
     pub fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
-        if !list.iter().any(|b| renamed(&b.item.id).is_some()) {
-            return list;
-        }
         let has_paste = list.iter().any(|b| b.item.id == "clipboard:paste");
         list.into_iter()
             // The old Copy, which Enter's takes over, if that's there to do it.
             .filter(|b| !has_paste || b.item.id != "clipboard:copy")
-            .map(|b| match renamed(&b.item.id) {
-                Some(new) => {
-                    let title = self.find(new).map_or(b.item.title, |c| c.meta.title.clone());
-                    Binding { item: ItemRef { id: new.into(), title, ..b.item }, ..b }
+            .map(|mut b| {
+                if let Some(new) = renamed(&b.item.id) {
+                    b.item.id = new.into();
                 }
-                None => b,
+                // Not of one for texts with its text: that's titled by it.
+                if let Some(c) = self.find(&b.item.id).filter(|c| c.meta.id == b.item.id) {
+                    b.item.title = c.meta.title.clone();
+                }
+                b
             })
             .collect()
     }
@@ -174,6 +184,11 @@ impl crate::settings::Commands for Registry {
 
     fn renamed(&self, id: &str) -> Option<&'static str> {
         renamed(id)
+    }
+
+    fn rekeyed(&self) -> Vec<Rekeyed> {
+        let new = |id| self.find(id)?.meta.default_key;
+        REKEYED.iter().filter_map(|&(id, old)| Some(Rekeyed { id, old, new: new(id)? })).collect()
     }
 }
 
@@ -271,7 +286,8 @@ mod tests {
         // With only the plain one to rename, Copy keeps the key it has.
         let new = some().upgrade(vec![key("clipboard:paste-plain", 1), key("clipboard:copy", 2)]);
         assert_eq!(new.iter().map(|b| (b.item.id.as_str(), b.hotkey.vk)).collect::<Vec<_>>(), [("clipboard:copy-plain", 1), ("clipboard:copy", 2)]);
-        let same = vec![key("clipboard:copy", 2), key("clipboard:gone", 3)];
-        assert_eq!(some().upgrade(same.clone()), same);
+        // Each goes by the title it has now, as far as that's known.
+        let same = some().upgrade(vec![key("clipboard:copy", 2), key("clipboard:gone", 3)]);
+        assert_eq!(same.iter().map(|b| (b.item.title.as_str(), b.hotkey.vk)).collect::<Vec<_>>(), [("Copy", 2), ("old", 3)]);
     }
 }

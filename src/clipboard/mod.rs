@@ -24,7 +24,7 @@ use crate::core::steps;
 use crate::core::text::{Stage, TextStep};
 use crate::platform::wait::{background, receive};
 use crate::saved_texts::{self, SavedId, SavedItem};
-use crate::{settings, spotlight, ui};
+use crate::{settings, ui};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use store::{Copied, Copies, Edit, Store};

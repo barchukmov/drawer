@@ -1,6 +1,6 @@
-//! One History over the two lists, what was copied and what was dictated. Each
-//! list stays its own, with its own rules and its own thread that writes it;
-//! here they are only read, merged and filtered. No windows and no disk in this
+//! The History: what was copied and what was dictated, together. On disk they're
+//! two lists, each with its own rules and its own thread that writes it; here
+//! they are only read, merged and filtered. No windows and no disk in this
 //! file.
 //!
 //! - [`pane`] is the search window's History mode, which shows both;
@@ -18,8 +18,8 @@
 //!   of a list, and [`filtered`] with another [`Filter`], which takes
 //!   `list.arrange`;
 //! - what the user asks for goes to the list that has the entry. Keep is the
-//!   clipboard's `Pin` and the dictations' `Keep`. Each list has a Clear of its
-//!   own, in Settings, and both leave what's kept.
+//!   clipboard's `Pin` and the dictations' `Keep`. Clear, in Settings, is for
+//!   both, and leaves what's kept.
 
 pub mod commands;
 pub mod copies;
@@ -34,6 +34,7 @@ use crate::collections::Record as _;
 use crate::core::content::{Body, Look, Origin};
 use crate::core::refs::Place;
 use crate::dictation::store as dictations;
+use gpui_kit::Keystroke;
 use std::cmp::Reverse;
 use std::sync::Arc;
 
@@ -148,7 +149,6 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     All,
-    Copies,
     Text,
     Links,
     Files,
@@ -159,9 +159,8 @@ pub enum Filter {
 }
 
 /// In the order the window has them.
-pub const FILTERS: [(Filter, &str); 9] = [
+pub const FILTERS: [(Filter, &str); 8] = [
     (Filter::All, "All"),
-    (Filter::Copies, "Copies"),
     (Filter::Text, "Text"),
     (Filter::Links, "Links"),
     (Filter::Files, "Files"),
@@ -172,14 +171,14 @@ pub const FILTERS: [(Filter, &str); 9] = [
 ];
 
 impl Filter {
-    /// The one the History opens with. Its shortcuts are from when each list had
-    /// a window of its own, and still say which one is wanted.
+    /// The one the History opens with: all of it, unless the dictations were
+    /// asked for.
     pub fn of(mode: Mode) -> Filter {
-        if mode == Mode::Dictations { Filter::Dictations } else { Filter::Copies }
+        if mode == Mode::Dictations { Filter::Dictations } else { Filter::All }
     }
 
     /// Whether what `mode` is for shows already, so its shortcut hides the
-    /// window. All of the filters but the dictations' show copies.
+    /// window. From the dictations alone, the History's shows all of it.
     pub fn shows(self, mode: Mode) -> bool {
         match mode {
             Mode::History => self != Filter::Dictations,
@@ -192,7 +191,6 @@ impl Filter {
     pub fn nothing(self, dictate: Option<&str>) -> String {
         let nothing = match self {
             Filter::All => "Nothing copied or dictated yet",
-            Filter::Copies => "Nothing copied yet",
             Filter::Text => "No text copied yet",
             Filter::Links => "No links copied yet",
             Filter::Files => "No files copied yet",
@@ -227,7 +225,7 @@ impl Filter {
             Filter::Images => matches!(content.body, Body::Image(_)),
             Filter::Dictations => content.origin == Origin::Dictation,
             Filter::ScreenText => content.origin == Origin::Screen,
-            Filter::All | Filter::Copies | Filter::Kept => true,
+            Filter::All | Filter::Kept => true,
         }
     }
 }
@@ -256,10 +254,32 @@ pub fn filtered(selected: Option<&Row>) -> Change {
     Change::Reset(selected.map(|row| row.id.clone()))
 }
 
-/// What the window still waits for since it opened: both lists, and its keys.
-/// Until then it shows what it had, and that may have changed.
+/// Whether the window shows, and what it still waits for since it opened: both
+/// lists, and its keys. Until then it shows what it had, and that may have
+/// changed.
 #[derive(Default)]
-pub struct Opening(Vec<Part>);
+pub struct Opening {
+    shown: bool,
+    waits_for: Vec<Part>,
+    /// The last key for the selected row, if it waits for all that.
+    held: Option<Held>,
+}
+
+/// A key for the selected row, pressed before it was known which one that is.
+pub struct Held {
+    pub key: Keystroke,
+    /// The row that was selected then, if any was: the one the user saw.
+    row: Option<String>,
+}
+
+impl Held {
+    /// Whether the key may do `command` to the row that's selected `now`. Copying
+    /// is meant for the newest, also if that just came. Anything else is only for
+    /// the row it was pressed on.
+    pub fn may(&self, command: &str, now: Option<&Row>) -> bool {
+        commands::COPIES.contains(&command) || self.row.as_ref() == now.map(Row::id)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -271,15 +291,50 @@ impl Opening {
     pub const PARTS: [Part; 3] = [Part::List(Source::Clipboard), Part::List(Source::Dictation), Part::Keys];
 
     pub fn begun() -> Opening {
-        Opening(Self::PARTS.into())
+        Opening { waits_for: Self::PARTS.into(), ..Opening::default() }
+    }
+
+    /// The window shows now. Returns what to read, which is all of it.
+    pub fn show(&mut self) -> [Source; 2] {
+        self.shown = true;
+        [Source::Clipboard, Source::Dictation]
+    }
+
+    pub fn hide(&mut self) {
+        (self.shown, self.held) = (false, None);
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Whether to read a list that changed now. Hidden, there's no need: that's
+    /// done as the window shows, whatever happened to it since.
+    pub fn reads_news(&self) -> bool {
+        self.shown
     }
 
     pub fn came(&mut self, part: Part) {
-        self.0.retain(|p| *p != part);
+        self.waits_for.retain(|p| *p != part);
     }
 
     pub fn is_over(&self) -> bool {
-        self.0.is_empty()
+        self.waits_for.is_empty()
+    }
+
+    /// The key waits, instead of any before it.
+    pub fn hold(&mut self, key: Keystroke, row: Option<&Row>) {
+        self.held = Some(Held { key, row: row.map(|r| r.id.clone()) });
+    }
+
+    /// The user did something else since: the key isn't about that.
+    pub fn forget(&mut self) {
+        self.held = None;
+    }
+
+    /// The key that waited, once all is there.
+    pub fn release(&mut self) -> Option<Held> {
+        if self.is_over() { self.held.take() } else { None }
     }
 
     /// What a list that comes in now does to the selection: as the window opens
@@ -352,11 +407,6 @@ impl Snapshot {
                 None => return rows,
             }
         }
-    }
-
-    /// Whether either list was read, or tried to.
-    pub fn is_read(&self) -> bool {
-        [&self.copies, &self.dictations].iter().any(|s| s.rows.is_some() || s.problem.is_some())
     }
 
     /// Whether there's a row with this [`Row::id`].
@@ -480,7 +530,6 @@ mod tests {
         let found = |filter, query: &str| matching(&rows, filter, query).into_iter().map(|i| rows[i].id.as_str().replace("clipboard:", "c").replace("dictation:", "d")).collect::<Vec<_>>().join(" ");
         for (filter, ids) in [
             (Filter::All, "c9 c8 c7 c6 c5 c4 c3 d2 d1"),
-            (Filter::Copies, "c9 c8 c7 c6 c5 c4 c3"),
             (Filter::Text, "c9 c7 c6 c5"),
             (Filter::Links, "c8"),
             (Filter::Files, "c4"),
@@ -615,30 +664,28 @@ mod tests {
         assert_eq!((s.snapshot.rows().len(), s.snapshot.problem()), (0, None));
         // Not read even once isn't empty either.
         let mut never = Snapshot::default();
-        assert!(!never.is_read());
         never.copies(Err("Copies unread".into()));
-        assert_eq!((never.rows().len(), never.problem().is_some(), never.is_read()), (0, true, true));
+        assert_eq!((never.rows().len(), never.problem().is_some()), (0, true));
     }
 
-    /// The search window's modes are from when each list had a window.
     #[test]
     fn each_way_in_opens_its_filter() {
         use crate::spotlight::sources::actions::mode_of;
         for (id, mode, flag, filter) in [
-            ("action:clipboard", Mode::History, "--show-clipboard", Filter::Copies),
-            ("action:dictations", Mode::Dictations, "--show-dictation", Filter::Dictations),
+            ("action:clipboard", Mode::History, "--show-history", Filter::All),
+            ("action:dictations", Mode::Dictations, "--show-dictations", Filter::Dictations),
         ] {
             assert_eq!((mode_of(id), mode.flag(), Filter::of(mode)), (Some(mode), flag, filter));
             assert!(filter.shows(mode));
         }
         // From one to the other, it changes the filter; it doesn't hide.
-        assert!(!Filter::Copies.shows(Mode::Dictations) && !Filter::Dictations.shows(Mode::History));
+        assert!(!Filter::All.shows(Mode::Dictations) && !Filter::Dictations.shows(Mode::History));
         for (filter, name) in FILTERS {
             assert!(!(filter.shows(Mode::History) && filter.shows(Mode::Dictations)), "{name}");
             assert!(![Mode::Search, Mode::Convert].iter().any(|m| filter.shows(*m)), "{name}");
         }
         assert_eq!(Filter::Dictations.nothing(Some("Ctrl+Alt+D")), "Nothing dictated yet. Press Ctrl+Alt+D to dictate.");
-        assert_eq!((Filter::Dictations.nothing(None), Filter::Copies.nothing(Some("x"))), ("Nothing dictated yet".into(), "Nothing copied yet".into()));
+        assert_eq!((Filter::Dictations.nothing(None), Filter::All.nothing(Some("x"))), ("Nothing dictated yet".into(), "Nothing copied or dictated yet".into()));
     }
 
     /// It opens on the rows of the last time, and something was copied since.
@@ -682,6 +729,96 @@ mod tests {
         Opening::PARTS.into_iter().for_each(|p| come(&mut s, &mut o, p));
         assert!(o.is_over());
         assert_eq!((s.on(), s.shown().len()), ("dictation:1", 4));
+    }
+
+    /// What a key that waited does once all is there, as the window has it: what
+    /// the tray is asked. `came` is what's copied by then.
+    fn held(key: &'static str, came: Vec<clips::Entry>, meanwhile: impl FnOnce(&mut Shown, &mut Opening)) -> Vec<crate::base::messages::ToTray> {
+        use crate::base::messages::asked;
+        let (r, cfg) = (crate::spotlight::keys::tests::commands(), crate::settings::read_with("", &crate::spotlight::keys::tests::commands()));
+        let now = commands::Now { cfg: &cfg, playing: None };
+        let (mut s, mut o) = (Shown::new(snapshot(vec![copy("2", 20, "c2"), copy("1", 10, "c1")], vec![dictation("1", 15, "d1")]), Filter::All), Opening::begun());
+        assert_eq!(s.on(), "clipboard:2");
+        o.show();
+        asked();
+        o.hold(Keystroke::parse(key).unwrap(), s.list.current());
+        meanwhile(&mut s, &mut o);
+        s.snapshot.copies(Ok(came));
+        for part in Opening::PARTS {
+            assert!(o.release().is_none(), "before {part:?}");
+            let change = o.change(s.list.cursor.moved());
+            o.came(part);
+            s.read(change);
+        }
+        let Some(held) = o.release() else { return asked() };
+        assert!(o.release().is_none());
+        let m = &held.key.modifiers;
+        let hotkey = crate::bindings::pressed(&held.key.key, m.control, m.alt, m.shift, m.platform).unwrap();
+        let look = |place| r.pressed(&cfg.window_bindings(), place, hotkey).map(|c| c.map(|c| c.meta));
+        let command = commands::pressed(s.list.current(), look).unwrap().unwrap();
+        if held.may(&command.id, s.list.current()) {
+            let chosen = commands::by_key(&r, s.list.current(), &command, now).unwrap();
+            let Ok(commands::Step::Begin { work, .. }) = chosen.step(now) else { panic!("{key}") };
+            work().unwrap();
+        }
+        asked()
+    }
+
+    #[test]
+    fn a_key_that_waits_is_only_for_the_row_it_was_pressed_on() {
+        use crate::base::messages::{ClipboardVerb as C, Request, ToTray};
+        let same = || vec![copy("2", 20, "c2"), copy("1", 10, "c1")];
+        let newer = || vec![copy("3", 30, "c3"), copy("2", 20, "c2"), copy("1", 10, "c1")];
+        let to = |what, id: &str| vec![ToTray::Clipboard(Request { what, id: id.into() })];
+        let clean = || C::Step(crate::core::steps::CLEAN.into());
+        let nothing = |_: &mut Shown, _: &mut Opening| {};
+        // Nothing came in between: it's done to that row.
+        for (key, what) in [("delete", C::Remove), ("ctrl-e", clean()), ("ctrl-p", C::Pin), ("enter", C::Copy)] {
+            assert_eq!(held(key, same(), nothing), to(what, "2"), "{key}");
+        }
+        // Something newer did. Only what copies is for that.
+        for key in ["delete", "ctrl-e", "ctrl-p"] {
+            assert_eq!(held(key, newer(), nothing), [], "{key}");
+        }
+        assert_eq!(held("enter", newer(), nothing), to(C::Copy, "3"));
+        assert_eq!(held("shift-enter", newer(), nothing), to(C::CopyPlain, "3"));
+        // The row it was for went, and another is in its place.
+        assert_eq!(held("delete", vec![copy("1", 10, "c1")], nothing), []);
+
+        // The user went to another row: whether or not the window forgot the key,
+        // nothing is removed there. It does, so nothing is copied either.
+        for id in ["clipboard:1", "dictation:1"] {
+            for came in [same(), newer()] {
+                assert_eq!(held("delete", came.clone(), |s, _| s.select(id)), [], "{id}");
+                for key in ["delete", "ctrl-e", "enter"] {
+                    let went = |s: &mut Shown, o: &mut Opening| {
+                        s.select(id);
+                        o.forget();
+                    };
+                    assert_eq!(held(key, came.clone(), went), [], "{key} {id}");
+                }
+            }
+        }
+        // It closed meanwhile, and what came then is for nobody.
+        assert_eq!(held("enter", same(), |_, o| o.hide()), []);
+    }
+
+    /// Whatever is copied while the window is hidden, nothing is read for it; as
+    /// it shows, everything is.
+    #[test]
+    fn a_hidden_window_reads_nothing_until_it_shows() {
+        let mut o = Opening::default();
+        assert!(!o.reads_news() && !o.is_shown());
+        for _ in 0..2 {
+            o = Opening::begun();
+            assert!(!o.reads_news());
+            assert_eq!(o.show(), [Source::Clipboard, Source::Dictation]);
+            assert!(o.reads_news());
+            Opening::PARTS.into_iter().for_each(|p| o.came(p));
+            assert!(o.reads_news() && o.is_over());
+            o.hide();
+            assert!(!o.reads_news());
+        }
     }
 
     struct Temp(PathBuf);
@@ -776,8 +913,7 @@ mod tests {
         assert_eq!((s.on(), left), (keep.as_str(), vec![pin.as_str(), &keep]));
     }
 
-    /// The text of a dictation goes on the clipboard, which the clipboard history
-    /// watches.
+    /// The text of a dictation goes on the clipboard, which is watched for copies.
     #[test]
     fn a_dictation_is_there_once_and_the_same_text_copied_is_another() {
         use crate::platform::fake;
@@ -793,7 +929,7 @@ mod tests {
             lists.read(&mut s);
             let mut s = Shown::new(s, Filter::All);
             s.query = "send it.";
-            for (filter, rows) in [(Filter::All, 1), (Filter::Dictations, 1), (Filter::Copies, usize::from(!saved))] {
+            for (filter, rows) in [(Filter::All, 1), (Filter::Dictations, 1), (Filter::Text, usize::from(!saved))] {
                 s.filter(filter);
                 assert_eq!(s.list.len(), rows, "{filter:?}, saved: {saved}");
             }
@@ -815,7 +951,7 @@ mod tests {
         let mut s = Snapshot::default();
         lists.read(&mut s);
         let mut s = Shown::new(s, Filter::All);
-        for (folder, says) in [("dictation", "Could not read the dictations"), ("clipboard", "Could not read the clipboard history")] {
+        for (folder, says) in [("dictation", "Could not read the dictations"), ("clipboard", "Could not read the copies")] {
             let file = lists.t.0.join(folder).join("history.jsonl");
             let whole = std::fs::read(&file).unwrap();
             std::fs::write(&file, "not a list").unwrap();

@@ -113,6 +113,7 @@ enum Asked {
     ReloadSettings,
     WindowReady,
     OpenSettings,
+    Tell(String),
 }
 
 fn register(hwnd: HWND, ix: usize, h: settings::Hotkey) -> bool {
@@ -449,6 +450,8 @@ mod input_tests {
             ToTray::Convert(Conversion::Files(vec![])),
             ToTray::Convert(Conversion::Combine(vec!["a.pdf".into()])),
             ToTray::Pattern { id: "pattern:youtube-video".into(), text: "calc.exe".into() },
+            ToTray::Tell(" \n".into()),
+            ToTray::Tell("x".repeat(messages::MAX_TOLD + 1)),
         ] {
             assert!(!accept(here, refused.clone()), "{refused:?}");
         }
@@ -460,9 +463,10 @@ mod input_tests {
         }
         assert!(accept(here, ToTray::Calibrate { interactive: true }) && accept(here, ToTray::Calibrate { interactive: false }));
         assert!(accept(here, ToTray::WindowReady) && accept(here, ToTray::OpenSettings));
+        assert!(accept(here, ToTray::tell("Not saved\nWhy")));
         let queued = ASKED.take();
         assert!(matches!(
-            Vec::from(queued)[..],
+            &Vec::from(queued)[..],
             [
                 Asked::PauseHotkeys(Some(Recorder::Search)),
                 Asked::ReloadSettings,
@@ -471,7 +475,8 @@ mod input_tests {
                 Asked::Calibrate { interactive: false },
                 Asked::WindowReady,
                 Asked::OpenSettings,
-            ]
+                Asked::Tell(said),
+            ] if said == "Not saved\nWhy"
         ));
 
         // With the search it was found with, or without.
@@ -673,6 +678,8 @@ fn accept(hwnd: HWND, commands: &Registry, message: ToTray) -> bool {
         ToTray::SettingsChanged { expect_capture: None } => Asked::ReloadSettings,
         ToTray::WindowReady => Asked::WindowReady,
         ToTray::OpenSettings => Asked::OpenSettings,
+        ToTray::Tell(text) if text.trim().is_empty() || text.len() > messages::MAX_TOLD => return false,
+        ToTray::Tell(text) => Asked::Tell(text),
     })
 }
 
@@ -682,10 +689,10 @@ fn confirms(loaded: Option<bool>, expected: bool) -> bool {
     loaded == Some(expected)
 }
 
-/// Queues it. False if too many commands wait already: the others are quick,
-/// and one of them may be what turns the shortcuts on again.
+/// Queues it. False if too many commands or toasts wait already: the others are
+/// quick, and one of them may be what turns the shortcuts on again.
 fn ask_self(hwnd: HWND, asked: Asked) -> bool {
-    let is_run = |a: &Asked| matches!(a, Asked::Run(..));
+    let is_run = |a: &Asked| matches!(a, Asked::Run(..) | Asked::Tell(_));
     if is_run(&asked) && ASKED.with_borrow(|q| q.iter().filter(|a| is_run(a)).count() >= MAX_WAITING) {
         return false;
     }
@@ -719,6 +726,7 @@ fn do_asked(hwnd: HWND, asked: Asked) {
         }
         Asked::WindowReady => spotlight::ready(),
         Asked::OpenSettings => ui::open_settings(),
+        Asked::Tell(text) => ui::notify(text, ui::Kind::Error),
     }
 }
 

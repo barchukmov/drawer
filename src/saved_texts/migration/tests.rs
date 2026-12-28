@@ -569,7 +569,7 @@ fn until_it_is_done_nobody_writes_but_all_can_read() {
         assert!(store::about(&why).contains("hasn't finished moving"));
         assert_eq!(kind(mover(&t.0).run(false, || true)), "begun by another build");
         assert!(tree(&t.0) == now);
-        // The histories have nothing to do with it.
+        // The History has nothing to do with it.
         for other in ["clipboard/history.jsonl", "drawer-searches.txt", "drawer-usage.ini"] {
             storage::edit(&t.0.join(other), |_| Ok("x\n".into())).unwrap();
         }

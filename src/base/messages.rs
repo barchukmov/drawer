@@ -69,15 +69,26 @@ pub enum ToTray {
     WindowReady,
     /// As a click on the tray icon does.
     OpenSettings,
+    /// Show this as an error: what the user asked for in a window failed after
+    /// they closed it. A line break ends its title. No longer than [`MAX_TOLD`].
+    Tell(String),
 }
 
+/// The most bytes of a [`ToTray::Tell`].
+pub const MAX_TOLD: usize = 2000;
+
 impl ToTray {
+    /// [`ToTray::Tell`], cut off where it gets too long.
+    pub fn tell(text: &str) -> ToTray {
+        ToTray::Tell(text[..text.floor_char_boundary(MAX_TOLD)].into())
+    }
+
     /// Whether the tray may choose the window in front next. The sender is in
     /// front, and what these start may need another window there.
     fn lends_foreground(&self) -> bool {
         match self {
             ToTray::Run { .. } | ToTray::Clipboard(_) | ToTray::Dictation(_) | ToTray::Convert(_) | ToTray::Pattern { .. } => true,
-            ToTray::Calibrate { .. } | ToTray::PauseHotkeys(_) | ToTray::SettingsChanged { .. } | ToTray::Quit | ToTray::WindowReady | ToTray::OpenSettings => false,
+            ToTray::Calibrate { .. } | ToTray::PauseHotkeys(_) | ToTray::SettingsChanged { .. } | ToTray::Quit | ToTray::WindowReady | ToTray::OpenSettings | ToTray::Tell(_) => false,
         }
     }
 
@@ -419,6 +430,7 @@ mod tests {
             ToTray::Quit,
             ToTray::WindowReady,
             ToTray::OpenSettings,
+            ToTray::Tell("Not saved\nשלום".into()),
         ];
         all.extend([true, false].map(|interactive| ToTray::Calibrate { interactive }));
         all.extend([None, Some(Recorder::Settings), Some(Recorder::Search)].map(ToTray::PauseHotkeys));
@@ -487,6 +499,14 @@ mod tests {
         as_ever(ToWindow::Settings(None), r#"{"Settings":null}"#);
         as_ever(ToWindow::Settings(Some(Page::History)), r#"{"Settings":"Clipboard"}"#);
         as_ever(ToWindow::Settings(Some(Page::Ocr)), r#"{"Settings":"Ocr"}"#);
+    }
+
+    #[test]
+    fn what_is_told_is_cut_where_a_letter_ends() {
+        let ToTray::Tell(short) = ToTray::tell("a\nb") else { panic!() };
+        assert_eq!(short, "a\nb");
+        let ToTray::Tell(long) = ToTray::tell(&format!("a{}", "ש".repeat(MAX_TOLD))) else { panic!() };
+        assert_eq!((long.len(), long.chars().last()), (MAX_TOLD - 1, Some('ש')));
     }
 
     #[test]

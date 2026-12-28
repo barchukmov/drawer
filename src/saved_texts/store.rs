@@ -211,8 +211,8 @@ fn checked(typed: &str, taken: impl Fn(&str) -> Option<String>) -> Result<String
 pub struct SavedItem {
     pub id: SavedId,
     pub name: String,
-    /// It may be a key or a password: copying it leaves nothing in any
-    /// clipboard history. All of them are, so far.
+    /// It may be a key or a password: copying it leaves nothing in the
+    /// History. All of them are, so far.
     pub private: bool,
     /// Empty if `copy` isn't a text, or is a long one.
     pub text: Secret,
@@ -309,7 +309,7 @@ pub enum What<'a> {
     Text(String),
     /// Just copied, or dropped.
     Copied(Copied),
-    /// An entry of the clipboard history, whose files are in that folder.
+    /// A copy in the History, whose files are in that folder.
     Entry(&'a Entry, &'a Path),
 }
 

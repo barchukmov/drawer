@@ -91,7 +91,7 @@ enum Out {
 /// A text the user picked in the window.
 pub struct Picked {
     pub text: String,
-    /// The dictation history has it.
+    /// The History has it, as a dictation.
     pub saved: bool,
     /// The user's last copy as they asked.
     pub since: Baseline,
@@ -100,7 +100,7 @@ pub struct Picked {
 /// What became of a recording: the text, for the window it was meant for.
 struct Heard {
     text: String,
-    /// The dictation history has this text.
+    /// The History has this text, as a dictation.
     saved: bool,
     target: Target,
     /// The user's last copy as they stopped talking.
@@ -413,8 +413,8 @@ pub fn deliver(hwnd: HWND) {
     }
 }
 
-/// `saved`: this text is in the dictation history. Then it's there, and not in
-/// the clipboard's as well. If it couldn't be saved, that has the only one.
+/// `saved`: the History has this text as a dictation. Then it isn't a copy there
+/// as well. If it couldn't be saved, that has the only one.
 fn request(text: String, saved: bool, to: To, since: Baseline) -> Request {
     let history = if saved { Record::Kept } else { Record::History };
     Request { what: "Dictation", content: Content::plain(text, Origin::Dictation), to, since, history }
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(fake::text().as_deref(), Some("newer"));
     }
 
-    // Once in the histories: as a dictation if that's saved, else as a copy.
+    // Once in the History: as a dictation if that's saved, else as a copy.
 
     struct Temp(std::path::PathBuf);
     impl Drop for Temp {
@@ -826,7 +826,7 @@ mod tests {
     type Copies = crate::clipboard::store::Store;
 
     /// Both lists, in folders of the test's.
-    fn histories(name: &str) -> (Temp, Copies, Store) {
+    fn lists(name: &str) -> (Temp, Copies, Store) {
         let t = Temp(std::env::temp_dir().join(format!("drawer-test-once-{name}-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&t.0);
         let copies = Copies::open(t.0.join("clipboard"), crate::clipboard::store::Copies).unwrap();
@@ -834,7 +834,7 @@ mod tests {
         (t, copies, dictations)
     }
 
-    /// What the clipboard history has once it noticed what's there now, which
+    /// What copies there are once it's noticed what's there now, which
     /// `OTHER` put there if Drawer didn't.
     fn noticed(copies: &mut Copies) -> Vec<(String, Origin)> {
         crate::clipboard::notice(copies, "Zed");
@@ -855,7 +855,7 @@ mod tests {
         let steps: [(fn() -> Option<TextStep>, &str); 3] = [(|| Some(cleans_to("Hi.")), "Hi."), (|| Some(cut_off()), "um hi"), (|| None, "um hi")];
         for (n, (step, text)) in steps.into_iter().enumerate() {
             for saved in [true, false] {
-                let (t, mut copies, mut dictations) = histories(&format!("pasted-{n}-{saved}"));
+                let (t, mut copies, mut dictations) = lists(&format!("pasted-{n}-{saved}"));
                 // The user copied the same before, and that stays as it is.
                 fake::copies(OTHER, text);
                 assert_eq!(noticed(&mut copies), [zed(text)]);
@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn a_recording_that_could_not_be_saved_leaves_its_text_as_a_copy() {
-        let (_t, mut copies, _) = histories("no-entry");
+        let (_t, mut copies, _) = lists("no-entry");
         let r = refine(|f| save(None, f), "um hi".into(), Some(&cleans_to("Hi.")), |_| {});
         paste(TRAY, Heard { text: r.text, saved: r.saved, target: THERE, since: Baseline::now(), note: None });
         assert_eq!(noticed(&mut copies), [unsaved("Hi.")]);
@@ -888,7 +888,7 @@ mod tests {
     /// It goes by who put it there, never by what it says.
     #[test]
     fn the_same_text_copied_in_another_program_is_a_copy() {
-        let (_t, mut copies, _) = histories("same-text");
+        let (_t, mut copies, _) = lists("same-text");
         dictate("um hi", None, Baseline::now());
         assert_eq!(noticed(&mut copies), []);
         fake::copies(OTHER, "um hi");
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn picked_or_held_it_is_decided_as_it_was_saved() {
         for saved in [true, false] {
-            let (_t, mut copies, _) = histories(&format!("picked-{saved}"));
+            let (_t, mut copies, _) = lists(&format!("picked-{saved}"));
             let expected = |text| if saved { vec![] } else { vec![unsaved(text)] };
             let pick = |text: &str, since| copy_out(TRAY, Picked { text: text.into(), saved, since });
             assert_eq!(pick("one", Baseline::now()), None);
@@ -968,7 +968,7 @@ mod tests {
             ("not saved", || Ok("new raw".into()), cleans_to("New."), false, "Old."),
         ];
         for (what, heard, step, writable, text) in cases {
-            let (t, mut copies, mut dictations) = histories(&format!("again-{}", what.replace(' ', "-")));
+            let (t, mut copies, mut dictations) = lists(&format!("again-{}", what.replace(' ', "-")));
             let id = dictations.new_id();
             dictations.recorded(Entry { raw: "old raw".into(), text: "Old.".into(), ..Entry::new(id.clone(), "Zed".into(), 1, State::Done) }, None).outcome.whole().unwrap();
             dictations.again(&id).outcome.whole().unwrap();

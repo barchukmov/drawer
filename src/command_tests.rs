@@ -184,6 +184,9 @@ fn rules_follow_a_renamed_command() {
         fn renamed(&self, id: &str) -> Option<&'static str> {
             (id == "action:old").then_some("action:new")
         }
+        fn rekeyed(&self) -> Vec<crate::settings::Rekeyed> {
+            Vec::new()
+        }
     }
     let renamed = Renamed(Cell::new(0));
     let s = read_with("shortcut=3,65\tactions\taction:old\tOld\nshortcut_off=game.exe\taction:old\nshortcut_off=game.exe\taction:other\n", &renamed);

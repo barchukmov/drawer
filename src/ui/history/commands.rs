@@ -1,14 +1,14 @@
 //! What can be done with a row of the one History, and the keys for it.
 //!
-//! The commands are those of the two lists, under the ids they always had
-//! (`clipboard:*`, `dictation:*`), so whatever the user set or removed in
-//! drawer.ini still holds, and an older Drawer reads it too. Nothing is moved
-//! from one list of keys to the other.
+//! The commands are under the ids they always had (`clipboard:*` for a copy,
+//! `dictation:*` for a dictation), so whatever the user set or removed in
+//! drawer.ini still holds, and an older Drawer reads it too.
 //!
-//! **Keys go by the row.** The same keys may be for one thing on a copy and for
-//! another on a dictation: Ctrl+P keeps a copy and plays a dictation. Both
-//! stay; the row's own kind decides ([`pressed`]). Where the user made it so,
-//! Settings says it at both ([`conflicts`]).
+//! **Keys go by the row.** What can be done with a row of either kind has the
+//! same keys on both ([`TWINS`]): Ctrl+P keeps a copy and a dictation. Settings
+//! has those once. The user may have given the same keys to one thing on a copy
+//! and to another on a dictation: both stay, the row's own kind decides
+//! ([`pressed`]), and Settings says it at both ([`conflicts`]).
 //!
 //! What the window does, `rows` being its `list.all()`:
 //!
@@ -39,6 +39,17 @@ const OF_THE_WINDOW: [&str; 1] = [copies::NEXT_TYPE];
 
 /// Those that do the same whatever the entry says by now.
 const WHATEVER_IT_SAYS: [&str; 4] = [copies::PIN, copies::NEXT_TYPE, said::KEEP, said::PLAY];
+
+/// Those that copy, and nothing else.
+pub const COPIES: [&str; 4] = [copies::COPY, copies::COPY_PLAIN, said::COPY, said::COPY_RAW];
+
+/// What's one thing on both kinds of rows: the copy's command, the dictation's.
+pub const TWINS: [(&str, &str); 4] = [(copies::COPY, said::COPY), (copies::COPY_PLAIN, said::COPY_RAW), (copies::PIN, said::KEEP), (copies::REMOVE, said::REMOVE)];
+
+/// The other command of a pair in [`TWINS`].
+pub fn twin(id: &str) -> Option<&'static str> {
+    TWINS.into_iter().find_map(|(copy, said)| if id == copy { Some(said) } else { (id == said).then_some(copy) })
+}
 
 /// The commands of both kinds of rows, as each process starts.
 pub fn register(to: &Registry) {
@@ -189,13 +200,7 @@ pub fn begin(meta: &Meta, work: Work) -> impl Future<Output = Result<After, Prob
 pub fn conflicts(commands: &Registry, copies: &[Binding], dictations: &[Binding]) -> Vec<(Binding, Binding)> {
     let came_so = |b: &Binding| commands.find(&b.item.id).is_some_and(|c| c.meta.default_key == Some(b.hotkey));
     let pairs = copies.iter().flat_map(|c| dictations.iter().filter(|d| d.hotkey == c.hotkey).map(move |d| (c, d)));
-    pairs.filter(|(c, d)| !same(&c.item.id, &d.item.id) && !(came_so(c) && came_so(d))).map(|(c, d)| (c.clone(), d.clone())).collect()
-}
-
-/// Whether a copy's command is to it what the dictation's is to that.
-fn same(copy: &str, dictation: &str) -> bool {
-    let twins = copy.split_once(':').zip(dictation.split_once(':')).is_some_and(|(a, b)| a.1 == b.1);
-    twins || [(copies::PIN, said::KEEP), (copies::COPY_PLAIN, said::COPY_RAW)].contains(&(copy, dictation))
+    pairs.filter(|(c, d)| twin(&c.item.id) != Some(&d.item.id) && !(came_so(c) && came_so(d))).map(|(c, d)| (c.clone(), d.clone())).collect()
 }
 
 #[cfg(test)]
@@ -415,11 +420,12 @@ mod tests {
             (MOD_SHIFT, VK_RETURN, is("clipboard:copy-plain"), is("dictation:copy-raw")),
             (CTRL, VK_RETURN, is("clipboard:open"), None),
             (CTRL, VK_T, is("clipboard:read-image"), None),
-            (CTRL, VK_P, is("clipboard:pin"), is("dictation:play")),
+            (CTRL, VK_P, is("clipboard:pin"), is("dictation:keep")),
             (0, VK_DELETE, is("clipboard:remove"), is("dictation:remove")),
             (CTRL, VK_S, is("clipboard:save"), None),
             (CTRL, VK_R, None, is("dictation:again")),
-            (CTRL, VK_K, None, is("dictation:keep")),
+            (CTRL, VK_SPACE, None, is("dictation:play")),
+            (CTRL, VK_K, None, None),
             (0, VK_TAB, is("clipboard:next-type"), is("clipboard:next-type")),
             (CTRL, VK_J, None, None),
         ] {
@@ -441,9 +447,9 @@ mod tests {
         }
         for _ in 0..2 {
             s = read_with(&to_text(&s), &r);
-            assert_eq!(on_both(&s, CTRL, VK_P), (None, is("dictation:play")));
+            assert_eq!(on_both(&s, CTRL, VK_SPACE), (None, is("dictation:play")));
             assert_eq!(on_both(&s, 0, VK_DELETE), (is("clipboard:remove"), None));
-            assert_eq!(on_both(&s, CTRL, VK_K), (None, None));
+            assert_eq!(on_both(&s, CTRL, VK_P), (None, None));
             assert_eq!((on_both(&s, 0, VK_TAB), does(&s, None, 0, VK_TAB)), ((None, None), None));
         }
     }
@@ -475,6 +481,65 @@ mod tests {
         }
     }
 
+    /// Ctrl+P played a dictation once, and Ctrl+K kept it: a file from then has
+    /// that written down, whether or not the user ever looked at it.
+    #[test]
+    fn the_old_keys_of_a_dictation_become_the_new_ones_once() {
+        let r = commands();
+        let (p, k, space, g) = (key(CTRL, VK_P), key(CTRL, VK_K), key(CTRL, VK_SPACE), key(CTRL, VK_G));
+        let line = |h: Hotkey, id: &str| format!("dictation_shortcut={},{}\tdictation\tdictation:{id}\tX\n", h.mods, h.vk);
+        let file = |keys: &[(Hotkey, &str)], more: &str| format!("shortcuts_saved=1\nshortcuts_known=dictation:keep\ndictation_shortcuts_saved=1\n{more}{}", keys.iter().map(|(h, id)| line(*h, id)).collect::<String>());
+        let has = |s: &Settings| (s.shortcut_of(said::PLAY), s.shortcut_of(said::KEEP));
+        let everywhere = |h: Hotkey| format!("shortcut={},{}\tapps\tx\tX\n", h.mods, h.vk);
+        for (what, keys, more, then) in [
+            ("as they came", vec![(p, "play"), (k, "keep")], String::new(), (Some(space), Some(p))),
+            ("Keep changed", vec![(p, "play"), (g, "keep")], String::new(), (Some(space), Some(g))),
+            ("Keep removed", vec![(p, "play")], String::new(), (Some(space), None)),
+            ("Play changed", vec![(g, "play"), (k, "keep")], String::new(), (Some(g), Some(p))),
+            ("Play removed", vec![(k, "keep")], String::new(), (None, Some(p))),
+            ("both changed", vec![(k, "play"), (g, "keep")], String::new(), (Some(k), Some(g))),
+            // The user gave the new keys to something else, which has them still.
+            ("Ctrl+Space used", vec![(p, "play"), (k, "keep"), (space, "again")], String::new(), (None, Some(p))),
+            ("Ctrl+Space used anywhere", vec![(p, "play"), (k, "keep")], everywhere(space), (None, Some(p))),
+            ("Ctrl+P used", vec![(p, "again"), (k, "keep")], String::new(), (None, Some(k))),
+            ("Ctrl+P used anywhere", vec![(k, "keep")], everywhere(p), (None, Some(k))),
+        ] {
+            let s = read_with(&file(&keys, &more), &r);
+            assert_eq!(has(&s), then, "{what}");
+            let others = |list: &[Binding]| list.iter().filter(|b| ![said::PLAY, said::KEEP].contains(&b.item.id.as_str())).map(|b| b.hotkey).collect::<Vec<_>>();
+            assert_eq!(others(&s.dictation_bindings), keys.iter().filter(|(_, id)| *id == "again").map(|(h, _)| *h).collect::<Vec<_>>(), "{what}");
+            // Saved, it stays so.
+            assert_eq!(has(&read_with(&to_text(&s), &r)), then, "{what}");
+        }
+        // From before there was a Keep.
+        let s = read_with(&file(&[(p, "play")], "").replace("shortcuts_known=dictation:keep\n", ""), &r);
+        assert_eq!(has(&s), (Some(space), Some(p)));
+
+        // What the user chooses from now on is a choice, also the old keys, in a
+        // file that was there and in a new one. An older Drawer saving it
+        // meanwhile doesn't change that.
+        for start in [file(&[(p, "play"), (k, "keep")], ""), String::new()] {
+            let mut s = read_with(&start, &r);
+            s.bind(p, r.find(said::PLAY).unwrap().item()).unwrap();
+            s.bind(k, r.find(said::KEEP).unwrap().item()).unwrap();
+            let older = read_with(&to_text(&s), &Registry::default());
+            for s in [read_with(&to_text(&s), &r), read_with(&to_text(&older), &r)] {
+                assert_eq!(has(&s), (Some(p), Some(k)));
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_on_both_kinds_has_the_same_keys() {
+        let r = commands();
+        for (copy, said) in TWINS {
+            let [a, b] = [copy, said].map(|id| r.find(id).unwrap().meta);
+            assert!(a.default_key.is_some() && a.default_key == b.default_key, "{copy}");
+            assert_eq!((twin(copy), twin(said)), (Some(said), Some(copy)));
+        }
+        assert_eq!((twin(copies::OPEN), twin(said::PLAY)), (None, None));
+    }
+
     /// As from a Drawer that knew more, and from one that knew less.
     #[test]
     fn keys_of_missing_commands_stay_and_new_ones_take_none() {
@@ -486,9 +551,9 @@ mod tests {
         assert!(on_copy.unwrap().contains("Gone one"));
         assert_eq!(on_dictation, is("dictation:again"));
         // Keep is newer than this file: it gets its keys, unless they're taken.
-        assert_eq!(on_both(&s, CTRL, VK_K), (None, is("dictation:keep")));
-        let taken = read_with(&format!("{old}dictation_shortcut=2,75\tdictation\tdictation:remove\tRemove\n"), &r);
-        assert_eq!((on_both(&taken, CTRL, VK_K).1, taken.shortcut_of(said::KEEP)), (is("dictation:remove"), None));
+        assert_eq!(on_both(&s, CTRL, VK_P), (None, is("dictation:keep")));
+        let taken = read_with(&format!("{old}dictation_shortcut=2,80\tdictation\tdictation:remove\tRemove\n"), &r);
+        assert_eq!((on_both(&taken, CTRL, VK_P).1, taken.shortcut_of(said::KEEP)), (is("dictation:remove"), None));
         let told = conflicts(&r, &s.clip_bindings, &s.dictation_bindings);
         assert_eq!(told.len(), 1);
         assert_eq!((told[0].0.item.title.as_str(), told[0].1.item.id.as_str()), ("Gone one", "dictation:again"));

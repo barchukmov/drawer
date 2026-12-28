@@ -15,7 +15,7 @@ use crate::icons::icon;
 use crate::saved_texts::Now;
 use crate::settings::{self, Hotkey, OffRule, Settings};
 use crate::spotlight::find_titled;
-use crate::ui::history::commands::conflicts;
+use crate::ui::history::commands::{conflicts, twin, TWINS};
 use gpui_kit::component::{
     button::Button,
     h_flex,
@@ -116,6 +116,28 @@ pub fn watch_recording() -> impl IntoElement {
     .size_0()
 }
 
+/// What a row of the list is for: the item, and what does the same on the
+/// History's other kind of entry as long as both have the same shortcut, or
+/// none. The user sees one command then, and changes one.
+fn items_of(commands: &Registry, s: &Settings, item: &ItemRef) -> Vec<ItemRef> {
+    let other = twin(&item.id).and_then(|id| commands.find(id)).filter(|_| commands.find(&item.id).is_some());
+    let other = other.map(|c| c.item()).filter(|i| s.shortcut_of(&i.id) == s.shortcut_of(&item.id));
+    [item.clone()].into_iter().chain(other).collect()
+}
+
+/// Gives them all the shortcut. Returns what lost it, by its name once.
+fn bind(s: &mut Settings, h: Hotkey, items: Vec<ItemRef>) -> Result<Vec<ItemRef>, String> {
+    let mut taken: Vec<ItemRef> = Vec::new();
+    for item in items {
+        for lost in s.bind(h, item)? {
+            if !taken.iter().any(|t| t.title == lost.title) {
+                taken.push(lost);
+            }
+        }
+    }
+    Ok(taken)
+}
+
 /// Binds `h` to `item` (the item's old shortcut goes; another item that had
 /// `h` loses it, and we say so). False if another app holds `h`.
 fn set_shortcut(item: &ItemRef, h: Hotkey, window: &mut Window, cx: &mut App) -> bool {
@@ -123,7 +145,8 @@ fn set_shortcut(item: &ItemRef, h: Hotkey, window: &mut Window, cx: &mut App) ->
         window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
         return false;
     }
-    let Some(taken) = super::commit(cx, |s| s.bind(h, item.clone())) else { return false };
+    let items = items_of(registry::shared(), cfg(cx), item);
+    let Some(taken) = super::commit(cx, |s| bind(s, h, items)) else { return false };
     if !taken.is_empty() {
         let msg = format!("{} was the shortcut for {}; now it's for {}.", settings::describe(h), settings::titles(&taken), item.title);
         window.push_notification(Notification::warning(crate::base::redact::text(&msg)), cx);
@@ -133,7 +156,8 @@ fn set_shortcut(item: &ItemRef, h: Hotkey, window: &mut Window, cx: &mut App) ->
 
 /// The shortcut goes, and with it the programs it was off in (on saving).
 fn remove_shortcut(item: &ItemRef, cx: &mut App) {
-    update(cx, |s| s.unbind(item));
+    let items = items_of(registry::shared(), cfg(cx), item);
+    update(cx, |s| items.iter().for_each(|i| s.unbind(i)));
 }
 
 fn on_record_key(item: &ItemRef, ks: &Keystroke, window: &mut Window, cx: &mut App) {
@@ -245,6 +269,8 @@ struct Row {
     missing: bool,
     /// False for a command that needs a text: a shortcut has none to give it.
     takes_key: bool,
+    /// The kind of entry it's for, if the same on the other kind has other keys.
+    only_on: Option<&'static str>,
 }
 
 impl Row {
@@ -252,7 +278,7 @@ impl Row {
         let missing = commands.is_missing(&item);
         match commands.find(&item.id) {
             Some(c) => Row { item: ItemRef { title: c.meta.title.clone(), ..item }, ..Row::command(&c) },
-            None => Row { item, keywords: Vec::new(), missing, takes_key: true },
+            None => Row { item, keywords: Vec::new(), missing, takes_key: true, only_on: None },
         }
     }
 
@@ -265,17 +291,19 @@ impl Row {
     /// By its title now: the file has the one from when it was bound.
     fn command(c: &Command) -> Row {
         let keywords = [&c.meta.subtitle, &c.meta.keywords].into_iter().filter(|k| !k.is_empty()).cloned().collect();
-        Row { item: c.item(), keywords, missing: false, takes_key: !matches!(c.does, Does::Text { .. }) }
+        Row { item: c.item(), keywords, missing: false, takes_key: !matches!(c.does, Does::Text { .. }), only_on: None }
+    }
+
+    fn title(&self) -> String {
+        self.only_on.map_or(self.item.title.clone(), |kind| format!("{} — {kind}", self.item.title))
     }
 }
 
 fn hotkey_row(row: Row) -> SettingItem {
-    let Row { item, keywords: more, missing, takes_key } = row;
+    let title = row.title();
+    let Row { item, keywords: more, missing, takes_key, .. } = row;
     let place = Place::of(&item.source);
-    let mut keywords = vec![item.title.clone(), place_name(place).into()];
-    if place == Place::Clipboard {
-        keywords.push("clipboard".into());
-    }
+    let mut keywords = vec![title.clone(), place_name(place).into()];
     keywords.extend(more);
     if missing {
         keywords.push("Missing".into());
@@ -290,7 +318,7 @@ fn hotkey_row(row: Row) -> SettingItem {
             .flex_1()
             .min_w_0()
             .gap_1()
-            .child(div().text_sm().truncate().child(item.title.clone()))
+            .child(div().text_sm().truncate().child(title.clone()))
             .when(missing, |d| d.child(div().text_xs().text_color(cx.theme().muted_foreground).child(says_gone(&item).unwrap_or(MISSING))))
             .children(clash(registry::shared(), s, &item).map(|why| div().text_xs().text_color(cx.theme().warning).child(why)))
             .children(chips(off, "Enable in this program", move |exe, _, cx| update(cx, |s| remove_rule(&mut s.shortcuts_off, &chip_id, exe)), cx));
@@ -323,8 +351,7 @@ fn place_name(place: Place) -> &'static str {
     match place {
         Place::Anywhere => "Anywhere",
         Place::Search => "In search",
-        Place::Clipboard => "In History — copies",
-        Place::Dictation => "In History — dictations",
+        Place::Clipboard | Place::Dictation => "In History",
     }
 }
 
@@ -357,6 +384,28 @@ fn in_window(commands: &Registry, bound: &[Binding], place: Place, recording: Op
     rows
 }
 
+/// The commands of the History, and the shortcuts there to missing ones. What
+/// does the same on a copy and on a dictation is there once, for both, unless
+/// the user gave them different keys.
+fn in_history(commands: &Registry, s: &Settings, recording: Option<&ItemRef>) -> Vec<Row> {
+    let on = |place, bound, kind: &'static str| in_window(commands, bound, place, recording).into_iter().map(move |mut r| {
+        r.keywords.push(kind.into());
+        r
+    });
+    let mut rows: Vec<Row> = on(Place::Clipboard, &s.clip_bindings, "clipboard").chain(on(Place::Dictation, &s.dictation_bindings, "dictation")).collect();
+    for (copy, said) in TWINS {
+        let [Some(a), Some(b)] = [copy, said].map(|id| rows.iter().position(|r| r.item.id == id)) else { continue };
+        if items_of(commands, s, &rows[a].item).len() > 1 {
+            let other = rows.remove(b);
+            rows[a].keywords.push(other.item.title);
+            rows[a].keywords.extend(other.keywords);
+        } else {
+            (rows[a].only_on, rows[b].only_on) = (Some("copies"), Some("dictations"));
+        }
+    }
+    rows
+}
+
 /// Those of a place that aren't among `rows` yet.
 fn add_commands(rows: &mut Vec<Row>, commands: &Registry, place: Place) {
     for c in commands.of(place) {
@@ -380,33 +429,24 @@ fn anywhere_group(cx: &App) -> SettingGroup {
     SettingGroup::new().title(place_name(Place::Anywhere)).items(rows).item(add.id("add-shortcut").keywords(["Add shortcut", place_name(Place::Anywhere)]))
 }
 
-/// The shortcuts of one of our windows.
-fn window_group(place: Place, cx: &App) -> SettingGroup {
-    let s = cfg(cx);
-    let bound = match place {
-        Place::Anywhere => &s.bindings,
-        Place::Search => &s.search_bindings,
-        Place::Clipboard => &s.clip_bindings,
-        Place::Dictation => &s.dictation_bindings,
-    };
-    let rows = in_window(registry::shared(), bound, place, cx.global::<Recorder>().item.as_ref());
-    SettingGroup::new().title(place_name(place)).items(rows.into_iter().map(hotkey_row))
-}
-
 pub fn page(cx: &App) -> SettingPage {
-    let windows = [Place::Search, Place::Clipboard, Place::Dictation].map(|p| window_group(p, cx));
+    let (commands, s, recording) = (registry::shared(), cfg(cx), cx.global::<Recorder>().item.as_ref());
+    let group = |place, rows: Vec<Row>| SettingGroup::new().title(place_name(place)).items(rows.into_iter().map(hotkey_row));
+    let search = in_window(commands, &s.search_bindings, Place::Search, recording);
+    let windows = [group(Place::Search, search), group(Place::Clipboard, in_history(commands, s, recording))];
     SettingPage::new("Shortcuts").icon(icon("keyboard")).group(anywhere_group(cx)).groups(windows)
 }
 
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{add_rule, anywhere, clash, in_window, off_in, remove_rule, Row};
+    use super::{add_rule, anywhere, bind, clash, in_history, in_window, items_of, off_in, remove_rule, Row};
     use crate::bindings::Binding;
     use crate::core::commands::Meta;
     use crate::core::refs::{ItemRef, Place};
     use crate::core::registry::Registry;
-    use crate::settings::Hotkey;
+    use crate::settings::{read_with, titles, Hotkey};
+    use crate::ui::history::commands::TWINS;
     use std::sync::Arc;
 
     fn commands() -> Registry {
@@ -454,11 +494,12 @@ mod tests {
         let r = commands();
         let all = |r: &Registry| {
             let mut rows = anywhere(r, &[], None);
-            rows.extend([Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| in_window(r, &[], p, None)));
+            rows.extend(in_window(r, &[], Place::Search, None));
+            rows.extend(in_history(r, &read_with("", r), None));
             rows
         };
         let before = all(&r).len();
-        assert_eq!(before, r.all().len());
+        assert_eq!(before, r.all().len() - TWINS.len()); // each pair is one
         for (like, id) in [("action:zed", "action:late"), ("clipboard:copy", "clipboard:late")] {
             let mut c = r.find(like).unwrap();
             c.meta = Arc::new(Meta { id: id.into(), title: "Late one".into(), keywords: "tardy".into(), ..(*c.meta).clone() });
@@ -477,6 +518,49 @@ mod tests {
         for rows in [anywhere(&r, &[bound(link.clone())], None), anywhere(&r, &[], Some(&link))] {
             assert!(rows[0].item.id == link.id && rows[0].takes_key && !rows[0].missing);
         }
+    }
+
+    /// What's the same on a copy and a dictation is one row, and changing it
+    /// changes both; until the user has given them different keys.
+    #[test]
+    fn the_history_has_one_row_for_what_both_kinds_have() {
+        let r = commands();
+        let key = |c: char| Hotkey { mods: 2, vk: c as u32 };
+        let item = |id: &str| r.find(id).unwrap().item();
+        let titles_in = |s: &crate::settings::Settings| in_history(&r, s, None).iter().map(Row::title).filter(|t| t.starts_with("Keep")).collect::<Vec<_>>();
+        let keeps = |s: &crate::settings::Settings| ["clipboard:pin", "dictation:keep"].map(|id| s.shortcut_of(id));
+        let mut s = read_with("", &r);
+        assert_eq!(titles_in(&s), ["Keep"]);
+        let row = in_history(&r, &s, None).into_iter().find(|r| r.title() == "Keep").unwrap();
+        for word in ["clipboard", "dictation"] {
+            assert!(row.keywords.iter().any(|k| k == word), "{word}");
+        }
+
+        // Both get the key, and what had it on either loses it, named once.
+        s.bind(key('G'), item("clipboard:save")).unwrap();
+        s.bind(key('G'), item("dictation:again")).unwrap();
+        let both = items_of(&r, &s, &row.item);
+        let taken = bind(&mut s, key('G'), both).unwrap();
+        assert_eq!((keeps(&s), titles(&taken)), ([Some(key('G')); 2], "Save and Transcribe again".into()));
+        let both = items_of(&r, &s, &item("clipboard:remove"));
+        assert_eq!(titles(&bind(&mut s, key('G'), both).unwrap()), "Keep");
+        assert_eq!((keeps(&s), titles_in(&s)), ([None; 2], vec!["Keep".to_string()]));
+        // Without keys it's still one, and gets them on both.
+        let both = items_of(&r, &s, &row.item);
+        bind(&mut s, key('P'), both).unwrap();
+        items_of(&r, &s, &row.item).iter().for_each(|i| s.unbind(i));
+        assert_eq!(keeps(&s), [None; 2]);
+
+        // Different ones, as in an old file: each is changed by itself.
+        s.bind(key('Q'), item("dictation:keep")).unwrap();
+        assert_eq!(titles_in(&s), ["Keep — copies", "Keep — dictations"]);
+        let one = items_of(&r, &s, &row.item);
+        bind(&mut s, key('U'), one).unwrap();
+        assert_eq!(keeps(&s), [Some(key('U')), Some(key('Q'))]);
+        // A key that works anywhere changes neither.
+        s.bind(key('J'), app("x")).unwrap();
+        let both = items_of(&r, &s, &item("clipboard:copy"));
+        assert!(both.len() == 2 && bind(&mut s, key('J'), both).is_err());
     }
 
     #[test]
@@ -520,7 +604,7 @@ mod tests {
             let all = r.all().into_iter().map(|c| c.item()).chain([item("dictation", "dictation:gone")]);
             all.filter_map(|i| Some((i.id.clone(), clash(&r, s, &i)?))).collect()
         };
-        assert_eq!(told(&s), []); // Ctrl+P came so
+        assert_eq!(told(&s), []);
         let key = |c: char| Hotkey { mods: 2, vk: c as u32 };
         s.bind(key('G'), r.find("clipboard:save").unwrap().item()).unwrap();
         s.bind(key('G'), r.find("dictation:again").unwrap().item()).unwrap();

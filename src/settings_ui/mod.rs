@@ -126,7 +126,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         shortcuts::frame_starts(cx);
         // In the order of `Page`.
-        let pages = [shortcuts::page(cx), search::page(cx), tools::clipboard(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::programs(), tools::drawer()];
+        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::programs(), tools::drawer()];
         v_flex()
             .size_full()
             .bg(cx.theme().background)

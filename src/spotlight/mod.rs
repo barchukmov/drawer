@@ -240,9 +240,22 @@ pub fn prepare_shortcuts(bindings: &[crate::bindings::Binding]) {
 /// In the bar's process, when one of its windows shows: reads its keys
 /// again. Returns the shortcuts that work anywhere.
 pub fn read_shortcuts() -> Vec<crate::bindings::Binding> {
-    match crate::settings::try_load() {
-        Ok(s) => crate::settings::set(s),
-        Err(_) => crate::log!("could not reload settings"), // the last ones that could be read stay
+    let since = crate::settings::turn();
+    use_shortcuts(since, load_shortcuts())
+}
+
+/// The first half of [`read_shortcuts`], for any thread. None if they couldn't
+/// be read.
+pub fn load_shortcuts() -> Option<crate::settings::Settings> {
+    crate::settings::try_load().map_err(|_| crate::log!("could not reload settings")).ok()
+}
+
+/// The other half, for the thread with the windows, which changes the settings
+/// too. `since`: the [`turn`](crate::settings::turn) as reading them began.
+pub fn use_shortcuts(since: u64, read: Option<crate::settings::Settings>) -> Vec<crate::bindings::Binding> {
+    // If they couldn't be read, the last ones that could stay.
+    if let Some(s) = read {
+        crate::settings::set_read(s, since);
     }
     let s = crate::settings::get();
     keys::set_current(s.window_bindings());
