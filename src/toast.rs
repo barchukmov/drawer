@@ -11,7 +11,7 @@
 
 use crate::platform::wide;
 pub use crate::base::notices::Kind;
-use crate::base::notices::{Button, Notice, Problem, TaskId};
+use crate::base::notices::{Button, Notice, Problem};
 use gpui_kit::AssetSource as _;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -82,8 +82,6 @@ thread_local! {
     static GOING: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The mouse is on the button.
     static HOVER: Cell<bool> = const { Cell::new(false) };
-    /// The task shown, if the toast is one's.
-    static TASK: Cell<u64> = const { Cell::new(0) };
     static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// How loud it was, a bar for each moment, newest last.
     static LOUD: Cell<[f32; BARS]> = const { Cell::new([0.; BARS]) };
@@ -528,15 +526,26 @@ pub fn listening(text: &str, since: Instant) {
     show_card(notice(text, Kind::Listening), since);
 }
 
-/// How far a task is. A `new` one takes the toast; after that only while the
-/// toast is still its own, so a click or another message puts it away.
-pub fn task(id: u64, text: &str, new: bool) {
-    if new {
-        TASK.set(id);
-    } else if TASK.get() != id || kind() != Some(Kind::Task) || GOING.get().is_some() {
-        return;
+/// Only an explicit request may take the toast back. The card's actual
+/// Cancel button identifies its owner, even when several tasks share a title.
+fn task_notice(snapshot: &crate::tasks::Snapshot, reveal: bool) -> Option<Notice> {
+    let button = snapshot.cancel_button();
+    if !reveal {
+        let owns = CARD.with_borrow(|card| {
+            card.as_ref().filter(|c| c.kind == Kind::Task)
+                .and_then(|c| c.button.as_ref()).is_some_and(|(_, b)| *b == button)
+        });
+        if !owns || GOING.get().is_some() {
+            return None;
+        }
     }
-    show(Problem::new(text, Button::CancelTask(TaskId(id))), Kind::Task);
+    Some(notice(Problem::new(snapshot.text(), button), Kind::Task))
+}
+
+pub fn task(snapshot: &crate::tasks::Snapshot, reveal: bool) {
+    if let Some(notice) = task_notice(snapshot, reveal) {
+        show_card(notice, Instant::now());
+    }
 }
 
 /// A result with an optional action.
@@ -649,7 +658,7 @@ mod tests {
         for button in [
             Button::Settings(Page::Shortcuts),
             Button::Windows("ms-settings:privacy-microphone"),
-            Button::CancelTask(TaskId(42)),
+            Button::CancelTask(crate::base::notices::TaskId(42)),
             Button::ShowFile(r"C:\folder\name.txt".into()),
         ] {
             for wording in [text, "Another wording"] {
@@ -657,6 +666,57 @@ mod tests {
                 assert_eq!(n.button.as_ref(), Some(&button));
             }
         }
+    }
+
+    #[test]
+    fn a_duplicate_restores_the_running_task_and_cancel_works_under_another_toast() {
+        use crate::tasks::{self, News};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        // No window or message loop. Hold the real worker at a known step.
+        let wait = Duration::from_secs(10);
+        let tray = std::ptr::null_mut();
+        let key = "private request for test.pdf";
+        let (progress, ready) = channel();
+        let (resume, paused) = channel();
+        let (report, canceled) = channel();
+        let id = tasks::start(tray, key.into(), "Separating", "Separate PDF", move |task| {
+            task.say("Separating 40%\ntest.pdf".into());
+            progress.send(()).unwrap();
+            paused.recv_timeout(wait).unwrap();
+            report.send(task.canceled()).unwrap();
+            Err("Stopped".into())
+        });
+        ready.recv_timeout(wait).unwrap();
+        let snapshot = tasks::running().into_iter().find(|s| s.id() == id).unwrap();
+        tasks::take_news();
+        CARD.set(Some(draw(Kind::Info, "Copied", "", None, 96, false)));
+        assert!(task_notice(&snapshot, false).is_none());
+
+        // The duplicate closure must be dropped without running.
+        let (second, ran) = channel();
+        let same = tasks::start(tray, key.into(), "Separating", "Other title", move |_| {
+            second.send(()).unwrap();
+            Err("Duplicate".into())
+        });
+        assert_eq!(same, id);
+        assert_eq!(ran.recv_timeout(wait), Err(RecvTimeoutError::Disconnected));
+        let restored = tasks::take_news().into_iter().find_map(|item| match item {
+            News::Progress { snapshot, reveal } if snapshot.id() == id => task_notice(&snapshot, reveal),
+            _ => None,
+        }).unwrap();
+        assert_eq!(restored.title, "Separating 40%");
+        assert_eq!(restored.detail, "test.pdf");
+        assert_eq!(restored.button, Some(Button::CancelTask(id)));
+
+        // The tray dispatches this same action while the unrelated card owns the toast.
+        crate::ui::activate(snapshot.cancel_button());
+        assert_eq!(kind(), Some(Kind::Info));
+        CARD.set(None);
+        resume.send(()).unwrap();
+        assert!(canceled.recv_timeout(wait).unwrap());
+        assert!(!tasks::running().iter().any(|s| s.id() == id));
     }
 
     #[test]

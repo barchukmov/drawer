@@ -581,7 +581,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_TASK => {
-            tasks::show_news();
+            ui::show_task_news();
             0
         }
         WM_LAUNCH_FAILED => {
