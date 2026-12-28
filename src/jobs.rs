@@ -94,7 +94,7 @@ pub fn record_pick(query: &str, id: &str) {
 
 /// An action's or a launch's error, fit to show. It may name a file, a link or
 /// a saved item, so the log gets only what failed and after how long.
-fn failed(what: &str, since: Instant, e: Problem) -> Problem {
+pub fn failed(what: &str, since: Instant, e: Problem) -> Problem {
     log!("{what} failed after {} ms", since.elapsed().as_millis());
     Problem { text: crate::base::redact::text(&e.text), ..e }
 }

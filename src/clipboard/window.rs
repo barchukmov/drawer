@@ -15,8 +15,9 @@ use crate::core::steps;
 use crate::settings::{self, Settings};
 use crate::icons::{bundled, icon, nick_icon};
 use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
-use crate::spotlight::keys::{self, key, Can, Row};
+use crate::spotlight::keys::{self, key, Asks, Can, Row};
 use crate::spotlight::views::{ago, key_hint, size_text};
+use futures::FutureExt as _;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _,
     input::{InputEvent, InputState},
@@ -24,7 +25,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::future::Future;
 use std::rc::Rc;
+use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Of a text, only so much is drawn in the preview.
@@ -110,6 +113,7 @@ impl Target {
 const COPY: &str = "clipboard:copy";
 const COPY_PLAIN: &str = "clipboard:copy-plain";
 const COPY_CLEANED: &str = "clipboard:copy-cleaned";
+const OPEN: &str = "clipboard:open";
 const PIN: &str = "clipboard:pin";
 const REMOVE: &str = "clipboard:remove";
 const SAVE: &str = "clipboard:save";
@@ -163,7 +167,7 @@ pub static ROWS: [Row<Target>; 9] = [
         },
     },
     Row {
-        id: "clipboard:open",
+        id: OPEN,
         title: "Open link or folder",
         subtitle: "In the browser, or where the files are",
         keywords: "browser explorer reveal show",
@@ -220,6 +224,13 @@ pub static ROWS: [Row<Target>; 9] = [
         offer: |_| Some(Can::host()),
     },
 ];
+
+static ASKS: Asks = Asks::new();
+
+/// Does it: what asks the tray in its turn, and what opens something at once.
+fn begin(meta: &Meta, work: Arc<dyn Fn() -> Result<After, Problem> + Send + Sync>) -> impl Future<Output = Result<After, Problem>> + use<> {
+    if meta.id == OPEN { keys::work(meta, work).left_future() } else { ASKS.work(meta, work).right_future() }
+}
 
 fn offers(t: &Target) -> Vec<Offer> {
     keys::offers(registry::shared(), &ROWS, t)
@@ -467,7 +478,7 @@ impl Clipboard {
             (Act::Work(work), ..) => {
                 self.input.update(cx, |s, cx| s.focus(window, cx));
                 let session = crate::spotlight::session();
-                let done = keys::work(&meta, work);
+                let done = begin(&meta, work);
                 cx.spawn(async move |this, cx| {
                     let result = done.await;
                     if !session.is_current() {
@@ -789,11 +800,12 @@ impl Render for Clipboard {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{chosen, clean_up, failed, matching, Entry, Filter, Settings, Target, ROWS};
+    use super::{begin, chosen, clean_up, failed, matching, Entry, Filter, Settings, Target, ROWS};
     use crate::clipboard::store;
-    use crate::core::commands::Offer;
+    use crate::core::commands::{After, Offer};
     use crate::core::refs::Place;
     use crate::spotlight::keys::{self, tests::{commands, ids, keys_agree}};
+    use std::sync::{mpsc, Arc, Mutex};
 
     fn entries() -> Vec<Entry> {
         let lines = [
@@ -862,6 +874,31 @@ mod tests {
         assert_eq!((label(2, "clipboard:open"), label(3, "clipboard:open")), ("Show in folder".into(), "Open link".into()));
         assert_eq!((label(0, "clipboard:pin"), label(3, "clipboard:pin")), ("Pin".into(), "Unpin".into()));
         assert_eq!(label(0, "clipboard:copy-cleaned"), "Copy cleaned text");
+    }
+
+    /// While the tray is slow to take a Pin, the Remove after it waits, and a
+    /// link still opens.
+    #[test]
+    fn requests_keep_their_order_and_links_do_not_wait() {
+        let r = commands();
+        let meta = |id| r.find(id).unwrap().meta;
+        let (go, wait) = mpsc::channel::<()>();
+        let (sent, tray) = mpsc::channel();
+        let (wait, first) = (Mutex::new(wait), sent.clone());
+        let pin = begin(&meta(super::PIN), Arc::new(move || {
+            wait.lock().unwrap().recv().unwrap();
+            first.send("pin").unwrap();
+            Ok(After::Changed)
+        }));
+        let remove = begin(&meta(super::REMOVE), Arc::new(move || {
+            sent.send("remove").unwrap();
+            Ok(After::Changed)
+        }));
+        assert_eq!(futures::executor::block_on(begin(&meta(super::OPEN), Arc::new(|| Ok(After::Opened)))), Ok(After::Opened));
+        assert!(tray.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        go.send(()).unwrap();
+        assert_eq!(futures::executor::block_on(async { (pin.await, remove.await) }), (Ok(After::Changed), Ok(After::Changed)));
+        assert_eq!(tray.iter().collect::<Vec<_>>(), ["pin", "remove"]);
     }
 
     #[test]

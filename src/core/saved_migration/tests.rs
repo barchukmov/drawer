@@ -83,9 +83,13 @@ fn duplicate_names_keep_their_own_ids_and_lookup_uses_the_first() {
         Files {
             ini: b"saved_text=A\tfirst\nsaved_text=a\tsecond\nsaved_text=A\tlast",
             bias: Some(b"pin\ttexts\ttext:a\nbury\ttexts\ttext:A\nnick\tn\ttexts\tsaved:id-2"),
-            history: None,
+            history: Some(b"1\t\ttext:A\n2\t\ttext:a\n4\tq\ttext:a\n8\tq\ttext:A\n3\t\tsaved:id-1"),
         },
-        Files { bias: Some(b"pin\ttexts\tsaved:id-0\nbury\ttexts\tsaved:id-0\nnick\tn\ttexts\tsaved:id-2"), ..EMPTY },
+        Files {
+            ini: b"",
+            bias: Some(b"pin\ttexts\tsaved:id-0\nbury\ttexts\tsaved:id-0\nnick\tn\ttexts\tsaved:id-2"),
+            history: Some(b"3\t\tsaved:id-0\n12\tq\tsaved:id-0\n3\t\tsaved:id-1"),
+        },
         Missing::default(),
     );
 }
@@ -128,7 +132,7 @@ fn unrelated_undecodable_bytes_survive() {
     check(
         &["x"],
         Files {
-            ini: b"\xff\n;\xfe=text:x\nother=\xfftext:x\nshortcut=3,9\ttexts\ttext:x\t\xfe",
+            ini: b"saved_text=x\tone\n\xff\n;\xfe=text:x\nother=\xfftext:x\nshortcut=3,9\ttexts\ttext:x\t\xfe",
             bias: Some(b"#\xff\nnick\t\xff\ttexts\ttext:x\t\xff\t\xfe"),
             history: Some(b"1\t\xff\ttext:x"),
         },
@@ -160,9 +164,7 @@ fn ambiguous_or_damaged_records_stop_the_whole_operation() {
         b"shor\xffcut=1,1\ttexts\ttext:x",
         b"saved_item={",
         b"saved_item={\"name\":\"x\",\"text\":\"\",\"copy\":42}",
-        b"saved_text=x",
         b"saved_text=x\t\xff",
-        b"saved_text=\tcontent",
     ] {
         assert_eq!(migrate(&map(&["x"]), Files { ini, ..EMPTY }).err(), Some(Error::Damaged(File::Ini, 1)));
     }
@@ -182,9 +184,7 @@ fn ambiguous_or_damaged_records_stop_the_whole_operation() {
     ] {
         assert_eq!(migrate(&[], Files { bias: Some(bias), ..EMPTY }).err(), Some(Error::Damaged(File::Bias, 1)));
     }
-    for history in
-        [b"x\t\ttext:x".as_slice(), b"4294967296\t\ttext:x", b"3\tq", b"2\tq\t", b"1\t\0\ttext:x", b"1\tq\ttext:\xff", b"2\t\ttext:x\r3\t\ttext:y"]
-    {
+    for history in [b"x\t\ttext:x".as_slice(), b"4294967296\t\ttext:x", b"3\tq", b"2\tq\t", b"1\t\0\ttext:x", b"1\tq\ttext:\xff", b"2\t\ttext:x\r3\t\ttext:y"] {
         assert_eq!(migrate(&[], Files { history: Some(history), ..EMPTY }).err(), Some(Error::Damaged(File::History, 1)));
     }
 }
@@ -205,23 +205,180 @@ fn malformed_or_mismatched_map_cannot_remove_rows() {
 }
 
 #[test]
-fn collisions_are_errors_instead_of_losing_counts_or_bindings() {
-    let assignments = map(&["a", "A"]);
-    for history in [b"1\t\ttext:a\n2\t\ttext:A".as_slice(), b"1\tq\tsaved:id-0\n2\tq\ttext:A", b"1\t\ttext:a\n2\t\ttext:a"] {
-        assert_eq!(migrate(&assignments, Files { history: Some(history), ..EMPTY }).err(), Some(Error::Collision(File::History, 2)));
-    }
-    for ini in
-        [b"shortcut=1,1\ttexts\ttext:a\nshortcut=1,2\ttexts\ttext:A".as_slice(), b"shortcut=1,1\tother\taction:go\nshortcut=1,1\ttexts\ttext:a"]
-    {
-        assert_eq!(migrate(&assignments, Files { ini, ..EMPTY }).err(), Some(Error::Collision(File::Ini, 2)));
+fn case_only_rename_combines_totals_and_each_query_at_the_first_occurrence() {
+    check(
+        &["Address"],
+        Files {
+            ini: b"saved_text=Address\tone",
+            history: Some(
+                concat!(
+                    "\u{feff}5\t\ttext:address\r\n",
+                    "9\ta\ttext:Address\n",
+                    "003\tA\ttext:address\r\n",
+                    "007\t\tother:id\n",
+                    "1\t\ttext:Address\n",
+                    "4294967294\tb\ttext:address\r\n",
+                    "2\ta\ttext:address\r\n",
+                    "3\tb\ttext:Address",
+                )
+                .as_bytes(),
+            ),
+            ..EMPTY
+        },
+        Files {
+            history: Some(b"\xef\xbb\xbf6\t\tsaved:id-0\r\n11\ta\tsaved:id-0\n003\tA\tsaved:id-0\r\n007\t\tother:id\n4294967295\tb\tsaved:id-0\r\n"),
+            ..EMPTY
+        },
+        Missing::default(),
+    );
+}
+
+#[test]
+fn only_history_groups_with_a_rewrite_are_merged() {
+    check(
+        &["a"],
+        Files {
+            ini: b"saved_text=a\tone",
+            history: Some(
+                concat!(
+                    "1\tq\tsaved:id-0\n2\tq\tsaved:id-0\n3\tq\ttext:A\n",
+                    "4\t\ttext:a\n5\t\ttext:a\n6\t\tsaved:id-0\n",
+                    "07\tx\tsaved:id-0\n8\tx\tsaved:id-0\n",
+                    "1\t\ttext:gone\n2\t\ttext:gone",
+                )
+                .as_bytes(),
+            ),
+            ..EMPTY
+        },
+        Files { history: Some(b"6\tq\tsaved:id-0\n15\t\tsaved:id-0\n07\tx\tsaved:id-0\n8\tx\tsaved:id-0\n1\t\ttext:gone\n2\t\ttext:gone"), ..EMPTY },
+        Missing { history: 2, ..Missing::default() },
+    );
+}
+
+#[test]
+fn identical_pins_and_buries_keep_the_first_without_losing_titles_or_nicknames() {
+    check(
+        &["a"],
+        Files {
+            ini: b"saved_text=a\tone",
+            bias: Some(
+                concat!(
+                    "pin\ttexts\ttext:A\tTitle\r\n",
+                    "bury\ttexts\tsaved:id-0\n",
+                    "pin\ttexts\ttext:a\tTitle\n",
+                    "pin\ttexts\ttext:a\tOther\n",
+                    "pin\tother\ttext:a\tTitle\n",
+                    "nick\tn\ttexts\ttext:A\nnick\tm\ttexts\ttext:a\n",
+                    "pin\tother\tother:id\npin\tother\tother:id\n",
+                    "bury\ttexts\ttext:A",
+                )
+                .as_bytes(),
+            ),
+            ..EMPTY
+        },
+        Files {
+            bias: Some(
+                concat!(
+                    "pin\ttexts\tsaved:id-0\tTitle\r\n",
+                    "bury\ttexts\tsaved:id-0\n",
+                    "pin\ttexts\tsaved:id-0\tOther\n",
+                    "pin\tother\tsaved:id-0\tTitle\n",
+                    "nick\tn\ttexts\tsaved:id-0\nnick\tm\ttexts\tsaved:id-0\n",
+                    "pin\tother\tother:id\npin\tother\tother:id\n",
+                )
+                .as_bytes(),
+            ),
+            ..EMPTY
+        },
+        Missing::default(),
+    );
+}
+
+#[test]
+fn duplicate_shortcut_keys_and_targets_keep_every_binding() {
+    check(
+        &["a"],
+        Files {
+            ini: concat!(
+                "saved_text=a\tone\n",
+                "shortcut=1,1\tother\taction:go\nshortcut=1,1\tother\taction:run\n",
+                "shortcut=1,2\ttexts\ttext:a\r\nshortcut=1,2\ttexts\ttext:A\nshortcut=1,3\ttexts\ttext:A",
+            )
+            .as_bytes(),
+            ..EMPTY
+        },
+        Files {
+            ini: concat!(
+                "shortcut=1,1\tother\taction:go\nshortcut=1,1\tother\taction:run\n",
+                "shortcut=1,2\ttexts\tsaved:id-0\r\nshortcut=1,2\ttexts\tsaved:id-0\nshortcut=1,3\ttexts\tsaved:id-0",
+            )
+            .as_bytes(),
+            ..EMPTY
+        },
+        Missing::default(),
+    );
+}
+
+#[test]
+fn empty_payloads_and_unknown_lines_follow_the_settings_reader() {
+    check(
+        &["a", "b", "c", "d"],
+        Files {
+            ini: concat!(
+                "saved_text=\r\nsaved_text=  \n",
+                "saved_text=a\n",
+                "future text:a saved:something\r\n",
+                "saved_item={\"name\":\"b\"}\n",
+                "saved_item={\"name\":\"c\",\"copy\":null}\n",
+                "saved_item={\"name\":\"d\",\"text\":\"value\"}\n",
+                "shortcut_off=app\ttext:a",
+            )
+            .as_bytes(),
+            ..EMPTY
+        },
+        Files { ini: b"saved_text=\r\nsaved_text=  \nfuture text:a saved:something\r\nshortcut_off=app\tsaved:id-0", ..EMPTY },
+        Missing::default(),
+    );
+}
+
+#[test]
+fn settings_trims_before_splitting_and_accepts_explicit_copy_defaults() {
+    check(
+        &["Notes", "content", "copy"],
+        Files {
+            ini: concat!(
+                "saved_text=\tNotes\tbody\n",
+                "saved_text=\tcontent\n",
+                r#"saved_item={"name":"copy","text":"one","copy":{"id":"1","kind":"text","time":1,"app":"","pinned":false,"#,
+                r#""text":"one","long":false,"chars":3,"files":[],"w":0,"h":0,"bytes":3,"hash":0,"hash_v":1}}"#,
+                "\nshortcut_off=app\ttext:Notes\nshortcut_off=app\ttext:copy",
+            )
+            .as_bytes(),
+            ..EMPTY
+        },
+        Files { ini: b"shortcut_off=app\tsaved:id-0\nshortcut_off=app\tsaved:id-2", ..EMPTY },
+        Missing::default(),
+    );
+}
+
+#[test]
+fn validation_requires_every_legacy_row_in_the_backup_even_when_retry_is_a_no_op() {
+    let assignments = map(&["a", "b"]);
+    let actual = Files { ini: b"saved_text=\nshortcut_off=x\tsaved:id-0".as_slice(), ..EMPTY };
+    assert!(migrate(&assignments, actual).unwrap().files.as_bytes() == actual);
+    for ini in [b"saved_text=\nshortcut_off=x\ttext:a".as_slice(), b"saved_text=a\nsaved_text=\nshortcut_off=x\ttext:a", actual.ini] {
+        assert_eq!(validate(&assignments, Files { ini, ..EMPTY }, actual, Missing::default()), Err(Error::WrongMap));
     }
 }
 
 #[test]
 fn verification_checks_unrelated_bytes_targets_missing_identity_and_file_presence() {
     let assignments = map(&["a", "b"]);
-    let backup: Files<&[u8]> =
-        Files { ini: b"; preserved\nshortcut_off=x\ttext:a", bias: Some(b"pin\ttexts\ttext:gone"), history: Some(b"2\t\ttext:a") };
+    let backup: Files<&[u8]> = Files {
+        ini: b"saved_text=a\tone\nsaved_text=b\ttwo\n; preserved\nshortcut_off=x\ttext:a",
+        bias: Some(b"pin\ttexts\ttext:gone"),
+        history: Some(b"2\t\ttext:a"),
+    };
     let output = migrate(&assignments, backup).unwrap();
     let actual = output.files.as_bytes();
     let verify = |files| validate(&assignments, backup, files, output.missing);
@@ -241,7 +398,7 @@ fn history_is_never_pruned() {
     let prefix = (0..5100).map(|i| format!("1\t\tother:{i}\n")).collect::<String>();
     check(
         &["last"],
-        Files { history: Some(format!("{prefix}9\t\ttext:last").as_bytes()), ..EMPTY },
+        Files { ini: b"saved_text=last\tone", history: Some(format!("{prefix}9\t\ttext:last").as_bytes()), ..EMPTY },
         Files { history: Some(format!("{prefix}9\t\tsaved:id-0").as_bytes()), ..EMPTY },
         Missing::default(),
     );

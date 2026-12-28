@@ -109,6 +109,8 @@ pub enum ClipboardVerb {
     ImportCopyq,
     /// One of the user's saved items (`crate::saved_texts`), by name.
     CopySaved,
+    /// The same, if it's still the link it was when that was offered.
+    CopySavedLink(LinkMark),
     /// A web address, which is the id.
     CopyUrl,
     /// What the text step with this id (`core::steps`) makes of its text goes
@@ -116,6 +118,27 @@ pub enum ClipboardVerb {
     Step(String),
     /// The same of a saved item, by name.
     StepSaved(String),
+}
+
+/// Tells one link from another without saying it: it may hold a key. For the
+/// processes of one build; another's never match, which only refuses.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkMark(u64);
+
+impl LinkMark {
+    pub fn of(link: &str) -> LinkMark {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut h = DefaultHasher::new();
+        link.hash(&mut h);
+        LinkMark(h.finish())
+    }
+}
+
+/// Requests are logged, and this is of what may be a key.
+impl std::fmt::Debug for LinkMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkMark")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,7 +394,7 @@ mod tests {
         all.extend([None, Some(Recorder::Settings), Some(Recorder::Search)].map(ToTray::PauseHotkeys));
         all.extend([None, Some(true), Some(false)].map(|expect_capture| ToTray::SettingsChanged { expect_capture }));
         use ClipboardVerb as C;
-        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard(Request { what, id: "1-1".into() })));
+        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopySavedLink(LinkMark(u64::MAX)), C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard(Request { what, id: "1-1".into() })));
         use DictationVerb as D;
         all.extend([D::Copy, D::CopyRaw, D::Again, D::Remove, D::Clear].map(|what| ToTray::Dictation(Request { what, id: "1-1".into() })));
         all
@@ -432,6 +455,13 @@ mod tests {
         as_ever(ToWindow::Toggle(Mode::Clipboard), r#"{"Toggle":"Clipboard"}"#);
         as_ever(ToWindow::Settings(None), r#"{"Settings":null}"#);
         as_ever(ToWindow::Settings(Some(Page::Ocr)), r#"{"Settings":"Ocr"}"#);
+    }
+
+    #[test]
+    fn a_link_s_mark_says_nothing_of_it() {
+        let mark = LinkMark::of("https://a.b/?key=1");
+        assert!(mark == LinkMark::of("https://a.b/?key=1") && mark != LinkMark::of("https://a.b/?key=2"));
+        assert_eq!(format!("{:?}", ClipboardVerb::CopySavedLink(mark)), "CopySavedLink(LinkMark)");
     }
 
     #[test]

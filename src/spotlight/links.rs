@@ -4,9 +4,10 @@ use super::item::Item;
 use super::sources::actions::ActionHit;
 use super::sources::apps::AppHit;
 use super::sources::everything::FileHit;
+use crate::base::messages::LinkMark;
 use crate::clipboard::Do;
 use crate::core::content::web_address;
-use crate::saved_texts;
+use crate::saved_texts::{self, SavedText};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
@@ -18,8 +19,9 @@ const MOST: u64 = 64 * 1024;
 pub enum Address {
     Known(String),
     /// In a saved item, by its name. It may be a key, so nobody but the tray
-    /// gets to see it, and it stays out of the clipboard history.
-    Saved(String),
+    /// gets to see it, and it stays out of the clipboard history. And the link
+    /// it was, as it may hold something else by the time it's copied.
+    Saved(String, LinkMark),
     /// In an internet shortcut, if it's a web page's.
     InFile(PathBuf),
 }
@@ -30,7 +32,7 @@ pub fn of(item: &Item) -> Option<Address> {
     if let Some(hit) = item.data::<ActionHit>() {
         let url = web(hit.text.as_deref()?)?;
         return Some(match item.source {
-            saved_texts::SOURCE => Address::Saved(saved_texts::name_of(&item.id)?.into()),
+            saved_texts::SOURCE => Address::Saved(saved_texts::name_of(&item.id)?.into(), LinkMark::of(&url)),
             _ => Address::Known(url),
         });
     }
@@ -51,11 +53,13 @@ pub fn from_disk(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl Address {
-    /// What to ask the tray for, to copy it. `title`: the item's.
-    pub fn copying(&self, title: &str, read: Read) -> Result<(Do, String), String> {
+    /// What to ask the tray for, to copy it. `title`: the item's. `saved`:
+    /// the saved items, from the file.
+    pub fn copying(&self, title: &str, read: Read, saved: impl FnOnce() -> Result<Vec<SavedText>, String>) -> Result<(Do, String), String> {
         match self {
             Address::Known(url) => Ok((Do::CopyUrl, url.clone())),
-            Address::Saved(name) => Ok((Do::CopySaved, name.clone())),
+            // The tray looks again when it's its turn.
+            Address::Saved(name, link) => saved_texts::same_link(&saved()?, name, *link).map(|_| (Do::CopySavedLink(*link), name.clone())),
             Address::InFile(path) => {
                 let bytes = read(path).map_err(|e| format!("Could not read {title}: {e}"))?;
                 Ok((Do::CopyUrl, in_shortcut(&bytes).ok_or_else(|| format!("{title} has no URL."))?))
@@ -123,17 +127,30 @@ mod tests {
         };
         let pattern = |text| action("patterns", "pattern:x:y", text);
         assert_eq!((pattern(Some("https://example.com/")), pattern(Some("me@example.com")), pattern(None)), (known("https://example.com/"), None, None));
-        // Of a saved one, only its name goes on.
-        assert_eq!(action("texts", "text:Key", Some("https://example.com/?key=1")), Some(Address::Saved("Key".into())));
+        // Of a saved one, only its name goes on, and which link it was.
+        assert_eq!(action("texts", "text:Key", Some("https://example.com/?key=1")), Some(Address::Saved("Key".into(), LinkMark::of("https://example.com/?key=1"))));
 
         let file = |path: &str, is_dir| of(&Item::new("everything", "file", path.into(), "x".into(), String::new(), 0, Arc::new(FileHit { path: path.into(), is_dir, size: None, modified: None })));
         assert_eq!(file(r"C:\Example.URL", false), Some(Address::InFile(r"C:\Example.URL".into())));
         assert_eq!((file(r"C:\example.txt", false), file(r"C:\folder.url", true)), (None, None));
     }
 
+    /// The row may be minutes old: Settings changed what's saved meanwhile.
+    #[test]
+    fn a_saved_link_is_looked_up_again_when_it_is_copied() {
+        let link = LinkMark::of("https://a.b/?key=1");
+        let copying = |now: Result<Vec<SavedText>, String>| Address::Saved("Key".into(), link).copying("Key", |_| panic!("read"), || now);
+        let holds = |text| Ok(vec![SavedText::plain("Key", text)]);
+        assert_eq!(copying(holds("https://a.b/?key=1")), Ok((Do::CopySavedLink(link), "Key".into())));
+        assert_eq!(copying(holds("hunter2")), Err("Key has changed. Search again.".into()));
+        assert_eq!(copying(holds("https://a.b/?key=2")), Err("Key has changed. Search again.".into()));
+        assert!(copying(Ok(Vec::new())).is_err());
+        assert_eq!(copying(Err("unreadable".into())), Err("unreadable".into()));
+    }
+
     #[test]
     fn a_file_is_read_when_it_is_copied() {
-        let copying = |at: Address, read| at.copying("Example", read);
+        let copying = |at: Address, read| at.copying("Example", read, || panic!("asked"));
         let file = || Address::InFile("x.url".into());
         assert_eq!(copying(file(), |_| Ok(b"[InternetShortcut]\nURL=https://example.com/\n".to_vec())), Ok((Do::CopyUrl, "https://example.com/".into())));
         assert_eq!(copying(file(), |_| Ok(b"[InternetShortcut]\nURL=steam://run/1\n".to_vec())), Err("Example has no URL.".into()));
@@ -141,7 +158,6 @@ mod tests {
         assert!(copying(file(), |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err().starts_with("Could not read Example"));
         let no: Read = |_| panic!("read");
         assert_eq!(copying(Address::Known("https://a.b".into()), no), Ok((Do::CopyUrl, "https://a.b".into())));
-        assert_eq!(copying(Address::Saved("Key".into()), no), Ok((Do::CopySaved, "Key".into())));
 
         let path = std::env::temp_dir().join(format!("drawer-links-test-{}.url", std::process::id()));
         std::fs::write(&path, vec![b'x'; MOST as usize + 9]).unwrap();

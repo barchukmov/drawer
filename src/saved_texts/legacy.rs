@@ -17,7 +17,7 @@
 #![allow(dead_code)] // until the items are moved
 
 use super::store::{Broken, Kept, SavedId, SavedItem};
-use super::{ITEM_KEY, KEY};
+use super::{parse, ITEM_KEY, KEY};
 use crate::base::storage::{self, StorageError};
 use crate::settings::Secret;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
@@ -79,6 +79,8 @@ pub enum Damage {
     /// Its image or long text isn't there.
     FileMissing,
     FileUnreadable,
+    /// It was cut off, or isn't what it was.
+    FileDamaged,
     /// It has the files of an earlier one, and says something else about them.
     FilesOfAnother,
 }
@@ -97,6 +99,7 @@ impl LegacyError {
                         Damage::Fields => "has a damaged saved item",
                         Damage::FileMissing => "has a saved item whose file in clipboard\\saved is gone",
                         Damage::FileUnreadable => "has a saved item whose file in clipboard\\saved can't be read",
+                        Damage::FileDamaged => "has a saved item whose file in clipboard\\saved is damaged",
                         Damage::FilesOfAnother => "has a saved item with the files of another one",
                     };
                     format!("line {} {what}", p.line)
@@ -144,6 +147,7 @@ pub fn decode(text: &str, dir: &Path) -> Result<Vec<Legacy>, LegacyError> {
                 copy.check(dir).map_err(|why| match why {
                     Broken::Missing => Damage::FileMissing,
                     Broken::Unreadable => Damage::FileUnreadable,
+                    Broken::Damaged => Damage::FileDamaged,
                 })?;
             }
             Ok(item)
@@ -161,14 +165,15 @@ fn item(l: &str, line: usize, dir: &Path) -> Result<Option<Legacy>, Damage> {
     let Some((key, value)) = l.split_once('=') else {
         return if like_one(l.trim_start()) { Err(Damage::Key) } else { Ok(None) };
     };
+    // The settings trim it first: a tab before the name doesn't end it.
+    let value = value.trim();
     let (name, text, copy) = match key.trim() {
-        KEY | ITEM_KEY if value.trim().is_empty() => return Ok(None),
-        // Not trimmed first: without a name, the text would be taken for one.
+        KEY | ITEM_KEY if value.is_empty() => return Ok(None),
         KEY => {
-            let (name, text) = value.split_once('\t').unwrap_or((value, ""));
-            (name.trim().to_string(), text.trim().to_string(), None)
+            let t = parse(value).ok_or(Damage::NoName)?;
+            (t.name, t.text.0, t.copy)
         }
-        ITEM_KEY => json(value.trim(), dir).ok_or(Damage::Fields)?,
+        ITEM_KEY => json(value, dir).ok_or(Damage::Fields)?,
         _ if like_one(l.trim_start()) => return Err(Damage::Key),
         _ => return Ok(None),
     };
@@ -254,11 +259,11 @@ impl<'de> Deserialize<'de> for Unambiguous {
 
 #[cfg(test)]
 mod tests {
-    use super::super::store::tests::{files, folder, formatted, image, long, paths, Temp};
+    use super::super::store::tests::{damaged, files, folder, formatted, image, long, paths, Temp};
     use super::super::store::{self, Store};
-    use super::super::{line, parse, parse_item, SavedText};
+    use super::super::{line, parse_item, SavedText};
     use super::*;
-    use crate::clipboard::store as clips;
+    use crate::clipboard::store::{self as clips, Copied};
     use std::fs::{self, File};
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::path::PathBuf;
@@ -350,8 +355,9 @@ mod tests {
         let t = folder("legacy-rows");
         for row in clips::tests::ROWS {
             let v: Value = serde_json::from_str(row).unwrap();
-            for what in ["png", "txt"] {
-                fs::write(clips::file(&t.0, v["id"].as_str().unwrap(), what), "x").unwrap();
+            let Copied::Image { png, .. } = image() else { unreachable!() };
+            for (what, bytes) in [("png", &png[..]), ("txt", v["text"].as_str().unwrap().as_bytes())] {
+                fs::write(clips::file(&t.0, v["id"].as_str().unwrap(), what), bytes).unwrap();
             }
             let line = format!(r#"saved_item={{"name":" n ש","text":"one\n\"3\"","copy":{row}}}"#);
             let [item] = &decode(&line, &t.0).unwrap()[..] else { panic!() };
@@ -374,6 +380,52 @@ mod tests {
         // Not ours, or with nothing in them.
         for l in ["; saved_text=a\tb", "saved_text=", "saved_item= \t", "saved_texts=1", "saved_items_x", "x=saved_text=a\tb"] {
             assert_eq!(decode(&format!("{HEAD}{l}\n"), &t.0).unwrap(), [], "{l}");
+        }
+    }
+
+    /// The value is trimmed, and then its parts.
+    #[test]
+    fn space_around_a_line_is_where_the_settings_had_it() {
+        let (_t, path, dir) = place("legacy-space");
+        let by_settings = |l: &str| {
+            fs::write(&path, l).unwrap();
+            crate::settings::load_at(&path).saved_texts
+        };
+        for (l, name, text) in [
+            ("saved_text=\tNotes\tbody", "Notes", "body"),
+            ("saved_text=\t\t Notes\tbody", "Notes", "body"),
+            ("saved_text= \ta\tb", "a", "b"),
+            ("saved_text=\ta text", "a text", ""),
+            ("saved_text=Notes\tbody\t", "Notes", "body"),
+            ("saved_text=Notes\t\tbody \t ", "Notes", "body"),
+            ("saved_text=Notes \t \t", "Notes", ""),
+            ("saved_text=\u{a0}Notes\u{a0}\t\u{2003}a\tb\u{2003}", "Notes", "a\tb"),
+            ("\t saved_text \t=\tNotes\tbody", "Notes", "body"),
+            ("saved_item=\t{\"name\":\" Notes\\t\",\"text\":\"\\tbody \",\"copy\":null}\t", " Notes\t", "\tbody "),
+        ] {
+            let items = [SavedText::plain(name, text)];
+            same(&decode(l, &dir).unwrap(), &items);
+            assert!(by_settings(l) == items, "{l:?}");
+        }
+        for l in ["saved_text=\t", "saved_text= \t \t ", "saved_item=\t"] {
+            assert!(decode(l, &dir).unwrap().is_empty() && by_settings(l).is_empty(), "{l:?}");
+        }
+    }
+
+    /// What's left out at its default may as well be there.
+    #[test]
+    fn a_default_that_is_written_out_is_read() {
+        let t = folder("legacy-default");
+        let row = clips::tests::ROWS[0];
+        let with = |v: &str| row.replacen('{', &format!(r#"{{"hash_v":{v},"#), 1);
+        let item = |copy: &str| format!(r#"saved_item={{"name":"n","text":"x","copy":{copy}}}"#);
+        let [plain, explicit] = &decode(&format!("{}\n{}\n", item(row), item(&with("1"))), &t.0).unwrap()[..] else { panic!() };
+        assert!(plain.copy == explicit.copy && explicit.copy.as_ref().unwrap().to_json().to_string() == row);
+        // Another one is kept, and a wrong one is none.
+        let [other] = &decode(&item(&with("2")), &t.0).unwrap()[..] else { panic!() };
+        assert_eq!(other.copy.as_ref().unwrap().to_json()["hash_v"], 2);
+        for bad in ["null", "\"1\"", "1.0", "-1", "[]"] {
+            assert_eq!(damage(&item(&with(bad)), &t.0), [Problem { line: 1, what: Damage::Fields }], "{bad}");
         }
     }
 
@@ -406,9 +458,7 @@ mod tests {
         let row: Value = serde_json::from_str(clips::tests::ROWS[0]).unwrap();
         let item = |copy: &str| format!(r#"saved_item={{"name":"n","text":"x","copy":{copy}}}"#);
         let mut damaged = vec![
-            (Damage::NoName, "saved_text=\ta text".to_string()),
-            (Damage::NoName, "saved_text= \ta\tb".into()),
-            (Damage::NoName, r#"saved_item={"name":" ","text":"x","copy":null}"#.into()),
+            (Damage::NoName, r#"saved_item={"name":" ","text":"x","copy":null}"#.to_string()),
             (Damage::NoName, r#"saved_item={"text":"x","copy":null}"#.into()),
             (Damage::Key, "Saved_Text=a\tb".into()),
             (Damage::Key, "saved_text".into()),
@@ -460,6 +510,10 @@ mod tests {
             assert_eq!(damage(&text, &dir), [Problem { line: line(name), what: Damage::FileMissing }]);
             fs::remove_file(&file).unwrap();
             assert_eq!(damage(&text, &dir), [Problem { line: line(name), what: Damage::FileMissing }]);
+            for bad in damaged(what, &bytes) {
+                fs::write(&file, &bad).unwrap();
+                assert_eq!(damage(&text, &dir), [Problem { line: line(name), what: Damage::FileDamaged }], "{what}, {} bytes", bad.len());
+            }
             fs::write(&file, bytes).unwrap();
         }
         // Formatting needn't be there, but if it is it's the user's.
@@ -490,7 +544,7 @@ mod tests {
     #[test]
     fn an_error_quotes_nothing() {
         let t = folder("legacy-quiet");
-        let why = decode("clip_keep=5\nsaved_text=\thush\nsaved_item={\"name\":\"hush\",\"text\":hush}\nsaved_item hush\n", &t.0).unwrap_err();
+        let why = decode("clip_keep=5\nsaved_item={\"text\":\"hush\"}\nsaved_item={\"name\":\"hush\",\"text\":hush}\nsaved_item hush\n", &t.0).unwrap_err();
         let said = why.about();
         assert!(!format!("{why:?}{said}").contains("hush") && said.contains("line 2") && said.contains("line 4"), "{said}");
         let ini = t.0.join("hush");

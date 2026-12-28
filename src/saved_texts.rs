@@ -14,6 +14,7 @@ pub mod legacy;
 pub mod store;
 
 pub use self::store::{dir, Kept};
+use crate::base::messages::LinkMark;
 use crate::clipboard::store::{self as clips, Copied, Entry};
 use crate::collections::Record as _;
 use crate::core::content::Content;
@@ -107,6 +108,16 @@ pub fn find<'a>(list: &'a [SavedText], name: &str) -> Option<&'a SavedText> {
     store::named(list, name, |t| &t.name)
 }
 
+/// The saved link that was offered as `link`. Refused if it holds anything else
+/// by now: that may be a password, and nobody asked for it.
+pub fn same_link<'a>(list: &'a [SavedText], name: &str, link: LinkMark) -> Result<&'a SavedText, String> {
+    let t = find(list, name).filter(|t| t.is_set()).ok_or("That saved item is gone.")?;
+    if t.content().link().map(LinkMark::of) != Some(link) {
+        return Err(format!("{} has changed. Search again.", t.name));
+    }
+    Ok(t)
+}
+
 /// A `saved_text=` value.
 pub fn parse(v: &str) -> Option<SavedText> {
     let (name, text) = v.split_once('\t').unwrap_or((v, ""));
@@ -143,7 +154,7 @@ pub fn free_name(list: &[SavedText], base: &str) -> String {
 pub fn check_name(list: &[SavedText], typed: &str, except: Option<&str>) -> Result<String, String> {
     store::checked(typed, |name| {
         let itself = |t: &&SavedText| except.is_some_and(|e| store::same(e, &t.name));
-        find(list, name).filter(|t| !itself(t)).map(|t| t.name.clone())
+        find(list, name).filter(|t| !itself(t)).map(|t| format!("There is a saved item named {} already.", t.name))
     })
 }
 
@@ -224,6 +235,20 @@ mod tests {
         }
         let v = r#"{"name":"two","text":"a\nb","copy":null}"#;
         assert_eq!(line(&parse_item(v).unwrap()), format!("saved_item={v}"));
+    }
+
+    #[test]
+    fn a_link_that_changed_is_refused() {
+        let link = LinkMark::of("https://a.b/?key=1");
+        let look = |now: &str| same_link(&[text("Site", now)], "site", link).map(|t| t.text.0.clone());
+        for same in ["https://a.b/?key=1", " https://a.b/?key=1\n"] {
+            assert_eq!(look(same), Ok(same.into()));
+        }
+        for other in ["hunter2", "https://a.b/?key=2", "see https://a.b/?key=1"] {
+            assert_eq!(look(other), Err("Site has changed. Search again.".into()));
+        }
+        assert_eq!(look(""), Err("That saved item is gone.".into()));
+        assert!(same_link(&[], "site", link).is_err());
     }
 
     #[test]

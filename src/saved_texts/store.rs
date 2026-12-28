@@ -21,7 +21,7 @@
 use super::SOURCE;
 use crate::clipboard::store::{self as clips, Copied, Copies, Entry};
 use crate::collections::{self, is_id, loose_id, Change, Collection, Names, Policy, Record, Refusal, Tx};
-use crate::core::content::{Body, Content, Origin};
+use crate::core::content::{read_optional, Body, Content, Origin};
 use crate::core::refs::ItemRef;
 use crate::settings::Secret;
 use serde_json::{json, Map, Value};
@@ -94,6 +94,8 @@ pub enum Broken {
     Missing,
     /// One of its files is there, but can't be read.
     Unreadable,
+    /// The file with all of it can be read, but was cut off or changed.
+    Damaged,
 }
 
 impl Kept {
@@ -110,7 +112,10 @@ impl Kept {
         let kept = Kept::from(Entry::from_json(row, dir)?);
         let known = kept.to_json();
         let known = known.as_object()?;
-        let (known_now, unknown): (Map<_, _>, Map<_, _>) = row.as_object()?.clone().into_iter().partition(|(k, _)| known.contains_key(k));
+        let (known_now, mut unknown): (Map<_, _>, Map<_, _>) = row.as_object()?.clone().into_iter().partition(|(k, _)| known.contains_key(k));
+        // The one field an entry leaves out at its default. Here it has that
+        // value, or it would be known, and a wrong one is no entry.
+        unknown.remove("hash_v");
         (known_now == *known).then_some(Kept(kept.0, unknown))
     }
 
@@ -119,19 +124,23 @@ impl Kept {
         self.1.is_empty()
     }
 
-    /// Whether its files in `dir` are there and can be read. Those of an
-    /// image that only show it smaller, and a text's formatting, needn't be
-    /// there. Where files that it only points to are is nobody's business here.
+    /// Whether its files in `dir` are there and can be read, and the one with
+    /// all of it is whole. Those of an image that only show it smaller, and a
+    /// text's formatting, needn't be there. Where files that it only points to
+    /// are is nobody's business here. Unpacks an image, so it takes a moment.
     pub fn check(&self, dir: &Path) -> Result<(), Broken> {
         let needs = clips::needs(&self.0.content.body);
         for &what in Copies::FILES {
-            let read = std::fs::File::open(clips::file(dir, &self.0.id, what)).and_then(|mut f| f.read(&mut [0]));
-            match read {
-                Ok(0) if needs == Some(what) => return Err(Broken::Missing),
-                Ok(_) => {}
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(Broken::Unreadable),
-                Err(_) if needs == Some(what) => return Err(Broken::Missing),
-                Err(_) => {}
+            let file = clips::file(dir, &self.0.id, what);
+            if needs == Some(what) {
+                match read_optional(&file).map_err(|_| Broken::Unreadable)? {
+                    None => return Err(Broken::Missing),
+                    Some(bytes) if bytes.is_empty() => return Err(Broken::Missing),
+                    Some(bytes) if !clips::is_whole(&self.0.content.body, &bytes) => return Err(Broken::Damaged),
+                    Some(_) => {}
+                }
+            } else if std::fs::File::open(file).and_then(|mut f| f.read(&mut [0])).is_err_and(|e| e.kind() != ErrorKind::NotFound) {
+                return Err(Broken::Unreadable);
             }
         }
         Ok(())
@@ -188,14 +197,14 @@ pub(super) fn free(base: &str, taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// A name as typed, with single spaces; not empty, and not another's: `taken`
-/// gives the name of the one that has it.
+/// gives what to say if it is.
 pub(super) fn checked(typed: &str, taken: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let name = typed.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() {
         return Err("A saved item needs a name.".into());
     }
     match taken(&name) {
-        Some(other) => Err(format!("There is a saved item named {other} already.")),
+        Some(why) => Err(why),
         None => Ok(name),
     }
 }
@@ -312,9 +321,10 @@ fn put(tx: &mut Tx<Saved>, what: What) -> Result<(Secret, Option<Kept>), Refusal
     Ok(made(e))
 }
 
-/// A checked name for one of `items`, or a new one (`of`: None).
+/// A checked name for one of `items`, or a new one (`of`: None). The error goes
+/// wherever a [`Refusal`] does, so it has no name in it.
 fn check(items: &[SavedItem], typed: &str, of: Option<&SavedId>) -> Result<String, String> {
-    checked(typed, |name| named(items.iter().filter(|t| Some(&t.id) != of), name, |t| &t.name).map(|t| t.name.clone()))
+    checked(typed, |name| named(items.iter().filter(|t| Some(&t.id) != of), name, |t| &t.name).map(|_| "A saved item already has that name.".into()))
 }
 
 // All of these write files or wait for the disk, so they aren't for a UI
@@ -627,6 +637,69 @@ pub(super) mod tests {
         whole_list(&s);
     }
 
+    /// The file without which there's nothing to copy, damaged in every way.
+    pub fn damaged(what: &str, good: &[u8]) -> Vec<Vec<u8>> {
+        let mut all = vec![good[..1].to_vec(), good[..good.len() / 2].to_vec(), vec![0; good.len()]];
+        if what == "png" {
+            all.extend([good[..8].to_vec(), b"not an image".to_vec()]);
+        } else {
+            let mut no_text = good.to_vec();
+            no_text[9] = 0xff;
+            all.extend([good[..good.len() - 1].to_vec(), [good, b"x"].concat(), no_text]);
+        }
+        all
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_a_kept_one() {
+        let (t, mut s) = temp("check");
+        for (what, new) in [("txt", long("ש")), ("png", image())] {
+            let id = save(&mut s, what, What::Copied(new)).unwrap();
+            let kept = s.get(id.as_str()).unwrap().copy.clone().unwrap();
+            let file = clips::file(&t.0, &kept.0.id, what);
+            let good = fs::read(&file).unwrap();
+            for bad in damaged(what, &good) {
+                fs::write(&file, &bad).unwrap();
+                assert_eq!(kept.check(&t.0), Err(Broken::Damaged), "{what}, {} bytes", bad.len());
+            }
+            fs::write(&file, "").unwrap();
+            assert_eq!(kept.check(&t.0), Err(Broken::Missing));
+            fs::write(&file, good).unwrap();
+            assert_eq!(kept.check(&t.0), Ok(()));
+        }
+    }
+
+    /// What was good stays, with its files.
+    #[test]
+    fn a_damaged_copy_never_takes_the_place_of_an_item() {
+        let (t, mut s) = temp("damaged-copy");
+        let history = folder("damaged-copy-of");
+        let ids = [("image", image()), ("long", long("x"))].map(|(name, new)| save(&mut s, name, What::Copied(new)).unwrap());
+        let (before, items) = (files(&t.0), s.entries().to_vec());
+        for (what, new) in [("txt", long("ש")), ("png", image())] {
+            let e = clips::write_to(new, history.0.clone()).unwrap();
+            let file = clips::file(&history.0, &e.id, what);
+            let good = fs::read(&file).unwrap();
+            for bad in damaged(what, &good).into_iter().chain([vec![]]) {
+                fs::write(&file, &bad).unwrap();
+                for id in &ids {
+                    let replaced = s.replace(id, What::Entry(&e, &history.0)).outcome;
+                    assert!(matches!(replaced, Outcome::Refused(Refusal::Rule(_))), "{what}, {} bytes", bad.len());
+                }
+                assert!(save(&mut s, "new", What::Entry(&e, &history.0)).is_err());
+                assert!(files(&t.0) == before && s.entries() == items, "{what}, {} bytes", bad.len());
+            }
+            fs::write(&file, good).unwrap();
+        }
+        // Nor does one that was just copied.
+        for png in [vec![], b"not an image".to_vec()] {
+            let Copied::Image { picture, .. } = image() else { unreachable!() };
+            assert!(matches!(s.replace(&ids[0], What::Copied(Copied::Image { png, picture })).outcome, Outcome::Refused(Refusal::Rule(_))));
+            assert!(files(&t.0) == before && s.entries() == items);
+        }
+        whole_list(&s);
+    }
+
     #[test]
     fn an_item_stays_the_same_whatever_changes() {
         let (t, mut s) = temp("same");
@@ -687,6 +760,16 @@ pub(super) mod tests {
             assert_eq!(names(&s).last(), Some(&name));
         }
         assert_eq!(find(s.entries(), "NOTES").map(|t| &t.id), Some(&a));
+    }
+
+    #[test]
+    fn a_taken_name_is_refused_without_saying_whose() {
+        let (_t, mut s) = temp("names-quiet");
+        save(&mut s, "Hush", text("a")).unwrap();
+        let b = save(&mut s, "mail", text("b")).unwrap();
+        for why in [save(&mut s, "hush", text("c")).unwrap_err(), s.rename(&b, "HUSH").outcome.whole().unwrap_err()] {
+            assert_eq!(about(&why), "A saved item already has that name.");
+        }
     }
 
     /// From before, there may be two. They're two items, and stay so.
@@ -899,6 +982,15 @@ pub(super) mod tests {
         let id = s.entries()[1].id.clone();
         s.rename(&id, "other").outcome.whole().unwrap();
         newer[1]["name"] = json!("other");
+        assert_eq!(rows(&t.0), newer);
+        // A default that's written out is no such field, and may go.
+        newer[1]["copy"]["hash_v"] = json!(1);
+        fs::write(list(&t.0), newer.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        s.reload().unwrap();
+        whole_list(&s);
+        s.rename(&id, "image").outcome.whole().unwrap();
+        newer[1]["name"] = json!("image");
+        newer[1]["copy"].as_object_mut().unwrap().remove("hash_v");
         assert_eq!(rows(&t.0), newer);
         // That was about the image, which is gone.
         s.replace(&id, What::Copied(paths())).outcome.whole().unwrap();

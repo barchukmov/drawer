@@ -126,7 +126,8 @@ pub(crate) struct Bar {
     _look: Option<Task<()>>,
     menu: Option<Menu>,
     naming: Option<Naming>,
-    /// The bias the rows were last drawn with.
+    /// The bias the rows are drawn with. Read when they come or it changes, never
+    /// while drawing: that may read the file.
     shown: Arc<Bias>,
     /// Recording a shortcut for this item. The keys go to `focus`
     /// (the window), not the query box.
@@ -226,6 +227,7 @@ impl Bar {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
+        self.shown = bias::current(); // Settings may have changed it
         self.look(true, cx); // it may have been edited since
         // So may the results: a saved item was renamed in Settings, say.
         self.query_changed(window, cx);
@@ -416,6 +418,7 @@ impl Bar {
             self.hovered = None;
         }
         self.items = outcome.items;
+        self.shown = bias::current(); // they're ordered by it
         self.errors = outcome.errors.iter().map(|e| crate::base::redact::text(e)).collect();
         self.shown_for = query;
         self.pending = pending;
@@ -809,7 +812,8 @@ impl Bar {
             match ks.key.as_str() {
                 "down" => menu.on = Some(menu.on.map_or(0, |i| (i + 1) % n)),
                 "up" => menu.on = Some(menu.on.map_or(n - 1, |i| (i + n - 1) % n)),
-                "enter" => {
+                // With Ctrl or Shift it's a key like any other, below.
+                "enter" if picks_entry(ks) => {
                     if let Some(i) = menu.on {
                         self.pick(i, window, cx);
                     }
@@ -1116,8 +1120,7 @@ impl Bar {
 
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let b = bias::current();
-        self.shown = b.clone();
+        let b = self.shown.clone();
         let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, &b, cx).into_any_element()).collect();
         let empty = self.no_results().then(|| chrome::message("search", "No results", cx));
         let list = (self.panel || self.rows() > 0).then(|| div().id("results").size_full().py(px(LIST_PAD)).overflow_y_scroll().track_scroll(&self.scroll).children(empty).children(rows));
@@ -1144,6 +1147,12 @@ impl Render for Bar {
             .when_some(footer, |d, footer| d.child(chrome::line(cx)).child(footer))
             .children(menu)
     }
+}
+
+/// Whether a key does what the open menu's entry says: Enter alone. Ctrl+Enter
+/// and Ctrl+Shift+Enter have commands of their own.
+fn picks_entry(ks: &Keystroke) -> bool {
+    ks.key == "enter" && !ks.modifiers.modified()
 }
 
 /// What can be done with a result, by its source and by the bar.
@@ -1186,7 +1195,7 @@ fn next(result: Result<After, Problem>) -> Next {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{chosen, counts, dragged, height, next, offers_of, After, Bias, FileHit, Item, Next, Registry, Source, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::{chosen, counts, dragged, height, next, offers_of, picks_entry, After, Bias, FileHit, Item, Next, Registry, Source, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
     use crate::spotlight::sources::texts::Texts;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1224,6 +1233,25 @@ mod tests {
         let now = offers_of(r, &sources, &target(plain.resolve("text:site").unwrap()), "");
         assert_eq!(chosen(Some(now), &site, entry("search:copy-url")).err().unwrap().text, "\"Copy URL\" can't be done here.");
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
+    }
+
+    #[test]
+    fn only_enter_alone_picks_a_menu_s_entry() {
+        let picks = |key: &'static str| picks_entry(&gpui_kit::Keystroke::parse(key).unwrap());
+        assert!(picks("enter"));
+        for key in ["ctrl-enter", "ctrl-shift-enter", "shift-enter", "alt-enter", "down"] {
+            assert!(!picks(key), "{key}");
+        }
+    }
+
+    /// `bias::current` may look at the file, and read it.
+    #[test]
+    fn drawing_never_looks_at_the_bias_file() {
+        let source = include_str!("bar.rs").split("mod tests {").next().unwrap();
+        let body = |from: &str| source.split(from).nth(1).unwrap().split("\n    }").next().unwrap();
+        for drawn in ["fn render(", "fn render_row(", "fn bias_controls(", "fn menu_layer(", "fn footer("] {
+            assert!(!body(drawn).contains("bias::"), "{drawn}");
+        }
     }
 
     #[test]
