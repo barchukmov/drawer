@@ -278,6 +278,19 @@ pub fn is_recording(h: HWND) -> bool {
     unsafe { IsWindowVisible(h) != 0 && !GetPropW(h, RECORDING).is_null() }
 }
 
+const QUITTING: PCWSTR = w!("DrawerQuitting"); // on the tray's window
+
+/// Marks the tray's window once it begins to quit. It's there until the last of
+/// what it does is over, so that no other Drawer begins on the same files.
+pub fn mark_quitting(tray: HWND) {
+    unsafe { SetPropW(tray, QUITTING, 1 as _) };
+}
+
+/// Whether the tray, of any process, is about to be gone. It takes no request.
+pub fn is_quitting(tray: HWND) -> bool {
+    !tray.is_null() && unsafe { !GetPropW(tray, QUITTING).is_null() }
+}
+
 /// The tray's window, if it's running.
 pub fn find_tray() -> HWND {
     unsafe { FindWindowW(TRAY_CLASS, null()) }

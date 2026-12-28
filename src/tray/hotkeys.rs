@@ -81,6 +81,12 @@ fn unregister_hotkeys(hwnd: HWND) {
     }
 }
 
+/// As the tray begins to quit: other programs get the keys.
+pub fn quit(hwnd: HWND) {
+    TRAY.set(std::ptr::null_mut()); // or a change of focus brings them back
+    unregister_hotkeys(hwnd);
+}
+
 /// The focused program may have changed: unregisters the shortcuts that are
 /// off there, so it gets the keys itself (passing them on with SendInput
 /// wouldn't reach an elevated program), and registers the others again.

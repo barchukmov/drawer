@@ -121,7 +121,10 @@ fn do_asked(hwnd: HWND, asked: Asked) {
         }
         Asked::WindowReady => spotlight::ready(),
         Asked::OpenSettings => ui::open_settings(),
-        Asked::Tell(text) => ui::notify(text, ui::Kind::Error),
+        Asked::Tell(text) => {
+            ui::notify(text, ui::Kind::Error);
+            dictation::session::interrupted(hwnd, exclusive::busy());
+        }
     }
 }
 
@@ -156,7 +159,9 @@ pub fn reload_settings(hwnd: HWND) -> bool {
 /// and the next of what needs the clipboard. That waits while another job runs:
 /// `exclusive` asks again after it.
 pub fn on_clipboard(hwnd: HWND) {
-    clipboard::show_news();
+    if clipboard::show_news() {
+        dictation::session::interrupted(hwnd, exclusive::busy());
+    }
     if exclusive::busy() {
         return;
     }
@@ -324,6 +329,52 @@ mod tests {
         let (id, clicked) = HELD_ASKED.take()[0];
         assert!(held::copy(TRAY, id, clicked).is_err());
         assert_eq!((fake::text().as_deref(), held::any()), (Some("entry"), true));
+    }
+
+    /// Nothing else would say that the microphone is still on.
+    #[test]
+    fn a_recording_shows_again_after_other_news() {
+        use crate::dictation::session;
+        use crate::toast::{self, Kind};
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let class = platform::wide("STATIC");
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!hwnd.is_null());
+        let import_ends = || {
+            // Another test's thread may take it first.
+            while toast::kind() != Some(Kind::Info) {
+                clipboard::tell(hwnd, "Brought over 3 copies from CopyQ".into(), Kind::Info);
+                on_clipboard(hwnd);
+            }
+        };
+        let status_timer = || {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while !(msg.message == WM_TIMER && msg.wParam == session::TIMER_STATUS) {
+                assert!(unsafe { GetMessageW(&mut msg, hwnd, 0, 0) } > 0);
+            }
+            session::on_timer(hwnd, session::TIMER_STATUS, exclusive::busy());
+        };
+        session::pretend_to_listen();
+        assert_eq!(toast::kind(), Some(Kind::Listening));
+        import_ends();
+        status_timer();
+        assert_eq!(toast::kind(), Some(Kind::Listening));
+
+        // So it does after what a closed window had to say.
+        do_asked(hwnd, Asked::Tell("Not saved".into()));
+        assert_eq!(toast::kind(), Some(Kind::Error));
+        status_timer();
+        assert_eq!(toast::kind(), Some(Kind::Listening));
+
+        // While a job has the toast, it's the job's end that brings it back.
+        assert!(exclusive::run_if_free(hwnd, || {
+            import_ends();
+            status_timer();
+            assert_eq!(toast::kind(), Some(Kind::Info));
+        }));
+        status_timer();
+        assert_eq!(toast::kind(), Some(Kind::Listening));
+        unsafe { DestroyWindow(hwnd) };
     }
 
     struct Temp(std::path::PathBuf);
