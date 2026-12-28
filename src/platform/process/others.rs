@@ -199,17 +199,26 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let ours = || others(&dir, "drawer").unwrap();
-        assert_eq!(ours(), [child.id()]);
+        // Other tests run this program as well, and one that's just starting or
+        // ending counts until Windows says from where it runs.
+        let only = |expected: &[u32]| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while others(&dir, "drawer").unwrap() != expected {
+                assert!(Instant::now() < end, "{:?}", others(&dir, "drawer"));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        only(&[child.id()]);
         assert!(others(&dir, "other").unwrap().is_empty() && others(&dir.join(".."), "drawer").unwrap().iter().all(|p| *p != child.id()));
         std::fs::rename(&exe, &old).unwrap();
-        assert_eq!(ours(), [child.id()]);
+        only(&[child.id()]);
 
         assert!(!wait_until_alone(&dir, Duration::from_millis(100), || {}));
         let stdin = child.stdin.take();
         assert!(wait_until_alone(&dir, Duration::from_secs(20), || drop(stdin)));
         child.wait().unwrap();
-        assert!(ours().is_empty() && !wait_for(|| None, Duration::ZERO, || {}));
+        only(&[]);
+        assert!(!wait_for(|| None, Duration::ZERO, || {}));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
