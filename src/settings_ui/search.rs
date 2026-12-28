@@ -6,6 +6,7 @@ use super::rows::{row, titled, tool};
 use super::{picker, reveal};
 use crate::bindings::move_to;
 use crate::core::refs::ItemRef;
+use crate::features::saved;
 use crate::icons::{icon, nick_icon};
 use crate::spotlight::bias::{self, Bias, Nick};
 use crate::spotlight::names::{self, NameBox, NameError};
@@ -25,23 +26,6 @@ use std::cell::RefCell;
 /// An item picked for a nickname that isn't typed yet.
 struct NewNick(Option<ItemRef>);
 impl Global for NewNick {}
-
-impl NewNick {
-    /// The item `id` is `to` now, or gone (None): so is the one picked, if it's
-    /// that one. Else its nickname would be saved for the old one.
-    fn follow(&mut self, id: &str, to: Option<ItemRef>) {
-        if self.0.as_ref().is_some_and(|item| item.id == id) {
-            self.0 = to;
-        }
-    }
-}
-
-/// A saved item was renamed (`to`) or removed (None).
-pub(super) fn item_changed(id: &str, to: Option<ItemRef>, cx: &mut App) {
-    if cx.has_global::<NewNick>() {
-        cx.global_mut::<NewNick>().follow(id, to);
-    }
-}
 
 pub fn closed(cx: &mut App) {
     cx.remove_global::<NewNick>();
@@ -71,7 +55,12 @@ fn change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias)) {
 
 /// Saves what's typed in a nickname's box. Whether it could be.
 pub(super) fn save_nick(name: &mut NameBox, typed: &str, window: &mut Window, cx: &mut App) -> bool {
-    done(name.save(typed, names::in_file), window, cx)
+    let new = name.nick().is_empty().then(|| name.item().clone());
+    let save = |edit: names::Edit| match &new {
+        Some(item) => saved::name_in_file(item, edit),
+        None => names::in_file(edit),
+    };
+    done(name.save(typed, save), window, cx)
 }
 
 pub(super) fn remove_nick(item: &ItemRef, nick: &str, window: &mut Window, cx: &mut App) {
@@ -385,7 +374,7 @@ fn buried_folders_group(b: &Bias) -> SettingGroup {
 }
 
 pub fn page(cx: &App) -> SettingPage {
-    let b = bias::current();
+    let b = saved::titled(&bias::current(), super::texts::now(cx));
     // Always a group, if an empty one, which doesn't show: the others keep
     // their places, and with them what's being typed.
     let problem = SettingGroup::new().items(problem_row("Pins and nicknames"));
@@ -408,7 +397,7 @@ pub fn page(cx: &App) -> SettingPage {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{has_windows_icon, is_icon_file, list_box, new_box, NewNick};
+    use super::{has_windows_icon, is_icon_file, list_box, new_box};
     use crate::spotlight::names::tests::{item, World};
 
     #[test]
@@ -419,20 +408,6 @@ mod tests {
     #[test]
     fn a_new_nickname_keeps_the_rules() {
         World::new("settings-new", item("x")).check_adds(|| new_box(&item("x")));
-    }
-
-    /// The item picked was renamed or removed before its nickname was typed.
-    #[test]
-    fn a_new_nickname_follows_its_item() {
-        let mut new = NewNick(Some(item("old")));
-        new.follow("other", None);
-        assert_eq!(new.0, Some(item("old")));
-        new.follow("old", Some(item("new")));
-        World::new("settings-renamed", item("new")).check_adds(|| new_box(new.0.as_ref().unwrap()));
-        new.follow("old", None);
-        assert_eq!(new.0, Some(item("new")));
-        new.follow("new", None);
-        assert_eq!(new.0, None);
     }
 
     #[test]

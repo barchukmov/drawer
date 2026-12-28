@@ -21,7 +21,9 @@ use super::item::Item;
 use super::keys;
 use crate::ui::list::{Change, List, Owner, Policy};
 use super::names::NameBox;
-use super::offers::{self, name_box, saved, saved_now, still_there, Target};
+use super::offers::{self, name_box, saved, Target};
+use crate::features::saved::{self as saved_items, still_there};
+use crate::saved_texts::now as saved_now;
 use super::rank::{Ranker, Relevance};
 use super::source::{Source, ADMIN, REVEAL};
 use super::sources::actions::OPEN;
@@ -60,7 +62,7 @@ pub(crate) fn height(rows: usize, footer: bool) -> f32 {
 fn dragged(item: &Item) -> Vec<std::path::PathBuf> {
     match item.data::<FileHit>() {
         Some(hit) => vec![hit.path.clone()],
-        None if item.source == crate::saved_texts::SOURCE => crate::saved_texts::files(&item.id),
+        None if item.source == crate::base::refs::SAVED => saved_items::files(&item.id),
         None => Vec::new(),
     }
 }
@@ -295,7 +297,8 @@ impl Bar {
         }
         let ranker = self.ranker.clone();
         self._search = Some(cx.spawn_in(window, async move |this, cx| {
-            let sources = super::sources::all(&crate::settings::load());
+            // The saved items and the settings are read afresh.
+            let sources = cx.background_executor().spawn(async { super::sources::all(&crate::settings::load()) }).await;
             let _ = this.update(cx, |this, _| this.sources = sources.clone());
             let mut search = engine::Search::new(sources, text.clone(), LIMIT, cancel, cx.background_executor().clone());
             while let Some(p) = search.next().await {
@@ -561,7 +564,7 @@ impl Bar {
             offers::SHORTCUT => return self.start_recording(target.item, window, cx),
             offers::NICKNAME => return self.start_naming(&target.item, window, cx),
             offers::RESET => super::history::reset(&item.id),
-            // Asked again in the edit: nothing renamed it before then either.
+            // Asked again in the edit: nothing removed it before then either.
             _ => bias::try_update(|b| {
                 still_there(&item, saved_now)?;
                 offers::flip(b, id, &target)
@@ -628,7 +631,7 @@ impl Bar {
             }
             let saved = saved(&item);
             match crate::settings::edit_confirmed(|_| false, |s| {
-                still_there(&saved, || Ok(s.saved_texts.clone()))?;
+                still_there(&saved, saved_now)?;
                 match hotkey {
                     Some(h) => s.bind(h, saved),
                     None => {
@@ -669,7 +672,7 @@ impl Bar {
         let (typed, item) = (self.query(cx), name.item().clone());
         let save_it = |edit: super::names::Edit| {
             bias::try_update(|b| {
-                still_there(&item, saved_now)?; // it may have been renamed while typing
+                still_there(&item, saved_now)?; // it may have been removed while typing
                 edit(b)
             })
         };
@@ -1018,6 +1021,7 @@ fn next(result: Result<After, Problem>) -> Next {
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::{chosen, counts, dragged, height, next, offers_of, After, Bias, FileHit, Item, Next, Registry, Source, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use crate::saved_texts::tests::now_with;
     use crate::spotlight::sources::texts::Texts;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1042,17 +1046,17 @@ mod tests {
     #[test]
     fn a_menu_is_checked_again_when_picked() {
         let r: &'static Registry = Box::leak(Box::new(crate::spotlight::keys::tests::commands()));
-        let texts = Texts(vec![crate::saved_texts::SavedText::plain("site", "https://a.b")], r);
+        let texts = Texts::new(Ok(now_with(&[("site", "https://a.b")])), r);
         let target = |item: Item| Target::new(item, Arc::new(Bias::default()));
-        let site = target(texts.resolve("text:site").unwrap());
+        let site = target(texts.resolve("saved:1-1").unwrap());
         let sources: Vec<Arc<dyn Source>> = vec![Arc::new(texts)];
         let menu = offers_of(r, &sources, &site, "");
         let entry = |id: &str| menu.iter().find(|o| o.meta.id == id).unwrap();
         assert_eq!(menu[0].meta.id, "search:open");
         assert_eq!(chosen(Some(menu.clone()), &site, entry("search:copy-url")).unwrap().meta.id, "search:copy-url");
         // It holds another text by now.
-        let plain = Texts(vec![crate::saved_texts::SavedText::plain("site", "no link")], r);
-        let now = offers_of(r, &sources, &target(plain.resolve("text:site").unwrap()), "");
+        let plain = Texts::new(Ok(now_with(&[("site", "no link")])), r);
+        let now = offers_of(r, &sources, &target(plain.resolve("saved:1-1").unwrap()), "");
         assert_eq!(chosen(Some(now), &site, entry("search:copy-url")).err().unwrap().text, "\"Copy URL\" can't be done here.");
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
     }

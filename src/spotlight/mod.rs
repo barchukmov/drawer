@@ -250,6 +250,10 @@ pub fn open(saved: &crate::core::refs::ItemRef) -> Result<LaunchOutcome, crate::
         if saved.source == everything::NAME && everything::is_everything(saved.id.as_ref(), &cfg.everything_exe) {
             crate::programs::EVERYTHING.find(&cfg)?;
         }
+        if saved.source == crate::base::refs::SAVED {
+            // Not gone, if that can't be told.
+            crate::saved_texts::now()?;
+        }
         return Err(format!("{} is gone, so its shortcut does nothing.", saved.title).into());
     };
     Ok(src.activate(&item, source::Activation::Open))

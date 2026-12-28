@@ -8,7 +8,7 @@ use crate::base::storage::cut::{self, How};
 use crate::clipboard::store as clips;
 use crate::saved_texts::store::tests::{folder, formatted, image, long, paths, Temp};
 use crate::saved_texts::store::Store;
-use crate::saved_texts::{self as texts, SavedText};
+use crate::saved_texts::legacy::old::{line as line_of, SavedText};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::os::windows::fs::OpenOptionsExt as _;
@@ -84,6 +84,22 @@ fn text(root: &Path, file: &str) -> String {
     fs::read_to_string(root.join(file)).unwrap()
 }
 
+/// Whatever there is so far, all of [`everything`] can be shown and copied, and
+/// what points at an item finds it, whether that file is a new one or not.
+fn shows_all(root: &Path, at: &str) {
+    let now = mover(root).now().unwrap();
+    let names: Vec<_> = now.items.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["notes", "Notes", "notes", "שלום", "sign", "long", "image", "files"], "{at}");
+    assert!(now.items.iter().all(SavedItem::is_set), "{at}");
+    // The shortcut, the pin, and a rank.
+    for (file, before, name) in [(INI, "shortcut=3,78\ttexts\t", "notes"), (BIAS, "pin\ttexts\t", "image"), (HISTORY, "1\tno\t", "long")] {
+        let text = text(root, file);
+        let id = text.split_once(before).unwrap().1.split(['\t', '\n']).next().unwrap();
+        assert_eq!(now.of_ref(id).map(|t| t.name.as_str()), Some(name), "{at}");
+    }
+    assert!(now.of_ref("text:gone").is_none(), "{at}");
+}
+
 /// The backups there are, whole or not.
 fn backups(root: &Path) -> Vec<String> {
     let mut all: Vec<_> = fs::read_dir(root.join(FOLDER)).into_iter().flatten().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
@@ -131,7 +147,7 @@ fn make_everything() -> Tree {
         kept("image", image()),
         kept("files", paths()),
     ];
-    let lines: String = items.iter().map(|t| texts::line(t) + "\r\n").collect();
+    let lines: String = items.iter().map(|t| line_of(t) + "\r\n").collect();
     let ini = format!(
         "\u{feff}; drawer settings, text:notes\r\nclipboard_keep=500\r\nvision_key=hush\r\n{lines}from_the_future=text:notes\r\n\
          shortcut=3,78\ttexts\ttext:notes\ttext:notes\r\nshortcut=3,79\ttexts\ttext:gone\tgone\r\nshortcut=3,80\tapps\tnotepad\ttext:notes\r\n\
@@ -290,6 +306,7 @@ fn cut_off_anywhere_it_comes_to_the_same() {
         // Who only reads gets all of it, whatever there is so far.
         let view = mover(root).view().unwrap();
         assert_eq!(view.is_some(), journal.is_some() && !done, "{at}");
+        shows_all(root, &at);
 
         cut::after(step * 7 % 50, how);
         start(root);
@@ -399,6 +416,27 @@ fn what_is_damaged_stops_it_before_anything_changes() {
         assert!(tree(&t.0) == before, "{file}");
         assert!(matches!(run(&t.0), Outcome::Moved(_)));
     }
+}
+
+/// The move can't begin, and what can be read is there all the same.
+#[test]
+fn a_damaged_item_does_not_hide_the_others() {
+    let ini = "saved_text=a\tone\nsaved_item={\"name\":\"hush\nsaved_text=b\ttwo\nshortcut=3,78\ttexts\ttext:b\tb\n";
+    let t = copy(&of(&[(INI, ini)]), "move-shown");
+    let look = || {
+        let now = mover(&t.0).now().unwrap();
+        assert_eq!(now.items.iter().map(|t| (t.name.as_str(), t.text.0.as_str())).collect::<Vec<_>>(), [("a", "one"), ("b", "two")]);
+        now.of_ref("text:b").unwrap().id.clone()
+    };
+    let before = look();
+    assert_eq!(kind(run(&t.0)), "saved items damaged");
+    // The tray looks it up by what the search window saw.
+    assert_eq!(look(), before);
+    // After the move there's only the list, and none isn't an empty one.
+    let t = copy(&everything(), "move-shown-done");
+    assert!(matches!(run(&t.0), Outcome::Moved(_)));
+    fs::remove_file(t.0.join(INDEX)).unwrap();
+    assert!(mover(&t.0).now().is_err());
 }
 
 #[test]
@@ -536,6 +574,7 @@ fn until_it_is_done_nobody_writes_but_all_can_read() {
             storage::edit(&t.0.join(other), |_| Ok("x\n".into())).unwrap();
         }
         assert_eq!(mover(&t.0).view().unwrap().unwrap().items.len(), 8);
+        shows_all(&t.0, &format!("{n} moved"));
     }
 }
 
@@ -628,6 +667,15 @@ fn gone_back() -> Tree {
     ONCE.clone()
 }
 
+/// Those of the list and of drawer.ini, and one that's the same only once.
+fn shows_all_of_both(root: &Path) {
+    let now = mover(root).now().unwrap();
+    let list = store::read(&root.join(SAVED)).unwrap().unwrap();
+    assert!(now.items[..list.len()] == list[..]);
+    assert_eq!(now.items[list.len()..].iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["notes", "sign", "image", "older"]);
+    assert_eq!(now.of_ref("text:files").unwrap().id, list.iter().find(|t| t.name == "files").unwrap().id);
+}
+
 #[test]
 fn what_an_older_build_saved_goes_to_the_list_too() {
     let before = gone_back();
@@ -658,6 +706,7 @@ fn what_an_older_build_saved_goes_to_the_list_too() {
     // This one goes back too: to the list and the older build's items.
     let Replaced(kept) = mover(root).restore().unwrap();
     assert!(live(root) == live(&copy(&before, "move-again-was").0) && !writable(root));
+    shows_all_of_both(root);
     assert_eq!(fs::read(kept.join(INDEX)).unwrap(), done[INDEX]);
     assert!(matches!(mover(root).run(false, || panic!()), Outcome::Off));
     assert!(matches!(run(root), Outcome::Moved(m) if m.items == 9) && text(root, INDEX).starts_with(&list));
@@ -876,6 +925,7 @@ fn the_backup_goes_back() {
     let mut s = Store::open(done.0.join(SAVED), store::Saved).unwrap();
     let image = s.entries()[6].id.clone();
     s.remove(image.as_str()).outcome.whole().unwrap();
+    s.rename(&s.entries()[0].id.clone(), "another name").outcome.whole().unwrap();
     s.save(store::Name::Typed("since".into()), store::What::Copied(formatted("later"))).outcome.whole().unwrap();
     fs::write(done.0.join(HISTORY), "1\t\tsince\n").unwrap();
     for (at_end, from) in [(true, done), (false, part_moved(2))] {

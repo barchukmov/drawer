@@ -14,7 +14,7 @@ use super::sources::everything::{FileHit, START};
 use crate::core::commands::{After, Offer};
 use crate::core::refs::{ItemRef, Place};
 use crate::core::registry::Registry;
-use crate::saved_texts::{self as texts, SavedText};
+use crate::saved_texts;
 use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -100,7 +100,7 @@ pub static ROWS: [Row<Target>; 11] = [
             let (address, title, read) = (links::of(&t.item)?, t.item.title.clone(), t.read);
             // The tray copies it, as it does everything.
             Some(Can::work(move || {
-                let (what, which) = address.copying(&title, read, saved_now)?;
+                let (what, which) = address.copying(&title, read, saved_texts::now)?;
                 crate::clipboard::ask(what, &which)?;
                 Ok(After::Hide)
             }))
@@ -232,26 +232,13 @@ pub fn name_box(item: &Item, b: &Bias) -> NameBox {
     NameBox::new(saved(item), b.nicks_of(&item.id).next())
 }
 
-/// Whether the item is still the one the row shows. A saved item is known by its
-/// name: once Settings renamed or removed it, a pin or a nickname for the old one
-/// would be nobody's, or the next one's of that name. If that can't be told, it's
-/// refused too. `now`: the saved items, from the file.
-pub fn still_there(item: &ItemRef, now: impl FnOnce() -> Result<Vec<SavedText>, String>) -> Result<(), String> {
-    // To the letter: ids differ where only the case does.
-    if item.source != texts::SOURCE || now()?.iter().any(|t| texts::item_id(&t.name) == item.id) {
-        return Ok(());
-    }
-    Err(format!("{} was renamed or removed. Search again.", item.title))
-}
-
-pub fn saved_now() -> Result<Vec<SavedText>, String> {
-    crate::settings::try_load().map(|s| s.saved_texts)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::commands::{offered, Act};
+    use crate::features::saved::still_there;
+    use crate::saved_texts::tests::now_with;
+    use crate::saved_texts::{Now, SOURCE};
     use crate::platform::shell::LaunchOutcome;
     use crate::spotlight::keys::tests::{commands, ids, keys_agree};
     use crate::spotlight::source::Activation;
@@ -281,7 +268,7 @@ mod tests {
     /// The ids without "search:", and that keys agree.
     fn offered_for(commands: &Registry, item: Item) -> Vec<String> {
         let everything = Everything::new(r"C:\nowhere\Everything.exe", commands);
-        let texts = Texts(vec![SavedText::plain("note", "x"), SavedText::plain("site", "https://a.b/?key=1")], commands);
+        let texts = Texts::new(Ok(now_with(&[("note", "x"), ("site", "https://a.b/?key=1")])), commands);
         let sources: [&dyn Source; 5] = [&everything, &Apps(commands), &Actions(commands), &Patterns(commands), &texts];
         let source = sources.into_iter().find(|s| s.name() == item.source).unwrap();
         let t = target(item);
@@ -300,7 +287,7 @@ mod tests {
     fn what_can_be_done_with_each_kind_of_result() {
         let r = commands();
         let all = ["nickname", "shortcut", "push-down"];
-        let (texts, patterns) = (Texts(vec![SavedText::plain("note", "x"), SavedText::plain("site", "https://a.b/?key=1")], &r), Patterns(&r));
+        let (texts, patterns) = (Texts::new(Ok(now_with(&[("note", "x"), ("site", "https://a.b/?key=1")])), &r), Patterns(&r));
         let link = crate::patterns::matching(&r, "https://youtu.be/jNQXAC9IVRw").remove(0);
         let link = patterns.resolve(&crate::patterns::item_id(&link.0.meta, &link.1)).unwrap();
         for (what, item, own) in [
@@ -316,8 +303,8 @@ mod tests {
             ("a command", Actions(&r).resolve("action:zed").unwrap(), vec!["open", "pin"]),
             ("a mode", Actions(&r).resolve("action:clipboard").unwrap(), vec!["open", "pin"]),
             ("a link's command", link, vec!["open", "copy-url", "pin"]),
-            ("a saved text", texts.resolve("text:note").unwrap(), vec!["open", "pin"]),
-            ("a saved link", texts.resolve("text:site").unwrap(), vec!["open", "copy-url", "pin"]),
+            ("a saved text", texts.resolve("saved:1-1").unwrap(), vec!["open", "pin"]),
+            ("a saved link", texts.resolve("saved:2-1").unwrap(), vec!["open", "copy-url", "pin"]),
         ] {
             let mut want: Vec<_> = own.into_iter().chain(all).map(String::from).collect();
             want.sort_by_key(|id| ROWS.iter().position(|r| r.id.strip_prefix("search:") == Some(id)));
@@ -331,7 +318,7 @@ mod tests {
     fn every_saved_kind_opens_and_no_more() {
         let r = commands();
         for icon in ["copy", "file-image", "file", "file-text"] {
-            let item = Item::new(texts::SOURCE, "action", "text:note".into(), "note".into(), String::new(), 0, Arc::new(ActionHit { icon: icon.into(), text: None }));
+            let item = Item::new(SOURCE, "action", "saved:1-1".into(), "note".into(), String::new(), 0, Arc::new(ActionHit { icon: icon.into(), text: None }));
             assert_eq!(offered_for(&r, item), ["open", "pin", "nickname", "shortcut", "push-down"], "{icon}");
         }
     }
@@ -401,36 +388,40 @@ mod tests {
         }
     }
 
+    /// The bar shows an item, and Settings removes it or gives it another name.
     #[test]
-    fn a_saved_item_that_was_renamed_is_refused_and_nothing_is_written() {
+    fn a_saved_item_that_was_removed_is_refused_and_one_that_was_renamed_is_the_same() {
         use crate::spotlight::bias::tests::Fixture;
         use crate::spotlight::names::NameError;
-        let list = || Ok(vec![SavedText::plain("mail", "x")]);
-        let (now, renamed) = (texts::item("mail"), texts::item("m"));
-        assert_eq!(still_there(&now, list), Ok(()));
-        assert!(still_there(&renamed, list).unwrap_err().contains("renamed or removed"));
-        assert!(still_there(&texts::item("Mail"), list).is_err()); // another id
+        let list = || Ok(now_with(&[("mail", "x")]));
+        let shown = now_with(&[("m", "x"), ("gone", "y")]);
+        let (renamed, removed) = (shown.items[0].item_ref(), shown.items[1].item_ref());
+        assert_eq!(still_there(&renamed, list), Ok(()));
+        assert!(still_there(&removed, list).unwrap_err().contains("was removed"));
         // Unreadable isn't "there", nor "gone".
-        assert_eq!(still_there(&now, || Err("unreadable".into())), Err("unreadable".into()));
+        assert_eq!(still_there(&renamed, || Err("unreadable".into())), Err("unreadable".into()));
         // Others don't ask.
         assert_eq!(still_there(&saved(&file(r"C:\a", false)), || panic!("asked")), Ok(()));
 
         // As the bar does it, in the edit itself.
         let dir = Fixture::new("renamed");
-        dir.try_update::<String>(|b| Ok(b.set_pinned(now.clone(), true))).unwrap();
-        let before = dir.bytes();
-        let item = |of: &ItemRef| Item::new(texts::SOURCE, "action", of.id.clone(), of.title.clone(), String::new(), 0, Arc::new(()));
-        let stale = target(item(&renamed));
-        for id in [PIN, PUSH_DOWN] {
-            let done = dir.try_update::<String>(|b| {
+        let item = |of: &ItemRef| Item::new(SOURCE, "action", of.id.clone(), of.title.clone(), String::new(), 0, Arc::new(()));
+        let flipped = |stale: &Target, id| {
+            dir.try_update::<String>(|b| {
                 still_there(&saved(&stale.item), list)?;
-                flip(b, id, &stale)
-            });
-            assert!(done.is_err());
-        }
+                flip(b, id, stale)
+            })
+        };
+        // The pin made before Settings saved the new name, or after, is on it.
+        flipped(&target(item(&renamed)), PIN).unwrap();
+        let now: Now = list().unwrap();
+        assert_eq!(now.of_ref(&dir.load().pinned[0].id).unwrap().name, "mail");
+        let before = dir.bytes();
+        let stale = target(item(&removed));
+        assert!([PIN, PUSH_DOWN].iter().all(|id| flipped(&stale, id).is_err()));
         let named = name_box(&stale.item, &Bias::default()).save("nick", |edit| {
             dir.try_update(|b| {
-                still_there(&renamed, list)?;
+                still_there(&removed, list)?;
                 edit(b)
             })
         });

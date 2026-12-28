@@ -3,9 +3,10 @@
 //! after the first time). The sources' own answers replace these copies
 //! when they come; the ranker drops the duplicate.
 
+use crate::base::refs::SAVED;
 use crate::core::refs::ItemRef;
 use crate::platform::shell::LaunchOutcome;
-use crate::spotlight::bias;
+use crate::spotlight::bias::{self, Bias};
 use crate::spotlight::item::{Item, Query};
 use crate::spotlight::source::{Activation, Source};
 use std::collections::HashMap;
@@ -32,7 +33,7 @@ impl Pinned {
 
     fn resolve(&self, saved: &ItemRef) -> Option<Item> {
         // Saved items are at hand, and Settings may just have changed one.
-        let kept = saved.source != crate::saved_texts::SOURCE;
+        let kept = saved.source != SAVED;
         if let Some((item, at)) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|c| c.get(&saved.id)).filter(|_| kept) {
             if at.elapsed() < FRESH {
                 return Some(item.clone());
@@ -46,8 +47,19 @@ impl Pinned {
         Some(item)
     }
 
+    /// A saved item as it's called now: the list has its name from when it was
+    /// pinned or nicknamed.
+    fn renamed(&self, saved: &ItemRef) -> Option<ItemRef> {
+        let item = self.resolve(saved).filter(|_| saved.source == SAVED)?;
+        Some(ItemRef { source: saved.source.clone(), id: item.id, title: item.title })
+    }
+
     fn found(&self, text: &str) -> Vec<Item> {
-        bias::current()
+        self.found_in(&bias::current(), text)
+    }
+
+    fn found_in(&self, bias: &Bias, text: &str) -> Vec<Item> {
+        bias.titled(|s| self.renamed(s))
             .wanted(text)
             .iter()
             .filter_map(|s| self.resolve(s))
@@ -79,16 +91,33 @@ impl Source for Pinned {
 mod tests {
     use super::*;
     use crate::core::registry::Registry;
-    use crate::saved_texts::{item, SavedText};
+    use crate::saved_texts::tests::now_with;
     use crate::spotlight::links;
     use crate::spotlight::sources::texts::Texts;
 
+    fn pinned(name: &str, text: &str) -> Pinned {
+        let r: &'static Registry = Box::leak(Box::default());
+        Pinned::new(vec![Arc::new(Texts::new(Ok(now_with(&[(name, text)])), r))])
+    }
+
     #[test]
     fn a_saved_item_is_as_it_is_now() {
-        let r: &'static Registry = Box::leak(Box::default());
-        let found = |text: &str| Pinned::new(vec![Arc::new(Texts(vec![SavedText::plain("pinned test", text)], r))]).resolve(&item("pinned test")).unwrap();
+        let item = &now_with(&[("pinned test", "")]).items[0].item_ref();
+        let found = |text: &str| pinned("pinned test", text).resolve(item).unwrap();
         assert!(links::of(&found("https://a.b")).is_some());
         let now = found("hunter2");
         assert!(now.cached && links::of(&now).is_none());
+    }
+
+    /// The pin and the nickname are for the item, not for its name.
+    #[test]
+    fn a_renamed_one_is_found_by_its_new_name() {
+        let item = now_with(&[("pinned test", "x")]).items[0].item_ref();
+        let mut bias = Bias::default();
+        bias.set_pinned(item.clone(), true);
+        let ids = |p: &Pinned, query: &str| p.found_in(&bias, query).into_iter().map(|i| (i.id, i.title)).collect::<Vec<_>>();
+        let renamed = pinned("ideas", "x");
+        assert_eq!(ids(&renamed, "ide"), [(item.id.clone(), "ideas".to_string())]);
+        assert!(ids(&renamed, "pinned").is_empty());
     }
 }

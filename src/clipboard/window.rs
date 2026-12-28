@@ -4,13 +4,14 @@
 use crate::platform::shell::LaunchOutcome;
 use super::store::{self, Entry};
 use super::{ask, Do};
-use crate::base::messages::NOT_APPLIED;
 use crate::base::notices::Problem;
 use crate::core::commands::{after_launch, Act, After, Meta, Offer};
 use crate::core::content::{file_name, Body, Content, Icon, Look};
 use crate::core::refs::Place;
 use crate::core::registry;
 use crate::core::steps;
+use crate::features::saved;
+use crate::saved_texts::{self, store::{check, Name, What}};
 use crate::settings::{self, Settings};
 use crate::icons::{bundled, icon, nick_icon};
 use crate::spotlight::chrome;
@@ -327,7 +328,13 @@ impl Clipboard {
             Body::Files(_) => e.content.title(),
             Body::Text(_) => String::new(),
         };
-        let name = if base.is_empty() { base } else { crate::saved_texts::free_name(&crate::settings::load().saved_texts, &base) };
+        let name = if base.is_empty() {
+            base
+        } else {
+            // Only to begin with: it's checked as it's saved.
+            let now = saved_texts::now().unwrap_or_default();
+            saved_texts::store::free_name(&now.items, &base)
+        };
         let query = match self.naming.take() {
             Some((_, query)) => query,
             None => self.list.query(cx),
@@ -350,34 +357,22 @@ impl Clipboard {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::saved_texts::{self as texts, SavedText};
         let Some((e, _)) = self.naming.clone() else { return };
         let typed = self.list.query(cx);
-        if let Err(e) = texts::check_name(&crate::settings::load().saved_texts, &typed, None) {
+        if let Err(e) = saved_texts::now().and_then(|now| check(&now.items, &typed, None)) {
             return self.fail("naming a saved item", e, cx);
         }
         self.stop_naming(window, cx);
-        let saved = cx.background_spawn(async move {
-            let (text, copy) = texts::keep(&e)?;
-            let spare = copy.clone();
-            crate::settings::edit_confirmed(|_| false, |s| {
-                let name = texts::check_name(&s.saved_texts, &typed, None)?;
-                s.saved_texts.push(SavedText { name, text, copy });
-                Ok(())
-            })
-            .inspect_err(|_| texts::discard(spare))
-        });
+        let asked = saved::change(move |s| s.save(Name::Typed(typed), What::Entry(&e, &super::store::dir())).outcome.whole());
+        let done = cx.background_spawn(async move { asked.wait() });
         cx.spawn(async move |this, cx| {
-            let result = saved.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok((settings, (), told)) => {
-                    if let Some(warning) = told.or_warn(NOT_APPLIED) {
-                        this.show_error(warning, cx);
-                    }
-                    crate::settings_ui::changed(settings, cx);
-                    cx.notify();
+            let (result, listed) = done.await;
+            let _ = this.update(cx, |this, cx| {
+                crate::settings_ui::saved_changed(listed, cx);
+                match result {
+                    Ok(_) => cx.notify(),
+                    Err(e) => this.fail("saving an item", e, cx),
                 }
-                Err(e) => this.fail("saving an item", e, cx),
             });
         })
         .detach();
@@ -834,13 +829,11 @@ mod tests {
 
     #[test]
     fn errors_are_shown_but_their_text_is_not_logged() {
-        use crate::saved_texts::{check_name, SavedText};
         crate::log::init();
-        let (what, name) = (format!("test {}", std::process::id()), format!("Quiet item {}", std::process::id()));
-        let taken = check_name(&[SavedText::plain(&name, "x")], &name, None).unwrap_err();
-        assert!(taken.contains(&name));
+        let what = format!("test {}", std::process::id());
+        let changed = format!("Quiet item {} has changed.", std::process::id());
         let gone = format!(r"C:\Quiet folder {}\a.txt is gone.", std::process::id());
-        for e in [taken, gone] {
+        for e in [changed, gone] {
             assert_eq!(failed(&what, e.clone()), e);
         }
         let log = std::env::current_exe().unwrap().with_file_name("drawer.log");

@@ -16,6 +16,7 @@ mod core;
 mod dictation;
 mod drag;
 mod elevate;
+mod features;
 mod http;
 mod icons;
 mod jobs;
@@ -373,23 +374,22 @@ mod input_tests {
     #[test]
     fn logged_settings_name_nothing() {
         let mut s = settings::Settings::default();
-        s.saved_texts.push(saved_texts::SavedText::plain("Secret plans", "hush"));
-        let item = core::refs::ItemRef { source: saved_texts::SOURCE.into(), id: saved_texts::item_id("Secret plans"), title: "Secret plans".into() };
+        let item = saved_texts::tests::items(&[("Secret plans", "hush")])[0].item_ref();
         s.bind(settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: VK_F9 as u32 }, item).unwrap();
         assert!(format!("{s:?}").contains("Secret plans")); // so never logged as it is
         let logged = counts(&s);
-        assert!(logged.ends_with("1 saved items") && !logged.contains("Secret") && !logged.contains("hush"), "{logged}");
+        assert_eq!(logged, format!("{} shortcuts, {} off in some programs", s.bindings.len(), s.shortcuts_off.len()));
     }
 
     #[test]
     fn the_log_says_how_many_shortcuts_not_which() {
         let mut s = settings::Settings::default();
         s.bindings.clear();
-        for (i, name) in ["Secret one", "Secret two", "Secret three"].into_iter().enumerate() {
-            let item = core::refs::ItemRef { source: saved_texts::SOURCE.into(), id: saved_texts::item_id(name), title: name.into() };
-            s.bind(settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: VK_F9 as u32 + i as u32 }, item).unwrap();
+        let items = saved_texts::tests::items(&["Secret one", "Secret two", "Secret three"].map(|name| (name, "x")));
+        for (i, item) in items.iter().enumerate() {
+            s.bind(settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: VK_F9 as u32 + i as u32 }, item.item_ref()).unwrap();
         }
-        s.shortcuts_off.push(settings::OffRule { exe: "game.exe".into(), item: saved_texts::item_id("Secret two") });
+        s.shortcuts_off.push(settings::OffRule { exe: "game.exe".into(), item: items[1].id.to_ref() });
         let (state, taken) = register_all(&s, &Registry::default(), "game.exe", |i, _| i != 2);
         assert_eq!(state, [Reg::On, Reg::Off, Reg::Refused]);
         assert!(taken.contains("(Secret three) is already used") && !taken.contains("Secret one"), "{taken}"); // for the user
@@ -749,7 +749,7 @@ fn still_recording(paused: Option<Recorder>, records: impl Fn(&str) -> bool) -> 
 /// The settings, for the log: only how many there are of what has a name, as
 /// the names are the user's.
 fn counts(s: &settings::Settings) -> String {
-    format!("{} shortcuts, {} off in some programs, {} saved items", s.bindings.len(), s.shortcuts_off.len(), s.saved_texts.len())
+    format!("{} shortcuts, {} off in some programs", s.bindings.len(), s.shortcuts_off.len())
 }
 
 /// Loads drawer.ini again and applies it (shortcuts, tray tooltip). Also what

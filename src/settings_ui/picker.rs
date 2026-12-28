@@ -211,7 +211,7 @@ impl Choices for Items {
         let accept = d.accept;
         picker.search = Some(cx.spawn_in(window, async move |list, cx| {
             let bg = cx.background_executor().clone();
-            let all = sources::all(&crate::settings::load());
+            let all = bg.spawn(async { sources::all(&crate::settings::load()) }).await;
             let mut search = engine::Search::new(all.clone(), text.clone(), LIMIT, cancel.clone(), bg.clone());
             // As in the bar: shown together, once every source has something.
             while let Some(p) = search.next().await {

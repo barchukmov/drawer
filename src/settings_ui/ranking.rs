@@ -5,6 +5,7 @@ use super::picker::{Choices, Picker};
 use super::rows::tool;
 use super::{cfg, picker};
 use crate::icons::icon;
+use crate::saved_texts::SavedId;
 use crate::spotlight::history::{self, Picked};
 use crate::spotlight::item::Item;
 use crate::spotlight::view::Views;
@@ -26,9 +27,12 @@ struct Entry {
 }
 
 /// Something that's gone (a deleted file) still has its count: shown by the
-/// end of its id.
+/// end of its id, if that says anything.
 fn gone(id: &str) -> Item {
-    let title = id.rsplit(['\\', ':']).find(|p| !p.is_empty()).unwrap_or(id);
+    let title = match SavedId::of_ref(id) {
+        Some(_) => "Removed saved item",
+        None => id.rsplit(['\\', ':']).find(|p| !p.is_empty()).unwrap_or(id),
+    };
     Item::new("", "plain", id.into(), title.into(), "Not found".into(), 0, Arc::new(()))
 }
 

@@ -26,8 +26,6 @@
 //!
 //! Nothing here logs a name, a text or a path.
 
-#![allow(dead_code)] // some of it waits for who shows the items (4B.4)
-
 mod backup;
 #[cfg(test)]
 mod tests;
@@ -35,16 +33,18 @@ mod tests;
 use self::backup::{Backup, Kind};
 use super::legacy::{self, LegacyError};
 use super::store::{self, SavedId, SavedItem};
+use super::Now;
 use crate::base::gate::{self, BIAS, HISTORY, INDEX, INI, SAVED};
 use crate::base::notices::{self, Button, Problem};
 use crate::base::storage::{self, Held, StorageError};
-use crate::collections::{Policy as _, Record as _};
+use crate::collections::{Policy as _, Record as _, Refusal};
 use crate::core::saved_migration::{self as refs, Files, Missing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const VERSION: u32 = 1;
@@ -322,14 +322,67 @@ pub fn restore() -> Result<Replaced, String> {
     result.map_err(|why| format!("Could not restore the backup\n{}", why.text))
 }
 
-/// What the files will be when the move is done, for who only shows the items or
-/// runs a shortcut meanwhile: some may be the new ones already, and some not.
-/// None if they aren't in between, and so are good to read.
-pub fn view() -> Result<Option<Stage>, String> {
-    here().and_then(|mover| mover.view()).map_err(|why| why.text)
+/// The items as they are now, wherever that is, to show or copy them. After the
+/// move, that's their list, and it's an error if there's none. While they can't
+/// be moved, it's what the move would come to, or all that can be read of them.
+/// Reads files, and until they're moved perhaps many.
+pub fn now() -> Result<Now, String> {
+    here().and_then(|mover| mover.now()).map_err(|why| why.text)
 }
 
 impl Mover {
+    fn now(&self) -> Result<Now, Why> {
+        match self.journal().map(|j| j.map(|j| j.state)) {
+            Ok(Some(State::Done)) => Ok(Now::listed(list(&self.saved())?.ok_or_else(|| bad_list(store::about(&Refusal::Lost)))?)),
+            Ok(Some(State::Moving)) => self.planned().or_else(|_| self.as_they_are()),
+            _ => self.as_they_are(),
+        }
+    }
+
+    /// From [`view`](Self::view), which reads the whole backup: once for each
+    /// state of the journal, as it's asked for at every search.
+    fn planned(&self) -> Result<Now, Why> {
+        static LAST: Mutex<Option<(PathBuf, Vec<u8>, Now)>> = Mutex::new(None);
+        let journal = storage::bytes(&self.root.join(gate::JOURNAL)).map_err(|e| unread(e, gate::JOURNAL))?.ok_or_else(changed)?;
+        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, _, now)) = last.as_ref().filter(|(root, j, _)| *root == self.root && *j == journal) {
+            return Ok(now.clone());
+        }
+        let stage = self.view()?.ok_or_else(changed)?;
+        let names = stage.ids.into_iter().map(|(name, id)| Some((name, SavedId::parse(&id)?))).collect::<Option<_>>().ok_or_else(damaged)?;
+        let now = Now { items: stage.items, names };
+        *last = Some((self.root.clone(), journal, now.clone()));
+        Ok(now)
+    }
+
+    /// Those in the list, if there's one, and those in drawer.ini. They have no
+    /// ids yet, so they get their lines: nobody can save those anywhere, as the
+    /// files are closed, and every process comes to the same.
+    fn as_they_are(&self) -> Result<Now, Why> {
+        let ini = storage::bytes(&self.root.join(INI)).map_err(|e| unread(e, INI))?.unwrap_or_default();
+        let old = legacy::readable(&String::from_utf8_lossy(&ini), &self.saved());
+        let mut items = match list(&self.saved()) {
+            Err(why) if old.is_empty() => return Err(why),
+            listed => listed.ok().flatten().unwrap_or_default(),
+        };
+        let mut names = Vec::new();
+        let mut others: Vec<SavedItem> = items.clone();
+        for t in old {
+            let name = t.name.clone();
+            // It may be in both, in the middle of a move or after going back.
+            let id = match others.iter().position(|o| *o == t.clone().with_id(o.id.clone())) {
+                Some(at) => others.remove(at).id,
+                None => {
+                    let id = SavedId::parse(&format!("0-{}", t.line)).ok_or_else(mistake)?;
+                    items.push(t.with_id(id.clone()));
+                    id
+                }
+            };
+            names.push((name, id));
+        }
+        Ok(Now { items, names })
+    }
+
     fn run(&self, enabled: bool, alone: impl FnOnce() -> bool) -> Outcome {
         if let Some(settled) = self.settled(enabled) {
             return settled;
@@ -593,6 +646,9 @@ impl Mover {
         are_whole(&now, &self.saved())
     }
 
+    /// What the files will be when the move is done, for who only shows the items
+    /// or runs a shortcut meanwhile: some may be the new ones already, and some
+    /// not. None if they aren't in between, and so are good to read.
     fn view(&self) -> Result<Option<Stage>, Why> {
         let Some(journal) = self.journal()?.filter(|j| j.state == State::Moving) else { return Ok(None) };
         let backup = Backup::open(&self.root, journal.backup.as_deref().ok_or_else(damaged)?)?;

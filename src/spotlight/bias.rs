@@ -226,24 +226,16 @@ impl Bias {
         }
     }
 
-    /// Whether a pin, a nickname or a pushed-down item is this one.
-    pub fn refers_to(&self, id: &str) -> bool {
-        self.pinned.iter().chain(&self.buried_items).chain(self.nicks.iter().map(|n| &n.item)).any(|s| s.id == id)
-    }
-
-    /// The item has a new id or title (`to`), or is gone (None): what refers to
-    /// it follows, or goes too.
-    pub fn follow(&mut self, id: &str, to: Option<&ItemRef>) {
-        let Some(to) = to else {
-            self.pinned.retain(|s| s.id != id);
-            self.buried_items.retain(|s| s.id != id);
-            self.nicks.retain(|n| n.item.id != id);
-            return;
-        };
-        let items = self.pinned.iter_mut().chain(&mut self.buried_items).chain(self.nicks.iter_mut().map(|n| &mut n.item));
-        for s in items.filter(|s| s.id == id) {
-            *s = to.clone();
+    /// With what `now` has of an item in its place, where it has something: it may
+    /// be called something else since. To show and to match, not to save.
+    pub fn titled(&self, now: impl Fn(&ItemRef) -> Option<ItemRef>) -> Bias {
+        let mut b = self.clone();
+        for s in b.pinned.iter_mut().chain(&mut b.buried_items).chain(b.nicks.iter_mut().map(|n| &mut n.item)) {
+            if let Some(now) = now(s) {
+                *s = now;
+            }
         }
+        b
     }
 
     /// Sets a nickname's icon (see [`Nick::icon`]), or removes it.
@@ -800,21 +792,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn everything_follows_an_item() {
+    fn an_item_is_matched_by_what_it_is_called_now() {
         let mut b = Bias::default();
-        b.set_pinned(saved("x", "X"), true);
-        nick(&mut b, "one", saved("x", "X"));
+        b.set_pinned(saved("x", "Notes"), true);
+        nick(&mut b, "one", saved("x", "Notes"));
         b.set_nick_icon("one", Some("i".into()));
         nick(&mut b, "two", saved("y", "Y"));
-        b.set_buried(saved("down", "Down"), true);
-        b.follow("x", Some(&saved("z", "Z")));
-        b.follow("down", Some(&saved("low", "Low")));
-        assert_eq!((&b.pinned[..], &b.buried_items[..]), (&[saved("z", "Z")][..], &[saved("low", "Low")][..]));
-        assert_eq!(b.nicks[0], Nick { nick: "one".into(), item: saved("z", "Z"), icon: Some("i".into()) });
-        assert!(b.refers_to("z") && b.refers_to("low") && !b.refers_to("x") && !b.refers_to("down"));
-        b.follow("z", None);
-        b.follow("low", None);
-        assert!(b.pinned.is_empty() && b.buried_items.is_empty() && b.nicks_of("y").eq(["two"]) && b.nicks.len() == 1);
+        b.set_buried(saved("down", "Notes"), true);
+        let now = b.titled(|s| (s.title == "Notes").then(|| saved(&s.id, "Ideas")));
+        assert_eq!((&now.pinned[..], &now.buried_items[..]), (&[saved("x", "Ideas")][..], &[saved("down", "Ideas")][..]));
+        assert_eq!(now.nicks[0], Nick { nick: "one".into(), item: saved("x", "Ideas"), icon: Some("i".into()) });
+        assert_eq!(now.nicks[1], b.nicks[1]);
+        assert_eq!((now.wanted("ideas").len(), now.wanted("notes").len(), b.wanted("ideas").len()), (1, 0, 0));
     }
 
     /// What the user saw is undone or done, whatever the file says by now.

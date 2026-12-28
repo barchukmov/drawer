@@ -24,7 +24,7 @@ use crate::core::formats::Formats;
 use crate::core::steps;
 use crate::core::text::{Stage, TextStep};
 use crate::platform::wait::{background, receive};
-use crate::saved_texts::SavedText;
+use crate::saved_texts::{self, SavedId, SavedItem};
 use crate::{settings, spotlight, ui};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -112,9 +112,9 @@ pub fn asked(tray: HWND, request: Request<Do>) -> bool {
         Do::Remove => Edit::Remove,
         Do::Clear => Edit::Clear,
         _ => {
-            // Saved items are in the settings, not in the history.
+            // Saved items are in a list of their own, not in the history.
             let without = matches!(request.what, Do::CopySaved | Do::CopySavedLink(_) | Do::StepSaved(_) | Do::CopyUrl);
-            return valid(&request, &settings::get().saved_texts) && (without || HISTORY.worker().is_ok()) && queue(tray, Waiting { request, since: Baseline::now() });
+            return valid(&request) && (without || HISTORY.worker().is_ok()) && queue(tray, Waiting { request, since: Baseline::now() });
         }
     };
     let tray = tray as usize;
@@ -134,12 +134,13 @@ fn wake(tray: HWND) -> bool {
     unsafe { PostMessageW(tray, WM_CLIPBOARD_ASKED, 0, 0) != 0 }
 }
 
-/// Of what waits here. The history checks what it's asked for itself.
-fn valid(Request { what, id }: &Request<Do>, saved: &[SavedText]) -> bool {
-    let is_saved = || crate::saved_texts::find(saved, id).is_some();
+/// Of what waits here. The history checks what it's asked for itself, and `run`
+/// says if a saved item is gone, as that takes reading them.
+fn valid(Request { what, id }: &Request<Do>) -> bool {
+    let is_saved = || SavedId::parse(id).is_some();
     match what {
         Do::ImportCopyq => id.is_empty(),
-        Do::CopySaved | Do::CopySavedLink(_) => is_saved(), // `run` says if it changed
+        Do::CopySaved | Do::CopySavedLink(_) => is_saved(),
         Do::CopyUrl => web_address(id).is_some(),
         Do::Copy | Do::CopyPlain | Do::ReadImage => is_id(id),
         Do::Step(step) => step_of(step).is_ok() && is_id(id),
@@ -182,7 +183,11 @@ pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting
         Do::Copy | Do::CopyPlain | Do::ReadImage => copy(hwnd, what, id, since)?,
         Do::CopyUrl => copy_url(hwnd, &id, since)?,
         Do::CopySaved => Some(copy_saved(hwnd, &saved(&id)?, since)?),
-        Do::CopySavedLink(link) => Some(copy_saved(hwnd, crate::saved_texts::same_link(&settings::get().saved_texts, &id, link)?, since)?),
+        Do::CopySavedLink(link) => {
+            let item = saved(&id)?;
+            saved_texts::same_link(&item, link)?;
+            Some(copy_saved(hwnd, &item, since)?)
+        }
         Do::Step(step) => {
             let content = look(move |s| Ok(s.get(&id).ok_or("That copy is gone.")?.content.clone()))?;
             Some(step_on(hwnd, step_of(&step)?, content, false, since, &say)?)
@@ -234,14 +239,15 @@ fn copy_url(hwnd: HWND, url: &str, since: Baseline) -> Result<Option<(Problem, T
     Ok(unless_copied(deliver(hwnd, delivery::Request { what: "Web address", content, to: To::Pick, since, history: Record::History })))
 }
 
-fn saved(name: &str) -> Result<SavedText, Problem> {
-    let list = settings::get().saved_texts;
-    Ok(crate::saved_texts::find(&list, name).filter(|t| t.is_set()).ok_or("That saved item is gone.")?.clone())
+fn saved(id: &str) -> Result<SavedItem, Problem> {
+    let now = background(saved_texts::now)?;
+    let item = SavedId::parse(id).and_then(|id| now.get(&id).cloned());
+    Ok(item.filter(SavedItem::is_set).ok_or("That saved item is gone.")?)
 }
 
 /// Not a copy for any history: it has a place of its own, and may be a key.
 /// Returns what to say.
-fn copy_saved(hwnd: HWND, t: &SavedText, since: Baseline) -> Result<(Problem, Toast), Problem> {
+fn copy_saved(hwnd: HWND, t: &SavedItem, since: Baseline) -> Result<(Problem, Toast), Problem> {
     let content = t.content();
     if let Body::Files(files) = &content.body {
         let paths = files.clone();
@@ -319,28 +325,27 @@ mod tests {
 
     #[test]
     fn only_requests_about_our_ids() {
-        let saved = [SavedText::plain("Address", "x")];
-        let valid = |what: &Do, id: &str, saved: &[SavedText]| valid(&Request { what: what.clone(), id: id.into() }, saved);
+        let valid = |what: &Do, id: &str| valid(&Request { what: what.clone(), id: id.into() });
         for what in [Do::Copy, Do::CopyPlain, Do::ReadImage] {
-            assert!(valid(&what, "1766400000000-3", &saved));
+            assert!(valid(&what, "1766400000000-3"));
             for bad in ["", "Address", r"..\..\x", "1 1"] {
-                assert!(!valid(&what, bad, &saved), "{what:?} {bad}");
+                assert!(!valid(&what, bad), "{what:?} {bad}");
             }
         }
-        assert!(valid(&Do::ImportCopyq, "", &saved) && !valid(&Do::ImportCopyq, "1-1", &saved));
-        assert!(valid(&Do::CopySaved, "Address", &saved));
-        assert!(!valid(&Do::CopySaved, "Gone", &saved) && !valid(&Do::CopySaved, "", &saved));
+        assert!(valid(&Do::ImportCopyq, "") && !valid(&Do::ImportCopyq, "1-1"));
+        assert!(valid(&Do::CopySaved, "1-1"));
+        assert!(!valid(&Do::CopySaved, "Address") && !valid(&Do::CopySaved, ""));
         let link = Do::CopySavedLink(crate::base::messages::LinkMark::of("https://a.b"));
-        assert!(valid(&link, "Address", &saved) && !valid(&link, "Gone", &saved));
-        assert!(valid(&Do::CopyUrl, "https://a.b/c", &saved));
+        assert!(valid(&link, "1-1") && !valid(&link, "Address"));
+        assert!(valid(&Do::CopyUrl, "https://a.b/c"));
         for bad in ["", "a.b", "steam://run/1", "file:///C:/x", "https://a.b\r\nmore"] {
-            assert!(!valid(&Do::CopyUrl, bad, &saved), "{bad}");
+            assert!(!valid(&Do::CopyUrl, bad), "{bad}");
         }
         // Only steps that need no keyboard.
         for (step, ok) in [(steps::CLEAN, true), ("test-shout", true), ("action:layout-swap", false), ("nope", false)] {
-            assert_eq!((valid(&Do::Step(step.into()), "1-1", &saved), valid(&Do::StepSaved(step.into()), "Address", &saved)), (ok, ok), "{step}");
+            assert_eq!((valid(&Do::Step(step.into()), "1-1"), valid(&Do::StepSaved(step.into()), "1-1")), (ok, ok), "{step}");
         }
-        assert!(!valid(&Do::Step(steps::CLEAN.into()), "Address", &saved) && !valid(&Do::StepSaved(steps::CLEAN.into()), "1-1", &saved));
+        assert!(!valid(&Do::Step(steps::CLEAN.into()), "Address") && !valid(&Do::StepSaved(steps::CLEAN.into()), "Address"));
         // No history is open here: all of these need it.
         for (what, id) in [(Do::Clear, ""), (Do::Pin, "1-1"), (Do::Unpin, "1-1"), (Do::Remove, "1-1"), (Do::Copy, "1-1"), (Do::Step(steps::CLEAN.into()), "1-1"), (Do::ImportCopyq, "")] {
             assert!(!asked(std::ptr::null_mut(), Request { what, id: id.into() }));
@@ -479,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_saved_item_stays_private_and_out_of_the_history() {
-        let item = SavedText::plain("Key", "um one");
+        let item = saved_texts::tests::items(&[("Key", "um one")]).remove(0);
         fake::copies(OTHER, "mine");
         assert_eq!(copy_saved(TRAY, &item, Baseline::now()).unwrap().0.text, "Copied\nKey");
         assert!(fake::text().as_deref() == Some("um one") && is_private());

@@ -14,10 +14,7 @@
 //!
 //! Nothing here quotes an item, also not in an error.
 
-#![allow(dead_code)] // until the items are moved
-
 use super::store::{Broken, Kept, SavedId, SavedItem};
-use super::{parse, ITEM_KEY, KEY};
 use crate::base::storage::{self, StorageError};
 use crate::settings::Secret;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
@@ -25,6 +22,12 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+
+/// `<name><TAB><text>`, one line each.
+const KEY: &str = "saved_text";
+/// Those that don't fit such a line: JSON with `name`, `text`, and `copy`, the
+/// entry.
+const ITEM_KEY: &str = "saved_item";
 
 /// An item without an id. Its name may be another's too: what points at the
 /// name means the first of them.
@@ -121,22 +124,32 @@ impl fmt::Debug for LegacyError {
     }
 }
 
+/// Those that can be read, in their order, for who only shows them while the
+/// others are in the way of the move. Nobody looks at their files.
+pub fn readable(text: &str, dir: &Path) -> Vec<Legacy> {
+    lines(text).filter_map(|(i, l)| item(l, i + 1, dir).ok().flatten()).collect()
+}
+
 /// All of them, in their order; None if there's no such file. `ini` is
 /// drawer.ini, or a copy of it, and `dir` has the items' files.
 pub fn read(ini: &Path, dir: &Path) -> Result<Option<Vec<Legacy>>, LegacyError> {
     storage::read(ini).map_err(LegacyError::Unread)?.map(|text| decode(&text, dir)).transpose()
 }
 
+/// But comments.
+fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    // An editor may have put a byte order mark first.
+    text.trim_start_matches('\u{feff}').lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with(';'))
+}
+
 /// From drawer.ini's text.
 pub fn decode(text: &str, dir: &Path) -> Result<Vec<Legacy>, LegacyError> {
-    // An editor may have put a byte order mark first.
-    let lines = || text.trim_start_matches('\u{feff}').lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with(';'));
-    if text.contains('\0') || !lines().any(|(_, l)| l.contains('=')) {
+    if text.contains('\0') || !lines(text).any(|(_, l)| l.contains('=')) {
         return Err(LegacyError::NoSettings);
     }
     let (mut items, mut problems) = (Vec::<Legacy>::new(), Vec::new());
     let mut files = HashMap::new();
-    for (i, l) in lines() {
+    for (i, l) in lines(text) {
         let line = i + 1;
         let read = item(l, line, dir).and_then(|item| {
             if let Some(copy) = item.as_ref().and_then(|t| t.copy.as_ref()) {
@@ -170,8 +183,8 @@ fn item(l: &str, line: usize, dir: &Path) -> Result<Option<Legacy>, Damage> {
     let (name, text, copy) = match key.trim() {
         KEY | ITEM_KEY if value.is_empty() => return Ok(None),
         KEY => {
-            let t = parse(value).ok_or(Damage::NoName)?;
-            (t.name, t.text.0, t.copy)
+            let (name, text) = value.split_once('\t').unwrap_or((value, ""));
+            (name.trim().to_string(), text.trim().to_string(), None)
         }
         ITEM_KEY => json(value, dir).ok_or(Damage::Fields)?,
         _ if like_one(l.trim_start()) => return Err(Damage::Key),
@@ -257,11 +270,41 @@ impl<'de> Deserialize<'de> for Unambiguous {
     }
 }
 
+/// What wrote those lines, for tests.
+#[cfg(test)]
+pub(super) mod old {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct SavedText {
+        pub name: String,
+        pub text: Secret,
+        pub copy: Option<Kept>,
+    }
+
+    impl SavedText {
+        pub fn plain(name: &str, text: &str) -> SavedText {
+            SavedText { name: name.into(), text: Secret(text.into()), copy: None }
+        }
+    }
+
+    pub fn line(t: &SavedText) -> String {
+        let name = t.name.replace(['\n', '\r', '\t'], " ");
+        let text = &t.text.0;
+        if t.copy.is_none() && !text.contains(['\n', '\r']) && text.trim() == text {
+            return format!("{KEY}={name}\t{text}");
+        }
+        let copy = t.copy.as_ref().map_or(Value::Null, Kept::to_json);
+        format!("{ITEM_KEY}={}", json!({ "name": name, "text": text, "copy": copy }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::old::{line, SavedText};
     use super::super::store::tests::{damaged, files, folder, formatted, image, long, paths, Temp};
     use super::super::store::{self, Store};
-    use super::super::{line, parse_item, SavedText};
     use super::*;
     use crate::clipboard::store::{self as clips, Copied};
     use std::fs::{self, File};
@@ -332,7 +375,7 @@ mod tests {
         assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2); // no lock either
 
         // From there to the new list: the same content, by the same files.
-        let content: Vec<_> = items.iter().map(SavedText::content).collect();
+        let content: Vec<_> = items.iter().map(|t| store::content(&t.text, t.copy.as_ref())).collect();
         let new: Vec<_> = legacy.into_iter().map(|t| t.with_id(SavedId::new(&dir))).collect();
         fs::write(dir.join("items.jsonl"), store::to_text(new.clone(), &dir).unwrap()).unwrap();
         let mut s = Store::open(dir.clone(), store::Saved).unwrap();
@@ -370,12 +413,14 @@ mod tests {
     #[test]
     fn lines_by_hand_are_read_as_the_settings_did() {
         let t = folder("legacy-hand");
-        for l in ["saved_text= my notes \t a text \t", "saved_text=name only", "saved_text=n\t", "saved_text=n\t=\t=", "  saved_text  =n\tx", "saved_text=n\tx\u{a0}"] {
-            let v = l.split_once('=').unwrap().1.trim();
-            same(&decode(&format!("\u{feff}{l}\r\n"), &t.0).unwrap(), &[parse(v).unwrap()]);
+        for (l, name, text) in [
+            ("saved_text= my notes \t a text \t", "my notes", "a text"), ("saved_text=name only", "name only", ""), ("saved_text=n\t", "n", ""),
+            ("saved_text=n\t=\t=", "n", "=\t="), ("  saved_text  =n\tx", "n", "x"), ("saved_text=n\tx\u{a0}", "n", "x"),
+        ] {
+            same(&decode(&format!("\u{feff}{l}\r\n"), &t.0).unwrap(), &[SavedText::plain(name, text)]);
         }
-        for v in [r#"{ "copy" : null, "text":"a\u0000b", "name":"a\nb" }"#, r#"{"name":"n","text":"a\nb"}"#, r#"{"name":"n"}"#] {
-            same(&decode(&format!("saved_item = {v} "), &t.0).unwrap(), &[parse_item(v).unwrap()]);
+        for (v, name, text) in [(r#"{ "copy" : null, "text":"a\u0000b", "name":"a\nb" }"#, "a\nb", "a\0b"), (r#"{"name":"n","text":"a\nb"}"#, "n", "a\nb"), (r#"{"name":"n"}"#, "n", "")] {
+            same(&decode(&format!("saved_item = {v} "), &t.0).unwrap(), &[SavedText::plain(name, text)]);
         }
         // Not ours, or with nothing in them.
         for l in ["; saved_text=a\tb", "saved_text=", "saved_item= \t", "saved_texts=1", "saved_items_x", "x=saved_text=a\tb"] {
@@ -383,14 +428,10 @@ mod tests {
         }
     }
 
-    /// The value is trimmed, and then its parts.
+    /// The value is trimmed, and then its parts, as the settings did.
     #[test]
     fn space_around_a_line_is_where_the_settings_had_it() {
-        let (_t, path, dir) = place("legacy-space");
-        let by_settings = |l: &str| {
-            fs::write(&path, l).unwrap();
-            crate::settings::load_at(&path).saved_texts
-        };
+        let (_t, _, dir) = place("legacy-space");
         for (l, name, text) in [
             ("saved_text=\tNotes\tbody", "Notes", "body"),
             ("saved_text=\t\t Notes\tbody", "Notes", "body"),
@@ -403,12 +444,10 @@ mod tests {
             ("\t saved_text \t=\tNotes\tbody", "Notes", "body"),
             ("saved_item=\t{\"name\":\" Notes\\t\",\"text\":\"\\tbody \",\"copy\":null}\t", " Notes\t", "\tbody "),
         ] {
-            let items = [SavedText::plain(name, text)];
-            same(&decode(l, &dir).unwrap(), &items);
-            assert!(by_settings(l) == items, "{l:?}");
+            same(&decode(l, &dir).unwrap(), &[SavedText::plain(name, text)]);
         }
         for l in ["saved_text=\t", "saved_text= \t \t ", "saved_item=\t"] {
-            assert!(decode(l, &dir).unwrap().is_empty() && by_settings(l).is_empty(), "{l:?}");
+            assert!(decode(l, &dir).unwrap().is_empty(), "{l:?}");
         }
     }
 
@@ -494,6 +533,23 @@ mod tests {
         let text: String = damaged.iter().map(|(_, l)| format!("{l}\n")).collect();
         assert_eq!(damage(&text, &t.0).len(), damaged.len());
         assert_eq!(files(&t.0), []);
+    }
+
+    /// One that keeps the others from moving doesn't hide them.
+    #[test]
+    fn the_others_can_be_shown() {
+        let (_t, _, dir) = place("legacy-readable");
+        let items = all_kinds(&dir);
+        let text = ini(&items).replacen("saved_text=empty", "saved_text=\t\nSaved_Text=x\ty\nsaved_item={\nsaved_text=empty", 1);
+        assert!(decode(&text, &dir).is_err());
+        same(&readable(&text, &dir), &items);
+        // Nor does a file that's gone.
+        for (name, _) in files(&dir) {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        assert!(decode(&ini(&items), &dir).is_err());
+        same(&readable(&ini(&items), &dir), &items);
+        assert!(readable("", &dir).is_empty() && readable("\0\0", &dir).is_empty());
     }
 
     #[test]

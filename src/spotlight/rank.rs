@@ -43,7 +43,7 @@ impl Relevance {
         let (for_query, ever) = history::picks(query, &item.id);
         let picked = (12. * for_query as f32).min(36.) + (3. * ever as f32).min(15.);
         // Drawer's actions are things to launch too, and saved texts have names of the user's own.
-        let apps = if matches!(item.source, "apps" | crate::actions::SOURCE | crate::saved_texts::SOURCE) { app_priority(title) } else { 0. };
+        let apps = if matches!(item.source, "apps" | crate::actions::SOURCE | crate::base::refs::SAVED) { app_priority(title) } else { 0. };
         title + apps + item.boost + picked + 5. / (1. + item.source_rank as f32) + bias.score(query, &item.id, &item.title)
     }
 }
@@ -61,7 +61,7 @@ impl Ranker for Relevance {
             // A nicknamed file with no icon of its own choosing shows its real Windows icon.
             let named = bias.nicks_of(&item.id).next().is_some();
             // A saved image or file brings its own.
-            let own = item.nick_icon.take().filter(|_| item.source == crate::saved_texts::SOURCE);
+            let own = item.nick_icon.take().filter(|_| item.source == crate::base::refs::SAVED);
             item.nick_icon = bias.icon_for(query, &item.id).map(str::to_string).or_else(|| (named && item.kind == super::sources::everything::KIND).then(|| item.id.clone())).or(own);
         }
         items.sort_by(|a, b| b.score.total_cmp(&a.score));

@@ -19,6 +19,7 @@ mod title_bar;
 mod tools;
 
 use crate::base::messages::{find_tray, to_tray, SendResult, ToTray, NOT_APPLIED};
+use crate::features::saved::Listed;
 use crate::settings::{self, Settings};
 use crate::spotlight::control::Page;
 use gpui_kit::component::{
@@ -63,7 +64,7 @@ fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, Strin
     let result = match settings::edit_confirmed(confirm, change) {
         Ok((settings, value, told)) => {
             let warning = if confirm(&settings) { unconfirmed(told) } else { told.or_warn(NOT_APPLIED) };
-            cx.set_global(Current(settings, warning));
+            show(settings, warning, cx);
             Some(value)
         }
         Err(e) => {
@@ -76,13 +77,29 @@ fn commit<T>(cx: &mut App, change: impl FnOnce(&mut Settings) -> Result<T, Strin
     result
 }
 
-/// Changed in another of this process's windows.
-pub fn changed(settings: Settings, cx: &mut App) {
-    settings::set(settings.clone());
-    if cx.has_global::<Current>() {
-        cx.set_global(Current(settings, None));
-        cx.refresh_windows();
+/// The shortcuts of saved items get the names those have now: the file has the
+/// ones from when each was set.
+fn show(mut settings: Settings, warning: Option<String>, cx: &mut App) {
+    let now = texts::now(cx);
+    for b in &mut settings.bindings {
+        if let Some(t) = now.of_ref(&b.item.id) {
+            b.item.title = t.name.clone();
+        }
     }
+    cx.set_global(Current(settings, warning));
+}
+
+/// Once other saved items are shown.
+fn retitle(cx: &mut App) {
+    if let Some(Current(settings, warning)) = cx.try_global::<Current>() {
+        show(settings.clone(), warning.clone(), cx);
+    }
+    cx.refresh_windows();
+}
+
+/// Another of this process's windows changed the saved items.
+pub fn saved_changed(listed: Option<Listed>, cx: &mut App) {
+    texts::changed(listed, None, cx);
 }
 
 fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
@@ -114,7 +131,7 @@ impl Render for SettingsView {
             .size_full()
             .bg(cx.theme().background)
             .child(title_bar::title_bar(window, cx))
-            .children(cx.global::<Current>().1.clone().map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
+            .children(cx.global::<Current>().1.clone().into_iter().chain(texts::problems(cx)).map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
             .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(200.)).pages(pages)))
             // Last, so it paints once every row has been drawn.
             .child(shortcuts::watch_recording())
@@ -153,6 +170,7 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         });
         let keys = shortcuts::init(window.window_handle().window_id(), cx);
         search::init(cx);
+        texts::init(cx);
         let panel = cx.new(|cx| {
             let mut state = SettingsState::new(window, cx);
             if let Some(page) = page {
@@ -163,7 +181,9 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         cx.set_global(Panel(panel.clone(), window.window_handle()));
         cx.new(|cx| {
             cx.observe_window_activation(window, |_, window, cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    texts::load(cx);
+                } else {
                     shortcuts::stop(window, cx);
                 }
             })
@@ -182,6 +202,7 @@ pub fn closed(id: WindowId, cx: &mut App) {
     if cx.try_global::<Panel>().is_some_and(|p| p.1.window_id() == id) {
         shortcuts::window_closed(cx);
         search::closed(cx);
+        texts::closed(cx);
         cx.remove_global::<Panel>();
         cx.remove_global::<Current>();
     }
@@ -226,15 +247,21 @@ mod tests {
                 show: false,
                 ..Default::default()
             };
-            let text = crate::saved_texts::SavedText::plain;
-            let saved_texts = vec![text("notes", "https://notes.example.com/?key=abc123#and-a-long-end-that-does-not-fit-in-the-box"), text("work mail", "me@example.com")];
-            let wrong = Settings { seven_zip: r"C:\gone\7zG.exe".into(), saved_texts, ..Settings::default() };
+            let files = ["drawer.ini", "drawer-bias.tsv", "drawer-history.tsv"].map(|f| std::env::current_exe().unwrap().with_file_name(f));
+            let saved_dir = crate::saved_texts::dir();
+            assert!(files.iter().chain([&saved_dir]).all(|f| !f.exists()), "left from another run: {files:?}");
+            let items = crate::saved_texts::tests::items(&[("notes", "https://notes.example.com/?key=abc123#and-a-long-end-that-does-not-fit-in-the-box"), ("work mail", "me@example.com")]);
+            let notes = items[0].id.clone();
+            std::fs::create_dir_all(&saved_dir).unwrap();
+            std::fs::write(saved_dir.join("items.jsonl"), crate::collections::to_text::<crate::saved_texts::store::Saved>(items, &saved_dir).unwrap()).unwrap();
+            let wrong = Settings { seven_zip: r"C:\gone\7zG.exe".into(), ..Settings::default() };
             cx.set_global(Current(wrong, None));
             let made = std::rc::Rc::new(std::cell::RefCell::new(None));
             let put = made.clone();
             open_window(options, cx, move |window, cx| {
                 let keys = shortcuts::init(window.window_handle().window_id(), cx);
                 search::init(cx);
+                texts::init(cx);
                 let panel = cx.new(|cx| {
                     let mut state = SettingsState::new(window, cx);
                     state.set_selected_index(at(Page::Programs), cx);
@@ -273,11 +300,7 @@ mod tests {
                     shot(name);
                 }
 
-                let files = ["drawer.ini", "drawer-bias.tsv", "drawer-history.tsv"].map(|f| std::env::current_exe().unwrap().with_file_name(f));
-                assert!(files.iter().all(|f| !f.exists()), "left from another run: {files:?}");
                 let handle = cx.update(|cx| {
-                    let (saved, _) = settings::edit(|s| Ok(s.saved_texts = cfg(cx).saved_texts.clone())).unwrap();
-                    cx.set_global(Current(saved, None));
                     panel.update(cx, |s, cx| s.set_selected_index(at(Page::Clipboard), cx));
                     cx.global::<Panel>().1
                 });
@@ -296,7 +319,7 @@ mod tests {
                         })
                         .unwrap();
                 }
-                let texts_now = |cx: &mut AsyncApp| cx.update(|cx| cfg(cx).saved_texts.iter().map(|t| format!("{}={}", t.name, t.text.0)).skip(2).collect::<Vec<_>>());
+                let texts_now = |cx: &mut AsyncApp| cx.update(|cx| texts::now(cx).items.iter().map(|t| format!("{}={}", t.name, t.text.0)).skip(2).collect::<Vec<_>>());
                 handle.update(cx, |_, window, cx| texts::focus_draft(window, cx)).unwrap();
                 wait(200).await;
                 // Name, Enter, text: saved at its first letter; Enter goes on to the next empty row.
@@ -333,19 +356,21 @@ mod tests {
                 wait(1500).await;
                 assert_eq!(texts_now(cx)[3..], ["l=", "notepad.exe and 1 more="]);
                 let on_disk = |cx: &mut AsyncApp| {
-                    let (id, dir) = (cx.update(|cx| cfg(cx).saved_texts[5].whole().unwrap().id.clone()), crate::saved_texts::dir());
+                    let (id, dir) = (cx.update(|cx| texts::now(cx).items[5].whole().unwrap().id.clone()), crate::saved_texts::dir());
                     ["png", "view.png", "icon.png"].map(|what| crate::clipboard::store::file(&dir, &id, what))
                 };
                 let picture = on_disk(cx);
                 assert!(picture.iter().all(|f| f.exists()));
-                assert_eq!(settings::load().saved_texts, cx.update(|cx| cfg(cx).saved_texts.clone()));
+                assert!(crate::saved_texts::now().unwrap().items == cx.update(|cx| texts::now(cx).items.clone()));
                 shot("items.png");
-                let gone = cx.update(|cx| commit(cx, |s| Ok(crate::saved_texts::remove(s, "l"))));
-                crate::saved_texts::discard(gone.flatten());
+                let gone = cx.update(|cx| texts::now(cx).items[5].id.clone());
+                let (done, listed) = crate::features::saved::change(move |s| s.remove(gone.as_str()).outcome.whole()).wait();
+                done.unwrap();
+                cx.update(|cx| saved_changed(listed, cx));
                 wait(500).await;
                 assert!(picture.iter().all(|f| !f.exists()));
                 for nick in ["memo", "jot"] {
-                    handle.update(cx, |_, window, _| texts::press_add_nick("notes", window)).unwrap();
+                    handle.update(cx, |_, window, _| texts::press_add_nick(&notes, window)).unwrap();
                     wait(300).await;
                     for key in nick.split("").filter(|k| !k.is_empty()) {
                         press(handle, cx, key);
@@ -355,9 +380,9 @@ mod tests {
                     wait(300).await;
                 }
                 let bias = crate::spotlight::bias::current();
-                assert_eq!(bias.nicks_of("text:notes").collect::<Vec<_>>(), ["memo", "jot"]);
+                assert_eq!(bias.nicks_of(&notes.to_ref()).collect::<Vec<_>>(), ["memo", "jot"]);
                 shot("nicks.png");
-                for (query, id, times) in [("no", "text:notes", 4), ("memo", "text:notes", 2), ("set", "action:settings", 3), ("", r"C:\Windows\notepad.exe", 1), ("old", r"C:\gone\old.txt", 1)] {
+                for (query, id, times) in [("no", &*notes.to_ref(), 4), ("memo", &notes.to_ref(), 2), ("set", "action:settings", 3), ("", r"C:\Windows\notepad.exe", 1), ("old", r"C:\gone\old.txt", 1)] {
                     (0..times).for_each(|_| crate::spotlight::history::record(query, id));
                 }
                 cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(Page::Search), cx)));
@@ -369,6 +394,8 @@ mod tests {
                     let _ = std::fs::remove_file(f);
                     let _ = std::fs::remove_file(f.with_extension("lock"));
                 }
+                crate::features::saved::finish();
+                let _ = std::fs::remove_dir_all(&saved_dir);
                 cx.update(|cx| cx.quit());
             })
             .detach();
