@@ -133,6 +133,13 @@ fn fetch(run: Command, task: &Task) -> Result<PathBuf, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::process::fake::{until, LIMIT};
+    use crate::tasks;
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     #[test]
     fn links_in_every_form() {
@@ -160,10 +167,96 @@ mod tests {
     fn reads_what_yt_dlp_prints() {
         assert_eq!(line("D|avc1.4D400C|60.29|A | B\r"), Some(Line::Step("Downloading video 60%\nA | B".into())));
         assert_eq!(line("D|none|NA|Zoo"), Some(Line::Step("Downloading sound\nZoo".into())));
+        assert_eq!(line("P|A | B"), Some(Line::Step("Finishing\nA | B".into())));
         assert_eq!(line(r"M|C:\x\Zoo [id].mp4"), Some(Line::File(r"C:\x\Zoo [id].mp4".into())));
         assert_eq!(line("[youtube] Extracting"), None);
         assert_eq!(why("WARNING: old\nERROR: [youtube] abc: Video unavailable\n"), "Video unavailable");
         assert_eq!(why("ERROR: unable to write: disk full"), "unable to write: disk full");
+    }
+
+    const MODE: &str = "DRAWER_TEST_DOWNLOAD";
+
+    // Re-enter only the fixture, without invoking yt-dlp or accessing the network.
+    fn fixture(dir: &Path, mode: &str) -> Command {
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "youtube::tests::fake_download", "--quiet", "--nocapture"])
+            .current_dir(dir).env(MODE, mode).creation_flags(CREATE_NO_WINDOW);
+        run
+    }
+
+    #[test]
+    fn fake_download() {
+        let Ok(mode) = std::env::var(MODE) else { return };
+        let dir = std::env::current_dir().unwrap();
+        let file = dir.join("existing.mp4");
+        let hold = |name: &str| {
+            let mut f = fs::File::options().write(true).create_new(true).share_mode(0).open(name).unwrap();
+            f.write_all(b"partial").unwrap();
+            f
+        };
+        match mode.as_str() {
+            "tree" => {
+                let _video = hold("video.part");
+                // Even a path already reported to Drawer isn't ours to delete.
+                println!("\nM|{}", file.display());
+                let mut child = fixture(&dir, "audio").spawn().unwrap();
+                child.wait().unwrap();
+            }
+            "audio" => {
+                let _audio = hold("audio.part");
+                println!("\nD|none|42.9|Fixture");
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(LIMIT * 3);
+            }
+            "success" => println!("\nM|{}", file.display()),
+            "missing" => println!("\nM|{}", dir.join("missing.mp4").display()),
+            "error" => {
+                println!("\nM|{}", file.display());
+                eprintln!("ERROR: [youtube] abc: Video unavailable");
+                std::process::exit(1);
+            }
+            _ => panic!("unknown fixture"),
+        }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("drawer-download-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("existing.mp4"), b"mine").unwrap();
+        dir
+    }
+
+    #[test]
+    fn requires_success_and_the_reported_file() {
+        let dir = folder("result");
+        let run = |mode| fetch(fixture(&dir, mode), &Task::alone());
+        assert_eq!(run("success").unwrap(), dir.join("existing.mp4"));
+        assert!(run("missing").is_err());
+        assert_eq!(run("error").unwrap_err().text, "Could not download the video\nVideo unavailable");
+        assert_eq!(fs::read(dir.join("existing.mp4")).unwrap(), b"mine");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_ends_the_tree_and_keeps_partials_and_existing_files() {
+        let dir = folder("cancel");
+        let run = fixture(&dir, "tree");
+        let (send, done) = std::sync::mpsc::channel();
+        let id = tasks::start(std::ptr::null_mut(), "test download".into(), "Testing", "Testing", move |task| {
+            let result = fetch(run, task);
+            send.send(result.clone()).unwrap();
+            result.map(|file| Finished { text: "Done".into(), button: Some(Button::ShowFile(file)) })
+        });
+        let ready = until(|| tasks::running().iter().any(|s| s.id() == id && s.text() == "Downloading sound 42%\nFixture"));
+        tasks::cancel(id);
+        assert!(ready);
+        assert_eq!(done.recv_timeout(LIMIT).unwrap().unwrap_err().text, "Canceled");
+        // Both processes hold exclusive handles until they die.
+        for name in ["video.part", "audio.part"] {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"partial");
+        }
+        assert_eq!(fs::read(dir.join("existing.mp4")).unwrap(), b"mine");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

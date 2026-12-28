@@ -97,18 +97,19 @@ pub fn ask_tray(command: &Meta, text: &str) -> Result<(), String> {
 
 /// In the tray: starts what's asked for, if the text is of the command's form.
 pub fn asked(commands: &Registry, tray: HWND, id: &str, text: &str) -> bool {
-    let Some((meta, text, run)) = to_run(commands, id, text) else { return false };
-    tasks::start(tray, item_id(&meta, &text), KIND, meta.title.clone(), run);
+    let Some((meta, key, run)) = to_run(commands, id, text) else { return false };
+    tasks::start(tray, key, KIND, meta.title.clone(), run);
     true
 }
 
-/// The command of that id, the text tidied, and what does it.
+/// Derive both the task key and the worker's input from the tray's own
+/// normalized text. Different links to one video restore the same task.
 fn to_run(commands: &Registry, id: &str, text: &str) -> Option<(Arc<Meta>, String, impl FnOnce(&Task) -> Result<Finished, Problem> + Send + 'static)> {
     let command = commands.find(id).filter(|c| c.meta.id == id)?;
     let text = read(&command, text)?;
     let Does::Text { run, .. } = command.does else { return None };
-    let given = text.clone();
-    Some((command.meta, text, move |task: &Task| run(&given, task)))
+    let key = item_id(&command.meta, &text);
+    Some((command.meta, key, move |task: &Task| run(&text, task)))
 }
 
 #[cfg(test)]
@@ -158,6 +159,10 @@ mod tests {
             assert!(by_item_id(&r, bad).is_none(), "{bad}");
         }
         let (id, whole) = ("pattern:youtube-video", format!("pattern:youtube-video:{text}"));
+        for form in ["youtu.be/jNQXAC9IVRw", "youtube.com/watch?v=jNQXAC9IVRw&list=abc", &text] {
+            let (_, key, _) = to_run(&r, id, form).unwrap();
+            assert_eq!(key, whole);
+        }
         for (id, text) in [(id, "--exec calc"), (id, ""), ("nope", text.as_str()), ("youtube-video", &text), (&whole, &text), ("action:zed", &text)] {
             assert!(!asked(&r, std::ptr::null_mut(), id, text), "{id}");
         }
