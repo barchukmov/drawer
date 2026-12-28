@@ -119,7 +119,7 @@ impl Source for Texts<'_> {
         ask(Do::CopySaved, id.as_str()).into()
     }
 
-    /// The tray looks it up again, and keeps it out of the clipboard history.
+    /// The tray looks it up again, and keeps it out of the History.
     fn offers(&self, item: &Item, _query: &str) -> Option<Vec<Offer>> {
         let Some(id) = SavedId::of_ref(&item.id) else { return Some(Vec::new()) };
         let url = item.data::<Held>().and_then(|h| h.link).and_then(|link| {
@@ -152,7 +152,7 @@ impl Source for Texts<'_> {
 
 /// What to ask the tray for, to copy the link that was offered: the row may be
 /// minutes old. The tray looks again when it's its turn, and keeps it out of the
-/// clipboard history.
+/// History.
 fn copying(id: &SavedId, link: LinkMark, now: Result<Now, String>) -> Result<(Do, String), String> {
     texts::same_link(now?.get(id).ok_or("That saved item is gone.")?, link)?;
     Ok((Do::CopySavedLink(link), id.as_str().into()))

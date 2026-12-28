@@ -129,7 +129,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         shortcuts::frame_starts(cx);
         // In the order of `Page`.
-        let pages = [shortcuts::page(cx), search::page(cx), tools::clipboard(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::programs(), tools::drawer()];
+        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::programs(), tools::drawer()];
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -297,14 +297,14 @@ mod tests {
                 cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(Page::Refinement), cx)));
                 wait(1500).await;
                 shot("tool.png");
-                for (page, name) in [(Page::Clipboard, "texts.png"), (Page::Drawer, "drawer.png")] {
+                for (page, name) in [(Page::History, "texts.png"), (Page::Drawer, "drawer.png")] {
                     cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(page), cx)));
                     wait(1500).await;
                     shot(name);
                 }
 
                 let handle = cx.update(|cx| {
-                    panel.update(cx, |s, cx| s.set_selected_index(at(Page::Clipboard), cx));
+                    panel.update(cx, |s, cx| s.set_selected_index(at(Page::History), cx));
                     cx.global::<Panel>().1
                 });
                 wait(800).await;

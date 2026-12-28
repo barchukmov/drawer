@@ -22,8 +22,8 @@ const MIN_MATCH: f32 = 45.;
 /// The mode of the search window that a command shows: no need to ask the tray.
 pub fn mode_of(id: &str) -> Option<Mode> {
     match id {
-        "action:clipboard" => Some(Mode::Clipboard),
-        "action:dictations" => Some(Mode::Dictation),
+        "action:clipboard" => Some(Mode::History),
+        "action:dictations" => Some(Mode::Dictations),
         "action:convert" => Some(Mode::Convert),
         _ => None,
     }
@@ -193,7 +193,7 @@ pub mod tests {
     fn only_enter_runs_one() {
         let r = commands();
         let source = Actions(&r);
-        for (id, mode) in [("action:zed", None), ("action:ocr", None), ("action:clipboard", Some(Mode::Clipboard)), ("action:dictations", Some(Mode::Dictation)), ("action:convert", Some(Mode::Convert))] {
+        for (id, mode) in [("action:zed", None), ("action:ocr", None), ("action:clipboard", Some(Mode::History)), ("action:dictations", Some(Mode::Dictations)), ("action:convert", Some(Mode::Convert))] {
             let it = source.resolve(id).unwrap();
             let offers = source.offers(&it, "q").unwrap();
             assert_eq!(offers.iter().map(|o| o.meta.id.as_str()).collect::<Vec<_>>(), [OPEN], "{id}");

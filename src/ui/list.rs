@@ -49,7 +49,7 @@ impl<R: 'static, T: 'static> List<R, T> {
         self.input.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    /// The histories let Delete edit a nonempty query before consulting
+    /// The History lets Delete edit a nonempty query before consulting
     /// bindings. Search has its own Delete commands.
     pub fn binding(&self, place: Place, ks: &Keystroke, cx: &App) -> Option<Result<Arc<Meta>, Problem>> {
         let m = &ks.modifiers;

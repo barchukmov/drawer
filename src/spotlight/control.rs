@@ -24,8 +24,8 @@ impl Mode {
     pub fn flag(self) -> &'static str {
         match self {
             Mode::Search => "--show",
-            Mode::Clipboard => crate::clipboard::SHOW,
-            Mode::Dictation => crate::dictation::SHOW,
+            Mode::History => "--show-history",
+            Mode::Dictations => "--show-dictations",
             Mode::Convert => "--show-convert",
         }
     }

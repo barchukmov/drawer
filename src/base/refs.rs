@@ -2,8 +2,9 @@
 //! Plain data: the settings file and the bias list hold it, and neither can
 //! see what it leads to.
 
-/// The sources of commands (`core::commands`), as saved in the files. The three
-/// windows' own are also what [`Place::of`] goes by.
+/// The sources of commands (`core::commands`), as saved in the files. Those of
+/// our windows are also what [`Place::of`] goes by. The History has two, one for
+/// each kind of its rows: they're in the users' files, so they stay.
 pub const ACTIONS: &str = "actions";
 pub const PATTERNS: &str = "patterns";
 pub const SEARCH: &str = "search";
@@ -27,11 +28,12 @@ pub struct ItemRef {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
     Anywhere,
-    /// Only in the search bar, or the clipboard history's window. Enter and
-    /// Tab can be used alone there, but not what types, moves or edits in
-    /// its box.
+    /// Only in the search bar. Here and in the History, Enter and Tab can be
+    /// used alone, but not what types, moves or edits in the box.
     Search,
+    /// In the History, on a copy.
     Clipboard,
+    /// In the History, on a dictation.
     Dictation,
 }
 
