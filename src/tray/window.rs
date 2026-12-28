@@ -2,7 +2,7 @@
 //! requests, and anchors the tray icon. It only passes on what it's told.
 
 use super::{exclusive, hotkeys, requests};
-use crate::base::messages::{self, WM_CLIPBOARD_ASKED, WM_DICTATION, WM_LAUNCH_FAILED, WM_TASK};
+use crate::base::messages::{self, ToTray, WM_CLIPBOARD_ASKED, WM_DICTATION, WM_LAUNCH_FAILED, WM_TASK};
 use crate::core::{held, registry};
 use crate::platform::wide;
 use crate::saved_texts::migration;
@@ -19,6 +19,7 @@ const TIMER_UPDATE: usize = 0x5550;
 thread_local! {
     /// What Explorer sends once it has restarted.
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How the tray was started.
@@ -37,6 +38,12 @@ pub struct Start {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_CLOSE => quit(hwnd),
+        WM_RENDERFORMAT => clip::render(wp as u32),
+        WM_RENDERALLFORMATS => clip::render_all(hwnd),
+        // From here on it's only there for the clipboard, and to be found.
+        WM_COPYDATA if QUITTING.get() => return (messages::received(lp) == Some(ToTray::Quit)) as LRESULT,
+        _ if QUITTING.get() => return DefWindowProcW(hwnd, msg, wp, lp),
         WM_HOTKEY if dictation::session::is_escape(wp as i32) => {
             if exclusive::waiting_for_user().is_some() {
                 exclusive::cancel_wait(); // the snip is up, and is what it's meant for
@@ -53,23 +60,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TASK => ui::show_task_news(),
         WM_LAUNCH_FAILED => jobs::show_failures(),
         WM_TIMER if on_timer(hwnd, wp) => {}
-        WM_RENDERFORMAT => clip::render(wp as u32),
-        WM_RENDERALLFORMATS => clip::render_all(hwnd),
         ui::WM_TRAY => ui::on_tray(hwnd, lp),
-        WM_CLOSE => {
-            DestroyWindow(hwnd);
-        }
-        WM_DESTROY => {
-            spotlight::close();
-            cleanup::stop_server();
-            dictation::engine::stop();
-            ui::remove_tray(hwnd);
-            PostQuitMessage(0);
-        }
         _ if msg == TASKBAR_CREATED.get() => ui::add_tray(hwnd), // Explorer restarted
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+/// Lets go of everything the user would notice, and has `run` end, once the job
+/// that may be running has. The window stays until then: another Drawer goes by
+/// it, and mustn't begin on the same files before this one is done with them.
+fn quit(hwnd: HWND) {
+    if QUITTING.replace(true) {
+        return;
+    }
+    messages::mark_quitting(hwnd);
+    clipboard::stop();
+    if exclusive::waiting_for_user().is_some() {
+        exclusive::cancel_wait();
+    }
+    hotkeys::quit(hwnd);
+    dictation::session::quit(hwnd);
+    spotlight::close();
+    cleanup::stop_server();
+    dictation::engine::stop();
+    ui::remove_tray(hwnd);
+    unsafe { PostQuitMessage(0) };
 }
 
 /// False if it's none of ours.
@@ -138,7 +154,11 @@ pub fn run(start: Start) {
             DispatchMessageW(&msg);
         }
     }
-    clipboard::finish_imports();
+    if !clipboard::finish_imports() {
+        log!("an import was cut off");
+    }
+    ui::remove_tray(hwnd); // a job that ended meanwhile may have put it back
+    unsafe { DestroyWindow(hwnd) };
     log!("drawer exiting");
 }
 

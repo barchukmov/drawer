@@ -126,6 +126,12 @@ impl Mic {
         Ok(Mic { shared, end })
     }
 
+    /// One that hears nothing, and uses no device.
+    #[cfg(test)]
+    pub fn fake() -> Mic {
+        Mic { shared: Arc::default(), end: channel().1 }
+    }
+
     /// Only asks; [`Mic::finish`] gets what was recorded.
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);

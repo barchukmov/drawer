@@ -435,7 +435,7 @@ fn since_of(c: &'static std::thread::LocalKey<Cell<Option<Instant>>>) -> Option<
     c.get().map(|t| t.elapsed().as_secs_f32())
 }
 
-fn kind() -> Option<Kind> {
+pub(crate) fn kind() -> Option<Kind> {
     CARD.with_borrow(|c| c.as_ref().map(|c| c.kind))
 }
 
@@ -554,6 +554,11 @@ pub fn done(text: &str, button: Option<Button>) {
 }
 
 fn show_card(notice: Notice, since: Instant) {
+    if cfg!(test) {
+        // Not on the screen of whoever runs the tests.
+        let Notice { title, detail, kind, button } = notice;
+        return CARD.set(Some(draw(kind, &title, &detail, button, 96, false)));
+    }
     let hwnd = unsafe { window() };
     if hwnd.is_null() {
         return;
