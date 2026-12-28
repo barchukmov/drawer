@@ -4,7 +4,7 @@
 //!
 //! Rows are known by id, never by place, so a selection survives rows being
 //! added, removed and reordered around it. An id is anything that can be
-//! compared: the histories and Search use a string. A list over several stores
+//! compared: the History and Search use a string. A list over several stores
 //! uses the store and its own id together, `(Collection, String)`, since two
 //! stores may give the same id. There is one cursor over all of its rows, so
 //! moving crosses from one store's rows to the other's. Headings between rows
@@ -12,48 +12,36 @@
 //!
 //! There is always a selected row, unless there are no rows.
 //!
-//! # What the lists did before they shared this
+//! # The rules
 //!
-//! The settings picker is the item picker; most of its keys are the `List` of
-//! `gpui-component`. The last column is the rule here. `*` marks where it
-//! changes what a list does.
+//! | | |
+//! |---|---|
+//! | Selection is | an id, and a "moved" mark |
+//! | Opening | [`reset`](Cursor::reset), told where to start; Search calls nothing |
+//! | Another query | the first; moves in the old rows don't count |
+//! | Another filter | the first |
+//! | Esc clears the query | up to the list: [`refresh`](Cursor::refresh) stays |
+//! | Same query, new rows | by [`Policy`] |
+//! | The selected row went | `Stay`: the row that came after it, or before it. `Follow`: the first, and follows again |
+//! | Rows ordered again on request | [`reorder`](Cursor::reorder) stays on the row |
+//! | From no rows to some | the first |
+//! | Up, Down at an end | stop, unless [`wrapping`](Cursor::wrapping) |
+//! | Page Up, Page Down | [`page`](Cursor::page), never wraps |
+//! | Home, End | [`first`](Cursor::first), [`last`](Cursor::last), for a list that wants them |
+//! | A key that can't move | counts as a move |
+//! | Clicking | [`select`](Cursor::select) by id, so rows that changed since they were drawn can't be mistaken |
+//! | Mouse over a row | [`hover`](Cursor::hover); selection stays |
+//! | Hover ends | on a move, another query, closing, and when its row goes |
+//! | Scrolls to the selection | after every change, no further than needed: [`reveal`] |
 //!
-//! | | Clipboard | Dictations | Search | Settings picker | Here |
-//! |---|---|---|---|---|---|
-//! | Selection is | an id | an id | a place, and a "moved" mark | a place; above 0 counts as moved | an id, and a "moved" mark * |
-//! | Opening | the newest, even with pinned ones above it | the first | what it was | the first | [`reset`](Cursor::reset), told where to start; Search calls nothing |
-//! | Another query | the first | the first | the first; moves made in the rows before it don't count | the first, but a move made while the old rows still show counts | the first; moves in the old rows don't count * |
-//! | Another filter | the first | none | none | none | the first |
-//! | Esc clears the query | stays on the entry | stays on the entry | no rows | closes the popup | up to the list: [`refresh`](Cursor::refresh) stays |
-//! | Same query, new rows | stays on the entry | stays on the entry | the first until moved, then stays on the item | the same | by [`Policy`] |
-//! | The selected row went | the row now at its place, or the last | the same | the first; the mark stays, so it then sticks to that one | the first; follows the best again | `Stay`: the row that came after it, or before it *. `Follow`: the first, and follows again * |
-//! | Rows ordered again on request | - | - | stays on the item, moved or not | - | [`reorder`](Cursor::reorder) |
-//! | From no rows to some | the newest | the first | the first | the first | the first; Clipboard can `reset` to the newest |
-//! | Up, Down at an end | stop | stop | stop; Up on the first goes to recent searches | wrap around | stop, unless [`wrapping`](Cursor::wrapping) |
-//! | Page Up, Page Down | 7 rows, stop | 7 rows, stop | 7 rows, stop | none | [`page`](Cursor::page), never wraps |
-//! | Home, End | the query box's | the query box's | the query box's | the query box's | [`first`](Cursor::first), [`last`](Cursor::last), for a list that wants them |
-//! | A key that can't move | nothing | nothing | counts as a move | nothing | counts as a move |
-//! | Clicking | the place clicked | the place clicked | the place clicked | the place clicked | [`select`](Cursor::select) by id, so rows that changed since they were drawn can't be mistaken * |
-//! | Mouse over a row | only looks | only looks | previews it; selection stays | only looks | [`hover`](Cursor::hover); selection stays |
-//! | Hover ends | - | - | on a move, another query, closing | - | the same, and when its row goes * |
-//! | Scrolls to the selection | on every change, no further than needed | the same | the same | on keys; to the top on another query | after every change, no further than needed: [`reveal`] |
-//!
-//! The other two popups on the same `List`, running programs and the ranking,
-//! select the first row on another query. The ranking keeps the place, not the
-//! row, when one is removed. Both are `Stay` lists.
-//!
-//! Where they differed:
-//! - The plan has two policies: stay on the entry (the histories), or follow
-//!   the best result until the user moves (Search, the picker).
-//! - "Until the user moves" needs a mark of its own. The picker's "above 0"
-//!   forgets a move back to the first row.
+//! - A list either stays on the entry (the History), or follows the best result
+//!   until the user moves (Search, the picker).
+//! - "Until the user moves" needs a mark of its own: a place above 0 would
+//!   forget a move back to the first row.
 //! - If the row the user moved to is gone from the results, there is no choice
-//!   left to respect, so the best result is followed again, as in the picker.
-//! - Stopping at the ends is the default, as in three of the four. Search can't
-//!   wrap, as Up on its first row means something else. The plan doesn't say
-//!   whether the picker should keep wrapping, so it can.
-//! - "The row now at its place" is the one that came after it, if that is all
-//!   that changed. If a copy also arrived on top, it was the one before it.
+//!   left to respect, so the best result is followed again.
+//! - Search can't wrap, as Up on its first row means something else (recent
+//!   searches).
 
 use std::collections::HashMap;
 use std::hash::Hash;

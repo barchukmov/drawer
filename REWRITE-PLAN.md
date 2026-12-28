@@ -308,7 +308,7 @@ The content hash used for dedupe must be a fixed algorithm. Today it is Rust's `
 ### 6.2 One History
 
 - One window mode over two stores, merged by time. Filters: All, Text, Links, Files, Images, Dictations, Screen text, Kept.
-- `Ctrl+Alt+V` opens it. "Dictation history" opens it filtered to dictations.
+- `Ctrl+Alt+V` opens it, on All. "Dictations in History" opens it filtered to dictations.
 - A dictation appears once, as a dictation, not again as a copy.
 - Screen text and cleaned text show where they came from. Today they show "Drawer".
 - "Pin" becomes "Keep in history" here. In search it stays "Pin".
@@ -492,7 +492,7 @@ Each has a default, used unless the owner or the reviewer objects.
 3. **Local clean-up prompt.** It says "Clean the dictated text" and is used for all text. Default: leave it, because the model was tuned for it, and compare on real OCR text before changing.
 4. **Where running tasks show.** Default: the tray menu.
 5. **Zoom room.** Its address is fixed in the source. Default: make it a setting.
-6. **Merging the two history limits into one setting.** Default: keep them separate.
+6. **Merging the two history limits into one setting.** Default: keep them separate, as two numbers in the one History section of Settings, with one Clear.
 
 ## 12. Not doing
 

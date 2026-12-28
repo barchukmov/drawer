@@ -38,7 +38,7 @@ pub struct Request {
     pub content: Content,
     pub to: To,
     pub since: Baseline,
-    /// What becomes of it in the clipboard history. Decided here, once: it goes
+    /// What becomes of it in the History. Decided here, once: it goes
     /// with the result also if that's held and copied much later.
     pub history: Record,
 }

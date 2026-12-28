@@ -138,7 +138,7 @@ pub static ROWS: [Row<Target>; 6] = [
         subtitle: "Or stop it",
         keywords: "listen hear sound audio stop",
         icon: "play",
-        key: key(MOD_CONTROL, VK_P),
+        key: key(MOD_CONTROL, VK_SPACE),
         late: false,
         offer: |t| Some(if t.playing { Can::host().called("Stop") } else { Can::host() }),
     },
@@ -158,7 +158,7 @@ pub static ROWS: [Row<Target>; 6] = [
         subtitle: "Never cleared, however many come after it",
         keywords: "unkeep pin favorite save hold",
         icon: "pin",
-        key: key(MOD_CONTROL, VK_K),
+        key: key(MOD_CONTROL, VK_P),
         late: true,
         offer: |t| {
             let (what, label) = if t.entry.kept { (Do::Unkeep, "Unkeep") } else { (Do::Keep, "Keep") };

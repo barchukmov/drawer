@@ -162,21 +162,18 @@ const LAYERS: &[(&str, Layer)] = &[
 /// - None fails: delete the entry.
 #[rustfmt::skip]
 const ALLOWED: &[(&str, &str, usize)] = &[
-    ("actions", "clipboard", 1),
-    ("actions", "dictation", 2),
+    ("actions", "dictation", 1),
     ("actions", "features::layout", 2),
     ("actions", "icons", 1),
     ("actions", "jobs", 10),
     ("actions", "spotlight", 1),
     ("clip", "log", 3),
     ("clipboard", "jobs", 1),
-    ("clipboard", "spotlight", 2),
     ("clipboard", "ui", 4),
     ("clipboard::capture", "clipboard", 2),
     ("clipboard::capture", "clipboard::store", 1),
     ("clipboard::capture", "log", 5),
     ("clipboard::capture", "settings", 1),
-    ("dictation", "spotlight", 1),
     ("dictation::mic", "dictation::wav", 1),
     ("dictation::mic", "log", 3),
     ("dictation::session", "ui", 12),

@@ -190,7 +190,7 @@ impl Copied {
     }
 }
 
-/// The clipboard history's rules.
+/// The copies' rules.
 pub struct Copies;
 
 pub type Store = Collection<Copies>;
@@ -198,7 +198,7 @@ pub type Store = Collection<Copies>;
 impl Policy for Copies {
     type Record = Entry;
 
-    const NAMES: Names = Names { one: "copy", all: "the clipboard history" };
+    const NAMES: Names = Names { one: "copy", all: "the copies" };
     const FILES: &'static [&'static str] = &["txt", "html", "rtf", "png", "view.png", "icon.png"];
 
     fn stays(&self, e: &Entry) -> bool {
@@ -844,7 +844,7 @@ pub(crate) mod tests {
             fs::write(list(&t.0), bad).unwrap();
             assert!(add(&mut s, text("new"), "X", 1).is_err() && edit(&mut s, Edit::Clear, "").is_err());
             assert_eq!((fs::read(list(&t.0)).unwrap(), s.entries()), (bad.to_vec(), &before[..]));
-            assert!(open(&t.0).is_err() && read(&t.0).unwrap_err().starts_with("Could not read the clipboard history"));
+            assert!(open(&t.0).is_err() && read(&t.0).unwrap_err().starts_with("Could not read the copies"));
         }
         assert!(file(&t.0, &before[0].id, "txt").exists());
     }

@@ -778,7 +778,7 @@ impl Bar {
     /// as it gets, so going through files doesn't change it.
     pub(crate) fn size(&self) -> (f32, f32) {
         if self.panel {
-            return (chrome::WIDTH, chrome::HEIGHT); // as the histories
+            return (chrome::WIDTH, chrome::HEIGHT); // as the History
         }
         // An open menu has to fit: it can't leave the window.
         (WIDTH, height(self.rows(), self.has_footer()).max(self.list.menu_height()))
