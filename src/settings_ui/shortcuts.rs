@@ -125,15 +125,11 @@ fn items_of(commands: &Registry, s: &Settings, item: &ItemRef) -> Vec<ItemRef> {
     [item.clone()].into_iter().chain(other).collect()
 }
 
-/// Gives them all the shortcut. Returns what lost it, by its name once.
+/// Gives them all the shortcut. Returns what lost it.
 fn bind(s: &mut Settings, h: Hotkey, items: Vec<ItemRef>) -> Result<Vec<ItemRef>, String> {
-    let mut taken: Vec<ItemRef> = Vec::new();
+    let mut taken = Vec::new();
     for item in items {
-        for lost in s.bind(h, item)? {
-            if !taken.iter().any(|t| t.title == lost.title) {
-                taken.push(lost);
-            }
-        }
+        taken.extend(s.bind(h, item)?);
     }
     Ok(taken)
 }

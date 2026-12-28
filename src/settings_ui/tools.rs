@@ -36,7 +36,7 @@ pub fn history(cx: &App) -> SettingPage {
     let clear = SettingItem::render(|_, _, _| {
         button_row(Button::new("clear-history").outline().label("Clear history…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
-                dialog.confirm().title("Clear the history?").description(CLEARS).ok_text("Clear").on_ok(|_, window, cx| {
+                dialog.confirm().title("Clear the History?").description(CLEARS).ok_text("Clear").on_ok(|_, window, cx| {
                     // The same for both, if the tray is gone.
                     let mut problems = clear_history();
                     problems.dedup();

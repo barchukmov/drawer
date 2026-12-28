@@ -13,6 +13,7 @@ use crate::clipboard::store::Copied;
 use crate::collections::{Change, Outcome, Policy as _, Refusal, Reply, Worker};
 use crate::core::content::file_name;
 use crate::core::refs::ItemRef;
+use crate::core::registry::{self, Registry};
 use crate::saved_texts::store::{self, Name, Saved, SavedId, SavedItem, Store, What};
 use crate::saved_texts::{self, Now};
 use crate::spotlight::bias::{self, Bias};
@@ -496,10 +497,15 @@ fn own_name(new: &Copied) -> String {
 
 // ------------------------------------------------- what points at one ----
 
-/// The bias list with the saved items as they're called now: it has the names
-/// from when something was said of them. Only to show and to match, not to save.
+/// The bias list with the saved items and the commands as they're called now: it
+/// has the names from when something was said of them. Only to show and to
+/// match, not to save.
 pub fn titled(b: &Bias, now: &Now) -> Bias {
-    b.titled(|item| (item.source == SAVED).then(|| now.of_ref(&item.id).map(SavedItem::item_ref)).flatten())
+    titled_with(registry::shared(), b, now)
+}
+
+fn titled_with(commands: &Registry, b: &Bias, now: &Now) -> Bias {
+    b.titled(|item| if item.source == SAVED { now.of_ref(&item.id).map(SavedItem::item_ref) } else { commands.find(&item.id).map(|c| c.item()).filter(|i| i.source == item.source) })
 }
 
 /// Whether the item is still there. A new pin or nickname for a saved item that
@@ -709,6 +715,17 @@ mod tests {
         })
         .unwrap();
         assert!(dir.load().pinned.is_empty() && dir.load().nicks.is_empty());
+    }
+
+    /// The History was two windows, each with its name on an action.
+    #[test]
+    fn a_pinned_action_goes_by_its_title_now() {
+        let r = Registry::default();
+        crate::actions::register(&r);
+        let item = |id: &str, title: &str| ItemRef { source: "actions".into(), id: id.into(), title: title.into() };
+        let b = Bias { pinned: vec![item("action:clipboard", "Clipboard history"), item("action:gone", "Gone")], ..Bias::default() };
+        let now = crate::saved_texts::tests::now_with(&[]);
+        assert_eq!(titled_with(&r, &b, &now).pinned, [item("action:clipboard", "History"), item("action:gone", "Gone")]);
     }
 
     // ---------------------------------------------------------- a row ----

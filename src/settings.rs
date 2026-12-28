@@ -845,13 +845,17 @@ pub(crate) fn to_text(s: &Settings) -> String {
     text
 }
 
-/// "Pin", or "Pin, Keep and Play the recording".
+/// "Pin", or "Pin, Keep and Play the recording". Each name once: Keep is one
+/// thing to the user, and two commands.
 pub fn titles(items: &[ItemRef]) -> String {
-    let (last, others) = items.split_last().map_or(("", items), |(last, others)| (last.title.as_str(), others));
-    if others.is_empty() {
-        return last.into();
+    let mut names: Vec<&str> = Vec::new();
+    for i in items {
+        if !names.contains(&i.title.as_str()) {
+            names.push(&i.title);
+        }
     }
-    format!("{} and {last}", others.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "))
+    let last = names.pop().unwrap_or_default();
+    if names.is_empty() { last.into() } else { format!("{} and {last}", names.join(", ")) }
 }
 
 /// "Ctrl+Shift+F10"

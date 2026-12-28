@@ -163,8 +163,7 @@ const LAYERS: &[(&str, Layer)] = &[
 /// - None fails: delete the entry.
 #[rustfmt::skip]
 const ALLOWED: &[(&str, &str, usize)] = &[
-    ("actions", "clipboard", 1),
-    ("actions", "dictation", 2),
+    ("actions", "dictation", 1),
     ("actions", "icons", 1),
     ("actions", "jobs", 10),
     ("actions", "main", 2),
