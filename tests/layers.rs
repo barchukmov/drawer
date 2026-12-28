@@ -108,7 +108,6 @@ const LAYERS: &[(&str, Layer)] = &[
     ("cleanup", Features),
     ("convert", Features),
     ("converting", Features),
-    ("layout", Features),
     ("media", Features),
     ("ocr", Features),
     ("patterns", Features),
@@ -165,9 +164,9 @@ const LAYERS: &[(&str, Layer)] = &[
 const ALLOWED: &[(&str, &str, usize)] = &[
     ("actions", "clipboard", 1),
     ("actions", "dictation", 2),
+    ("actions", "features::layout", 2),
     ("actions", "icons", 1),
     ("actions", "jobs", 10),
-    ("actions", "layout", 2),
     ("actions", "spotlight", 1),
     ("clip", "log", 3),
     ("clipboard", "jobs", 1),

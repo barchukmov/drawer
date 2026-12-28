@@ -21,7 +21,6 @@ mod http;
 mod icons;
 mod jobs;
 mod keys;
-mod layout;
 mod log;
 mod media;
 mod ocr;
@@ -48,6 +47,7 @@ mod zoom;
 
 use base::messages::{self, to_tray, SendResult, ToTray};
 use core::registry::{self, Registry};
+use features::layout;
 
 // Settings' picker knows it by the crate's root, where it used to be. New code
 // names its own module.
