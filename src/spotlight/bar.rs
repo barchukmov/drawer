@@ -19,6 +19,7 @@ use crate::jobs::record_pick;
 use crate::settings::{describe, Hotkey};
 use super::item::Item;
 use super::keys;
+use crate::ui::list::{Change, List, Owner, Policy};
 use super::names::NameBox;
 use super::offers::{self, name_box, saved, saved_now, still_there, Target};
 use super::rank::{Ranker, Relevance};
@@ -27,7 +28,7 @@ use super::sources::actions::OPEN;
 use super::view::Views;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _,
-    input::{InputEvent, InputState},
+
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -42,8 +43,6 @@ pub(crate) const WIDTH: f32 = 680.;
 const SETTLE: Duration = Duration::from_millis(120);
 /// Rows shown before the list scrolls.
 const MAX_ROWS: usize = 8;
-const MENU_W: f32 = 240.;
-const MENU_ROW: f32 = 30.;
 /// Group name of a result row, so its buttons can show on hover.
 const ROW_GROUP: &str = "result-row";
 
@@ -69,16 +68,6 @@ fn dragged(item: &Item) -> Vec<std::path::PathBuf> {
     }
 }
 
-/// A row's menu, while it's open.
-struct Menu {
-    /// The item it's about, and the bias its entries are named after.
-    target: Target,
-    offers: Vec<Offer>,
-    at: Point<Pixels>,
-    /// The entry the arrow keys are on.
-    on: Option<usize>,
-}
-
 /// A nickname being typed.
 struct Naming {
     name: NameBox,
@@ -87,19 +76,13 @@ struct Naming {
 }
 
 pub(crate) struct Bar {
-    input: Entity<InputState>,
+    list: List<Item, Target>,
     ranker: Arc<dyn Ranker>,
     views: Views,
     /// Those of the last search: they opened, and offer what can be done with,
     /// the results.
     sources: Vec<Arc<dyn Source>>,
-    items: Vec<Item>,
     errors: Vec<String>,
-    selected: usize,
-    /// The user moved the selection (keys, click, a row's button) since the
-    /// query last changed. Until then it stays on the top result as later
-    /// results merge in; after, it follows the item they picked.
-    moved: bool,
     /// The query the shown results are for.
     shown_for: String,
     /// Some sources haven't answered yet.
@@ -113,7 +96,6 @@ pub(crate) struct Bar {
     _search: Option<Task<()>>,
     /// An item is being opened on a launch thread.
     launching: bool,
-    scroll: ScrollHandle,
     /// The panel beside the results, when it's open.
     preview: Option<Preview>,
     /// Plays the preview, if it's a video or sound.
@@ -124,7 +106,6 @@ pub(crate) struct Bar {
     /// The file being read for it.
     looking: Option<preview::Key>,
     _look: Option<Task<()>>,
-    menu: Option<Menu>,
     naming: Option<Naming>,
     /// The bias the rows were last drawn with.
     shown: Arc<Bias>,
@@ -142,10 +123,6 @@ pub(crate) struct Bar {
     left: Option<Recall>,
     /// Where the mouse was last seen over a result.
     pointer: Option<Point<Pixels>>,
-    /// The item the mouse went to last (its id), if the selection hasn't
-    /// moved since: the preview is of this one.
-    hovered: Option<String>,
-    _subs: Vec<Subscription>,
 }
 
 /// A recent search in the box, recalled with Up.
@@ -160,33 +137,14 @@ struct Recall {
 
 impl Bar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps, files and folders"));
-        let subs = vec![
-            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::Change = ev {
-                    if this.naming.is_some() {
-                        cx.notify(); // typing a nickname, not a search
-                    } else {
-                        // Typed: browsing ends, and next time starts from the newest.
-                        let value = this.query(cx);
-                        if [&this.browsing, &this.left].iter().any(|r| r.as_ref().is_some_and(|r| r.text != value)) {
-                            (this.browsing, this.left) = (None, None);
-                        }
-                        this.query_changed(window, cx);
-                    }
-                }
-            }),
-        ];
-        input.update(cx, |s, cx| s.focus(window, cx));
+        let list = List::new(Policy::Follow, |i: &Item| &i.id, "Search apps, files and folders", window, cx);
+        list.focus(window, cx);
         let mut bar = Bar {
-            input,
+            list,
             ranker: Arc::new(Relevance),
             views: super::views::standard(),
             sources: Vec::new(),
-            items: Vec::new(),
             errors: Vec::new(),
-            selected: 0,
-            moved: false,
             shown_for: String::new(),
             pending: false,
             held: None,
@@ -194,13 +152,11 @@ impl Bar {
             cancel: Arc::new(AtomicBool::new(false)),
             _search: None,
             launching: false,
-            scroll: ScrollHandle::new(),
             preview: None,
             watch: cx.new(|_| Watch::new(false)),
             panel: false,
             looking: None,
             _look: None,
-            menu: None,
             naming: None,
             shown: bias::current(),
             recording: None,
@@ -210,8 +166,6 @@ impl Bar {
             browsing: None,
             left: None,
             pointer: None,
-            hovered: None,
-            _subs: subs,
         };
         bar.read_shortcuts();
         bar
@@ -220,34 +174,35 @@ impl Bar {
     /// The window opened in this mode, or switched to it.
     pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.browsing, self.left) = (None, None);
-        (self.pointer, self.hovered) = (None, None);
+        self.pointer = None;
+        self.list.hover(None);
         self.read_shortcuts();
-        self.input.update(cx, |s, cx| {
+        self.list.input.update(cx, |s, cx| {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
         self.look(true, cx); // it may have been edited since
         // So may the results: a saved item was renamed in Settings, say.
-        self.query_changed(window, cx);
+        self.search(window, cx);
         cx.notify();
     }
 
     /// The window closed, or switched to the other mode.
     pub(crate) fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = false;
-        self.hovered = None;
+        self.list.close_menu();
+        self.list.hover(None);
         (self.looking, self._look) = (None, None);
         self.set_preview(None, cx);
         cx.notify(); // narrow again, preview or not
         (self.browsing, self.left) = (None, None);
         self.launching = false;
-        self.menu = None;
         self.notice = None;
         self.enter = None;
         self.finish_recording(None, false, window, cx);
         self.errors.retain(|e| e != STILL_PAUSED); // not by the next time it opens
         if let Some(Naming { query, .. }) = self.naming.take() {
-            self.input.update(cx, |s, cx| s.set_value(query, window, cx));
+            self.list.input.update(cx, |s, cx| s.set_value(query, window, cx));
         }
     }
 
@@ -256,14 +211,14 @@ impl Bar {
     }
 
     fn query(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
+        self.list.query(cx)
     }
 
     /// Up and Down while browsing recent searches, or Up on the first result
     /// to start. Whether the key was taken.
     fn browse(&mut self, up: bool, ctrl: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(mut r) = self.browsing.clone() else {
-            if !up || ctrl || self.selected > 0 {
+            if !up || ctrl || self.list.index().unwrap_or(0) > 0 {
                 return false;
             }
             let recent = super::recent::list();
@@ -311,8 +266,8 @@ impl Bar {
     }
 
     fn set_query(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
-        self.query_changed(window, cx);
+        self.list.input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.search(window, cx);
     }
 
     /// The mouse went over a result: it's about the results now.
@@ -322,7 +277,7 @@ impl Bar {
         }
     }
 
-    fn query_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Stop the search in flight; its results would be stale.
         self.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -331,7 +286,7 @@ impl Bar {
         self.enter = None;
         let text = self.query(cx);
         if text != self.shown_for {
-            self.moved = false;
+            self.list.follow();
             self.notice = None;
         }
         if text.trim().is_empty() {
@@ -364,7 +319,7 @@ impl Bar {
         if p.replaces(&outcome) {
             self.held = None;
             self.show(query, outcome, !p.done, cx);
-            if p.done || engine::sure(&self.shown_for, &self.items) {
+            if p.done || engine::sure(&self.shown_for, self.list.all()) {
                 if let Some(command) = self.enter.take() {
                     self.act(&command, window, cx);
                 }
@@ -408,38 +363,18 @@ impl Bar {
         if !outcome.errors.is_empty() {
             crate::log!("spotlight: {} search errors", outcome.errors.len());
         }
-        // Later results for the same query: keep the selection on the item
-        // the user moved to; otherwise the top result stays selected.
-        let keep = (self.moved && query == self.shown_for).then(|| self.items.get(self.selected).map(|i| i.id.clone())).flatten();
-        if query != self.shown_for {
-            self.moved = false; // it was in the rows this replaces
-            self.hovered = None;
-        }
-        self.items = outcome.items;
+        let change = if query == self.shown_for { Change::Refresh } else { Change::Reset(None) };
+        self.list.replace(outcome.items, change);
         self.errors = outcome.errors.iter().map(|e| crate::base::redact::text(e)).collect();
         self.shown_for = query;
         self.pending = pending;
-        if self.menu.as_ref().is_some_and(|m| !self.items.iter().any(|i| i.id == m.target.item.id)) {
-            self.menu = None;
-        }
-        self.selected = keep.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
-        self.scroll.scroll_to_item(self.selected);
         self.look(false, cx);
         cx.notify();
     }
 
-    /// The mouse moved over a row.
-    fn hover(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.menu.is_none() && self.hovered.as_deref() != Some(id) {
-            self.hovered = Some(id.into());
-            self.look(false, cx);
-        }
-    }
-
     /// The item to preview: the one the mouse is on, else the selected one.
     fn looked_at(&self) -> Option<&Item> {
-        let hovered = self.hovered.as_ref().and_then(|id| self.items.iter().find(|i| i.id == *id));
-        hovered.or_else(|| self.items.get(self.selected))
+        self.list.hovered().and_then(|id| self.list.model.find(id)).or_else(|| self.list.current())
     }
 
     /// What's looked at may have changed: opens, changes or closes the preview.
@@ -449,7 +384,7 @@ impl Bar {
         let Some((key, size)) = hit.map(|h| (preview::key(h), h.size)) else {
             self.looking = None;
             self._look = None;
-            if self.items.is_empty() {
+            if self.list.all().is_empty() {
                 self.set_preview(None, cx);
             } else if self.preview.is_some() {
                 self._look = Some(cx.spawn(async move |this, cx| {
@@ -469,7 +404,7 @@ impl Bar {
         }
         self.looking = Some(key.clone());
         let open = self.panel;
-        let passing = self.hovered.is_some(); // the mouse, over rows on its way
+        let passing = self.list.hovered().is_some(); // the mouse, over rows on its way
         let svg = cx.svg_renderer();
         self._look = Some(cx.spawn(async move |this, cx| {
             if !open || passing {
@@ -511,20 +446,7 @@ impl Bar {
     }
 
     fn no_results(&self) -> bool {
-        self.items.is_empty() && self.errors.is_empty() && self.notice.is_none() && !self.pending && !self.shown_for.trim().is_empty()
-    }
-
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.items.is_empty() {
-            return;
-        }
-        self.selected = ix.min(self.items.len() - 1);
-        self.moved = true;
-        self.hovered = None;
-        self.enter = None;
-        self.scroll.scroll_to_item(self.selected);
-        self.look(false, cx);
-        cx.notify();
+        self.list.all().is_empty() && self.errors.is_empty() && self.notice.is_none() && !self.pending && !self.shown_for.trim().is_empty()
     }
 
     /// What can be done with it now.
@@ -535,7 +457,7 @@ impl Bar {
     /// A key, or a click that stands for one: does this to the selected result,
     /// as it's shown.
     fn act(&mut self, command: &Meta, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.items.get(self.selected).cloned() else { return };
+        let Some(item) = self.list.current().cloned() else { return };
         let target = Target::new(item, self.shown.clone());
         let offer = keys::by_key(&self.offers(&target), command);
         self.perform(offer, target, window, cx);
@@ -616,10 +538,7 @@ impl Bar {
     /// Orders the shown results again (after the bias changed), keeping the
     /// selection on the same item.
     fn rerank(&mut self, cx: &mut Context<Self>) {
-        let keep = self.items.get(self.selected).map(|i| i.id.clone());
-        self.ranker.rank(&self.shown_for, &mut self.items);
-        self.selected = keep.and_then(|id| self.items.iter().position(|i| i.id == id)).unwrap_or(0);
-        self.scroll.scroll_to_item(self.selected);
+        self.list.reorder(|items| self.ranker.rank(&self.shown_for, items));
         self.look(false, cx);
         cx.notify();
     }
@@ -627,9 +546,7 @@ impl Bar {
     /// What needs this window, or is done at once ([`Act::Host`]).
     fn host(&mut self, id: &str, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         let item = saved(&target.item);
-        if let Some(ix) = self.items.iter().position(|i| i.id == item.id) {
-            self.select(ix, cx);
-        }
+        self.select(&item.id, cx);
         if let Err(e) = still_there(&item, saved_now) {
             crate::log!("spotlight: a saved item isn't there any more");
             return self.show_error(e, cx);
@@ -672,7 +589,7 @@ impl Bar {
         };
         let current = name.nick().to_string();
         self.naming = Some(Naming { name, query: self.query(cx) });
-        self.input.update(cx, |s, cx| {
+        self.list.input.update(cx, |s, cx| {
             s.set_value(current, window, cx);
             s.focus(window, cx);
             s.select_all(window, cx);
@@ -736,7 +653,7 @@ impl Bar {
         // After the reload, so the tray registers the new set.
         mark_recording(super::find(), false);
         self.errors.extend(to_tray(&ToTray::PauseHotkeys(None)).or_warn(STILL_PAUSED));
-        self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.list.input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -757,7 +674,7 @@ impl Bar {
             })
         };
         let result = if save { name.save(&typed, save_it) } else { Ok(()) };
-        self.input.update(cx, |s, cx| s.set_value(query, window, cx));
+        self.list.input.update(cx, |s, cx| s.set_value(query, window, cx));
         match result {
             Ok(()) => {
                 self.shown = bias::current();
@@ -804,25 +721,7 @@ impl Bar {
             cx.stop_propagation();
             return;
         }
-        if let Some(menu) = &mut self.menu {
-            let n = menu.offers.len();
-            match ks.key.as_str() {
-                "down" => menu.on = Some(menu.on.map_or(0, |i| (i + 1) % n)),
-                "up" => menu.on = Some(menu.on.map_or(n - 1, |i| (i + n - 1) % n)),
-                "enter" => {
-                    if let Some(i) = menu.on {
-                        self.pick(i, window, cx);
-                    }
-                }
-                "escape" => self.menu = None,
-                _ => {
-                    // Its key, or typing on.
-                    self.close_menu(cx);
-                    return self.on_key(ks, window, cx);
-                }
-            }
-            cx.notify();
-            cx.stop_propagation();
+        if self.menu_key(&ks.key, window, cx) {
             return;
         }
         let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(Place::Search, h));
@@ -838,124 +737,20 @@ impl Bar {
             cx.stop_propagation();
             return;
         }
-        let handled = match ks.key.as_str() {
-            "down" => {
-                self.select(self.selected + 1, cx);
-                true
-            }
-            "up" => {
-                self.select(self.selected.saturating_sub(1), cx);
-                true
-            }
-            "pagedown" => {
-                self.select(self.selected + chrome::PAGE, cx);
-                true
-            }
-            "pageup" => {
-                self.select(self.selected.saturating_sub(chrome::PAGE), cx);
-                true
-            }
-            // Tab would take the focus out of the query box.
-            "tab" => true,
-            "escape" => {
-                (self.browsing, self.left) = (None, None);
-                // Like Spotlight: the first Esc clears, the next one closes.
-                if self.query(cx).is_empty() {
-                    super::hide();
-                } else {
-                    self.input.update(cx, |s, cx| s.set_value("", window, cx));
-                    self.query_changed(window, cx);
-                }
-                true
-            }
-            _ => false,
-        };
-        if handled {
-            cx.stop_propagation();
+        if ks.key == "tab" {
+            cx.stop_propagation(); // Keep focus in the query.
+            return;
         }
-    }
-
-    fn open_menu(&mut self, ix: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.select(ix, cx);
-        let Some(item) = self.items.get(ix).cloned() else { return };
-        // As it's drawn: the pin's button beside it says the same.
-        let target = Target::new(item, self.shown.clone());
-        let offers = self.offers(&target);
-        self.menu = (!offers.is_empty()).then_some(Menu { target, offers, at, on: None });
-        cx.notify();
-    }
-
-    fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
-            cx.notify();
+        if ks.key == "escape" {
+            (self.browsing, self.left) = (None, None);
         }
-    }
-
-    /// Does what the menu's entry `n` says, to the item it was opened for.
-    fn pick(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Menu { target, offers, .. }) = self.menu.take() else { return };
-        cx.notify();
-        let Some(shown) = offers.get(n) else { return };
-        let now = self.now(&target);
-        let offer = chosen(now.as_ref().map(|t| self.offers(t)), &target, shown);
-        self.perform(offer, now.unwrap_or(target), window, cx);
+        self.navigate(&ks.key, window, cx);
     }
 
     /// The same result as it is by now, with what the user saw of it.
     fn now(&self, target: &Target) -> Option<Target> {
-        let item = self.items.iter().find(|i| i.id == target.item.id && i.source == target.item.source)?;
+        let item = self.list.all().iter().find(|i| i.id == target.item.id && i.source == target.item.source)?;
         Some(Target { item: item.clone(), ..target.clone() })
-    }
-
-    /// The menu, over everything: a click elsewhere only closes it.
-    fn menu_layer(&self, menu: &Menu, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (muted, accent) = (theme.muted_foreground, theme.accent);
-        let entries: Vec<_> = menu
-            .offers
-            .iter()
-            .enumerate()
-            .map(|(n, offer)| {
-                h_flex()
-                    .id(("menu", n))
-                    .h(px(MENU_ROW))
-                    .px_2()
-                    .gap_2()
-                    .rounded(px(6.))
-                    .when(menu.on == Some(n), |d| d.bg(accent))
-                    .hover(move |s| s.bg(accent))
-                    .child(super::views::icon(crate::icons::bundled(&offer.meta.icon)).size(px(15.)).text_color(muted))
-                    .child(div().flex_1().child(offer.label().to_string()))
-                    .children(keys::hint(&offer.meta.id).map(|k| div().text_xs().text_color(muted).child(k)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(n, window, cx)))
-                    .into_any_element()
-            })
-            .collect();
-        let list = v_flex()
-            .w(px(MENU_W))
-            .p_1()
-            .text_sm()
-            .bg(theme.popover)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(8.))
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(entries);
-        let close = |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-            this.close_menu(cx);
-            cx.stop_propagation();
-        };
-        deferred(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(close))
-                .on_mouse_down(MouseButton::Right, cx.listener(close))
-                .child(anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(list)),
-        )
-        .with_priority(1)
     }
 
     /// At the end of a row: its shortcut if it has one, the pin, and the menu
@@ -965,6 +760,8 @@ impl Bar {
     fn bias_controls(&self, ix: usize, item: &Item, b: &Bias, selected: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
+        let pin_id = item.id.clone();
+        let menu_id = item.id.clone();
         let pinned = b.pin_index(&item.id).is_some();
         let bound = bindings::of(&self.bindings, &item.id).map(|b| b.hotkey);
         let button = |id: &'static str, icon: &'static str, on: bool, tip: String| {
@@ -985,73 +782,27 @@ impl Bar {
             .children(bound.map(|h| div().px_1p5().rounded(px(4.)).bg(cx.theme().secondary).text_xs().text_color(muted).child(describe(h))))
             .children(offers::pin_label(item, b).map(|label| {
                 button("pin", "pin", pinned, keys::tip(label, offers::PIN)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.select(ix, cx);
-                    this.click(offers::PIN, window, cx);
+                    if this.select(&pin_id, cx) {
+                        this.click(offers::PIN, window, cx);
+                    }
                     cx.stop_propagation();
                 }))
             }))
             .child(button("more", "ellipsis", false, "More".into()).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                this.open_menu(ix, ev.position(), cx);
+                this.open_menu(&menu_id, ev.position(), cx);
                 cx.stop_propagation();
             })))
     }
 
-    fn render_row(&self, ix: usize, item: &Item, b: &Bias, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let selected = ix == self.selected;
-        let controls = self.bias_controls(ix, item, b, selected, cx);
-        let content = self.views.get(item.kind).row(item, cx);
-        let id = item.id.clone();
-        chrome::row(selected, cx)
-            .id(ix)
-            .group(ROW_GROUP)
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                // Only if it moved: Windows says so, too, when the window changes under it.
-                if this.pointer.replace(ev.position).is_some_and(|p| p != ev.position) {
-                    this.stop_browsing();
-                    this.hover(&id, cx);
-                }
-            }))
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                if ev.click_count() > 1 {
-                    return; // a double-click opens once, too
-                }
-                this.select(ix, cx);
-                let m = ev.modifiers();
-                // As Ctrl+Enter and Ctrl+Shift+Enter.
-                let command = match (m.control, m.shift) {
-                    (true, true) => ADMIN,
-                    (true, false) => REVEAL,
-                    _ => OPEN,
-                };
-                this.click(command, window, cx);
-            }))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                // The query box keeps the focus: after a cancelled drag, typing goes on.
-                window.prevent_default();
-                let Some(item) = this.items.get(ix).cloned() else { return };
-                let this = cx.weak_entity();
-                crate::drag::press(ev.position, move || dragged(&item), move |e, cx| {
-                    crate::log!("spotlight: could not drag a result");
-                    let _ = this.update(cx, |this, cx| this.show_error(e, cx));
-                });
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                this.open_menu(ix, ev.position, cx);
-                cx.stop_propagation();
-            }))
-            .child(content)
-            .child(controls)
-    }
-
     /// Rows under the query box: the results, else "No results", else none.
     fn rows(&self) -> usize {
-        if self.no_results() { 1 } else { self.items.len() }
+        if self.no_results() { 1 } else { self.list.model.len() }
     }
 
     /// Whether the bottom line shows: under results for their keys, or when
     /// there's something to say or a name or shortcut being given.
     fn has_footer(&self) -> bool {
-        !self.items.is_empty() || !self.errors.is_empty() || self.notice.is_some() || self.naming.is_some() || self.recording.is_some()
+        !self.list.all().is_empty() || !self.errors.is_empty() || self.notice.is_some() || self.naming.is_some() || self.recording.is_some()
     }
 
     /// The window's size for what's shown. With a preview it's always as tall
@@ -1061,8 +812,7 @@ impl Bar {
             return (chrome::WIDTH, chrome::HEIGHT); // as the histories
         }
         // An open menu has to fit: it can't leave the window.
-        let menu = self.menu.as_ref().map_or(0., |m| m.offers.len() as f32 * MENU_ROW + 10. + 16.);
-        (WIDTH, height(self.rows(), self.has_footer()).max(menu))
+        (WIDTH, height(self.rows(), self.has_footer()).max(self.list.menu_height()))
     }
 
     fn preview_panel(&self, p: &Preview, cx: &App) -> impl IntoElement + use<> {
@@ -1098,11 +848,11 @@ impl Bar {
             vec![say("Enter saves · Esc cancels")]
         } else if self.recording.is_some() {
             vec![say("Press the keys · Backspace removes · Esc cancels")]
-        } else if self.items.is_empty() {
+        } else if self.list.all().is_empty() {
             vec![]
         } else {
             // Only what this result has.
-            let offers = self.items.get(self.selected).map_or(Vec::new(), |i| self.offers(&Target::new(i.clone(), self.shown.clone())));
+            let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&Target::new(i.clone(), self.shown.clone())));
             [(OPEN, "Open"), (REVEAL, "Show in folder"), (ADMIN, "As admin"), (offers::PIN, "Pin"), (offers::NICKNAME, "Nickname")]
                 .into_iter()
                 .filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id))
@@ -1114,15 +864,92 @@ impl Bar {
     }
 }
 
+impl Owner for Bar {
+    type Row = Item;
+    type Target = Target;
+
+    fn list(&mut self) -> &mut List<Item, Target> {
+        &mut self.list
+    }
+
+    fn query_changed(&mut self, _: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.naming.is_some() {
+            return cx.notify();
+        }
+        let value = self.query(cx);
+        if [&self.browsing, &self.left].iter().any(|r| r.as_ref().is_some_and(|r| r.text != value)) {
+            (self.browsing, self.left) = (None, None);
+        }
+        self.search(window, cx);
+    }
+
+    fn selected(&mut self, cx: &mut Context<Self>) {
+        self.enter = None;
+        self.look(false, cx);
+    }
+
+    fn menu(&self) -> Option<(Target, Vec<Offer>)> {
+        let target = Target::new(self.list.current()?.clone(), self.shown.clone());
+        let offers = self.offers(&target);
+        Some((target, offers))
+    }
+
+    fn pick(&mut self, target: Target, shown: &Offer, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.now(&target);
+        let offer = chosen(now.as_ref().map(|t| self.offers(t)), &target, shown);
+        self.perform(offer, now.unwrap_or(target), window, cx);
+    }
+
+    fn clicked(&mut self, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.click_count() > 1 {
+            return; // a double-click opens once, too
+        }
+        let m = ev.modifiers();
+        let command = match (m.control, m.shift) {
+            (true, true) => ADMIN,
+            (true, false) => REVEAL,
+            _ => OPEN,
+        };
+        self.click(command, window, cx);
+    }
+
+    fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.list.model.get(ix) else { return div().into_any_element() };
+        let controls = self.bias_controls(ix, item, &self.shown, self.list.index() == Some(ix), cx);
+        let content = self.views.get(item.kind).row(item, cx);
+        let id = item.id.clone();
+        let drag_id = id.clone();
+        row.group(ROW_GROUP)
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                // Windows says the mouse moved, too, when the window changed under it.
+                if this.pointer.replace(ev.position).is_some_and(|p| p != ev.position) {
+                    this.stop_browsing();
+                    if this.list.hover(Some(&id)) {
+                        this.look(false, cx);
+                    }
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                window.prevent_default(); // Keep the query focused after a cancelled drag.
+                let Some(item) = this.list.model.find(&drag_id).cloned() else { return };
+                let this = cx.weak_entity();
+                crate::drag::press(ev.position, move || dragged(&item), move |e, cx| {
+                    crate::log!("spotlight: could not drag a result");
+                    let _ = this.update(cx, |this, cx| this.show_error(e, cx));
+                });
+            }))
+            .child(content)
+            .child(controls)
+            .into_any_element()
+    }
+}
+
 impl Render for Bar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let b = bias::current();
-        self.shown = b.clone();
-        let rows: Vec<_> = self.items.iter().enumerate().map(|(ix, item)| self.render_row(ix, item, &b, cx).into_any_element()).collect();
-        let empty = self.no_results().then(|| chrome::message("search", "No results", cx));
-        let list = (self.panel || self.rows() > 0).then(|| div().id("results").size_full().py(px(LIST_PAD)).overflow_y_scroll().track_scroll(&self.scroll).children(empty).children(rows));
+        self.shown = bias::current();
+        let list = (self.panel || self.rows() > 0).then(|| self.list.view("results", "search", if self.no_results() { "No results" } else { "" }, cx));
         let footer = self.has_footer().then(|| self.footer(cx));
-        let menu = self.menu.as_ref().map(|m| self.menu_layer(m, cx));
+        let menu = self.list.menu_layer(cx);
         let theme = cx.theme();
         let chip = |text: String, bg: Hsla| div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(bg).text_sm().child(text).into_any_element();
         let (icon, extras) = match (&self.recording, &self.naming) {
@@ -1132,14 +959,14 @@ impl Render for Bar {
         };
         chrome::frame(cx)
             .track_focus(&self.focus)
-            .child(chrome::header(icon, &self.input, extras, cx))
+            .child(chrome::header(icon, &self.list.input, extras, cx))
             .when_some(list, |d, list| {
                 let side = match &self.preview {
                     Some(p) => Some(self.preview_panel(p, cx).into_any_element()),
                     // Nothing to preview: what it is, at least.
                     None => self.looked_at().map(|i| h_flex().size_full().p_8().items_center().child(self.views.get(i.kind).row(i, cx)).into_any_element()),
                 };
-                d.child(chrome::line(cx)).child(if self.panel { chrome::body(list.into_any_element(), side, cx) } else { div().flex_1().min_h_0().child(list) })
+                d.child(chrome::line(cx)).child(if self.panel { chrome::body(list, side, cx) } else { div().flex_1().min_h_0().child(list) })
             })
             .when_some(footer, |d, footer| d.child(chrome::line(cx)).child(footer))
             .children(menu)
