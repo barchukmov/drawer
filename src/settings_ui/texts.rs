@@ -220,6 +220,7 @@ impl Boxes {
         change_item(&InFile, old, Some(name), || {
             let Some(name) = commit(cx, |s| texts::rename(s, old, name)) else { return false };
             keys(|k| k.renamed(old, &name));
+            super::search::item_changed(&texts::item_id(old), Some(texts::item(&name)), cx);
             *self.saved.borrow_mut() = Some(name);
             true
         })
@@ -482,6 +483,7 @@ fn text_row(i: usize, t: &SavedText, bias: &Bias) -> SettingItem {
                 let Some(copy) = commit(cx, |s| Ok(texts::remove(s, &gone))) else { return false };
                 texts::discard(copy);
                 keys(|k| k.removed(&gone));
+                super::search::item_changed(&texts::item_id(&gone), None, cx);
                 true
             });
             if let Err(e) = removed {
@@ -589,7 +591,7 @@ mod tests {
             let saved_texts = vec![SavedText::plain("m", "x"), SavedText::plain("other", "y")];
             let list = Flaky::default();
             list.bias.borrow_mut().set_pinned(item("m"), true);
-            list.bias.borrow_mut().set_nick("n", item("m")).unwrap();
+            crate::spotlight::names::add_in(&mut list.bias.borrow_mut(), &item("m"), "n").unwrap();
             World { settings: Settings { saved_texts, ..Settings::default() }, list, read_only: None }
         }
 

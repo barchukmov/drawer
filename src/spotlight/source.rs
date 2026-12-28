@@ -2,8 +2,15 @@
 
 use crate::platform::shell::LaunchOutcome;
 use super::item::{Item, Query};
-use crate::core::commands::Offer;
+use super::sources::actions::OPEN;
+use crate::core::commands::{Act, Offer};
+use crate::core::registry::Registry;
 use std::sync::atomic::AtomicBool;
+
+/// The commands of the search bar that a source does (`spotlight::offers`), and
+/// `OPEN`.
+pub const REVEAL: &str = "search:reveal";
+pub const ADMIN: &str = "search:admin";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Activation {
@@ -13,6 +20,29 @@ pub enum Activation {
     Reveal,
     /// Ctrl+Shift+Enter: open it as administrator (where that means anything).
     Admin,
+}
+
+impl Activation {
+    /// The command that does this.
+    pub fn id(self) -> &'static str {
+        match self {
+            Activation::Open => OPEN,
+            Activation::Reveal => REVEAL,
+            Activation::Admin => ADMIN,
+        }
+    }
+}
+
+/// The offers of an item that can be opened in these `ways`.
+pub fn opens(commands: &Registry, ways: &[Activation], act: impl Fn(Activation) -> Act) -> Vec<Offer> {
+    ways.iter().filter_map(|&how| Some(Offer { meta: commands.find(how.id())?.meta, label: None, act: act(how) })).collect()
+}
+
+/// Whether Windows can run this as administrator, by its name: a program, a
+/// console or a script it has that for. Of a shortcut only opening it tells.
+pub fn elevates(path: &str) -> bool {
+    let ext = path.rsplit(['\\', '/']).next().and_then(|name| name.rsplit_once('.')).map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase());
+    matches!(ext.as_str(), "exe" | "bat" | "cmd" | "msc" | "cpl" | "lnk")
 }
 
 pub trait Source: Send + Sync {
@@ -42,9 +72,8 @@ pub trait Source: Send + Sync {
     /// What can be done with one of this source's items, for a menu and a key
     /// alike: only what makes sense for it, and it's instant, never reading the
     /// disk (`core::commands`). `query`: the search it was found with, for the
-    /// tray to count what it launches by. None by default: until a source says,
-    /// `activate` is all there is.
-    #[allow(dead_code)] // until the bar's menu and keys go by them
+    /// tray to count what it launches by. None by default: a source that has its
+    /// items opened by another needs none.
     fn offers(&self, _item: &Item, _query: &str) -> Vec<Offer> {
         Vec::new()
     }

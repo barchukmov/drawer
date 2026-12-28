@@ -102,8 +102,9 @@ pub fn asked(tray: HWND, what: Do, id: String) -> bool {
 
 fn text_of(s: &Store, id: &str, raw: bool) -> Result<String, Refusal> {
     let e = s.get(id).ok_or(Refusal::Missing)?;
-    let text = if raw || e.text.is_empty() { &e.raw } else { &e.text };
-    if text.is_empty() { Err("There's no text to copy.".into()) } else { Ok(text.clone()) }
+    // As the window offers it (`window::best`): blank is none.
+    let text = if raw || e.text.trim().is_empty() { &e.raw } else { &e.text };
+    if text.trim().is_empty() { Err("There's no text to copy.".into()) } else { Ok(text.clone()) }
 }
 
 /// The action: starts recording, or stops and turns it into text.

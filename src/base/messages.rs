@@ -86,7 +86,9 @@ pub enum ClipboardVerb {
     CopyPlain,
     /// The text in an image goes to the clipboard.
     ReadImage,
+    /// Each says what the user wants: what they saw may not be what is by now.
     Pin,
+    Unpin,
     Remove,
     Clear,
     /// CopyQ's history comes in.
@@ -316,7 +318,7 @@ mod tests {
         all.extend([None, Some(Recorder::Settings), Some(Recorder::Search)].map(ToTray::PauseHotkeys));
         all.extend([None, Some(true), Some(false)].map(|expect_capture| ToTray::SettingsChanged { expect_capture }));
         use ClipboardVerb as C;
-        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard { what, id: "1-1".into() }));
+        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard { what, id: "1-1".into() }));
         use DictationVerb as D;
         all.extend([D::Copy, D::CopyRaw, D::Again, D::Remove, D::Clear].map(|what| ToTray::Dictation { what, id: "1-1".into() }));
         all

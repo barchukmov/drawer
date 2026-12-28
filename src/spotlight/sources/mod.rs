@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// The sources for the current settings.
 pub fn all(s: &Settings) -> Vec<Arc<dyn Source>> {
     let commands = registry::shared();
-    let real: Vec<Arc<dyn Source>> = vec![Arc::new(patterns::Patterns(commands)), Arc::new(texts::Texts(s.saved_texts.clone())), Arc::new(actions::Actions(commands)), Arc::new(apps::Apps::new()), Arc::new(everything::Everything::new(&crate::programs::everything_path(s).to_string_lossy()))];
+    let real: Vec<Arc<dyn Source>> = vec![Arc::new(patterns::Patterns(commands)), Arc::new(texts::Texts(s.saved_texts.clone(), commands)), Arc::new(actions::Actions(commands)), Arc::new(apps::Apps(commands)), Arc::new(everything::Everything::new(&crate::programs::everything_path(s).to_string_lossy(), commands))];
     // Pinned and nicknamed items, straight from the bias list.
     let mut all: Vec<Arc<dyn Source>> = vec![Arc::new(pinned::Pinned::new(real.clone()))];
     all.extend(real);

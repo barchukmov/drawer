@@ -4,39 +4,68 @@ use super::item::Item;
 use super::sources::actions::ActionHit;
 use super::sources::apps::AppHit;
 use super::sources::everything::FileHit;
+use crate::clipboard::Do;
 use crate::core::content::web_address;
 use crate::saved_texts;
-use std::io::Read as _;
-use std::path::Path;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
 
 /// Internet shortcuts are a few lines; some carry more besides.
 const MOST: u64 = 64 * 1024;
 
-/// Reads the file of an internet shortcut: only when it's asked for.
-pub fn url_of(item: &Item) -> Option<String> {
-    if item.source == saved_texts::SOURCE {
-        return web(&saved_texts::link(&item.id)?);
-    }
+/// Where a result's address is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Address {
+    Known(String),
+    /// In a saved item, by its name. It may be a key, so nobody but the tray
+    /// gets to see it, and it stays out of the clipboard history.
+    Saved(String),
+    /// In an internet shortcut, if it's a web page's.
+    InFile(PathBuf),
+}
+
+/// By what's loaded and the file's name: whether an internet shortcut has one
+/// shows when it's copied.
+pub fn of(item: &Item) -> Option<Address> {
     if let Some(hit) = item.data::<ActionHit>() {
-        return web(hit.text.as_deref()?);
+        let url = web(hit.text.as_deref()?)?;
+        return Some(match item.source {
+            saved_texts::SOURCE => Address::Saved(saved_texts::name_of(&item.id)?.into()),
+            _ => Address::Known(url),
+        });
     }
     if let Some(hit) = item.data::<FileHit>() {
-        return if hit.is_dir { None } else { of_file(&hit.path) };
+        let shortcut = !hit.is_dir && hit.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("url"));
+        return shortcut.then(|| Address::InFile(hit.path.clone()));
     }
-    web(item.data::<AppHit>()?.target.as_deref()?)
+    web(item.data::<AppHit>()?.target.as_deref()?).map(Address::Known)
+}
+
+/// How a file's start is read: the disk, or a test's.
+pub type Read = fn(&Path) -> io::Result<Vec<u8>>;
+
+pub fn from_disk(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MOST).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+impl Address {
+    /// What to ask the tray for, to copy it. `title`: the item's.
+    pub fn copying(&self, title: &str, read: Read) -> Result<(Do, String), String> {
+        match self {
+            Address::Known(url) => Ok((Do::CopyUrl, url.clone())),
+            Address::Saved(name) => Ok((Do::CopySaved, name.clone())),
+            Address::InFile(path) => {
+                let bytes = read(path).map_err(|e| format!("Could not read {title}: {e}"))?;
+                Ok((Do::CopyUrl, in_shortcut(&bytes).ok_or_else(|| format!("{title} has no URL."))?))
+            }
+        }
+    }
 }
 
 fn web(text: &str) -> Option<String> {
     web_address(text).map(Into::into)
-}
-
-fn of_file(path: &Path) -> Option<String> {
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("url")) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(MOST).read_to_end(&mut bytes).ok()?;
-    in_shortcut(&bytes)
 }
 
 /// The URL= line of an internet shortcut's [InternetShortcut] part.
@@ -80,28 +109,44 @@ mod tests {
 
     #[test]
     fn of_items() {
+        let known = |url: &str| Some(Address::Known(url.into()));
         let app = |target: Option<&str>| {
             let hit = AppHit { parsing: "x".into(), target: target.map(Into::into), package_dir: None, store: false, icon: None };
-            url_of(&Item::new("apps", "app", "x".into(), "X".into(), String::new(), 0, Arc::new(hit)))
+            of(&Item::new("apps", "app", "x".into(), "X".into(), String::new(), 0, Arc::new(hit)))
         };
-        assert_eq!(app(Some("https://example.com/")), Some("https://example.com/".into()));
+        assert_eq!(app(Some("https://example.com/")), known("https://example.com/"));
         assert_eq!((app(Some("steam://rungameid/1")), app(Some(r"C:\x.exe")), app(None)), (None, None, None));
 
-        let action = |text: Option<&str>| {
+        let action = |source, id: &str, text: Option<&str>| {
             let hit = ActionHit { icon: "x".into(), text: text.map(Into::into) };
-            url_of(&Item::new("patterns", "action", "pattern:x:y".into(), "X".into(), String::new(), 0, Arc::new(hit)))
+            of(&Item::new(source, "action", id.into(), "X".into(), String::new(), 0, Arc::new(hit)))
         };
-        assert_eq!((action(Some("https://example.com/")), action(Some("me@example.com")), action(None)), (Some("https://example.com/".into()), None, None));
+        let pattern = |text| action("patterns", "pattern:x:y", text);
+        assert_eq!((pattern(Some("https://example.com/")), pattern(Some("me@example.com")), pattern(None)), (known("https://example.com/"), None, None));
+        // Of a saved one, only its name goes on.
+        assert_eq!(action("texts", "text:Key", Some("https://example.com/?key=1")), Some(Address::Saved("Key".into())));
 
-        let dir = std::env::temp_dir().join(format!("drawer-links-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str| {
-            let path = dir.join(name);
-            std::fs::write(&path, "[InternetShortcut]\r\nURL=https://example.com/\r\n").unwrap();
-            let id = path.display().to_string();
-            url_of(&Item::new("everything", "file", id, name.into(), String::new(), 0, Arc::new(FileHit { path, is_dir: false, size: None, modified: None })))
-        };
-        assert_eq!((file("Example.URL"), file("example.txt")), (Some("https://example.com/".into()), None));
-        std::fs::remove_dir_all(&dir).unwrap();
+        let file = |path: &str, is_dir| of(&Item::new("everything", "file", path.into(), "x".into(), String::new(), 0, Arc::new(FileHit { path: path.into(), is_dir, size: None, modified: None })));
+        assert_eq!(file(r"C:\Example.URL", false), Some(Address::InFile(r"C:\Example.URL".into())));
+        assert_eq!((file(r"C:\example.txt", false), file(r"C:\folder.url", true)), (None, None));
+    }
+
+    #[test]
+    fn a_file_is_read_when_it_is_copied() {
+        let copying = |at: Address, read| at.copying("Example", read);
+        let file = || Address::InFile("x.url".into());
+        assert_eq!(copying(file(), |_| Ok(b"[InternetShortcut]\nURL=https://example.com/\n".to_vec())), Ok((Do::CopyUrl, "https://example.com/".into())));
+        assert_eq!(copying(file(), |_| Ok(b"[InternetShortcut]\nURL=steam://run/1\n".to_vec())), Err("Example has no URL.".into()));
+        // Not the same as having none.
+        assert!(copying(file(), |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err().starts_with("Could not read Example"));
+        let no: Read = |_| panic!("read");
+        assert_eq!(copying(Address::Known("https://a.b".into()), no), Ok((Do::CopyUrl, "https://a.b".into())));
+        assert_eq!(copying(Address::Saved("Key".into()), no), Ok((Do::CopySaved, "Key".into())));
+
+        let path = std::env::temp_dir().join(format!("drawer-links-test-{}.url", std::process::id()));
+        std::fs::write(&path, vec![b'x'; MOST as usize + 9]).unwrap();
+        let read = from_disk(&path).unwrap().len();
+        std::fs::remove_file(&path).unwrap();
+        assert!(read == MOST as usize && from_disk(&path).is_err());
     }
 }

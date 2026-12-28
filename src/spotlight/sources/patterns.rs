@@ -79,6 +79,6 @@ mod tests {
         for how in [Activation::Reveal, Activation::Admin] {
             assert!(matches!(Patterns(&r).activate(it, how), LaunchOutcome::Failed(_)));
         }
-        assert!(crate::spotlight::links::url_of(it).is_some());
+        assert!(crate::spotlight::links::of(it).is_some());
     }
 }

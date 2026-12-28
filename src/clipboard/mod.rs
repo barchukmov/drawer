@@ -103,6 +103,7 @@ pub fn ask(what: Do, id: &str) -> Result<(), String> {
 pub fn asked(tray: HWND, what: Do, id: String) -> bool {
     let edit = match what {
         Do::Pin => Edit::Pin,
+        Do::Unpin => Edit::Unpin,
         Do::Remove => Edit::Remove,
         Do::Clear => Edit::Clear,
         _ => {
@@ -142,7 +143,7 @@ fn valid(what: &Do, id: &str, saved: &[SavedText]) -> bool {
         Do::Copy | Do::CopyPlain | Do::ReadImage => is_id(id),
         Do::Step(step) => step_of(step).is_ok() && is_id(id),
         Do::StepSaved(step) => step_of(step).is_ok() && is_saved(),
-        Do::Pin | Do::Remove | Do::Clear => false,
+        Do::Pin | Do::Unpin | Do::Remove | Do::Clear => false,
     }
 }
 
@@ -176,7 +177,7 @@ pub fn run(hwnd: HWND, Request { what, id, since }: Request) -> Result<(), Probl
     let say = |stage: Stage| ui::progress(stage.says());
     let notice = match what {
         Do::ImportCopyq => return import_copyq().map_err(Into::into),
-        Do::Pin | Do::Remove | Do::Clear => return Err("That can't be done now.".into()), // the worker's
+        Do::Pin | Do::Unpin | Do::Remove | Do::Clear => return Err("That can't be done now.".into()), // the worker's
         Do::Copy | Do::CopyPlain | Do::ReadImage => copy(hwnd, what, id, since)?,
         Do::CopyUrl => copy_url(hwnd, &id, since)?,
         Do::CopySaved => Some(copy_saved(hwnd, &saved(&id)?, since)?),
@@ -336,7 +337,7 @@ mod tests {
         }
         assert!(!valid(&Do::Step(steps::CLEAN.into()), "Address", &saved) && !valid(&Do::StepSaved(steps::CLEAN.into()), "1-1", &saved));
         // No history is open here: all of these need it.
-        for (what, id) in [(Do::Clear, ""), (Do::Pin, "1-1"), (Do::Remove, "1-1"), (Do::Copy, "1-1"), (Do::Step(steps::CLEAN.into()), "1-1"), (Do::ImportCopyq, "")] {
+        for (what, id) in [(Do::Clear, ""), (Do::Pin, "1-1"), (Do::Unpin, "1-1"), (Do::Remove, "1-1"), (Do::Copy, "1-1"), (Do::Step(steps::CLEAN.into()), "1-1"), (Do::ImportCopyq, "")] {
             assert!(!asked(std::ptr::null_mut(), what, id.into()));
         }
     }

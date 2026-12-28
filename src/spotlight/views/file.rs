@@ -1,7 +1,7 @@
 //! Files and folders: an icon by type (images: the picture), name over folder, a file's size.
 
 use crate::spotlight::item::Item;
-use crate::spotlight::keys::{self, Command};
+use crate::spotlight::keys;
 use crate::spotlight::sources::everything::FileHit;
 use crate::spotlight::view::ItemView;
 use gpui_kit::component::{h_flex, ActiveTheme as _};
@@ -76,8 +76,8 @@ pub fn ago(t: SystemTime) -> String {
 }
 
 /// The keys for a command, if it has any.
-pub(crate) fn key_hint(command: Command, what: &'static str, cx: &App) -> Option<Div> {
-    let keys = keys::hint(command)?;
+pub(crate) fn key_hint(id: &str, what: &'static str, cx: &App) -> Option<Div> {
+    let keys = keys::hint(id)?;
     let keys = div().px_1().rounded(px(4.)).bg(cx.theme().muted).text_color(cx.theme().foreground).child(keys);
     Some(h_flex().gap_1().child(keys).child(what))
 }

@@ -188,9 +188,11 @@ fn reset_at(path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(backup)
 }
 
-/// Times this item was picked at all.
-pub fn total(id: &str) -> u32 {
-    with(|c| *c.by_item.get(id).unwrap_or(&0))
+/// Whether this item was ever picked, as of the last ranking: it's asked for
+/// each time something is drawn, so it never reads the file.
+pub fn picked(id: &str) -> bool {
+    let cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache.as_ref().is_some_and(|s| s.c.by_item.get(id).is_some_and(|n| *n > 0))
 }
 
 fn serialize(c: &mut Counts) -> String {

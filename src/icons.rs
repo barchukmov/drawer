@@ -30,6 +30,7 @@ gpui_kit::assets::icon_assets!(
         FolderHeart,
         Pin,
         RotateCcw,
+        Shield,
         ListOrdered,
         Tag,
         // clipboard history
