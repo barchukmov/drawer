@@ -1,13 +1,36 @@
 //! Downloads a YouTube video with yt-dlp, into Downloads.
-
-use crate::tasks::{Finished, Task};
+//!
+//! A stopped or failed download stays resumable. Leave .part files, fragments
+//! and intermediate streams to yt-dlp on the next attempt. Drawer never
+//! removes a file on cancellation, even if it saw its name on stdout. It
+//! could have been there before the task, or finished just as Cancel arrived.
+    #[test]
+    fn uses_the_configured_tools_and_resumable_output() {
+        let node = Path::new(r"C:\JS Tools\node.exe");
+        for runtime in [None, Some(node)] {
+            let run = command(Path::new("yt-dlp.exe"), Path::new("media tools/ffmpeg.exe"), runtime, Path::new("downloads"), "link");
+            let args: Vec<_> = run.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert!(args.ends_with(&["--", "link"]));
+            for option in ["--ignore-config", "--no-playlist", "--part", "--continue", "--no-overwrites", "--no-post-overwrites"] {
+                assert!(args.contains(&option));
+            }
+            for options in [&BEST[..], &LINES, &["--merge-output-format", "mp4", "--remux-video", "mp4"],
+                &["--ffmpeg-location", "media tools/ffmpeg.exe", "-P", "downloads", "-o", "%(title).150B [%(id)s].%(ext)s"]] {
+                assert!(args.windows(options.len()).any(|w| w == options));
+            }
+            let js = args.windows(2).find(|w| w[0] == "--js-runtimes").map(|w| w[1]);
+            assert_eq!(js, runtime.map(|_| r"node:C:\JS Tools\node.exe"));
+            assert!(run.get_envs().any(|(k, v)| k == "PYTHONUTF8" && v == Some("1".as_ref())));
+        }
+    }
+}
 use crate::base::notices::{Button, Problem};
-use crate::{elevate, programs};
-use std::io::{BufRead as _, BufReader, Read as _};
-use std::os::windows::process::CommandExt as _;
+use crate::platform::process::{Helper, Stream};
+use crate::tasks::{Finished, Task};
+use crate::{elevate, media, programs};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use std::process::Command;
 
 /// The video a link is to, as a plain link: any of YouTube's forms, with or
 /// without https://, a playlist or a time in it.
@@ -77,51 +100,52 @@ fn why(errors: &str) -> String {
 
 pub fn download(link: &str, task: &Task) -> Result<Finished, Problem> {
     let folder = elevate::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads).ok_or("Windows has no Downloads folder.")?;
-    let file = fetch(link, &folder, |text| task.say(text), |child| task.own(child))?;
+    let exe = programs::YT_DLP.locate()?;
+    let ffmpeg = programs::FFMPEG.locate()?;
+    let node = programs::NODE.locate().ok();
+    let file = fetch(command(&exe, &ffmpeg, node.as_deref(), &folder, link), task)?;
     let name = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Without the video's id, which only keeps the file's name its own.
     let name = name.rsplit_once(" [").map_or(name.as_str(), |n| n.0);
     Ok(Finished { text: format!("Video downloaded\n{name}"), button: Some(Button::ShowFile(file)) })
 }
 
-fn fetch(link: &str, folder: &Path, say: impl Fn(String), own: impl Fn(&std::process::Child)) -> Result<PathBuf, Problem> {
-    let exe = programs::YT_DLP.locate()?;
-    let ffmpeg = programs::FFMPEG.locate()?;
+fn command(exe: &Path, ffmpeg: &Path, node: Option<&Path>, folder: &Path, link: &str) -> Command {
     let mut run = Command::new(exe);
     // Nothing from the user's own yt-dlp config: it could change what's printed.
     run.args(["--ignore-config", "--no-update", "--no-playlist", "--no-simulate", "--progress", "--newline", "--no-mtime", "--windows-filenames", "--encoding", "utf-8"]);
     run.args(BEST).args(["--merge-output-format", "mp4", "--remux-video", "mp4"]).args(LINES);
-    run.arg("--ffmpeg-location").arg(&ffmpeg).arg("-P").arg(folder).args(["-o", "%(title).150B [%(id)s].%(ext)s"]);
+    run.args(["--part", "--continue", "--no-overwrites", "--no-post-overwrites"]);
+    run.arg("--ffmpeg-location").arg(ffmpeg).arg("-P").arg(folder).args(["-o", "%(title).150B [%(id)s].%(ext)s"]);
     // YouTube needs a JavaScript engine; yt-dlp only looks for Deno by itself.
-    if let Ok(node) = programs::NODE.locate() {
+    if let Some(node) = node {
         run.arg("--js-runtimes").arg(format!("node:{}", node.display()));
     }
-    run.args(["--", link]).env("PYTHONUTF8", "1").creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = run.spawn().map_err(|e| format!("Could not start yt-dlp: {e}"))?;
-    // Stopped, and started again, it goes on where it was.
-    own(&child);
-    let mut stderr = child.stderr.take().expect("piped");
-    let errors = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stderr.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
+    run.args(["--", link]).env("PYTHONUTF8", "1");
+    run
+}
+
+fn fetch(run: Command, task: &Task) -> Result<PathBuf, Problem> {
     let (mut file, mut said) = (None, String::new());
-    for bytes in BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok) {
-        match line(&String::from_utf8_lossy(&bytes)) {
+    let progress = |s: &str| {
+        match line(s) {
             Some(Line::Step(text)) if text != said => {
                 said = text.clone();
-                say(text);
+                task.say(text);
             }
             Some(Line::File(f)) => file = Some(f),
             _ => {}
         }
-    }
-    let ok = child.wait().is_ok_and(|s| s.success());
-    let errors = errors.join().unwrap_or_default();
+        ControlFlow::Continue(())
+    };
+    let out = Helper::from_command(run)
+        .on_spawn(&|child| task.own(child))
+        .on_line(Stream::Stdout, progress)
+        .run(&|| task.canceled())
+        .map_err(|e| media::unfinished(e, "yt-dlp"))?;
     match file {
-        Some(f) if ok && f.is_file() => Ok(f),
-        _ => Err(format!("Could not download the video\n{}", why(&errors)).into()),
+        Some(f) if out.status.success() && f.is_file() => Ok(f),
+        _ => Err(format!("Could not download the video\n{}", why(&String::from_utf8_lossy(&out.stderr))).into()),
     }
 }
 
