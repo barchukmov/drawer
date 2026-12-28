@@ -32,7 +32,12 @@ use std::time::Duration;
 static LINE: Asks = Asks::new();
 
 pub fn log(message: &'static str) {
-    drop(LINE.run(move || crate::log!("{message}")));
+    later(move || crate::log!("{message}"));
+}
+
+/// The same for a line with more in it: `write` logs it.
+pub fn later(write: impl FnOnce() + Send + 'static) {
+    drop(LINE.run(write));
 }
 
 /// The queue runs even after the bar and the futures waiting for its edits
