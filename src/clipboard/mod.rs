@@ -17,16 +17,18 @@ use crate::clip::Made;
 pub use crate::base::messages::ClipboardVerb as Do;
 use crate::base::messages::{changed, to_tray, List, Mode, Request, ToTray, MAX_WAITING, WM_CLIPBOARD_ASKED};
 use crate::base::notices::{Kind as Toast, Problem};
-use crate::collections::{is_id, Change, Outcome, Owned, Policy as _, Refusal, Reply};
+use crate::collections::{is_id, Change, Outcome, Owned, Policy as _, Refusal, Reply, Worker};
 use crate::core::content::{web_address, Body, Content, Origin};
 use crate::core::delivery::{self, deliver, Baseline, Record, To, Why};
 use crate::core::formats::Formats;
 use crate::core::steps;
 use crate::core::text::{Stage, TextStep};
-use crate::platform::wait::{background, receive};
+use crate::platform::wait::{background, pump_until, receive};
 use crate::saved_texts::{self, SavedId, SavedItem};
 use crate::{settings, spotlight, ui};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use store::{Copied, Copies, Edit, Store};
 use windows_sys::Win32::Foundation::HWND;
@@ -38,10 +40,16 @@ pub const SHOW: &str = "--show-clipboard";
 // One owner serializes capture and user edits; the tray never holds a store
 // lock or does disk work inside a synchronous window message.
 static HISTORY: Owned<Copies> = Owned::new();
-static REQUESTS: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
-/// What didn't work of what the history was asked for, to show on the tray's
-/// thread: toasts are its own.
-static PROBLEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What to say of what the history was asked for, on the tray's thread: toasts
+/// are its own.
+static NEWS: Mutex<Vec<(String, Toast)>> = Mutex::new(Vec::new());
+/// Imports that aren't done yet, the running one included.
+static IMPORTS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// What needs the clipboard, on the tray's thread, oldest first.
+    static REQUESTS: RefCell<VecDeque<Waiting>> = const { RefCell::new(VecDeque::new()) };
+}
 
 /// Waits until it's open. If it can't be, what's asked of it later says why.
 fn open_store() -> Result<(), Refusal> {
@@ -102,32 +110,41 @@ pub fn ask(what: Do, id: &str) -> Result<(), String> {
     to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work; the copy may be gone already.")
 }
 
-/// The synchronous message only queues a request: a change goes to the worker,
-/// and what uses the clipboard waits for its turn here. Each entry is looked up
-/// in the list then, before anything is read or changed.
+/// The synchronous message only queues a request. What uses the clipboard waits
+/// for its turn here; what only changes the list goes to a thread of its own,
+/// so it's done whatever job has the clipboard, and whatever waits for that.
+/// Each entry is looked up in the list then, before anything is read or changed.
 pub fn asked(tray: HWND, request: Request<Do>) -> bool {
+    asked_of(&HISTORY, tray, request)
+}
+
+pub(crate) fn asked_of(history: &Owned<Copies>, tray: HWND, request: Request<Do>) -> bool {
     let edit = match request.what {
         Do::Pin => Edit::Pin,
         Do::Unpin => Edit::Unpin,
         Do::Remove => Edit::Remove,
         Do::Clear => Edit::Clear,
+        Do::ImportCopyq => return valid(&request) && history.worker().is_ok_and(|w| start_import(tray, w.clone())),
         _ => {
             // Saved items are in a list of their own, not in the history.
             let without = matches!(request.what, Do::CopySaved | Do::CopySavedLink(_) | Do::StepSaved(_) | Do::CopyUrl);
-            return valid(&request) && (without || HISTORY.worker().is_ok()) && queue(tray, Waiting { request, since: Baseline::now() });
+            return valid(&request) && (without || history.worker().is_ok()) && queue(tray, Waiting { request, since: Baseline::now() });
         }
     };
     let tray = tray as usize;
-    HISTORY.asked(Request { what: edit, id: request.id }, move |why| {
-        PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()).push(why);
-        wake(tray as HWND);
-    })
+    history.asked(Request { what: edit, id: request.id }, move |why| tell(tray as HWND, why, Toast::Error))
+}
+
+/// From any thread: the tray shows it as soon as it can.
+fn tell(tray: HWND, text: String, kind: Toast) {
+    NEWS.lock().unwrap_or_else(|p| p.into_inner()).push((text, kind));
+    wake(tray);
 }
 
 /// In the tray, whatever else it's doing.
-pub fn show_problems() {
-    let problems = std::mem::take(&mut *PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()));
-    problems.into_iter().for_each(|why| ui::notify(why, Toast::Error));
+pub fn show_news() {
+    let news = std::mem::take(&mut *NEWS.lock().unwrap_or_else(|p| p.into_inner()));
+    news.into_iter().for_each(|(text, kind)| ui::notify(text, kind));
 }
 
 fn wake(tray: HWND) -> bool {
@@ -155,31 +172,31 @@ fn step_of(id: &str) -> Result<&'static TextStep, &'static str> {
 }
 
 fn queue(tray: HWND, request: Waiting) -> bool {
-    let mut queue = REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
-    if queue.len() >= MAX_WAITING || !wake(tray) {
-        return false;
-    }
-    queue.push_back(request);
-    true
+    REQUESTS.with_borrow_mut(|queue| {
+        if queue.len() >= MAX_WAITING || !wake(tray) {
+            return false;
+        }
+        queue.push_back(request);
+        true
+    })
 }
 
 pub fn resume(hwnd: HWND) {
-    if !REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+    if REQUESTS.with_borrow(|queue| !queue.is_empty()) {
         wake(hwnd);
     }
 }
 
 pub fn next_request() -> Option<Waiting> {
-    REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
+    REQUESTS.with_borrow_mut(VecDeque::pop_front)
 }
 
-/// In the tray: does what was asked. Some of it uses the clipboard, so one at
-/// a time with the other jobs that do.
+/// In the tray: does what waited here. It uses the clipboard, so one at a time
+/// with the other jobs that do.
 pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting) -> Result<(), Problem> {
     let say = |stage: Stage| ui::progress(stage.says());
     let notice = match what {
-        Do::ImportCopyq => return import_copyq().map_err(Into::into),
-        Do::Pin | Do::Unpin | Do::Remove | Do::Clear => return Err("That can't be done now.".into()), // the history does it
+        Do::Pin | Do::Unpin | Do::Remove | Do::Clear | Do::ImportCopyq => return Err("That can't be done now.".into()), // it never waits here
         Do::Copy | Do::CopyPlain | Do::ReadImage => copy(hwnd, what, id, since)?,
         Do::CopyUrl => copy_url(hwnd, &id, since)?,
         Do::CopySaved => Some(copy_saved(hwnd, &saved(&id)?, since)?),
@@ -277,16 +294,61 @@ fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: 
     Ok(deliver(hwnd, delivery::Request { what: step.words.result, content, to: To::Copy, since, history }).notice(format!("Text copied\n{done}")))
 }
 
-/// CopyQ's history, after ours. Keeps enough copies for all of it.
-fn import_copyq() -> Result<(), String> {
+/// Brings CopyQ's history over. False if it won't be done.
+fn start_import(tray: HWND, history: Worker<Copies>) -> bool {
+    let tray = tray as usize;
+    aside(move || {
+        let (text, kind) = match import_copyq(&history) {
+            Ok(n) => (format!("Brought over {n} copies from CopyQ"), Toast::Info),
+            Err(e) => {
+                crate::log!("clipboard: ImportCopyq failed"); // `e` may name a file
+                (e, Toast::Error)
+            }
+        };
+        tell(tray as HWND, text, kind);
+    })
+}
+
+/// Runs an import on a thread of its own: CopyQ takes its time, and the
+/// clipboard isn't used. One after another, as they share a folder.
+fn aside(import: impl FnOnce() + Send + 'static) -> bool {
+    /// Given back however the import ends, or if it never begins.
+    struct Count;
+    impl Drop for Count {
+        fn drop(&mut self) {
+            IMPORTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    static TURN: Mutex<()> = Mutex::new(());
+    let (waiting, count) = (IMPORTS.fetch_add(1, Ordering::SeqCst), Count);
+    let run = move || {
+        let _count = count;
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        import();
+    };
+    waiting < MAX_WAITING && std::thread::Builder::new().name("import".into()).spawn(run).is_ok()
+}
+
+/// Whether CopyQ's history is being brought over, so not the moment to restart
+/// for an update.
+pub fn importing() -> bool {
+    IMPORTS.load(Ordering::SeqCst) > 0
+}
+
+/// As the tray quits: an import that was asked for is still done.
+pub fn finish_imports() {
+    pump_until(u64::MAX / 4, || !importing());
+}
+
+/// CopyQ's history, after ours. Keeps enough copies for all of it. Returns how
+/// many there are.
+fn import_copyq(history: &Worker<Copies>) -> Result<usize, String> {
     let exe = copyq::exe().ok_or("CopyQ isn't installed where Drawer looks for it.")?;
-    let dir = store::dir().join("copyq");
-    let items = background(move || copyq::items(&exe, &dir))?;
+    let items = copyq::items(&exe, &store::dir().join("copyq"))?;
     let found = items.len();
-    let n = change(move |s| s.import(items, "CopyQ", keep_at_least))?;
+    let n = history.change(move |s| s.import(items, "CopyQ", keep_at_least)).wait().whole().map_err(|why| Copies::says(&why))?;
     crate::log!("clipboard: {n} of CopyQ's {found} copies brought over");
-    ui::notify(&format!("Brought over {n} copies from CopyQ"), Toast::Info);
-    Ok(())
+    Ok(n)
 }
 
 /// Raises the limit if it's lower. One that can't be read stays: it keeps
@@ -419,7 +481,35 @@ mod tests {
         assert!(!queue(here, copy("more")));
         assert_eq!(next_request().unwrap().request.id, "0");
         assert!(queue(here, copy("more")));
-        REQUESTS.lock().unwrap().clear();
+    }
+
+    /// They take no place among what waits for the clipboard, and the tray only
+    /// quits, or restarts for an update, once they're done.
+    #[test]
+    fn imports_run_one_after_another_beside_the_jobs() {
+        use std::sync::mpsc::channel;
+        let (tell, told) = channel();
+        let gates: Vec<_> = (0..MAX_WAITING).map(|i| {
+            let (open, gate) = channel::<()>();
+            let tell = tell.clone();
+            assert!(aside(move || {
+                tell.send(format!("begins {i}")).unwrap();
+                let _ = gate.recv();
+                tell.send(format!("ends {i}")).unwrap();
+            }));
+            open
+        }).collect();
+        assert!(!aside(|| panic!("one too many")));
+        assert!(importing() && next_request().is_none());
+        drop(gates);
+        finish_imports();
+        assert!(!importing());
+        let told: Vec<String> = told.try_iter().collect();
+        assert_eq!(told.len(), 2 * MAX_WAITING);
+        // In whatever order, but never two at once.
+        assert!(told.chunks(2).all(|c| c[0].strip_prefix("begins") == c[1].strip_prefix("ends")), "{told:?}");
+        assert!(aside(|| {}));
+        finish_imports();
     }
 
     // What a command on an entry or a saved item leaves on the clipboard.

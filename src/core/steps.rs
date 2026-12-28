@@ -11,7 +11,7 @@ use crate::base::messages::Page;
 use crate::base::notices::{Button, Problem};
 use crate::base::redact;
 use crate::cleanup;
-use crate::layout;
+use crate::features::layout;
 use crate::log;
 use crate::platform::wait::pump_until;
 use std::sync::atomic::Ordering;

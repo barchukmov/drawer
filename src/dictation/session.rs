@@ -18,6 +18,7 @@ use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, Target, To, Why};
 use crate::core::steps;
 use crate::core::text::{Cancel, Change, Stage, StepContext, TextStep};
+use crate::platform::window::process_name;
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
 use crate::{cleanup, log};
@@ -241,7 +242,7 @@ fn let_go(hwnd: HWND) {
 fn app_of(window: HWND) -> String {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    let app = if pid == 0 { String::new() } else { crate::process_name(pid) };
+    let app = if pid == 0 { String::new() } else { process_name(pid) };
     app.strip_suffix(".exe").or(app.strip_suffix(".EXE")).unwrap_or(&app).to_string()
 }
 
@@ -264,15 +265,14 @@ fn finish(hwnd: HWND, live: Live, target: HWND) {
     wake(hwnd); // a text that waited for the key to be let go
 }
 
-/// WM_HOTKEY of Esc. False if it's some other hotkey.
-pub fn on_escape(hwnd: HWND, id: i32) -> bool {
-    if id != ESC && id != ESC_HELD {
-        return false;
-    }
-    if crate::jobs::waiting_for_user().is_some() {
-        crate::jobs::cancel_wait(); // the snip is up, and is what it's meant for
-        return true;
-    }
+/// Whether a WM_HOTKEY is the Esc of a recording ([`on_escape`]).
+pub fn is_escape(id: i32) -> bool {
+    id == ESC || id == ESC_HELD
+}
+
+/// Gives the recording up. `busy`, here and below: another job is running, so
+/// the toast and the tray icon are its own.
+pub fn on_escape(hwnd: HWND, busy: bool) {
     if let Some(live) = LIVE.take() {
         let_go(hwnd);
         live.mic.stop();
@@ -282,16 +282,15 @@ pub fn on_escape(hwnd: HWND, id: i32) -> bool {
             log!("dictation: could not queue canceled recording");
         }
         ui::notify("Dictation cancelled", Kind::Hint);
-        settle(hwnd);
+        settle(hwnd, busy);
         wake(hwnd);
     }
-    true
 }
 
-pub fn on_timer(hwnd: HWND, id: usize) {
+pub fn on_timer(hwnd: HWND, id: usize, busy: bool) {
     if id == TIMER_STATUS {
         unsafe { KillTimer(hwnd, TIMER_STATUS) };
-        if !crate::BUSY.get() {
+        if !busy {
             show_status();
         }
         return;
@@ -333,20 +332,20 @@ fn show_status() {
 
 /// After a result was shown, or another job's: the tray icon goes back to
 /// what's going on here at once, the toast when that was read.
-fn settle(hwnd: HWND) {
+fn settle(hwnd: HWND, busy: bool) {
     match status() {
         Some(s) => {
             ui::set_busy(Some(&s));
             unsafe { SetTimer(hwnd, TIMER_STATUS, STATUS_MS, None) };
         }
-        None if !crate::BUSY.get() => ui::set_busy(None),
+        None if !busy => ui::set_busy(None),
         None => {}
     }
 }
 
 /// WM_DICTATION: news from the threads. Whether there's a text to hand out,
 /// which [`deliver`] does.
-pub fn on_events(hwnd: HWND) -> bool {
+pub fn on_events(hwnd: HWND, busy: bool) -> bool {
     loop {
         let e = EVENTS.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
         let Some(e) = e else { break };
@@ -361,14 +360,14 @@ pub fn on_events(hwnd: HWND) -> bool {
             Event::Hearing(_) | Event::Ended(_) => {}
             Event::Step(s) => {
                 STEP.set(s);
-                if !LIVE.with_borrow(Option::is_some) && !crate::BUSY.get() {
+                if !LIVE.with_borrow(Option::is_some) && !busy {
                     show_status();
                 }
             }
             Event::Copy(picked) => OUT.with_borrow_mut(|o| o.push_back(Out::Copy(picked))),
             Event::Failed(e) => {
                 ui::notify(&e, Kind::Error);
-                settle(hwnd);
+                settle(hwnd, busy);
             }
             Event::Finished(r) => {
                 IN_WORK.set(IN_WORK.get().saturating_sub(1));
@@ -376,7 +375,7 @@ pub fn on_events(hwnd: HWND) -> bool {
                     Ok(heard) => OUT.with_borrow_mut(|o| o.push_back(Out::Paste(heard))),
                     Err((why, kind)) => {
                         ui::notify(why, kind);
-                        settle(hwnd);
+                        settle(hwnd, busy);
                     }
                 }
             }
@@ -393,11 +392,11 @@ pub fn job_ended(hwnd: HWND) {
         wake(hwnd);
     }
     if status().is_some() {
-        settle(hwnd);
+        settle(hwnd, false);
     }
 }
 
-/// Pastes and copies what's ready. An exclusive job (`exclusive` in main).
+/// Pastes and copies what's ready. An exclusive job (`tray::exclusive`).
 pub fn deliver(hwnd: HWND) {
     while let Some(out) = OUT.with_borrow_mut(VecDeque::pop_front) {
         let said = match out {

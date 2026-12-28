@@ -73,7 +73,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_SHIFT, VK_F10 as u32)),
         late: false,
         in_bar: true,
-        run: Run::Job(|c| crate::lang_swap(c).map_err(Into::into)),
+        run: Run::Job(|c| crate::features::layout::lang_swap(c).map_err(Into::into)),
     },
     Action {
         id: "caps-swap",
@@ -85,7 +85,7 @@ static BUILT_IN: [Action; 16] = [
         key: Some(hk(CTRL_SHIFT, VK_F11 as u32)),
         late: false,
         in_bar: true,
-        run: Run::Job(|c| crate::caps_swap(c).map_err(Into::into)),
+        run: Run::Job(|c| crate::features::layout::caps_swap(c).map_err(Into::into)),
     },
     Action {
         id: "clean-selection",

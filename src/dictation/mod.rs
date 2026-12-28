@@ -86,10 +86,14 @@ impl Handles for Dictations {
 
 /// In the tray: passes on what the window asks for. Any process can ask, so
 /// the worker checks it, and the entry is looked up in the list there.
-pub fn asked(tray: HWND, Request { what, id }: Request<Do>) -> bool {
+pub fn asked(tray: HWND, request: Request<Do>) -> bool {
     session::listen(tray);
+    asked_of(&HISTORY, request)
+}
+
+pub(crate) fn asked_of(history: &Owned<Dictations>, Request { what, id }: Request<Do>) -> bool {
     let request = Request { what: Asked { what, since: Baseline::now() }, id };
-    HISTORY.asked(request, |why| session::say(&why))
+    history.asked(request, |why| session::say(&why))
 }
 
 /// The text to copy, and whether the window is to read the list again. The

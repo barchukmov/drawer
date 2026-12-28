@@ -15,13 +15,13 @@ use crate::core::{selection, steps};
 use crate::settings;
 use crate::spotlight::{history, recent};
 use crate::ui::{self, Kind};
-use crate::{background, clip, log, ocr, programs, pump_for, tools};
-use crate::PENDING_HOTKEY;
-use std::cell::Cell;
+use crate::platform::wait::{background, pump_for};
+use crate::tray::exclusive;
+use crate::{clip, log, ocr, programs, tools};
 use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// How long a launch's thread stays around after opening something. The shell
 /// may still be talking to the program (DDE), and that needs the thread.
@@ -29,26 +29,9 @@ const LINGER_MS: u64 = 2000;
 /// The clipboard format of a device-independent bitmap.
 const CF_DIB: u32 = 8;
 
-thread_local! {
-    /// While a job waits on the user (the snip): the window it's for.
-    static WAITING: Cell<Option<HWND>> = const { Cell::new(None) };
-    static CANCEL_WAIT: Cell<bool> = const { Cell::new(false) };
-}
-
 /// What went wrong in launches, for the UI thread to show: toasts and the
 /// tray icon belong to it.
 static FAILURES: Mutex<Vec<Problem>> = Mutex::new(Vec::new());
-
-/// While a job waits on the user (the snip), the window that was in front
-/// before: another hotkey then cancels the wait instead of being dropped.
-pub fn waiting_for_user() -> Option<HWND> {
-    WAITING.get()
-}
-
-/// Cancels the snip for a launch, which doesn't wait for it to be gone.
-pub fn cancel_wait() {
-    CANCEL_WAIT.set(true);
-}
 
 /// Runs a global command; a failure becomes a toast. `picked`: the search a
 /// launch was picked from in the bar, counted once it has opened.
@@ -246,12 +229,8 @@ fn on_selection(c: &Ctx, step: &TextStep, say: &dyn Fn(Stage)) -> Result<(Proble
 /// `busy` is what the tray icon says meanwhile.
 fn snip(busy: &str) -> Result<Option<crate::snip::Snip>, String> {
     ui::set_busy(Some(busy));
-    CANCEL_WAIT.set(false);
-    WAITING.set(Some(unsafe { GetForegroundWindow() }));
-    let cancelled = || CANCEL_WAIT.get() || PENDING_HOTKEY.get().0 != 0;
-    let r = crate::snip::select(cancelled);
-    WAITING.set(None);
-    if cancelled() {
+    let (r, cancelled) = exclusive::wait_for_user(|cancelled| crate::snip::select(cancelled));
+    if cancelled {
         log!("snip cancelled by another shortcut");
     }
     r

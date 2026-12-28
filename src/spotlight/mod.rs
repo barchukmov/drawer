@@ -37,7 +37,9 @@ pub use shell::{run, session};
 
 use crate::base::messages::{to_window, SendResult, ToWindow};
 use crate::platform::shell::LaunchOutcome;
+use crate::platform::wait::{pump_for, pump_until};
 use crate::platform::wide;
+use crate::platform::window::{on_foreground_change, program_of};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -148,13 +150,13 @@ pub fn toggle_mode(mode: control::Mode) -> Result<(), String> {
 /// ours too, and takes the keys. Closes it if it's in front, by going back to
 /// the window under it. Returns the window that's in front then.
 fn leave_start(fg: HWND) -> HWND {
-    if !matches!(crate::program_of(fg).as_str(), "StartMenuExperienceHost.exe" | "SearchHost.exe" | "SearchApp.exe") {
+    if !matches!(program_of(fg).as_str(), "StartMenuExperienceHost.exe" | "SearchHost.exe" | "SearchApp.exe") {
         return fg;
     }
     let under = unsafe { top_window() };
     let taskbar = wide("Shell_TrayWnd");
     unsafe { SetForegroundWindow(if under.is_null() { FindWindowW(taskbar.as_ptr(), std::ptr::null()) } else { under }) };
-    let gone = crate::pump_until(600, || unsafe { GetForegroundWindow() != fg && !on_screen(fg) });
+    let gone = pump_until(600, || unsafe { GetForegroundWindow() != fg && !on_screen(fg) });
     crate::log!("search window: the Start menu was open; {}", if gone { "closed it" } else { "it didn't close" });
     under
 }
@@ -206,7 +208,7 @@ pub fn give_focus_back(before: HWND) -> bool {
         return false;
     }
     let ours = find();
-    if !crate::pump_until(1000, || ours.is_null() || unsafe { IsWindowVisible(ours) } == 0) {
+    if !pump_until(1000, || ours.is_null() || unsafe { IsWindowVisible(ours) } == 0) {
         return false;
     }
     let fg = unsafe { GetForegroundWindow() };
@@ -216,11 +218,11 @@ pub fn give_focus_back(before: HWND) -> bool {
             return false;
         }
         unsafe { SetForegroundWindow(before) };
-        if !crate::pump_until(500, || unsafe { GetForegroundWindow() } == before) {
+        if !pump_until(500, || unsafe { GetForegroundWindow() } == before) {
             return false;
         }
     }
-    crate::pump_for(30);
+    pump_for(30);
     (unsafe { GetForegroundWindow() }) == before
 }
 
@@ -427,7 +429,7 @@ pub fn watch_focus() {
             hide_unless_focused(find());
         }
     }
-    if unsafe { crate::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), moved, 0, 0, 0) }.is_null() {
+    if !on_foreground_change(moved) {
         crate::log!("search window: can't follow the focus");
     }
 }

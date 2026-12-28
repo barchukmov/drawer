@@ -492,7 +492,7 @@ fn front(class: &str, before: &[HWND], launched_from: [HWND; 2]) -> Front {
     }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(now, &mut pid) };
-    if its_class == "Credential Dialog Xaml Host" || crate::process_name(pid).eq_ignore_ascii_case("consent.exe") {
+    if its_class == "Credential Dialog Xaml Host" || crate::platform::window::process_name(pid).eq_ignore_ascii_case("consent.exe") {
         return Front::Uac;
     }
     Front::Other

@@ -388,7 +388,7 @@ fn show_menu(hwnd: HWND) {
         None => {}
         Some(Pick::Settings) => open_settings(),
         Some(Pick::Action(button)) => activate(button.clone()),
-        Some(Pick::CopyHeld(id)) => crate::copy_held(hwnd, *id),
+        Some(Pick::CopyHeld(id)) => crate::tray::requests::copy_held(hwnd, *id),
         Some(Pick::ForgetHeld(ids)) => held::forget(ids),
     }
 }
@@ -471,7 +471,7 @@ pub fn activate(button: Button) {
         Button::Settings(page) => show_settings(Some(page)),
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),
-        Button::CopyHeld(id) => crate::copy_held(MAIN_WND.get(), id),
+        Button::CopyHeld(id) => crate::tray::requests::copy_held(MAIN_WND.get(), id),
         Button::RestoreSaved => restore_saved(),
     }
 }
@@ -479,9 +479,9 @@ pub fn activate(button: Button) {
 /// Shortcuts go on meanwhile.
 fn restore_saved() {
     use crate::saved_texts::migration;
-    match crate::background(migration::restore) {
+    match crate::platform::wait::background(migration::restore) {
         Ok(replaced) => {
-            crate::reload_settings(MAIN_WND.get());
+            crate::tray::requests::reload_settings(MAIN_WND.get());
             notify(replaced.notice(), Kind::News);
         }
         Err(e) => notify(e, Kind::Error),
