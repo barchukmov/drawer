@@ -6,7 +6,6 @@ use super::store::{self, Entry};
 use super::{ask, Do};
 use crate::base::messages::NOT_APPLIED;
 use crate::base::notices::Problem;
-use crate::bindings;
 use crate::core::commands::{after_launch, Act, After, Meta, Offer};
 use crate::core::content::{file_name, Body, Content, Icon, Look};
 use crate::core::refs::Place;
@@ -382,7 +381,7 @@ impl Clipboard {
 
     /// A button of this entry.
     fn press_tool(&mut self, id: &str, shown: &Offer, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.list.model.find(id).cloned();
+        let now = self.list.rows().find(id).cloned();
         let target = Target::new(now, &settings::get());
         let offer = chosen(target.entry.is_some().then(|| offers(&target)), shown);
         self.perform(offer, target, window, cx);
@@ -450,15 +449,12 @@ impl Clipboard {
         if self.menu_key(&ks.key, window, cx) {
             return;
         }
-        let typed = !self.list.input.read(cx).value().is_empty();
-        // In a query, Delete alone edits it.
-        let edits = typed && ks.key == "delete" && !m.modified();
-        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(Place::Clipboard, h)).map(|c| c.map(|c| c.meta));
+        let command = self.list.binding(Place::Clipboard, ks, cx);
         // Ctrl+C copies the entry, unless it's bound to something else or
         // there's text selected in the query to copy.
         let ctrl_c = ks.key == "c" && m.control && !m.alt && !m.shift && !m.platform;
         let command = command.or_else(|| (ctrl_c && self.list.input.read(cx).selected_value().is_empty()).then(|| keys::meta(COPY)).flatten().map(Ok));
-        if let Some(command) = command.filter(|_| !edits) {
+        if let Some(command) = command {
             match command {
                 Ok(command) => self.run(&command, window, cx),
                 Err(missing) => self.show_error(missing.text, cx),
@@ -561,12 +557,8 @@ impl Owner for Clipboard {
     }
 
     fn clicked(&mut self, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if ev.click_count() >= 2 {
-            if let Some(copy) = keys::meta(COPY) {
-                self.run(&copy, window, cx);
-            }
-        } else {
-            self.list.focus(window, cx);
+        if let Some(command) = self.list.history_click(ev, COPY, window, cx) {
+            self.run(&command, window, cx);
         }
     }
 
@@ -585,7 +577,7 @@ impl Owner for Clipboard {
     }
 
     fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(e) = self.list.model.get(ix) else { return div().into_any_element() };
+        let Some(e) = self.list.rows().get(ix) else { return div().into_any_element() };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let below = [e.content.origin.name().to_string(), e.when().map(ago).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -704,7 +696,7 @@ impl Render for Clipboard {
         };
         let top = chrome::header(sign, &self.list.input, extras, cx);
         let filters = Some(h_flex().flex_shrink_0().gap_1().px_3().py_2().children(filters));
-        let bottom = chrome::footer(self.error.as_deref().or(self.list.read_error()), hints, cx);
+        let bottom = chrome::footer(self.error.as_deref().or(self.list.warning()), hints, cx);
         chrome::history(top, filters, list, preview, bottom, cx).children(self.list.menu_layer(cx))
     }
 }

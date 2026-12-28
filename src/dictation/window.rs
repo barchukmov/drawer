@@ -319,7 +319,7 @@ impl Dictation {
     /// A button of this entry. `stays`: the window does, after a copy.
     fn press_tool(&mut self, id: &str, shown: &Offer, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.list.focus(window, cx);
-        let Some(now) = self.list.model.find(id).cloned() else {
+        let Some(now) = self.list.rows().find(id).cloned() else {
             return self.perform(chosen(None, shown), Target { entry: Entry::default(), playing: false }, stays, window, cx);
         };
         let target = self.target(now);
@@ -405,17 +405,13 @@ impl Dictation {
     }
 
     pub(crate) fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        let m = &ks.modifiers;
         if self.menu_key(&ks.key, window, cx) {
             return;
         }
-        let typed = !self.list.input.read(cx).value().is_empty();
-        // In a query, Delete alone edits it.
-        let edits = typed && ks.key == "delete" && !m.modified();
-        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(Place::Dictation, h));
-        if let Some(command) = command.filter(|_| !edits) {
+        let command = self.list.binding(Place::Dictation, ks, cx);
+        if let Some(command) = command {
             match command {
-                Ok(command) => self.run(&command.meta, window, cx),
+                Ok(command) => self.run(&command, window, cx),
                 Err(missing) => self.fail(missing.text, cx),
             }
             cx.stop_propagation();
@@ -505,12 +501,8 @@ impl Owner for Dictation {
     }
 
     fn clicked(&mut self, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if ev.click_count() >= 2 {
-            if let Some(copy) = keys::meta(COPY) {
-                self.run(&copy, window, cx);
-            }
-        } else {
-            self.list.focus(window, cx);
+        if let Some(command) = self.list.history_click(ev, COPY, window, cx) {
+            self.run(&command, window, cx);
         }
     }
 
@@ -524,7 +516,7 @@ impl Owner for Dictation {
     }
 
     fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(e) = self.list.model.get(ix) else { return div().into_any_element() };
+        let Some(e) = self.list.rows().get(ix) else { return div().into_any_element() };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let below = [e.app.clone(), when(e).map(ago).unwrap_or_default(), length(e.ms)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -565,7 +557,7 @@ impl Render for Dictation {
         let hints: Vec<_> = hints.filter_map(|(c, what)| key_hint(c, what, cx)).collect();
         let top = chrome::header("mic", &self.list.input, vec![], cx);
         let filters = None;
-        let bottom = chrome::footer(self.error.as_deref().or(self.list.read_error()), hints, cx);
+        let bottom = chrome::footer(self.error.as_deref().or(self.list.warning()), hints, cx);
         chrome::history(top, filters, list, preview, bottom, cx).children(self.list.menu_layer(cx))
     }
 }

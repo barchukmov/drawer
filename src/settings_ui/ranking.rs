@@ -1,21 +1,16 @@
 //! The ranking in a popup: what the user picked in the search and how often,
 //! which is what lifts it there. One can be reset, or all.
 
+use super::picker::{Choices, Picker};
 use super::rows::tool;
 use super::{cfg, picker};
-use super::picker::{Choices, Picker};
-use crate::ui::list::Change;
 use crate::icons::icon;
 use crate::spotlight::history::{self, Picked};
 use crate::spotlight::item::Item;
 use crate::spotlight::view::Views;
 use crate::spotlight::{sources, views};
-use gpui_kit::component::{
-    button::Button,
-    h_flex,
-    notification::Notification,
-    ActiveTheme as _, WindowExt as _,
-};
+use crate::ui::list::Change;
+use gpui_kit::component::{button::Button, h_flex, notification::Notification, ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -91,7 +86,9 @@ impl Choices for Ranking {
     type Row = Entry;
     const EMPTY: &'static str = "Nothing picked yet";
 
-    fn id(e: &Entry) -> &String { &e.picked.id }
+    fn id(e: &Entry) -> &String {
+        &e.picked.id
+    }
 
     fn search(picker: &mut Picker<Self>, query: &str, _: &mut Window, _: &mut Context<Picker<Self>>) {
         let q = query.to_lowercase();

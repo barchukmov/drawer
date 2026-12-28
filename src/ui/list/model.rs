@@ -144,6 +144,36 @@ mod tests {
     }
 
     #[test]
+    fn trimming_reconciles_visible_neighbours_instead_of_store_positions() {
+        let mut list = List::new(Policy::Stay, |id| id);
+        rows(&mut list, "a hidden b pinned c", Reset(None));
+        list.arrange(vec![3, 0, 2, 4], Reset(None));
+        list.navigate("down");
+        assert_eq!(list.current().unwrap(), "a");
+        let trimmed = ["new", "hidden", "pinned", "c"].map(String::from);
+        list.read(Ok(trimmed.into()), Refresh, |_| vec![2, 0, 3]);
+        assert_eq!(list.current().unwrap(), "c");
+        assert_eq!(list.cursor.index(), Some(2));
+        assert!(!list.cursor.select(&"a".into())); // A click from the previous frame.
+        assert_eq!(list.current().unwrap(), "c");
+    }
+
+    #[test]
+    fn an_explicit_rerank_keeps_the_untouched_result_and_a_menu_follows_its_id() {
+        use crate::core::commands::{Act, Offer};
+        let mut list = List::new(Policy::Follow, |id| id);
+        rows(&mut list, "a b", Refresh);
+        let meta = commands().find("search:pin").unwrap().meta;
+        list.open_menu((), vec![Offer { meta, label: Some("Unpin".into()), act: Act::Host }]);
+        rows(&mut list, "b a", Reorder);
+        assert_eq!(list.current().unwrap(), "a");
+        assert_eq!(list.menu.as_ref().unwrap().offers[0].label(), "Unpin");
+        rows(&mut list, "b a", Reset(None));
+        assert!(list.menu.is_none());
+        assert_eq!(list.current().unwrap(), "b");
+    }
+
+    #[test]
     fn a_read_failure_is_neither_empty_nor_a_filter_and_keeps_the_snapshot() {
         let mut list = List::new(Policy::Stay, |id| id);
         let fail = |l: &mut List| l.read(Err("Unreadable".into()), Refresh, |_| unreachable!());
@@ -195,9 +225,8 @@ mod tests {
         list.open_menu((), vec![]);
         assert!(list.menu.is_none());
         let registry = commands();
-        let offers: Vec<_> = ["clipboard:pin", "clipboard:copy"].into_iter()
-            .map(|id| Offer { meta: registry.find(id).unwrap().meta, label: Some("Shown".into()), act: Act::Host })
-            .collect();
+        let offers: Vec<_> =
+            ["clipboard:pin", "clipboard:copy"].into_iter().map(|id| Offer { meta: registry.find(id).unwrap().meta, label: Some("Shown".into()), act: Act::Host }).collect();
         list.open_menu((), offers.clone());
         let menu = list.menu.as_mut().unwrap();
         assert_eq!(ids(&menu.offers), ids(&offers));

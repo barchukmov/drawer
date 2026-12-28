@@ -12,13 +12,7 @@ use crate::spotlight::sources;
 use crate::spotlight::view::Views;
 use crate::spotlight::views;
 use crate::ui::list::{Change, List, Owner, Policy};
-use gpui_kit::component::{
-    button::Button,
-    h_flex,
-    input::Input, v_flex,
-    notification::Notification,
-    ActiveTheme as _, WindowExt as _,
-};
+use gpui_kit::component::{button::Button, h_flex, input::Input, notification::Notification, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -73,7 +67,7 @@ impl<D: Choices> Owner for Picker<D> {
     }
 
     fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.list.model.get(ix) else { return div().into_any_element() };
+        let Some(item) = self.list.rows().get(ix) else { return div().into_any_element() };
         self.choices.row(item, row, cx)
     }
 
@@ -84,20 +78,24 @@ impl<D: Choices> Owner for Picker<D> {
 
 impl<D: Choices> Render for Picker<D> {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let input = Input::new(&self.list.input)
-            .prefix(icon("search").text_color(cx.theme().muted_foreground))
-            .cleanable(true).p_0().appearance(false);
+        let input = Input::new(&self.list.input).prefix(icon("search").text_color(cx.theme().muted_foreground)).cleanable(true).p_0().appearance(false);
         let rows = self.list.view("choices", "search", D::EMPTY, cx);
-        v_flex().size_full()
+        v_flex()
+            .size_full()
             .child(div().px_2().border_b_1().border_color(cx.theme().border).child(input))
             .child(div().flex_1().min_h_0().child(rows))
-            .children(self.list.read_error().filter(|_| self.list.current().is_some()).map(|e| {
-                crate::spotlight::chrome::message("triangle-alert", e.to_owned(), cx)
-            }))
+            .children(self.list.warning().map(|e| crate::spotlight::chrome::message("triangle-alert", e.to_owned(), cx)))
     }
 }
 
-pub(super) fn open<D: Choices>(choices: D, rows: Vec<D::Row>, placeholder: &'static str, footer: Option<Rc<dyn Fn() -> Button>>, window: &mut Window, cx: &mut App) -> Entity<Picker<D>> {
+pub(super) fn open<D: Choices>(
+    choices: D,
+    rows: Vec<D::Row>,
+    placeholder: &'static str,
+    footer: Option<Rc<dyn Fn() -> Button>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Picker<D>> {
     let picker = cx.new(|cx: &mut Context<Picker<D>>| {
         let mut list = List::new(D::POLICY, D::id, placeholder, window, cx);
         list.replace(rows, Change::Reset(None));
@@ -184,7 +182,9 @@ impl Choices for Items {
     type Row = Item;
     const POLICY: Policy = Policy::Follow;
 
-    fn id(item: &Item) -> &String { &item.id }
+    fn id(item: &Item) -> &String {
+        &item.id
+    }
 
     fn search(picker: &mut Picker<Self>, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let d = &mut picker.choices;
@@ -196,6 +196,7 @@ impl Choices for Items {
         let text = query.to_string();
         d.stale = !text.is_empty();
         picker.list.follow();
+        picker.list.input.update(cx, |input, cx| input.set_loading(d.stale, window, cx));
         if text.is_empty() {
             picker.list.replace(vec![], Change::Reset(None));
             return;
@@ -227,9 +228,9 @@ impl Choices for Items {
                 let _ = list.update_in(cx, |picker, window, cx| {
                     let d = &mut picker.choices;
                     let change = if std::mem::take(&mut d.stale) { Change::Reset(None) } else { Change::Refresh };
-                    picker.list.replace(outcome.items, change);
-                    if !outcome.errors.is_empty() {
-                        picker.list.warn(&outcome.errors.join(" · "));
+                    picker.list.results(outcome.items, &outcome.errors, change);
+                    if p.done {
+                        picker.list.input.update(cx, |input, cx| input.set_loading(false, window, cx));
                     }
                     cx.notify();
                     if (p.done || sure) && std::mem::take(&mut d.enter) {
@@ -287,7 +288,9 @@ struct Programs {
 impl Choices for Programs {
     type Row = String;
 
-    fn id(name: &String) -> &String { name }
+    fn id(name: &String) -> &String {
+        name
+    }
 
     fn search(picker: &mut Picker<Self>, query: &str, _: &mut Window, _: &mut Context<Picker<Self>>) {
         let q = query.to_lowercase();
@@ -359,5 +362,4 @@ mod tests {
         let exes = ["chrome.exe", "Zed.exe", "pid 4", "drawer.exe", "Chrome.exe", "AfterFX.exe"].map(String::from).to_vec();
         assert_eq!(programs(exes), ["AfterFX.exe", "chrome.exe", "Zed.exe"]);
     }
-
 }

@@ -26,10 +26,7 @@ use super::rank::{Ranker, Relevance};
 use super::source::{Source, ADMIN, REVEAL};
 use super::sources::actions::OPEN;
 use super::view::Views;
-use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _,
-
-};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -364,8 +361,8 @@ impl Bar {
             crate::log!("spotlight: {} search errors", outcome.errors.len());
         }
         let change = if query == self.shown_for { Change::Refresh } else { Change::Reset(None) };
-        self.list.replace(outcome.items, change);
-        self.errors = outcome.errors.iter().map(|e| crate::base::redact::text(e)).collect();
+        self.list.results(outcome.items, &outcome.errors, change);
+        self.errors.clear();
         self.shown_for = query;
         self.pending = pending;
         self.look(false, cx);
@@ -374,7 +371,7 @@ impl Bar {
 
     /// The item to preview: the one the mouse is on, else the selected one.
     fn looked_at(&self) -> Option<&Item> {
-        self.list.hovered().and_then(|id| self.list.model.find(id)).or_else(|| self.list.current())
+        self.list.hovered().and_then(|id| self.list.rows().find(id)).or_else(|| self.list.current())
     }
 
     /// What's looked at may have changed: opens, changes or closes the preview.
@@ -446,7 +443,7 @@ impl Bar {
     }
 
     fn no_results(&self) -> bool {
-        self.list.all().is_empty() && self.errors.is_empty() && self.notice.is_none() && !self.pending && !self.shown_for.trim().is_empty()
+        self.list.all().is_empty() && self.list.read_error().is_none() && self.errors.is_empty() && self.notice.is_none() && !self.pending && !self.shown_for.trim().is_empty()
     }
 
     /// What can be done with it now.
@@ -724,10 +721,9 @@ impl Bar {
         if self.menu_key(&ks.key, window, cx) {
             return;
         }
-        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(Place::Search, h));
-        if let Some(command) = command {
+        if let Some(command) = self.list.binding(Place::Search, ks, cx) {
             match command {
-                Ok(command) => self.run(command.meta, window, cx),
+                Ok(command) => self.run(command, window, cx),
                 Err(missing) => self.show_error(missing.text, cx),
             }
             cx.stop_propagation();
@@ -796,13 +792,13 @@ impl Bar {
 
     /// Rows under the query box: the results, else "No results", else none.
     fn rows(&self) -> usize {
-        if self.no_results() { 1 } else { self.list.model.len() }
+        if self.no_results() { 1 } else { self.list.rows().len() }
     }
 
     /// Whether the bottom line shows: under results for their keys, or when
     /// there's something to say or a name or shortcut being given.
     fn has_footer(&self) -> bool {
-        !self.list.all().is_empty() || !self.errors.is_empty() || self.notice.is_some() || self.naming.is_some() || self.recording.is_some()
+        !self.list.all().is_empty() || self.list.read_error().is_some() || !self.errors.is_empty() || self.notice.is_some() || self.naming.is_some() || self.recording.is_some()
     }
 
     /// The window's size for what's shown. With a preview it's always as tall
@@ -859,7 +855,13 @@ impl Bar {
                 .filter_map(|(c, what)| key_hint(c, what, cx))
                 .collect()
         };
-        let said = if self.errors.is_empty() { self.notice.as_deref().map(crate::base::redact::text) } else { Some(self.errors.join(" · ")) };
+        // In a narrow bar with no results only the footer is drawn.
+        let warning = if self.panel { self.list.warning() } else { self.list.read_error() };
+        let said = if !self.errors.is_empty() {
+            Some(self.errors.join(" · "))
+        } else {
+            self.notice.as_deref().map(crate::base::redact::text).or_else(|| warning.map(str::to_string))
+        };
         chrome::footer(said.as_deref(), hints, cx)
     }
 }
@@ -914,7 +916,7 @@ impl Owner for Bar {
     }
 
     fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.list.model.get(ix) else { return div().into_any_element() };
+        let Some(item) = self.list.rows().get(ix) else { return div().into_any_element() };
         let controls = self.bias_controls(ix, item, &self.shown, self.list.index() == Some(ix), cx);
         let content = self.views.get(item.kind).row(item, cx);
         let id = item.id.clone();
@@ -931,7 +933,7 @@ impl Owner for Bar {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 window.prevent_default(); // Keep the query focused after a cancelled drag.
-                let Some(item) = this.list.model.find(&drag_id).cloned() else { return };
+                let Some(item) = this.list.rows().find(&drag_id).cloned() else { return };
                 let this = cx.weak_entity();
                 crate::drag::press(ev.position, move || dragged(&item), move |e, cx| {
                     crate::log!("spotlight: could not drag a result");

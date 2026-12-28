@@ -2,28 +2,36 @@
 //! A feature supplies row content, actions and any preview. The list owns
 //! the input, visible order, cursor, scrolling and transient menu.
 mod model;
-pub use model::Change;
-use model::Model;
-use crate::core::commands::Offer;
+use crate::base::notices::Problem;
+use crate::core::commands::{Meta, Offer};
 pub use crate::core::cursor::Policy;
+use crate::core::refs::Place;
 use crate::spotlight::{chrome, keys};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, input::{InputEvent, InputState}, tooltip::Tooltip};
+use gpui_kit::component::{
+    h_flex,
+    input::{InputEvent, InputState},
+    tooltip::Tooltip,
+    v_flex, ActiveTheme as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+pub use model::Change;
+use model::Model;
+use std::sync::Arc;
 
 const MENU_W: f32 = 240.;
 const MENU_ROW: f32 = 30.;
 
 pub struct List<R, T = ()> {
     pub input: Entity<InputState>,
-    pub model: Model<R, T>,
+    model: Model<R, T>,
     scroll: UniformListScrollHandle,
     at: Point<Pixels>,
     _changes: Subscription,
 }
 
 impl<R: 'static, T: 'static> List<R, T> {
-    pub fn new<O: Owner<Row=R, Target=T>>(policy: Policy, id: fn(&R) -> &String, placeholder: &'static str, window: &mut Window, cx: &mut Context<O>) -> Self {
+    pub fn new<O: Owner<Row = R, Target = T>>(policy: Policy, id: fn(&R) -> &String, placeholder: &'static str, window: &mut Window, cx: &mut Context<O>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let changes = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
@@ -41,12 +49,37 @@ impl<R: 'static, T: 'static> List<R, T> {
         self.input.update(cx, |s, cx| s.focus(window, cx));
     }
 
+    /// The histories let Delete edit a nonempty query before consulting
+    /// bindings. Search has its own Delete commands.
+    pub fn binding(&self, place: Place, ks: &Keystroke, cx: &App) -> Option<Result<Arc<Meta>, Problem>> {
+        let m = &ks.modifiers;
+        if place != Place::Search && ks.key == "delete" && !m.modified() && !self.input.read(cx).value().is_empty() {
+            return None;
+        }
+        let h = crate::bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform)?;
+        keys::pressed(place, h).map(|command| command.map(|c| c.meta))
+    }
+
+    /// A single click leaves focus in the filter. A double click copies.
+    pub fn history_click(&self, ev: &ClickEvent, copy: &str, window: &mut Window, cx: &mut App) -> Option<Arc<Meta>> {
+        if ev.click_count() >= 2 {
+            keys::meta(copy)
+        } else {
+            self.focus(window, cx);
+            None
+        }
+    }
+
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
         self.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
         self.replace(vec![], Change::Reset(None));
+    }
+
+    pub fn rows(&self) -> &Model<R, T> {
+        &self.model
     }
 
     pub fn all(&self) -> &[R] {
@@ -80,6 +113,19 @@ impl<R: 'static, T: 'static> List<R, T> {
     /// Some sources can return both usable rows and a read failure.
     pub fn warn(&mut self, error: &str) {
         self.model.read_error = Some(crate::base::redact::text(error));
+    }
+
+    /// An incremental search can return useful results from other sources.
+    pub fn results(&mut self, rows: Vec<R>, errors: &[String], change: Change) {
+        self.replace(rows, change);
+        if !errors.is_empty() {
+            self.warn(&errors.join(" · "));
+        }
+    }
+
+    /// Empty views already carry the error in place of their empty message.
+    pub fn warning(&self) -> Option<&str> {
+        self.read_error().filter(|_| self.current().is_some())
     }
 
     pub fn moved(&self) -> bool {
@@ -125,7 +171,7 @@ impl<R: 'static, T: 'static> List<R, T> {
         self.model.menu.as_ref().map_or(0., |m| m.offers.len() as f32 * MENU_ROW + 10. + 16.)
     }
 
-    pub fn view<O: Owner<Row=R, Target=T>>(&self, name: &'static str, icon: &'static str, empty: &str, cx: &mut Context<O>) -> AnyElement {
+    pub fn view<O: Owner<Row = R, Target = T>>(&self, name: &'static str, icon: &'static str, empty: &str, cx: &mut Context<O>) -> AnyElement {
         if let Some(text) = self.model.empty(empty) {
             if text.is_empty() {
                 return div().into_any_element();
@@ -134,14 +180,14 @@ impl<R: 'static, T: 'static> List<R, T> {
             return chrome::message(icon, text.to_owned(), cx).into_any_element();
         }
         let owner = cx.weak_entity();
-        let list = uniform_list(name, self.model.len(), move |range, _, cx| {
-            owner.update(cx, |this, cx| range.map(|ix| this.draw(ix, cx)).collect()).unwrap_or_default()
-        }).track_scroll(&self.scroll).size_full();
+        let list = uniform_list(name, self.model.len(), move |range, _, cx| owner.update(cx, |this, cx| range.map(|ix| this.draw(ix, cx)).collect()).unwrap_or_default())
+            .track_scroll(&self.scroll)
+            .size_full();
         div().size_full().py(px(chrome::LIST_PAD)).child(list).into_any_element()
     }
 
     /// The menu, over everything: a click elsewhere only closes it.
-    pub fn menu_layer<O: Owner<Row=R, Target=T>>(&self, cx: &mut Context<O>) -> Option<AnyElement> {
+    pub fn menu_layer<O: Owner<Row = R, Target = T>>(&self, cx: &mut Context<O>) -> Option<AnyElement> {
         let menu = self.model.menu.as_ref()?;
         let theme = cx.theme();
         let (muted, accent) = (theme.muted_foreground, theme.accent);
@@ -181,18 +227,20 @@ impl<R: 'static, T: 'static> List<R, T> {
             cx.notify();
             cx.stop_propagation();
         };
-        Some(deferred(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(close))
-                .on_mouse_down(MouseButton::Right, cx.listener(close))
-                .child(anchored().position(self.at).snap_to_window_with_margin(px(8.)).child(list)),
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(close))
+                    .on_mouse_down(MouseButton::Right, cx.listener(close))
+                    .child(anchored().position(self.at).snap_to_window_with_margin(px(8.)).child(list)),
+            )
+            .with_priority(1)
+            .into_any_element(),
         )
-        .with_priority(1).into_any_element())
     }
-
 }
 
 /// Hooks for the things that belong to a feature. A menu carries the target
@@ -207,7 +255,9 @@ pub trait Owner: Sized + 'static {
     fn selected(&mut self, _cx: &mut Context<Self>) {}
     fn clicked(&mut self, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>);
 
-    fn menu(&self) -> Option<(Self::Target, Vec<Offer>)> { None }
+    fn menu(&self) -> Option<(Self::Target, Vec<Offer>)> {
+        None
+    }
     fn pick(&mut self, _target: Self::Target, _shown: &Offer, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     fn draw(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -221,11 +271,14 @@ pub trait Owner: Sized + 'static {
                     this.clicked(ev, window, cx);
                 }
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                window.prevent_default();
-                this.open_menu(&right, ev.position, cx);
-                cx.stop_propagation();
-            }));
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    this.open_menu(&right, ev.position, cx);
+                    cx.stop_propagation();
+                }),
+            );
         self.row(ix, row, cx)
     }
 
@@ -284,7 +337,11 @@ pub trait Owner: Sized + 'static {
         let Some(menu) = &mut self.list().model.menu else { return false };
         match key {
             "up" | "down" => menu.step(key == "down"),
-            "enter" => if let Some(n) = menu.on { self.choose_offer(n, window, cx); },
+            "enter" => {
+                if let Some(n) = menu.on {
+                    self.choose_offer(n, window, cx);
+                }
+            }
             "escape" => self.list().close_menu(),
             _ => {
                 self.list().close_menu();
@@ -299,7 +356,7 @@ pub trait Owner: Sized + 'static {
 }
 
 /// Preview tools are a subset of the same offers as the row menu.
-pub fn toolbar<O: Owner<Target=String>>(id: &str, offers: Vec<Offer>, omit: &[&str], appearance: impl Fn(&Offer) -> (bool, &str), cx: &mut Context<O>) -> Div {
+pub fn toolbar<O: Owner<Target = String>>(id: &str, offers: Vec<Offer>, omit: &[&str], appearance: impl Fn(&Offer) -> (bool, &str), cx: &mut Context<O>) -> Div {
     let theme = cx.theme();
     let (accent, muted) = (theme.primary, theme.muted_foreground);
     let tools = offers.into_iter().filter(|o| !omit.contains(&o.meta.id.as_str())).map(|offer| {
