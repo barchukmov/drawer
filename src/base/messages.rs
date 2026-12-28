@@ -69,15 +69,26 @@ pub enum ToTray {
     WindowReady,
     /// As a click on the tray icon does.
     OpenSettings,
+    /// Show this as an error: what the user asked for in a window failed after
+    /// they closed it. A line break ends its title. No longer than [`MAX_TOLD`].
+    Tell(String),
 }
 
+/// The most bytes of a [`ToTray::Tell`].
+pub const MAX_TOLD: usize = 2000;
+
 impl ToTray {
+    /// [`ToTray::Tell`], cut off where it gets too long.
+    pub fn tell(text: &str) -> ToTray {
+        ToTray::Tell(text[..text.floor_char_boundary(MAX_TOLD)].into())
+    }
+
     /// Whether the tray may choose the window in front next. The sender is in
     /// front, and what these start may need another window there.
     fn lends_foreground(&self) -> bool {
         match self {
             ToTray::Run { .. } | ToTray::Clipboard(_) | ToTray::Dictation(_) | ToTray::Convert(_) | ToTray::Pattern { .. } => true,
-            ToTray::Calibrate { .. } | ToTray::PauseHotkeys(_) | ToTray::SettingsChanged { .. } | ToTray::Quit | ToTray::WindowReady | ToTray::OpenSettings => false,
+            ToTray::Calibrate { .. } | ToTray::PauseHotkeys(_) | ToTray::SettingsChanged { .. } | ToTray::Quit | ToTray::WindowReady | ToTray::OpenSettings | ToTray::Tell(_) => false,
         }
     }
 
@@ -351,7 +362,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 
 /// A launch failed (`jobs::show_failures`).
 pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
-/// The clipboard window asked for something (`clipboard::next_request`), or
+/// A window asked for something of the copies (`clipboard::next_request`), or
 /// something it asked for failed.
 pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
 /// News from dictation's threads, or a text to paste (`dictation::session`).
@@ -364,7 +375,9 @@ pub const WM_TASK: u32 = WM_APP + 11;
 pub enum Page {
     Shortcuts,
     Search,
-    Clipboard,
+    /// Written as an older build's tray has it.
+    #[serde(rename = "Clipboard")]
+    History,
     Dictation,
     Language,
     Refinement,
@@ -378,20 +391,26 @@ pub enum Page {
 impl Page {
     #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Page; 11] =
-        [Page::Shortcuts, Page::Search, Page::Clipboard, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Programs, Page::Drawer];
+        [Page::Shortcuts, Page::Search, Page::History, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Programs, Page::Drawer];
 }
 
-/// What the window shows.
+/// What the window shows. The two for the History are written as they were when
+/// it was two windows: while Drawer updates itself, a window and a tray of
+/// different builds may talk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     Search,
-    Clipboard,
-    Dictation,
+    /// All of the History: copies and dictations.
+    #[serde(rename = "Clipboard")]
+    History,
+    /// The History, on the dictations.
+    #[serde(rename = "Dictation")]
+    Dictations,
     Convert,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Search, Mode::Clipboard, Mode::Dictation, Mode::Convert];
+    pub const ALL: [Mode; 4] = [Mode::Search, Mode::History, Mode::Dictations, Mode::Convert];
 }
 
 #[cfg(test)]
@@ -411,6 +430,7 @@ mod tests {
             ToTray::Quit,
             ToTray::WindowReady,
             ToTray::OpenSettings,
+            ToTray::Tell("Not saved\nשלום".into()),
         ];
         all.extend([true, false].map(|interactive| ToTray::Calibrate { interactive }));
         all.extend([None, Some(Recorder::Settings), Some(Recorder::Search)].map(ToTray::PauseHotkeys));
@@ -474,9 +494,19 @@ mod tests {
     fn news_for_a_window_is_written_as_ever() {
         as_ever(ToWindow::Changed(List::Clipboard), r#""ClipboardChanged""#);
         as_ever(ToWindow::Changed(List::Dictations), r#""DictationsChanged""#);
-        as_ever(ToWindow::Toggle(Mode::Clipboard), r#"{"Toggle":"Clipboard"}"#);
+        as_ever(ToWindow::Toggle(Mode::History), r#"{"Toggle":"Clipboard"}"#);
+        as_ever(ToWindow::Toggle(Mode::Dictations), r#"{"Toggle":"Dictation"}"#);
         as_ever(ToWindow::Settings(None), r#"{"Settings":null}"#);
+        as_ever(ToWindow::Settings(Some(Page::History)), r#"{"Settings":"Clipboard"}"#);
         as_ever(ToWindow::Settings(Some(Page::Ocr)), r#"{"Settings":"Ocr"}"#);
+    }
+
+    #[test]
+    fn what_is_told_is_cut_where_a_letter_ends() {
+        let ToTray::Tell(short) = ToTray::tell("a\nb") else { panic!() };
+        assert_eq!(short, "a\nb");
+        let ToTray::Tell(long) = ToTray::tell(&format!("a{}", "ש".repeat(MAX_TOLD))) else { panic!() };
+        assert_eq!((long.len(), long.chars().last()), (MAX_TOLD - 1, Some('ש')));
     }
 
     #[test]

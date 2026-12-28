@@ -10,7 +10,7 @@ use std::io;
 pub struct Names {
     /// One entry: "copy".
     pub one: &'static str,
-    /// All of them: "the clipboard history".
+    /// All of them: "the copies".
     pub all: &'static str,
 }
 

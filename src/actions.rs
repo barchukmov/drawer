@@ -149,15 +149,15 @@ static BUILT_IN: [Action; 16] = [
     },
     Action {
         id: "dictations",
-        title: "Dictation history",
-        subtitle: "What was dictated: copy it, or transcribe it again",
-        keywords: "dictation history voice speech recordings transcripts",
+        title: "Dictations in History",
+        subtitle: "What was dictated: copy it, play it, or transcribe it again",
+        keywords: "history dictation dictated voice speech recordings transcripts",
         icon: "mic",
         how: How::Instant,
         key: None,
         late: false,
         in_bar: true,
-        run: Run::Job(|c| crate::dictation::toggle_window(c).map_err(Into::into)),
+        run: Run::Job(|_| show(Mode::Dictations)),
     },
     Action {
         id: "terminal",
@@ -217,7 +217,7 @@ static BUILT_IN: [Action; 16] = [
         key: None,
         late: false,
         in_bar: true,
-        run: Run::Job(|_| crate::spotlight::toggle_mode(Mode::Convert).map_err(Into::into)),
+        run: Run::Job(|_| show(Mode::Convert)),
     },
     Action {
         id: "search-bar",
@@ -233,15 +233,15 @@ static BUILT_IN: [Action; 16] = [
     },
     Action {
         id: "clipboard",
-        title: "Clipboard history",
-        subtitle: "Find what was copied before and copy it again",
-        keywords: "clipboard history paste copied images files text",
+        title: "History",
+        subtitle: "Find what was copied or dictated before, and copy it again",
+        keywords: "history clipboard paste copied dictated images files text",
         icon: "clipboard-list",
         how: How::Instant,
         key: Some(hk(CTRL_ALT, 'V' as u32)),
         late: true,
         in_bar: true,
-        run: Run::Job(|c| crate::clipboard::toggle(c).map_err(Into::into)),
+        run: Run::Job(|_| show(Mode::History)),
     },
     Action {
         id: "settings",
@@ -256,6 +256,11 @@ static BUILT_IN: [Action; 16] = [
         run: Run::Job(crate::jobs::open_settings),
     },
 ];
+
+/// Shows the search window in this mode, or hides it if it shows that already.
+fn show(mode: Mode) -> Result<(), crate::base::notices::Problem> {
+    Ok(crate::spotlight::toggle_mode(mode)?)
+}
 
 fn command(a: &Action) -> Command {
     let meta = Meta {

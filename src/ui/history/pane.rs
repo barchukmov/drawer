@@ -10,7 +10,7 @@ use super::commands::{self, Chosen, Now, Step};
 use super::playback::{Playback, Started};
 use super::{copies, filtered, matching, opened, said, Entry, Filter, Opening, Part, Row, Snapshot, Source, FILTERS};
 use crate::actions;
-use crate::base::messages::Mode;
+use crate::base::messages::{to_tray, Mode, SendResult, ToTray};
 use crate::base::notices::Problem;
 use crate::clipboard::store as clips;
 use crate::core::commands::{After, Meta, Offer};
@@ -39,11 +39,7 @@ pub(crate) struct History {
     list: List<Row, Row>,
     snapshot: Snapshot,
     filter: Filter,
-    /// Whether the window shows this mode.
-    open: bool,
     opening: Opening,
-    /// The last key for the selected row, if it waits for the lists.
-    held: Option<Keystroke>,
     error: Option<String>,
     naming: Option<Naming>,
     playback: Playback,
@@ -74,9 +70,7 @@ impl History {
             list: List::new(Policy::Stay, Row::id, "Search the history", window, cx),
             snapshot: Snapshot::default(),
             filter: Filter::All,
-            open: false,
             opening: Opening::default(),
-            held: None,
             error: None,
             naming: None,
             playback: Playback::new(),
@@ -96,7 +90,6 @@ impl History {
     /// anew.
     pub(crate) fn start(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.opening = Opening::begun();
-        self.held = None;
         self.naming = None;
         self.error = None;
         self.copied = None;
@@ -105,11 +98,9 @@ impl History {
         self.show(opened(), cx);
     }
 
-    /// The tray changed this list, or found it changed. It's read also if the
-    /// window is hidden, so the rows are right as it opens; not before that
-    /// happened once.
+    /// The tray changed this list, or found it changed.
     pub(crate) fn changed(&mut self, of: Source, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open || self.snapshot.is_read() {
+        if self.opening.reads_news() {
             self.read(of, window, cx);
         }
     }
@@ -141,7 +132,7 @@ impl History {
     fn came(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         let change = self.opening.change(self.list.moved());
         self.opening.came(part);
-        if !self.open {
+        if !self.opening.is_shown() {
             return;
         }
         if self.playback.playing().is_some_and(|id| !self.snapshot.has(id)) {
@@ -150,9 +141,11 @@ impl History {
         if part != Part::Keys {
             self.show(change, cx);
         }
-        if self.opening.is_over() {
-            if let Some(ks) = self.held.take() {
-                self.command_key(&ks, window, cx);
+        if let Some(held) = self.opening.release() {
+            match self.command_of(&held.key, cx) {
+                Some(Ok(command)) if held.may(&command.id, self.list.current()) => self.run(&command, window, cx),
+                Some(Err(missing)) => self.show_error(missing.text, cx),
+                _ => {}
             }
         }
         cx.notify();
@@ -185,7 +178,7 @@ impl History {
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         let change = filtered(self.list.current());
         self.filter = filter;
-        self.held = None;
+        self.opening.forget();
         self.arrange(change, cx);
     }
 
@@ -197,6 +190,7 @@ impl History {
             Body::Text(_) => String::new(),
         };
         let query = self.query(cx);
+        self.opening.forget();
         self.naming = Some(Naming { copy: copy.clone(), query, saving: false });
         self.error = None;
         self.suggest(name.clone(), window, cx);
@@ -243,12 +237,13 @@ impl History {
         }
     }
 
-    /// The name stays in its box until the copy is saved under it.
+    /// The name stays in its box until the copy is saved under it. If it isn't,
+    /// and the window has closed by then, the tray says so.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.list.query(cx);
         let Some(n) = self.naming.as_mut().filter(|n| !n.saving) else { return };
         n.saving = true;
-        let copy = n.copy.clone();
+        let (copy, session) = (n.copy.clone(), session());
         let asked = saved::change({
             let copy = copy.clone();
             move |s| s.save(Name::Typed(typed), What::Entry(&copy, &clips::dir())).outcome.whole()
@@ -270,7 +265,12 @@ impl History {
                         if let Some(n) = naming {
                             n.saving = false;
                         }
-                        this.show_error(failed("saving an item", why), cx);
+                        let why = failed("saving an item", why);
+                        match unsaved(why, session.is_current() && this.opening.is_shown()) {
+                            Ok(why) => this.show_error(why, cx),
+                            // Not on this thread: the tray may take a while to answer.
+                            Err(toast) => cx.background_spawn(async move { tell(&toast) }).detach(),
+                        }
                     }
                 }
             });
@@ -289,6 +289,7 @@ impl History {
     /// A button or a menu's entry, drawn when the row was `was`. `stays`: the
     /// window does, after a copy.
     pub(super) fn press(&mut self, was: &Row, shown: &Offer, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening.forget();
         self.list.focus(window, cx);
         let cfg = settings::get();
         let now = Now { cfg: &cfg, playing: self.playback.playing() };
@@ -383,13 +384,17 @@ impl History {
         ks.key == "c" && m.control && !m.alt && !m.shift && !m.platform && self.list.input.read(cx).selected_value().is_empty()
     }
 
-    /// Does what these keys are for, if it's anything.
-    fn command_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// What these keys are for on the selected row, if it's anything.
+    fn command_of(&self, ks: &Keystroke, cx: &App) -> Option<Result<Arc<Meta>, Problem>> {
         let row = self.list.current();
         let command = commands::pressed(row, |place| self.list.binding(place, ks, cx));
         // Ctrl+C copies the row, unless it's bound to something else.
-        let command = command.or_else(|| row.filter(|_| self.copies_row(ks, cx)).and_then(|r| keys::meta(commands::copy(r))).map(Ok));
-        match command {
+        command.or_else(|| row.filter(|_| self.copies_row(ks, cx)).and_then(|r| keys::meta(commands::copy(r))).map(Ok))
+    }
+
+    /// Does what these keys are for, if it's anything.
+    fn command_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.command_of(ks, cx) {
             Some(Ok(command)) => self.run(&command, window, cx),
             Some(Err(missing)) => self.show_error(missing.text, cx),
             None => return false,
@@ -478,13 +483,15 @@ impl Pane for History {
     /// Starts over each time: what `mode` is for, with the newest selected.
     fn opened(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.start(mode, window, cx);
-        self.open = true;
-        self.read(Source::Clipboard, window, cx);
-        self.read(Source::Dictation, window, cx);
-        let keys = cx.background_spawn(async { crate::spotlight::read_shortcuts() });
+        for list in self.opening.show() {
+            self.read(list, window, cx);
+        }
+        let since = settings::turn();
+        let keys = cx.background_spawn(async { crate::spotlight::load_shortcuts() });
         self._keys = Some(cx.spawn_in(window, async move |this, cx| {
-            let shortcuts = keys.await;
+            let read = keys.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let shortcuts = crate::spotlight::use_shortcuts(since, read);
                 this.dictate_keys = crate::bindings::of(&shortcuts, actions::DICTATE).map(|b| settings::describe(b.hotkey));
                 this.came(Part::Keys, window, cx);
             });
@@ -492,15 +499,14 @@ impl Pane for History {
     }
 
     fn closed(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.open = false;
-        self.held = None;
+        self.opening.hide();
         self.naming = None;
         self.list.close_menu();
         self.stop();
     }
 
     fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        self.held = None; // it's about this one now
+        self.opening.forget(); // it's about this one now
         if self.naming.is_some() {
             match ks.key.as_str() {
                 "enter" => self.save(window, cx),
@@ -515,7 +521,7 @@ impl Pane for History {
             return;
         }
         if self.opening.waits(self.list.moved()) && self.is_for_a_row(ks, cx) {
-            self.held = Some(ks.clone());
+            self.opening.hold(ks.clone(), self.list.current());
             cx.stop_propagation();
             return;
         }
@@ -549,6 +555,18 @@ fn failed(what: &str, why: String) -> String {
     why
 }
 
+/// That a copy wasn't saved: to show in the window, if it's still the one the
+/// user asked in (`seen`), or else for the tray to say.
+fn unsaved(why: String, seen: bool) -> Result<String, ToTray> {
+    if seen { Ok(why) } else { Err(ToTray::tell(&format!("The copy wasn't saved\n{}", crate::base::redact::text(&why)))) }
+}
+
+fn tell(toast: &ToTray) {
+    if to_tray(toast) != SendResult::Accepted {
+        crate::log!("history window: the tray didn't take what to say");
+    }
+}
+
 /// What the keys do on this row, for the bottom line: only what's offered.
 fn hints(offers: &[Offer]) -> Vec<(&'static str, &'static str)> {
     let all = [
@@ -559,8 +577,9 @@ fn hints(offers: &[Offer]) -> Vec<(&'static str, &'static str)> {
         (copies::REMOVE, "Remove"),
         (said::COPY, "Copy"),
         (said::COPY_RAW, "Copy raw"),
-        (said::AGAIN, "Transcribe again"),
+        (said::AGAIN, "Transcribe"),
         (said::PLAY, "Play"),
+        (said::KEEP, "Keep"),
         (said::REMOVE, "Remove"),
     ];
     let hint = |(id, what): (&'static str, &'static str)| {
@@ -568,7 +587,7 @@ fn hints(offers: &[Offer]) -> Vec<(&'static str, &'static str)> {
         let what = match (id, offer.label()) {
             // Its label says so before a text leaves this PC.
             (copies::COPY_CLEANED, label) if label != offer.meta.title => "Copy cleaned (cloud)",
-            (copies::PIN, "Unkeep") => "Unkeep",
+            (copies::PIN | said::KEEP, "Unkeep") => "Unkeep",
             (said::PLAY, "Stop") => "Stop",
             _ => what,
         };
@@ -587,11 +606,13 @@ impl Owner for History {
 
     fn query_changed(&mut self, cleared: bool, _: &mut Window, cx: &mut Context<Self>) {
         if self.naming.is_none() {
+            self.opening.forget();
             self.arrange(if cleared { Change::Refresh } else { opened() }, cx);
         }
     }
 
     fn selected(&mut self, _: &mut Context<Self>) {
+        self.opening.forget();
         self.error = None;
         self.copied = None;
     }
@@ -679,7 +700,8 @@ mod tests {
     use super::super::commands::{offers, Now};
     use super::super::tests::{copy, dictation};
     use super::super::Row;
-    use super::{dictations, failed, hints};
+    use super::{dictations, failed, hints, tell, unsaved};
+    use crate::base::messages::{asked, ToTray};
     use crate::settings::{Engine, Secret, Settings};
     use crate::spotlight::keys::tests::commands;
 
@@ -695,10 +717,24 @@ mod tests {
         let mut kept = copy("1", 1, "https://a.b");
         kept.pinned = true;
         assert_eq!(of(&kept.into(), &local, None), "Copy, Copy as plain text, Unkeep, Remove");
-        assert_eq!(of(&said, &local, None), "Copy, Copy raw, Transcribe again, Play, Remove");
-        assert_eq!(of(&said, &local, Some("dictation:1")), "Copy, Copy raw, Transcribe again, Stop, Remove");
+        assert_eq!(of(&said, &local, None), "Copy, Copy raw, Transcribe, Play, Keep, Remove");
+        assert_eq!(of(&said, &local, Some("dictation:1")), "Copy, Copy raw, Transcribe, Stop, Keep, Remove");
         let working = dictations::Entry { state: dictations::State::Working, raw: String::new(), ..dictation("1", 1, "") };
-        assert_eq!(of(&working.into(), &local, None), "Play");
+        assert_eq!(of(&working.into(), &local, None), "Play, Keep");
+        let kept = dictations::Entry { kept: true, ..dictation("1", 1, "Hi.") };
+        assert_eq!(of(&kept.into(), &local, None), "Copy, Copy raw, Transcribe, Play, Unkeep, Remove");
+    }
+
+    /// Enter on a name, and a click elsewhere before it was saved.
+    #[test]
+    fn a_copy_that_was_not_saved_is_heard_of_though_the_window_closed() {
+        asked();
+        let why = || "There's an item called “Quiet” already.".to_string();
+        assert_eq!(unsaved(why(), true), Ok(why()));
+        assert_eq!(asked(), []);
+        tell(&unsaved(why(), false).unwrap_err());
+        let [ToTray::Tell(said)] = &asked()[..] else { panic!() };
+        assert_eq!(said.split_once('\n'), Some(("The copy wasn't saved", why().as_str())));
     }
 
     #[test]
