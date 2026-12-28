@@ -1,17 +1,20 @@
 //! Downloads a YouTube video with yt-dlp, into Downloads.
 //!
 //! A stopped or failed download stays resumable. Leave .part files, fragments
-//! and intermediate streams to yt-dlp on the next attempt. Drawer never
-//! removes a file on cancellation, even if it saw its name on stdout. It
-//! could have been there before the task, or finished just as Cancel arrived.
+//! and intermediate streams to yt-dlp on the next attempt. Only the private
+//! remux scratch file is disposable. A file yt-dlp reused may be the user's.
 
 use crate::base::notices::{Button, Problem};
-use crate::platform::process::{Helper, Stream};
+use crate::platform::process::{Helper, HelperError, Stream};
+use crate::platform::wide_path;
 use crate::tasks::{Finished, Task};
 use crate::{elevate, media, programs};
+use std::cell::Cell;
+use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
 /// The video a link is to, as a plain link: any of YouTube's forms, with or
 /// without https://, a playlist or a time in it.
@@ -44,14 +47,14 @@ const LINES: [&str; 6] = [
     "--progress-template",
     "postprocess:P|%(info.title)s",
     "--print",
-    "after_move:M|%(filepath)s",
+    "after_move:M|%(__real_download)s|%(filepath)s",
 ];
 
 #[derive(Debug, PartialEq)]
 enum Line {
     /// The step, and the video's title.
     Step(String),
-    File(PathBuf),
+    File { path: PathBuf, downloaded: bool },
 }
 
 fn line(s: &str) -> Option<Line> {
@@ -67,7 +70,10 @@ fn line(s: &str) -> Option<Line> {
             }))
         }
         "P" => Some(Line::Step(format!("Finishing\n{rest}"))),
-        "M" => Some(Line::File(rest.into())),
+        "M" => {
+            let (made, path) = rest.split_once('|')?;
+            Some(Line::File { path: path.into(), downloaded: made == "True" })
+        }
         _ => None,
     }
 }
@@ -84,29 +90,42 @@ pub fn download(link: &str, task: &Task) -> Result<Finished, Problem> {
     let exe = programs::YT_DLP.locate()?;
     let ffmpeg = programs::FFMPEG.locate()?;
     let node = programs::NODE.locate().ok();
-    let file = fetch(command(&exe, &ffmpeg, node.as_deref(), &folder, link), task)?;
+    let mut run = command(&exe, &ffmpeg, node.as_deref(), &folder);
+    run.args(["--", link]);
+    let file = fetch(run, Command::new(ffmpeg), task)?;
     let name = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Without the video's id, which only keeps the file's name its own.
     let name = name.rsplit_once(" [").map_or(name.as_str(), |n| n.0);
     Ok(Finished { text: format!("Video downloaded\n{name}"), button: Some(Button::ShowFile(file)) })
 }
 
-fn command(exe: &Path, ffmpeg: &Path, node: Option<&Path>, folder: &Path, link: &str) -> Command {
+fn command(exe: &Path, ffmpeg: &Path, node: Option<&Path>, folder: &Path) -> Command {
     let mut run = Command::new(exe);
     // Nothing from the user's own yt-dlp config: it could change what's printed.
     run.args(["--ignore-config", "--no-update", "--no-playlist", "--no-simulate", "--progress", "--newline", "--no-mtime", "--windows-filenames", "--encoding", "utf-8"]);
-    run.args(BEST).args(["--merge-output-format", "mp4", "--remux-video", "mp4"]).args(LINES);
+    run.args(BEST).args(["--merge-output-format", "mp4"]).args(LINES);
     run.args(["--part", "--continue", "--no-overwrites", "--no-post-overwrites"]);
     run.arg("--ffmpeg-location").arg(ffmpeg).arg("-P").arg(folder).args(["-o", "%(title).150B [%(id)s].%(ext)s"]);
     // YouTube needs a JavaScript engine; yt-dlp only looks for Deno by itself.
     if let Some(node) = node {
         run.arg("--js-runtimes").arg(format!("node:{}", node.display()));
     }
-    run.args(["--", link]).env("PYTHONUTF8", "1");
+    run.env("PYTHONUTF8", "1");
     run
 }
 
-fn fetch(run: Command, task: &Task) -> Result<PathBuf, Problem> {
+// Let Helper alone own each process tree so it can collect handles before
+// killing the job. The same cancellation flag covers both runs.
+fn execute(helper: Helper<'_>, program: &str, task: &Task) -> Result<Output, Problem> {
+    let started = Cell::new(false);
+    helper.on_spawn(&|_| started.set(true)).run(&|| task.canceled()).map_err(|e| match e {
+        HelperError::Failed(e) if started.get() => format!("I/O error running {program}\n{e}"),
+        e => media::unfinished(e, program),
+    }.into())
+}
+
+fn fetch(run: Command, ffmpeg: Command, task: &Task) -> Result<PathBuf, Problem> {
+    task.cancel_hint("Partial files kept in Downloads. Download again to resume.");
     let (mut file, mut said) = (None, String::new());
     let progress = |s: &str| {
         match line(s) {
@@ -114,22 +133,67 @@ fn fetch(run: Command, task: &Task) -> Result<PathBuf, Problem> {
                 said = text.clone();
                 task.say(text);
             }
-            Some(Line::File(f)) => file = Some(f),
+            Some(Line::File { path, downloaded }) => file = Some((path, downloaded)),
             _ => {}
         }
         ControlFlow::Continue(())
     };
-    // One job owns the entire tree. Let Helper capture the processes to wait
-    // on before killing them. A second job terminated by tasks::cancel can
-    // otherwise empty the first while descendants still hold file handles.
-    let out = Helper::from_command(run)
-        .on_line(Stream::Stdout, progress)
-        .run(&|| task.canceled())
-        .map_err(|e| media::unfinished(e, "yt-dlp"))?;
-    match file {
-        Some(f) if out.status.success() && f.is_file() => Ok(f),
-        _ => Err(format!("Could not download the video\n{}", why(&String::from_utf8_lossy(&out.stderr))).into()),
+    let out = execute(Helper::from_command(run).on_line(Stream::Stdout, progress), "yt-dlp", task)?;
+    let Some((source, downloaded)) = file.filter(|(p, _)| out.status.success() && p.is_file()) else {
+        return Err(format!("Could not download the video\n{}", why(&String::from_utf8_lossy(&out.stderr))).into());
+    };
+    if source.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+        return Ok(source);
     }
+    remux(ffmpeg, &source, downloaded, task)
+}
+
+// Claim a new directory, even after a crash and PID reuse. Keep the temporary
+// MP4 on the destination volume so publication is a single rename.
+fn scratch(parent: &Path) -> std::io::Result<PathBuf> {
+    let mut n = 0;
+    loop {
+        let dir = parent.join(format!("drawer-download-{}-{n}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            result => return result.map(|_| dir),
+        }
+    }
+}
+
+fn remux(mut ffmpeg: Command, source: &Path, downloaded: bool, task: &Task) -> Result<PathBuf, Problem> {
+    if task.canceled() {
+        return Err("Canceled".into());
+    }
+    task.say("Finishing".into());
+    let dest = source.with_extension("mp4");
+    let dir = scratch(source.parent().ok_or("Missing download folder")?).map_err(|e| format!("Could not prepare the MP4\n{e}"))?;
+    let tmp = dir.join("video.mp4");
+    ffmpeg.args(["-nostdin", "-v", "error", "-n", "-i"]).arg(source)
+        .args(["-map", "0:v", "-map", "0:a?", "-c", "copy"]).arg(&tmp);
+    let result = execute(Helper::from_command(ffmpeg), "ffmpeg", task).and_then(|out| {
+        if task.canceled() {
+            return Err("Canceled".into());
+        }
+        if !out.status.success() || !tmp.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err("Could not finish the MP4\nThe original download was kept.".into());
+        }
+        // No MOVEFILE_REPLACE_EXISTING, even if another file just appeared.
+        if unsafe { MoveFileExW(wide_path(&tmp).as_ptr(), wide_path(&dest).as_ptr(), 0) } == 0 {
+            return Err(format!("Could not save the MP4\n{}", std::io::Error::last_os_error()).into());
+        }
+        // --no-overwrites may have reused a file that wasn't ours. Unknown
+        // __real_download values on older yt-dlp versions also mean keep it.
+        if downloaded && !task.canceled() {
+            let _ = fs::remove_file(source);
+        }
+        Ok(dest)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    let _ = fs::remove_dir(dir);
+    result
 }
 
 #[cfg(test)]
@@ -137,7 +201,6 @@ mod tests {
     use super::*;
     use crate::platform::process::fake::{until, LIMIT};
     use crate::tasks;
-    use std::fs;
     use std::io::Write as _;
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::process::CommandExt as _;
@@ -170,7 +233,9 @@ mod tests {
         assert_eq!(line("D|avc1.4D400C|60.29|A | B\r"), Some(Line::Step("Downloading video 60%\nA | B".into())));
         assert_eq!(line("D|none|NA|Zoo"), Some(Line::Step("Downloading sound\nZoo".into())));
         assert_eq!(line("P|A | B"), Some(Line::Step("Finishing\nA | B".into())));
-        assert_eq!(line(r"M|C:\x\Zoo [id].mp4"), Some(Line::File(r"C:\x\Zoo [id].mp4".into())));
+        for (flag, downloaded) in [("True", true), ("False", false), ("NA", false)] {
+            assert_eq!(line(&format!(r"M|{flag}|C:\x\Zoo [id].mp4")), Some(Line::File { path: r"C:\x\Zoo [id].mp4".into(), downloaded }));
+        }
         assert_eq!(line("[youtube] Extracting"), None);
         assert_eq!(why("WARNING: old\nERROR: [youtube] abc: Video unavailable\n"), "Video unavailable");
         assert_eq!(why("ERROR: unable to write: disk full"), "unable to write: disk full");
@@ -200,7 +265,7 @@ mod tests {
             "tree" => {
                 let _video = hold("video.part");
                 // Even a path already reported to Drawer isn't ours to delete.
-                println!("\nM|{}", file.display());
+                println!("\nM|False|{}", file.display());
                 let mut child = fixture(&dir, "audio").spawn().unwrap();
                 child.wait().unwrap();
             }
@@ -210,10 +275,23 @@ mod tests {
                 std::io::stdout().flush().unwrap();
                 std::thread::sleep(LIMIT * 3);
             }
-            "success" => println!("\nM|{}", file.display()),
-            "missing" => println!("\nM|{}", dir.join("missing.mp4").display()),
+            "success" => println!("\nM|False|{}", file.display()),
+            "silent" => {
+                fs::File::create_new("silent.webm").unwrap().write_all(b"source").unwrap();
+                println!("\nM|True|{}", dir.join("silent.webm").display());
+            }
+            "failed-remux" | "raced-remux" => {
+                let output = std::env::args_os().next_back().unwrap();
+                fs::File::create_new(output).unwrap().write_all(b"output").unwrap();
+                if mode == "failed-remux" {
+                    std::process::exit(1);
+                }
+                // The destination appears while ffmpeg is running.
+                fs::File::create_new("silent.mp4").unwrap().write_all(b"mine").unwrap();
+            }
+            "missing" => println!("\nM|False|{}", dir.join("missing.mp4").display()),
             "error" => {
-                println!("\nM|{}", file.display());
+                println!("\nM|False|{}", file.display());
                 eprintln!("ERROR: [youtube] abc: Video unavailable");
                 std::process::exit(1);
             }
@@ -221,17 +299,16 @@ mod tests {
         }
     }
 
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("drawer-download-{name}-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+    fn folder() -> PathBuf {
+        let dir = scratch(&std::env::temp_dir()).unwrap();
         fs::write(dir.join("existing.mp4"), b"mine").unwrap();
         dir
     }
 
     #[test]
     fn requires_success_and_the_reported_file() {
-        let dir = folder("result");
-        let run = |mode| fetch(fixture(&dir, mode), &Task::alone());
+        let dir = folder();
+        let run = |mode| fetch(fixture(&dir, mode), Command::new("unused"), &Task::alone());
         assert_eq!(run("success").unwrap(), dir.join("existing.mp4"));
         assert!(run("missing").is_err());
         assert_eq!(run("error").unwrap_err().text, "Could not download the video\nVideo unavailable");
@@ -240,12 +317,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_remux_and_late_collision_keep_the_download() {
+        for mode in ["failed-remux", "raced-remux"] {
+            let dir = folder();
+            let mut ffmpeg = fixture(&dir, mode);
+            ffmpeg.arg("--"); // ffmpeg arguments after the test harness's flags
+            let result = fetch(fixture(&dir, "silent"), ffmpeg, &Task::alone());
+            assert!(result.is_err());
+            assert_eq!(fs::read(dir.join("silent.webm")).unwrap(), b"source");
+            assert!(dir.read_dir().unwrap().all(|entry| entry.unwrap().path().is_file()));
+            let dest = dir.join("silent.mp4");
+            if mode == "failed-remux" {
+                assert!(result.unwrap_err().text.starts_with("Could not finish"));
+                assert!(!dest.exists());
+            } else {
+                assert_eq!(fs::read(dest).unwrap(), b"mine");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn cancel_ends_the_tree_and_keeps_partials_and_existing_files() {
-        let dir = folder("cancel");
+        let dir = folder();
         let run = fixture(&dir, "tree");
         let (send, done) = std::sync::mpsc::channel();
         let id = tasks::start(std::ptr::null_mut(), "test download".into(), "Testing", "Testing", move |task| {
-            let result = fetch(run, task);
+            let result = fetch(run, Command::new("unused"), task);
             send.send(result.clone()).unwrap();
             result.map(|file| Finished { text: "Done".into(), button: Some(Button::ShowFile(file)) })
         });
@@ -262,16 +360,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offline integration with installed yt-dlp and ffmpeg"]
+    fn video_only_remux_can_be_interrupted_and_retried() {
+        let (Some(yt), Some(ffmpeg)) = (crate::tools::find_tool("yt-dlp.exe"), crate::tools::find_tool("ffmpeg.exe")) else { return };
+        let dir = folder();
+        let clip = dir.join("sample.webm");
+        let encode = Helper::new(&ffmpeg).args(["-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i", "color=s=64x64:d=10", "-c:v", "libvpx-vp9"])
+            .args([&clip]).run(&|| false).unwrap();
+        assert!(encode.status.success());
+        let url = format!("file:///{}", clip.to_str().unwrap().replace('\\', "/").replace('%', "%25").replace(' ', "%20").replace('#', "%23"));
+        let info = dir.join("input.json");
+        let json = serde_json::json!({
+            "id": "fixture", "title": "Silent", "extractor": "generic", "extractor_key": "Generic", "webpage_url": url,
+            "formats": [{"url": url, "format_id": "v", "ext": "webm", "acodec": "none", "vcodec": "vp9"}]
+        });
+        fs::write(&info, serde_json::to_vec(&json).unwrap()).unwrap();
+        let download = || {
+            let mut run = command(&yt, &ffmpeg, None, &dir);
+            run.args(["--enable-file-urls", "--load-info-json"]).arg(&info);
+            run
+        };
+        let source = dir.join("Silent [fixture].webm");
+        let dest = source.with_extension("mp4");
+        // Read at playback speed so we can stop a real remux after it opens
+        // its output. No sleeps or race against a tiny stream copy.
+        let run = download();
+        let mut slow = Command::new(&ffmpeg);
+        slow.arg("-re");
+        let (send, done) = std::sync::mpsc::channel();
+        let id = tasks::start(std::ptr::null_mut(), "test remux".into(), "Testing", "Testing", move |task| {
+            let result = fetch(run, slow, task);
+            send.send(result.clone()).unwrap();
+            result.map(|_| Finished { text: "Done".into(), button: None })
+        });
+        let writing = || dir.read_dir().unwrap().flatten().any(|e| e.path().join("video.mp4").is_file());
+        let ready = until(|| writing() || !tasks::running().iter().any(|s| s.id() == id));
+        let interrupted = writing() && !dest.exists();
+        tasks::cancel(id);
+        let stopped = done.recv_timeout(LIMIT).unwrap();
+        assert!(ready && interrupted && stopped.is_err_and(|e| e.text == "Canceled"));
+        assert!(!dest.exists() && !writing());
+        assert!(fs::read(&source).unwrap() == fs::read(&clip).unwrap());
+
+        let retry = || fetch(download(), Command::new(&ffmpeg), &Task::alone());
+        assert!(retry().is_ok_and(|p| p == dest));
+        let decode = Helper::new(&ffmpeg).args(["-nostdin", "-v", "error", "-xerror", "-i"]).args([&dest])
+            .args(["-f", "null", "-"]).run(&|| false).unwrap();
+        assert!(decode.status.success());
+        // On retry yt-dlp reused a file. It could just as well be the user's.
+        assert!(source.is_file());
+        let saved = fs::read(&dest).unwrap();
+        assert!(retry().is_err());
+        assert!(fs::read(&dest).unwrap() == saved && source.is_file());
+        // A fresh download, on the other hand, needs no WebM after success.
+        fs::remove_file(&source).unwrap();
+        fs::remove_file(&dest).unwrap();
+        assert!(retry().is_ok_and(|p| p == dest));
+        assert!(dest.is_file() && !source.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn uses_the_configured_tools_and_resumable_output() {
         let node = Path::new(r"C:\JS Tools\node.exe");
         for runtime in [None, Some(node)] {
-            let run = command(Path::new("yt-dlp.exe"), Path::new("media tools/ffmpeg.exe"), runtime, Path::new("downloads"), "link");
+            let run = command(Path::new("yt-dlp.exe"), Path::new("media tools/ffmpeg.exe"), runtime, Path::new("downloads"));
             let args: Vec<_> = run.get_args().map(|a| a.to_str().unwrap()).collect();
-            assert!(args.ends_with(&["--", "link"]));
+            assert!(!args.contains(&"--remux-video"));
             for option in ["--ignore-config", "--no-playlist", "--part", "--continue", "--no-overwrites", "--no-post-overwrites"] {
                 assert!(args.contains(&option));
             }
-            for options in [&BEST[..], &LINES, &["--merge-output-format", "mp4", "--remux-video", "mp4"],
+            for options in [&BEST[..], &LINES, &["--merge-output-format", "mp4"],
                 &["--ffmpeg-location", "media tools/ffmpeg.exe", "-P", "downloads", "-o", "%(title).150B [%(id)s].%(ext)s"]] {
                 assert!(args.windows(options.len()).any(|w| w == options));
             }
