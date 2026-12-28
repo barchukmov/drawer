@@ -57,6 +57,8 @@ pub struct Session<W> {
 
     // Of the rows that are shown.
     shown_for: String,
+    /// A warning may be shown before any source has found a row.
+    has_rows: bool,
     /// There may be more of them.
     partial: bool,
     sources: Sources,
@@ -124,6 +126,7 @@ impl<W> Session<W> {
             enter: None,
             changed: false,
             shown_for: String::new(),
+            has_rows: false,
             partial: false,
             sources: Sources::default(),
             unanswered: Vec::new(),
@@ -168,7 +171,9 @@ impl<W> Session<W> {
     /// plainly what was typed or there are no more to come. `chosen`: the user
     /// went to the selected row since typing, so it's that one that's meant.
     pub fn enter(&mut self, what: W, chosen: bool) -> Step<W> {
-        if chosen || !self.is_stale() {
+        // With no row, wait even if the warning is for the right query. Only
+        // the final empty answer can send Enter to the repair button.
+        if (chosen || !self.is_stale()) && (self.has_rows || !self.searching) {
             self.enter = None;
             return Step { show: None, act: Some(what) };
         }
@@ -268,12 +273,10 @@ impl<W> Session<W> {
         let fresh = self.is_stale();
         self.held = None;
         self.shown_for.clone_from(&self.query);
+        self.has_rows = !found.outcome.items.is_empty();
         self.partial = !found.progress.done;
         self.sources = found.sources;
         self.unanswered = found.outcome.errors;
-        if !self.unanswered.is_empty() {
-            crate::log!("search: {} sources couldn't answer", self.unanswered.len());
-        }
         let show = Show { rows: found.outcome.items, fresh, bias: found.bias, again: self.changed };
         Step { show: Some(show), act: if ready { self.enter.take() } else { None } }
     }
@@ -331,6 +334,9 @@ impl Asked {
             outcome.errors.extend(search.failed.iter().cloned());
             if self.cancel.load(Ordering::Relaxed) {
                 return None;
+            }
+            if !outcome.errors.is_empty() && progress.replaces(&outcome) {
+                crate::log!("search: {} sources couldn't answer", outcome.errors.len());
             }
             // They're ordered by it.
             let found = Found { id: self.id, sources: sources.clone(), outcome, progress, bias: bias::current() };
@@ -556,6 +562,26 @@ mod tests {
         // The rows are for what's in the box: at once.
         w.enter();
         assert_eq!(w.opened.len(), 2);
+    }
+
+    #[test]
+    fn enter_on_an_empty_warning_waits_for_the_slow_source() {
+        for titles in [&["notes.txt"][..], &[]] {
+            let slow = Fake::new("files").first(500, None).finds(titles);
+            let mut w = Window::new(&Clock::default(), vec![Fake::new("saved").fails(down()), slow]);
+            let asked = w.typed("notes");
+            let mut pressed = false;
+            w.follow(asked, |w| {
+                if !pressed && w.clock.now() == 400 {
+                    assert!(w.titles.is_empty() && w.session.is_searching() && w.session.fix().is_some());
+                    w.enter();
+                    assert!(w.opened.is_empty());
+                    pressed = true;
+                }
+            });
+            assert!(pressed);
+            assert_eq!(w.opened, [(530, "enter", titles.first().map(|s| s.to_string()))]);
+        }
     }
 
     #[test]
