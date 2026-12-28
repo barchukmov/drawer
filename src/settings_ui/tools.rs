@@ -17,6 +17,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+// What the lists' `clear` does, said before it does.
+const CLEARS_COPIES: &str = "Pinned copies stay. The others can't be brought back.";
+const CLEARS_DICTATIONS: &str = "Kept ones stay. The others' texts and recordings are deleted, and can't be brought back.";
+
 /// Asks the tray, then closes this window, also if the tray is gone.
 fn ask_and_close(message: &ToTray, window: &mut Window) {
     to_tray(message);
@@ -27,7 +31,7 @@ pub fn clipboard(cx: &App) -> SettingPage {
     let clear = SettingItem::render(|_, _, _| {
         button_row(Button::new("clear-clipboard").outline().label("Clear history…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
-                dialog.confirm().title("Clear the clipboard history?").description("Pinned copies stay. The others can't be brought back.").ok_text("Clear").on_ok(|_, window, cx| {
+                dialog.confirm().title("Clear the clipboard history?").description(CLEARS_COPIES).ok_text("Clear").on_ok(|_, window, cx| {
                     if let Err(e) = crate::clipboard::ask(crate::clipboard::Do::Clear, "") {
                         window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
                     }
@@ -47,7 +51,7 @@ pub fn dictation() -> SettingPage {
     let clear = SettingItem::render(|_, _, _| {
         button_row(Button::new("clear-dictations").outline().label("Clear dictations…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
-                dialog.confirm().title("Clear the dictations?").description("Their texts and recordings are deleted, and can't be brought back.").ok_text("Clear").on_ok(|_, window, cx| {
+                dialog.confirm().title("Clear the dictations?").description(CLEARS_DICTATIONS).ok_text("Clear").on_ok(|_, window, cx| {
                     if let Err(e) = crate::dictation::ask(crate::dictation::Do::Clear, "") {
                         window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
                     }
@@ -210,4 +214,13 @@ pub fn drawer() -> SettingPage {
         }),
     );
     SettingPage::new("Drawer").icon(icon("settings")).groups([SettingGroup::new().item(start.keywords(["startup", "sign in", "autostart", "boot"])).item(quit.keywords(["Quit Drawer", "exit"]))])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clearing_says_first_what_stays() {
+        assert!(super::CLEARS_COPIES.starts_with("Pinned copies stay."));
+        assert!(super::CLEARS_DICTATIONS.starts_with("Kept ones stay."));
+    }
 }

@@ -182,3 +182,21 @@ impl<T> Change<T> {
         Change { outcome: self.outcome.map(f), refresh: self.refresh }
     }
 }
+
+impl Change<Cleared> {
+    /// For the user who asked for it: if there was something and all of it
+    /// stays, they hear why. Files in use say so themselves.
+    pub fn told(self) -> Change<()> {
+        let why = match &self.outcome {
+            Outcome::Unchanged(Cleared { kept: 0, busy: 0, .. }) => None,
+            Outcome::Unchanged(Cleared { busy: 0, .. }) => Some("Nothing was cleared: everything there is kept."),
+            Outcome::Unchanged(Cleared { kept: 0, .. }) => Some("Nothing was cleared: everything there is still being worked on."),
+            Outcome::Unchanged(_) => Some("Nothing was cleared: everything there is kept or still being worked on."),
+            _ => None,
+        };
+        match why {
+            Some(why) => Change { outcome: Outcome::Refused(why.into()), refresh: self.refresh },
+            None => self.map(|_| ()),
+        }
+    }
+}

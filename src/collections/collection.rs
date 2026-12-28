@@ -419,6 +419,13 @@ impl<P: Policy> Tx<'_, P> {
         Ok(value)
     }
 
+    /// Drops what the list on disk has in `field` of an entry, unless the entry
+    /// writes one itself. Fields it doesn't know stay otherwise: this is for
+    /// what a change makes untrue.
+    pub fn forget(&mut self, id: &str, field: &str) {
+        self.changed |= self.rows.forget(id, field);
+    }
+
     /// Takes it out, a kept one too, and its files once that's saved.
     pub fn remove(&mut self, id: &str) -> Result<P::Record, Refusal> {
         let at = self.at(id)?;
