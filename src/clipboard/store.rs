@@ -312,6 +312,10 @@ fn make<P: Policy>(tx: &mut Tx<P>, new: Copied, app: String, time: u64, hash: Ha
 
 /// Of something just copied, or dropped, for another list.
 pub fn make_new<P: Policy>(tx: &mut Tx<P>, new: Copied) -> Result<Entry, Refusal> {
+    // Before it takes the place of a good one. A text is written as it is.
+    if matches!(&new, Copied::Image { png, .. } if Picture::from_png(png).is_none()) {
+        return Err("That image is damaged.".into());
+    }
     let hash = new.hash();
     make(tx, new, String::new(), now(), hash)
 }
@@ -322,8 +326,12 @@ pub fn make_copy<P: Policy>(tx: &mut Tx<P>, e: &Entry, from: &Path) -> Result<En
     let mut files = Vec::new();
     for &what in Copies::FILES {
         let bytes = read_optional(&file(from, &e.id, what)).map_err(|err| Refusal::Rule(format!("Could not read that copy: {err}")))?;
-        if bytes.is_none() && needs(&e.content.body) == Some(what) {
-            return Err("That copy is gone.".into());
+        if needs(&e.content.body) == Some(what) {
+            match &bytes {
+                None => return Err("That copy is gone.".into()),
+                Some(bytes) if !is_whole(&e.content.body, bytes) => return Err("That copy's file is damaged.".into()),
+                Some(_) => {}
+            }
         }
         files.extend(bytes.map(|bytes| (what, bytes)));
     }
@@ -341,6 +349,16 @@ pub fn needs(body: &Body) -> Option<&'static str> {
         Body::Image(_) => Some("png"),
         Body::Text(t) => t.full.as_ref().map(|_| "txt"),
         Body::Files(_) => None,
+    }
+}
+
+/// Whether these can be all of the file it [`needs`]: an image that opens, or a
+/// text as long as it was. After a crash, a file can be that long and all zeros.
+pub fn is_whole(body: &Body, bytes: &[u8]) -> bool {
+    match body {
+        Body::Image(_) => Picture::from_png(bytes).is_some(),
+        Body::Text(t) => bytes.len() as u64 == t.bytes && std::str::from_utf8(bytes).is_ok() && bytes.iter().any(|b| *b != 0),
+        Body::Files(_) => true,
     }
 }
 

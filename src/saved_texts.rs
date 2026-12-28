@@ -148,7 +148,7 @@ pub fn free_name(list: &[SavedText], base: &str) -> String {
 pub fn check_name(list: &[SavedText], typed: &str, except: Option<&str>) -> Result<String, String> {
     store::checked(typed, |name| {
         let itself = |t: &&SavedText| except.is_some_and(|e| store::same(e, &t.name));
-        find(list, name).filter(|t| !itself(t)).map(|t| t.name.clone())
+        find(list, name).filter(|t| !itself(t)).map(|t| format!("There is a saved item named {} already.", t.name))
     })
 }
 
