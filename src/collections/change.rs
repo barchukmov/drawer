@@ -145,6 +145,20 @@ impl<T> Outcome<T> {
     }
 }
 
+/// What became of the entries when a list was cleared. That some stay isn't a
+/// problem, unless it's as their files are in use: then the change is a
+/// [`Partial`](Outcome::Partial) one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cleared {
+    pub gone: usize,
+    /// The user wants these kept ([`Policy::stays`](super::Policy::stays)).
+    pub kept: usize,
+    /// Of the others, those being worked on ([`Policy::busy`](super::Policy::busy)).
+    pub busy: usize,
+    /// Those that should have gone.
+    pub in_use: usize,
+}
+
 #[derive(Debug)]
 #[must_use]
 pub struct Change<T> {

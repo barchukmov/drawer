@@ -79,8 +79,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let from = if fresh { FROM.take() } else { source_exe() };
             if crate::settings::get().clip_history {
-                if let Some(copied) = read(hwnd) {
-                    if let Err(why) = super::record(copied, app_name(&from)) {
+                if let Some((copied, ours)) = to_keep(hwnd) {
+                    if let Err(why) = super::record(copied, ours, || app_name(&from)) {
                         crate::log!("could not save clipboard entry: {why:?}");
                     }
                 }
@@ -158,10 +158,27 @@ fn description(exe: &str) -> Option<String> {
     }
 }
 
-/// The clipboard's content in the form that says most: files, then text
-/// (a spreadsheet offers a picture of its cells too), then an image.
-pub fn read(hwnd: HWND) -> Option<Copied> {
+/// What's on the clipboard, for the history, and as what Drawer put it there if
+/// it did. None if one of Drawer's histories has it already. That's looked up
+/// with the clipboard open, so it's about what is read, whatever was there when
+/// its change was noticed.
+pub(super) fn to_keep(hwnd: HWND) -> Option<(Copied, Option<clip::Record>)> {
     let open = clip::open_waiting(hwnd)?;
+    let ours = clip::written();
+    if matches!(ours, Some(clip::Record::Kept | clip::Record::Private)) {
+        return None;
+    }
+    Some((contents(open)?, ours))
+}
+
+/// The clipboard's content, whoever put it there.
+pub fn read(hwnd: HWND) -> Option<Copied> {
+    contents(clip::open_waiting(hwnd)?)
+}
+
+/// In the form that says most: files, then text (a spreadsheet offers a
+/// picture of its cells too), then an image. `open`: while it is.
+fn contents<Open>(open: Open) -> Option<Copied> {
     if clip::is_private() {
         return None;
     }

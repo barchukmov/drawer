@@ -148,8 +148,13 @@ pub enum DictationVerb {
     CopyRaw,
     /// Transcribes the recording and cleans it up again.
     Again,
+    /// It stays whatever the limit and Clear say, until it's Unkeep or Remove.
+    /// Each says what the user wants, as the clipboard's Pin and Unpin do.
+    Keep,
+    Unkeep,
     /// The entry and its recording.
     Remove,
+    /// All but the kept.
     Clear,
 }
 
@@ -396,7 +401,7 @@ mod tests {
         use ClipboardVerb as C;
         all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopySavedLink(LinkMark(u64::MAX)), C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard(Request { what, id: "1-1".into() })));
         use DictationVerb as D;
-        all.extend([D::Copy, D::CopyRaw, D::Again, D::Remove, D::Clear].map(|what| ToTray::Dictation(Request { what, id: "1-1".into() })));
+        all.extend([D::Copy, D::CopyRaw, D::Again, D::Keep, D::Unkeep, D::Remove, D::Clear].map(|what| ToTray::Dictation(Request { what, id: "1-1".into() })));
         all
     }
 
@@ -443,7 +448,7 @@ mod tests {
         ] {
             as_ever(ToTray::Clipboard(Request { what, id: "1-1".into() }), &format!(r#"{{"Clipboard":{{"what":{json},"id":"1-1"}}}}"#));
         }
-        for (what, json) in [(D::Copy, "Copy"), (D::CopyRaw, "CopyRaw"), (D::Again, "Again"), (D::Remove, "Remove"), (D::Clear, "Clear")] {
+        for (what, json) in [(D::Copy, "Copy"), (D::CopyRaw, "CopyRaw"), (D::Again, "Again"), (D::Keep, "Keep"), (D::Unkeep, "Unkeep"), (D::Remove, "Remove"), (D::Clear, "Clear")] {
             as_ever(ToTray::Dictation(Request { what, id: String::new() }), &format!(r#"{{"Dictation":{{"what":"{json}","id":""}}}}"#));
         }
     }

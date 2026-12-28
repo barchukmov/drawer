@@ -80,7 +80,7 @@ mod tests;
 
 #[allow(unused_imports)]
 pub use self::{
-    change::{Change, Names, Outcome, Refusal},
+    change::{Change, Cleared, Names, Outcome, Refusal},
     collection::{loose_id, read, to_text, Collection, Policy, Removal, Tx},
     owned::Owned,
     record::{is_id, Record},

@@ -1,7 +1,7 @@
 //! Searchable rows shared by the search window and settings dialogs.
 //! A feature supplies row content, actions and any preview. The list owns
 //! the input, visible order, cursor, scrolling and transient menu.
-mod model;
+pub(super) mod model;
 use crate::base::notices::Problem;
 use crate::core::commands::{Meta, Offer};
 pub use crate::core::cursor::Policy;

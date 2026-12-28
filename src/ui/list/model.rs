@@ -13,7 +13,7 @@ pub struct Model<R, T> {
     pub(super) all: Vec<R>,
     visible: Vec<usize>,
     id: fn(&R) -> &String,
-    pub(super) cursor: Cursor<String>,
+    pub(in crate::ui) cursor: Cursor<String>,
     pub(super) menu: Option<Menu<T>>,
     // A failed read doesn't replace the last good snapshot. Navigation and
     // filtering can't dismiss its warning either.
@@ -28,7 +28,7 @@ pub struct Menu<T> {
 }
 
 impl<R, T> Model<R, T> {
-    pub(super) fn new(policy: Policy, id: fn(&R) -> &String) -> Self {
+    pub(in crate::ui) fn new(policy: Policy, id: fn(&R) -> &String) -> Self {
         Self { all: Vec::new(), visible: Vec::new(), id, cursor: Cursor::new(policy), menu: None, read_error: None }
     }
 
@@ -48,7 +48,7 @@ impl<R, T> Model<R, T> {
         self.all.iter().find(|row| (self.id)(row) == id)
     }
 
-    pub(super) fn arrange(&mut self, visible: Vec<usize>, change: Change) {
+    pub(in crate::ui) fn arrange(&mut self, visible: Vec<usize>, change: Change) {
         let ids = visible.iter().map(|&i| (self.id)(&self.all[i]).clone());
         match change {
             Change::Reset(start) => {
@@ -64,7 +64,7 @@ impl<R, T> Model<R, T> {
         }
     }
 
-    pub(super) fn read(&mut self, result: Result<Vec<R>, String>, change: Change, filter: impl FnOnce(&[R]) -> Vec<usize>) {
+    pub(in crate::ui) fn read(&mut self, result: Result<Vec<R>, String>, change: Change, filter: impl FnOnce(&[R]) -> Vec<usize>) {
         match result {
             Ok(rows) => {
                 self.read_error = None;

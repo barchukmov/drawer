@@ -1,6 +1,6 @@
 //! The list in memory, and changing it: a transaction on what's on disk.
 
-use super::change::{Change, Names, Outcome, Refusal};
+use super::change::{Change, Cleared, Names, Outcome, Refusal};
 use super::files;
 use super::record::{is_id, some_id, Record};
 use super::rows::Rows;
@@ -343,11 +343,8 @@ impl<P: Policy> Collection<P> {
     }
 
     /// Everything but the kept, and what's being worked on.
-    pub fn clear(&mut self) -> Change<()> {
-        self.edit(|tx| {
-            tx.clear();
-            Ok(())
-        })
+    pub fn clear(&mut self) -> Change<Cleared> {
+        self.edit(|tx| Ok(tx.clear()))
     }
 }
 
@@ -458,15 +455,25 @@ impl<P: Policy> Tx<'_, P> {
     }
 
     /// Everything but the kept, and what's being worked on. If some are in use,
-    /// the change is a partial one. Returns how many went.
-    pub fn clear(&mut self) -> usize {
-        let goes = |e: &&P::Record| !self.policy.stays(e) && !self.policy.busy(e);
-        let ids: Vec<String> = self.entries().iter().filter(goes).map(|e| e.id().into()).collect();
-        let gone = ids.iter().filter(|id| self.remove(id).is_ok()).count();
-        if gone < ids.len() {
-            self.fell_short(Refusal::SomeInUse(ids.len() - gone));
+    /// the change is a partial one.
+    pub fn clear(&mut self) -> Cleared {
+        let mut done = Cleared::default();
+        let mut ids: Vec<String> = Vec::new();
+        for e in self.entries() {
+            if self.policy.stays(e) {
+                done.kept += 1;
+            } else if self.policy.busy(e) {
+                done.busy += 1;
+            } else {
+                ids.push(e.id().into());
+            }
         }
-        gone
+        done.gone = ids.iter().filter(|id| self.remove(id).is_ok()).count();
+        done.in_use = ids.len() - done.gone;
+        if done.in_use > 0 {
+            self.fell_short(Refusal::SomeInUse(done.in_use));
+        }
+        done
     }
 
     /// The rest is still to be saved, but the user should hear of this.

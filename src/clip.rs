@@ -57,6 +57,9 @@ struct Changes {
     picked: u64,
     /// Drawer's window that writes: what it owns is Drawer's.
     ours: usize,
+    /// What Drawer last put there for good, if that's what it did last. Only
+    /// true of the clipboard while `ours` owns it: see [`written`].
+    written: Option<Record>,
     /// The program that was sent Ctrl+C: what it copies is for Drawer.
     asked: u32,
 }
@@ -70,7 +73,7 @@ impl State {
             rendered: AtomicBool::new(false),
             borrowed: AtomicBool::new(false),
             restored: AtomicU32::new(0),
-            changes: Mutex::new(Changes { seq: 0, copies: 0, picks: 0, asks: 0, picked: 0, ours: 0, asked: 0 }),
+            changes: Mutex::new(Changes { seq: 0, copies: 0, picks: 0, asks: 0, picked: 0, ours: 0, written: None, asked: 0 }),
         }
     }
 }
@@ -228,10 +231,30 @@ pub enum Written {
 pub enum Record {
     /// Drawer's history, as any copy, and other programs.
     History,
-    /// Other programs only: it's from Drawer's history already.
+    /// The same, and the history says what it is.
+    Made(Made),
+    /// Other programs only: it's from one of Drawer's histories already.
     Kept,
     /// Nobody: marked for other clipboard managers, too.
     Private,
+}
+
+/// What Drawer made a text from, or of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Made {
+    Screen,
+    Dictation,
+    Cleaned,
+}
+
+/// What Drawer last put on the clipboard, if that's still what is there: what
+/// decides whether the history takes it. Whose it is, and not what's in it: the
+/// same text copied in another program is that program's. With the clipboard
+/// open, so that nothing else gets there before it's read.
+pub fn written() -> Option<Record> {
+    let c = changes();
+    let owner = win::owner();
+    c.written.filter(|_| !owner.is_null() && owner as usize == c.ours)
 }
 
 /// The Windows calls. The tests have `platform::fake` instead.
@@ -436,6 +459,12 @@ impl From<Refusal> for String {
     }
 }
 
+/// Emptied by `hwnd`, for this.
+fn now_ours(hwnd: HWND, written: Option<Record>) {
+    let mut c = changes();
+    (c.ours, c.written) = (hwnd as usize, written);
+}
+
 /// Saves and empties it, open as it is. `since`: with nothing the user copied
 /// after that, it needn't be saved.
 fn borrow(hwnd: HWND, target: HWND, since: Option<Baseline>) -> Result<Loan, Refusal> {
@@ -451,7 +480,7 @@ fn borrow(hwnd: HWND, target: HWND, since: Option<Baseline>) -> Result<Loan, Ref
         if !win::empty(hwnd) {
             return Err(Refusal::Unavailable);
         }
-        changes().ours = hwnd as usize;
+        now_ours(hwnd, None);
         Ok(saved)
     })();
     own_changes();
@@ -540,7 +569,7 @@ pub fn write(hwnd: HWND, formats: &Formats, record: Record, pick: bool, since: S
 /// `new`: None when putting something back as it was.
 fn write_as(hwnd: HWND, formats: &Formats, new: Option<(Record, bool)>, since: Since) -> Written {
     let mut ok = true;
-    let for_history = new.is_some_and(|n| n.0 == Record::History);
+    let for_history = new.is_some_and(|n| matches!(n.0, Record::History | Record::Made(_)));
     {
         let Some(_o) = open(hwnd) else { return Written::Failed };
         if since.passed(&look()) {
@@ -550,7 +579,7 @@ fn write_as(hwnd: HWND, formats: &Formats, new: Option<(Record, bool)>, since: S
         if !win::empty(hwnd) {
             return Written::Failed;
         }
-        changes().ours = hwnd as usize;
+        now_ours(hwnd, new.map(|n| n.0));
         forget();
         if new.is_some_and(|n| n.0 == Record::Private) {
             mark_private();
