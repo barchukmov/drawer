@@ -165,6 +165,7 @@ pub enum List {
     Dictations,
 }
 
+#[cfg(test)]
 impl List {
     pub const ALL: [List; 2] = [List::Clipboard, List::Dictations];
 }
@@ -247,8 +248,9 @@ pub fn to_window(message: &ToWindow) -> SendResult {
     send(window, message, message.lends_foreground(), TO_WINDOW_MS)
 }
 
-/// From the thread of a list, after it's saved. Nothing to do if it isn't
-/// taken: the windows read a list when they show it.
+/// From the thread of a list, after it's saved. If it isn't taken, no window
+/// runs, which reads the list when it shows it; or the window is stuck, and may
+/// show the old list until it's opened again or the next change.
 pub fn changed(list: List) {
     to_window(&ToWindow::Changed(list));
 }
@@ -522,7 +524,12 @@ mod tests {
             tx.send(make() as isize).unwrap();
             let _ = wait.recv(); // no messages meanwhile
         });
-        assert_eq!(ask(rx.recv().unwrap() as HWND, &all[0]), SendResult::Refused);
+        let h = rx.recv().unwrap() as HWND;
+        assert_eq!(ask(h, &all[0]), SendResult::Refused);
+        // Nor does the tray wait longer than it should.
+        let asked = std::time::Instant::now();
+        assert_eq!(send(h, &ToWindow::Changed(List::Dictations), false, TO_WINDOW_MS), SendResult::Refused);
+        assert!(asked.elapsed() < std::time::Duration::from_millis(TO_TRAY_MS.into()));
         drop(done);
         stuck.join().unwrap();
         assert_eq!(GOT.take(), []);

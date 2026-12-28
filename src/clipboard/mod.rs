@@ -351,6 +351,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_edit_is_told_and_the_window_keeps_what_it_shows() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Temp(std::env::temp_dir().join(format!("drawer-test-clip-failed-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&t.0);
+        let (history, (tell, told)) = (Owned::new(), std::sync::mpsc::channel());
+        history.open(t.0.clone(), Copies, move || tell.send(()).unwrap()).unwrap().wait().whole().unwrap();
+        let w = history.worker().unwrap();
+        w.change(|s| s.copied(Copied::Text { text: "a".into(), html: None, rtf: None }, "Zed".into(), None)).wait().whole().unwrap();
+        told.recv().unwrap();
+        let before = store::read(&t.0).unwrap();
+        let ask = |what| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(history.asked(Request { what, id: before[0].id.clone() }, move |why| tx.send(why).unwrap()));
+            rx.recv().ok()
+        };
+        let held = std::fs::File::options().read(true).share_mode(1).open(t.0.join("history.jsonl")).unwrap();
+        for what in [Edit::Pin, Edit::Remove] {
+            assert!(ask(what).unwrap().starts_with("Could not save the clipboard history"));
+        }
+        w.read(|_| Ok(())).wait().whole().unwrap();
+        assert!(told.try_recv().is_err() && store::read(&t.0).unwrap() == before);
+        drop(held);
+        assert_eq!(ask(Edit::Pin), None);
+        told.recv().unwrap();
+        assert!(store::read(&t.0).unwrap()[0].pinned);
+    }
+
+    #[test]
     fn only_so_many_wait() {
         // Without a window, the messages go to this thread, which ends.
         let here = std::ptr::null_mut();

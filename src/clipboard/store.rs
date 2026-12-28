@@ -423,7 +423,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::base::storage::cut::{self, How};
     use crate::base::storage::Step;
-    use crate::collections::{Outcome, Request, Worker};
+    use crate::base::messages::Request;
+    use crate::collections::{Outcome, Worker};
     use crate::core::content::{Icon, Look};
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt as _;

@@ -87,4 +87,3 @@ pub use self::{
     request::{About, Handles},
     worker::{Reply, Worker},
 };
-pub use crate::base::messages::Request;

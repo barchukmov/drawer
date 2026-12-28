@@ -205,6 +205,33 @@ mod tests {
         assert!(!t.0.join("history.jsonl").exists());
     }
 
+    /// The window may be up before the list is open.
+    #[test]
+    fn a_window_that_was_faster_hears_what_a_crash_cut_off() {
+        let t = folder("faster");
+        let id = {
+            let mut s = Store::open(t.0.clone(), Dictations).unwrap();
+            add(&mut s, State::Working, None)
+        };
+        assert_eq!(store::read(&t.0).unwrap()[0].state, State::Working); // it shows
+        let tray = Tray::new(&t);
+        tray.told.recv().unwrap();
+        assert_eq!(store::read(&t.0).unwrap()[0].state, State::Failed(store::INTERRUPTED.into()));
+        tray.worker.read(|_| Ok(())).wait().whole().unwrap();
+        assert!(tray.told.try_recv().is_err());
+
+        // Not saved: the user hears of it, and the window keeps what it shows.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::File::options().read(true).share_mode(1).open(t.0.join("history.jsonl")).unwrap();
+        for what in [Do::Remove, Do::Again] {
+            let (went, shown) = tray.ask(what, &id).unwrap();
+            assert!(went.unwrap_err().starts_with("Could not save the dictations") && !shown, "{what:?}");
+        }
+        drop(held);
+        assert!(store::recording(&t.0, &id).exists() && store::read(&t.0).unwrap().len() == 1);
+        assert_eq!(tray.ask(Do::Remove, &id), Some((Ok(()), true)));
+    }
+
     /// As at a start where drawer.ini can't be read: its defaults say 200.
     #[test]
     fn a_limit_that_cannot_be_read_trims_nothing() {

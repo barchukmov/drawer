@@ -190,7 +190,7 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("dictation::mic", "dictation::wav", 1),
     ("dictation::mic", "log", 3),
     ("dictation::session", "jobs", 2),
-    ("dictation::session", "main", 5),
+    ("dictation::session", "main", 4),
     ("dictation::session", "ui", 12),
     ("elevate", "log", 1),
     ("elevate", "programs", 1),
