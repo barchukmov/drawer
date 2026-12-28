@@ -69,8 +69,8 @@ pub fn remove_old() {
     }
 }
 
-/// When started by an update: waits (a while) for the old copy to quit, so
-/// the single-instance check doesn't stop this one.
+/// When started by an update, or while another copy quits: waits (a while) for
+/// that one to be gone, so the single-instance check doesn't stop this one.
 pub fn wait_for_old(running: impl Fn() -> bool) {
     for _ in 0..150 {
         if !running() {
