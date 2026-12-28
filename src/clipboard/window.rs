@@ -848,15 +848,15 @@ mod tests {
         let all = entries();
         let r = commands();
         for (what, e, has) in [
-            ("a text", Some(&all[0]), vec!["copy", "copy-plain", "copy-cleaned", "save", "pin", "remove", "next-type"]),
-            ("an image", Some(&all[1]), vec!["copy", "copy-plain", "read-image", "save", "pin", "remove", "next-type"]),
-            ("files", Some(&all[2]), vec!["copy", "copy-plain", "open", "save", "pin", "remove", "next-type"]),
-            ("a link", Some(&all[3]), vec!["copy", "copy-plain", "open", "save", "pin", "remove", "next-type"]),
-            ("nothing", None, vec!["next-type"]),
+            ("a text", Some(&all[0]), "copy copy-plain copy-cleaned save pin remove next-type"),
+            ("an image", Some(&all[1]), "copy copy-plain read-image save pin remove next-type"),
+            ("files", Some(&all[2]), "copy copy-plain open save pin remove next-type"),
+            ("a link", Some(&all[3]), "copy copy-plain open save pin remove next-type"),
+            ("nothing", None, "next-type"),
         ] {
             let offers = offered(e);
             keys_agree(&r, Place::Clipboard, &offers);
-            assert_eq!(ids(&offers).iter().map(|id| id.strip_prefix("clipboard:").unwrap()).collect::<Vec<_>>(), has, "{what}");
+            assert_eq!(ids(&offers).iter().map(|id| id.strip_prefix("clipboard:").unwrap()).collect::<Vec<_>>().join(" "), has, "{what}");
         }
         let label = |i: usize, id: &str| offered(Some(&all[i])).into_iter().find(|o| o.meta.id == id).unwrap().label().to_string();
         assert_eq!((label(2, "clipboard:open"), label(3, "clipboard:open")), ("Show in folder".into(), "Open link".into()));
