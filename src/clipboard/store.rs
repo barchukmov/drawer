@@ -420,7 +420,7 @@ pub(crate) fn write_to(new: Copied, dir: PathBuf) -> Result<Entry, String> {
 }
 
 #[cfg(test)]
-pub(super) fn parse(text: &str, dir: &Path) -> Option<Vec<Entry>> {
+pub(crate) fn parse(text: &str, dir: &Path) -> Option<Vec<Entry>> {
     text.lines().map(|line| Entry::from_json(&serde_json::from_str(line).ok()?, dir)).collect()
 }
 

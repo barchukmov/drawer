@@ -5,13 +5,14 @@
 use super::rows::{chips, row, tool};
 use super::search::{name_input, problem_row, remove_nick, save_nick};
 use crate::base::gate;
-use crate::clipboard::{capture, store::Copied, window::lead};
+use crate::clipboard::{capture, store::Copied};
 use crate::core::content::{Body, Content};
 use crate::features::saved::{self, Asked, Listed, Row, Stands};
 use crate::saved_texts::store::check;
 use crate::saved_texts::{Now, SavedId, SavedItem};
 use crate::spotlight::bias::{self, Bias};
 use crate::spotlight::names::NameBox;
+use crate::ui::history::copies::lead;
 use gpui_kit::component::{
     h_flex,
     input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState},

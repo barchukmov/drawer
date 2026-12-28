@@ -657,6 +657,12 @@ fn again(id: &str) {
     }
 }
 
+/// A dictation ends with this text pasted, which its list has if `saved`.
+#[cfg(test)]
+pub(crate) fn pasted(text: &str, saved: bool) {
+    paste(crate::platform::fake::TRAY, Heard { text: text.into(), saved, target: tests::THERE, since: Baseline::now(), note: None });
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::wav::tests::tone;
@@ -701,7 +707,7 @@ mod tests {
     use crate::core::steps::tests::{cleans_to, cut_off, CUT_OFF};
     use crate::platform::fake::{self, EDITOR, OTHER, TRAY};
 
-    const THERE: Target = Target { window: 20, key: 0 }; // EDITOR
+    pub(super) const THERE: Target = Target { window: 20, key: 0 }; // EDITOR
 
     /// An entry, and how it stood after each time it was written.
     struct Noted(RefCell<Vec<Entry>>);

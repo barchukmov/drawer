@@ -11,8 +11,8 @@
 //!   row. Views are picked by `Item::kind`.
 //!
 //! `engine` runs sourcing + sorting off the UI thread; `bar` is the Search
-//! mode of the search window (`shell`), whose other mode is the clipboard
-//! history; `chrome` is the look they share.
+//! mode of the search window (`shell`), whose others are the History
+//! (`ui::history`) and Convert; `chrome` is the look they share.
 //!
 //! Search and Settings share one GPUI process
 //! (`drawer.exe --spotlight`), so GPUI never shares a thread with the tray's

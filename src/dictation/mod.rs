@@ -5,8 +5,8 @@
 //! - `engine` turns one into text, in a process of its own;
 //! - `session` goes from the shortcut to the pasted text;
 //! - `store` is the list of dictations and their recordings;
-//! - `window` shows it, as the search window's Dictation mode, and asks the
-//!   tray ([`ask`]) for anything that changes the list: the tray alone writes.
+//! - `ui::history` shows it, with what was copied, and asks the tray ([`ask`])
+//!   for anything that changes the list: the tray alone writes.
 
 pub mod engine;
 mod mic;
@@ -14,7 +14,6 @@ pub use mic::loudness;
 pub mod session;
 pub mod store;
 mod wav;
-pub mod window;
 
 use crate::actions::Ctx;
 use crate::core::delivery::Baseline;
@@ -104,7 +103,7 @@ fn picked(s: &mut Store, id: &str, raw: bool, since: Baseline) -> (Result<Picked
 
 fn text_of(s: &Store, id: &str, raw: bool) -> Result<String, Refusal> {
     let e = s.get(id).ok_or(Refusal::Missing)?;
-    // As the window offers it (`window::best`): blank is none.
+    // As the window offers it (`ui::history::said::best`): blank is none.
     let text = if raw || e.text.trim().is_empty() { &e.raw } else { &e.text };
     if text.trim().is_empty() { Err("There's no text to copy.".into()) } else { Ok(text.clone()) }
 }
@@ -114,7 +113,8 @@ pub fn toggle(c: &Ctx) -> Result<(), crate::base::notices::Problem> {
     session::toggle(c)
 }
 
-/// The action: shows the search window in Dictation mode, or hides it.
+/// The action: shows the History on the dictations, or hides it if it shows
+/// them already.
 pub fn toggle_window(_: &Ctx) -> Result<(), String> {
     crate::spotlight::toggle_mode(Mode::Dictation)
 }

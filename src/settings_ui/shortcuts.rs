@@ -275,6 +275,9 @@ fn hotkey_row(row: Row) -> SettingItem {
     let Row { item, keywords: more, missing, takes_key } = row;
     let place = Place::of(&item.source);
     let mut keywords = vec![item.title.clone(), place_name(place).into()];
+    if place == Place::Clipboard {
+        keywords.push("clipboard".into());
+    }
     keywords.extend(more);
     if missing {
         keywords.push("Missing".into());
@@ -322,8 +325,8 @@ fn place_name(place: Place) -> &'static str {
     match place {
         Place::Anywhere => "Anywhere",
         Place::Search => "In search",
-        Place::Clipboard => "In clipboard history",
-        Place::Dictation => "In dictations",
+        Place::Clipboard => "In History — copies",
+        Place::Dictation => "In History — dictations",
     }
 }
 

@@ -1,19 +1,22 @@
-//! The search window: one window, four modes. Search finds apps, files and
-//! actions; Clipboard is the clipboard history; Dictation what was dictated; Convert makes other files of files. Each mode is its own pane
-//! (`bar::Bar`, `clipboard::window::Clipboard`) drawn with the same parts
-//! (`chrome`); the shell holds the one that shows, gives it the keys and
-//! tells it when the window opens and closes.
+//! The search window: one window with three panes. Search finds apps, files and
+//! actions; History is what was copied and what was dictated; Convert makes
+//! other files of files. They're drawn with the same parts (`chrome`); the shell
+//! holds them, shows one, gives it the keys and tells it when the window opens
+//! and closes ([`Pane`]).
 //!
-//! Switching modes redraws the same window, so nothing blinks: no window
-//! hides while another one shows.
+//! A [`Mode`] is what the window is asked to show. Two are for the History, each
+//! with a filter of its own: they're from when it was two windows.
+//!
+//! Switching redraws the same window, so nothing blinks: no window hides while
+//! another one shows.
 
 use super::bar::{self, Bar};
 use super::chrome::{HEIGHT, WIDTH};
 use super::control::{self, Mode};
 use super::convert::{self, Convert};
 use crate::base::messages::{to_tray, List, SendResult, ToTray, ToWindow};
-use crate::clipboard::window::Clipboard;
-use crate::dictation::window::Dictation;
+use crate::ui::history::pane::History;
+use crate::ui::history::{Filter, Source};
 use futures::StreamExt as _;
 use gpui_kit::component::Theme;
 use gpui_kit::*;
@@ -53,11 +56,99 @@ fn launch_only_controls_its_own_opening() {
     assert!(!second.is_current());
 }
 
+/// What shows one or more modes in the window.
+pub(crate) trait Pane: Render + Sized {
+    /// The window opened in this mode, or switched to it.
+    fn opened(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>);
+    /// The window closed, or switched to another mode.
+    fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    /// Every key, before the widgets get it.
+    fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>);
+    /// The window's size, for what it shows now.
+    fn size(&self) -> (f32, f32);
+}
+
+impl Pane for Bar {
+    fn opened(&mut self, _: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        Bar::opened(self, window, cx);
+    }
+
+    fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Bar::closed(self, window, cx);
+    }
+
+    fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        Bar::on_key(self, ks, window, cx);
+    }
+
+    fn size(&self) -> (f32, f32) {
+        Bar::size(self)
+    }
+}
+
+impl Pane for Convert {
+    fn opened(&mut self, _: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        Convert::opened(self, window, cx);
+    }
+
+    fn closed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        Convert::closed(self, cx);
+    }
+
+    fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        Convert::on_key(self, ks, window, cx);
+    }
+
+    fn size(&self) -> (f32, f32) {
+        (WIDTH, convert::HEIGHT)
+    }
+}
+
+/// A [`Pane`], whichever it is.
+trait AnyPane {
+    fn opened(&self, mode: Mode, window: &mut Window, cx: &mut App);
+    fn closed(&self, window: &mut Window, cx: &mut App);
+    fn on_key(&self, ks: &Keystroke, window: &mut Window, cx: &mut App);
+    fn size(&self, cx: &App) -> (f32, f32);
+    fn view(&self) -> AnyElement;
+}
+
+impl<P: Pane> AnyPane for Entity<P> {
+    fn opened(&self, mode: Mode, window: &mut Window, cx: &mut App) {
+        self.update(cx, |p, cx| p.opened(mode, window, cx));
+    }
+
+    fn closed(&self, window: &mut Window, cx: &mut App) {
+        self.update(cx, |p, cx| p.closed(window, cx));
+    }
+
+    fn on_key(&self, ks: &Keystroke, window: &mut Window, cx: &mut App) {
+        self.update(cx, |p, cx| p.on_key(ks, window, cx));
+    }
+
+    fn size(&self, cx: &App) -> (f32, f32) {
+        self.read(cx).size()
+    }
+
+    fn view(&self) -> AnyElement {
+        self.clone().into_any_element()
+    }
+}
+
+/// Whether the window, `on` this mode, shows what `mode` is for. The user may
+/// have gone to another `filter` of the History since it opened.
+fn is_shown(on: Mode, filter: Filter, mode: Mode) -> bool {
+    match on {
+        Mode::Clipboard | Mode::Dictation => filter.shows(mode),
+        Mode::Search | Mode::Convert => on == mode,
+    }
+}
+
 pub struct Shell {
+    /// What it was last asked for, and opens with.
     mode: Mode,
     search: Entity<Bar>,
-    clip: Entity<Clipboard>,
-    dictation: Entity<Dictation>,
+    history: Entity<History>,
     convert: Entity<Convert>,
     /// The change of size under way.
     fitting: Option<((f32, f32), Task<()>)>,
@@ -94,8 +185,7 @@ impl Shell {
     fn new(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.set_global(Current(cx.weak_entity(), window.window_handle()));
         let search = cx.new(|cx| Bar::new(window, cx));
-        let clip = cx.new(|cx| Clipboard::new(window, cx));
-        let dictation = cx.new(|cx| Dictation::new(window, cx));
+        let history = cx.new(|cx| History::new(window, cx));
         let convert = cx.new(|cx| Convert::new(window, cx));
         let id = window.window_handle().window_id();
         let shell = cx.weak_entity();
@@ -113,14 +203,7 @@ impl Shell {
                     return cx.stop_propagation(); // Esc ends the drag, not this
                 }
                 let Some(shell) = shell.upgrade() else { return };
-                let s = shell.read(cx);
-                let (mode, search, clip, dictation, convert) = (s.mode, s.search.clone(), s.clip.clone(), s.dictation.clone(), s.convert.clone());
-                match mode {
-                    Mode::Search => search.update(cx, |b, cx| b.on_key(&ev.keystroke, window, cx)),
-                    Mode::Clipboard => clip.update(cx, |c, cx| c.on_key(&ev.keystroke, window, cx)),
-                    Mode::Dictation => dictation.update(cx, |d, cx| d.on_key(&ev.keystroke, window, cx)),
-                    Mode::Convert => convert.update(cx, |c, cx| c.on_key(&ev.keystroke, window, cx)),
-                }
+                shell.read(cx).pane().on_key(&ev.keystroke, window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if crate::drag::busy() {
@@ -136,66 +219,62 @@ impl Shell {
         // Apply a launcher's initial hidden state to the popup now, before
         // Windows can apply it to the first Settings window instead.
         super::hide();
-        Shell { mode, search, clip, dictation, convert, fitting: None, _subs: subs }
+        Shell { mode, search, history, convert, fitting: None, _subs: subs }
+    }
+
+    /// The one that shows.
+    fn pane(&self) -> Box<dyn AnyPane> {
+        match self.mode {
+            Mode::Search => Box::new(self.search.clone()),
+            Mode::Clipboard | Mode::Dictation => Box::new(self.history.clone()),
+            Mode::Convert => Box::new(self.convert.clone()),
+        }
+    }
+
+    fn shows(&self, mode: Mode, cx: &App) -> bool {
+        is_shown(self.mode, self.history.read(cx).filter(), mode)
     }
 
     /// Gets out of the way.
     fn left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         next_session();
-        self.search.update(cx, |b, cx| b.closed(window, cx));
-        self.clip.update(cx, |c, _| c.closed());
-        self.dictation.update(cx, |d, _| d.closed());
-        if self.mode == Mode::Convert {
-            self.convert.update(cx, |c, cx| c.closed(cx));
-        }
+        self.pane().closed(window, cx);
         super::hide();
     }
 
     fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         next_session();
-        match self.mode {
-            Mode::Search => self.search.update(cx, |b, cx| b.opened(window, cx)),
-            Mode::Clipboard => self.clip.update(cx, |c, cx| c.opened(window, cx)),
-            Mode::Dictation => self.dictation.update(cx, |d, cx| d.opened(window, cx)),
-            Mode::Convert => self.convert.update(cx, |c, cx| c.opened(window, cx)),
-        }
+        self.pane().opened(self.mode, window, cx);
     }
 
     fn switch(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        if mode == self.mode {
+        let active = window.is_window_active();
+        // A hidden History opens with the filter of its mode, whichever it had.
+        if mode == self.mode && (!active || self.shows(mode, cx)) {
             return;
         }
         crate::log!("search window: {:?} → {mode:?}", self.mode);
-        match self.mode {
-            Mode::Search => self.search.update(cx, |b, cx| b.closed(window, cx)),
-            Mode::Clipboard => self.clip.update(cx, |c, _| c.closed()),
-            Mode::Dictation => self.dictation.update(cx, |d, _| d.closed()),
-            Mode::Convert => self.convert.update(cx, |c, cx| c.closed(cx)),
-        }
+        self.pane().closed(window, cx);
         self.mode = mode;
-        if window.is_window_active() {
+        if active {
             self.opened(window, cx); // else when the window activates
         }
         self.fit(cx);
         cx.notify();
     }
 
-    /// The tray changed a list. One that doesn't show is read when it does.
-    fn changed(&mut self, list: List, cx: &mut Context<Self>) {
-        match (list, self.mode) {
-            (List::Clipboard, Mode::Clipboard) => self.clip.update(cx, |c, cx| c.changed(cx)),
-            (List::Dictations, Mode::Dictation) => self.dictation.update(cx, |d, cx| d.changed(cx)),
-            _ => {}
-        }
+    /// The tray changed a list.
+    fn changed(&mut self, list: List, window: &mut Window, cx: &mut Context<Self>) {
+        let of = match list {
+            List::Clipboard => Source::Clipboard,
+            List::Dictations => Source::Dictation,
+        };
+        self.history.update(cx, |h, cx| h.changed(of, window, cx));
     }
 
     /// The window's size in this mode, for what it shows now.
     fn wanted(&self, cx: &App) -> (f32, f32) {
-        match self.mode {
-            Mode::Search => self.search.read(cx).size(),
-            Mode::Clipboard | Mode::Dictation => (WIDTH, HEIGHT),
-            Mode::Convert => (WIDTH, convert::HEIGHT),
-        }
+        self.pane().size(cx)
     }
 
     /// Sizes the window to what it shows, over a few frames. From a task,
@@ -223,13 +302,16 @@ impl Shell {
         let h = super::find();
         let shown = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) } != 0 && window.is_window_active();
         crate::log!("search window asked for {mode:?}: showing {:?}", shown.then_some(self.mode));
-        if shown && mode == self.mode {
+        if shown && self.shows(mode, cx) {
             super::hide();
             return false;
         }
         self.switch(mode, window, cx);
         if !shown {
             self.fitting = None; // it shows at its size
+            if matches!(mode, Mode::Clipboard | Mode::Dictation) {
+                self.history.update(cx, |h, cx| h.start(mode, window, cx)); // and with its filter
+            }
         }
         !shown
     }
@@ -237,12 +319,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(match self.mode {
-            Mode::Search => self.search.clone().into_any_element(),
-            Mode::Clipboard => self.clip.clone().into_any_element(),
-            Mode::Dictation => self.dictation.clone().into_any_element(),
-            Mode::Convert => self.convert.clone().into_any_element(),
-        })
+        div().size_full().child(self.pane().view())
         .child(crate::drag::watcher())
     }
 }
@@ -344,12 +421,7 @@ pub fn run(show: Option<Mode>) {
                 match request {
                     ToWindow::Settings(page) => cx.update(|cx| crate::settings_ui::open(page, cx)).await,
                     ToWindow::Changed(list) => {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            // Else it's read when the window activates.
-                            if window.is_window_active() {
-                                shell.update(cx, |s, cx| s.changed(list, cx));
-                            }
-                        });
+                        let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.changed(list, window, cx)));
                     }
                     ToWindow::Toggle(mode) => {
                         let show = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.asked(mode, window, cx).then(|| s.wanted(cx))));
@@ -367,8 +439,28 @@ pub fn run(show: Option<Mode>) {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{say_ready, SendResult};
+    use super::{is_shown, say_ready, Filter, Mode, SendResult};
     use std::cell::Cell;
+
+    /// Ctrl+Alt+V and the dictations' shortcut, while the window shows.
+    #[test]
+    fn a_shortcut_hides_the_window_only_if_it_shows_that() {
+        use Mode::*;
+        for (on, filter, hides) in [
+            (Search, Filter::Copies, vec![Search]),
+            (Convert, Filter::Dictations, vec![Convert]),
+            // As they open.
+            (Clipboard, Filter::of(Clipboard), vec![Clipboard]),
+            (Dictation, Filter::of(Dictation), vec![Dictation]),
+            // The user went to another filter meanwhile.
+            (Clipboard, Filter::Dictations, vec![Dictation]),
+            (Dictation, Filter::Images, vec![Clipboard]),
+            (Dictation, Filter::All, vec![Clipboard]),
+        ] {
+            let now: Vec<Mode> = Mode::ALL.into_iter().filter(|m| is_shown(on, filter, *m)).collect();
+            assert_eq!(now, hides, "{on:?} {filter:?}");
+        }
+    }
 
     #[test]
     fn a_busy_tray_is_told_again_that_the_window_is_ready() {

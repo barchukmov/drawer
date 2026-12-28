@@ -305,7 +305,7 @@ fn search_keys_are_shortcuts_too() {
     // It says all that lost it, of whichever window.
     let lost = s.bind(ctrl('P'), app).unwrap();
     assert_eq!(lost.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["clipboard:pin", "dictation:play"]);
-    assert_eq!(crate::settings::titles(&lost), "Pin and Play the recording");
+    assert_eq!(crate::settings::titles(&lost), "Keep and Play the recording");
 }
 
 #[test]
