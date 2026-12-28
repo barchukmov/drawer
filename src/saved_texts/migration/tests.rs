@@ -496,7 +496,9 @@ fn who_waited_gets_the_new_files() {
             // One that was still being made, as the move began.
             storage::edit(&root.join(HISTORY), |old| Ok(format!("{}1\t\ttext:sign\n", old.unwrap()))).unwrap();
             waiting = Some(s.spawn(|| {
+                let end = std::time::Instant::now() + Duration::from_secs(60);
                 while !root.join(gate::JOURNAL).exists() {
+                    assert!(std::time::Instant::now() < end, "it never began");
                     std::thread::yield_now();
                 }
                 storage::edit(&root.join(INI), |old| {
