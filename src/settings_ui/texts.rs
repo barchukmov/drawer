@@ -3,14 +3,14 @@
 //! Everything typed here is saved as it is typed.
 
 use super::rows::{chips, row, tool};
-use super::search::{name_input, problem_row, remove_nick, save_nick};
+use super::search::{lists, name_input, problem_row, remove_nick, Typing};
 use crate::base::gate;
 use crate::clipboard::{capture, store::Copied};
 use crate::core::content::{Body, Content};
 use crate::features::saved::{self, Asked, Listed, Row, Stands};
 use crate::saved_texts::store::check;
 use crate::saved_texts::{Now, SavedId, SavedItem};
-use crate::spotlight::bias::{self, Bias};
+use crate::spotlight::bias::Bias;
 use crate::spotlight::names::NameBox;
 use crate::ui::history::copies::lead;
 use gpui_kit::component::{
@@ -451,6 +451,7 @@ fn other_names(key: u64, t: &SavedItem, nicks: Vec<String>, window: &mut Window,
         window.refresh();
     };
     let input = naming.then(|| {
+        let name = Typing::new(NameBox::new(named, None));
         name_input(
             "Nickname",
             format!("text-nick-{key}"),
@@ -461,9 +462,11 @@ fn other_names(key: u64, t: &SavedItem, nicks: Vec<String>, window: &mut Window,
                 if keys(|k| k.naming != Some(key)) {
                     return;
                 }
-                if save_nick(&mut NameBox::new(named.clone(), None), &typed, window, cx) {
-                    done(window);
-                }
+                name.save(typed, window, cx, move |saved, window, _| {
+                    if saved && keys(|k| k.naming == Some(key)) {
+                        done(window);
+                    }
+                });
             }),
             move |_, window, _| done(window),
             window,
@@ -534,9 +537,10 @@ fn draft_row() -> SettingItem {
 }
 
 pub fn group(cx: &App) -> SettingGroup {
-    let bias = bias::current();
-    let rows = now(cx).items.iter().enumerate().map(|(i, t)| text_row(i, t, &bias));
-    SettingGroup::new().title(TITLE).items(problem_row(TITLE)).items(rows).item(draft_row())
+    let none = Bias::default();
+    let bias = lists(cx).unwrap_or(&none);
+    let rows = now(cx).items.iter().enumerate().map(|(i, t)| text_row(i, t, bias));
+    SettingGroup::new().title(TITLE).items(problem_row(TITLE, cx)).items(rows).item(draft_row())
 }
 
 #[cfg(test)]

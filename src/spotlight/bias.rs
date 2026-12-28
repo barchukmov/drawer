@@ -18,6 +18,7 @@
 //! it is never written over.
 
 use crate::base::storage::{self, StorageError};
+use crate::bindings::move_to;
 use crate::core::refs::ItemRef;
 use std::fs;
 use std::io::ErrorKind;
@@ -209,11 +210,17 @@ impl Bias {
         }
     }
 
-    /// Moves a pin from one place to another.
-    pub fn move_pin(&mut self, from: usize, to: usize) {
-        if from < self.pinned.len() {
-            let p = self.pinned.remove(from);
-            self.pinned.insert(to.min(self.pinned.len()), p);
+    /// Moves a pin to this place, wherever it is by now.
+    pub fn move_pin(&mut self, id: &str, to: usize) {
+        if let Some(from) = self.pin_index(id) {
+            move_to(&mut self.pinned, from, to);
+        }
+    }
+
+    /// The same for a nickname.
+    pub fn move_nick(&mut self, nick: &str, to: usize) {
+        if let Some(from) = self.nicks.iter().position(|n| n.nick == nick) {
+            move_to(&mut self.nicks, from, to);
         }
     }
 
@@ -536,19 +543,22 @@ const RECHECK: Duration = Duration::from_millis(500);
 /// every half second). For showing and ranking: what an edit depends on comes
 /// from `load`.
 pub fn current() -> Arc<Bias> {
-    refresh(&mut CACHE.lock().unwrap_or_else(|p| p.into_inner()), &file()).bias.clone()
+    refresh(&mut CACHE.lock().unwrap_or_else(|p| p.into_inner()), &file(), RECHECK).bias.clone()
 }
 
-/// What's wrong with the file, if `current` isn't all of it. Edits are
-/// refused then.
-pub fn problem() -> Option<String> {
-    refresh(&mut CACHE.lock().unwrap_or_else(|p| p.into_inner()), &file()).problem.clone()
+/// The same as the file is now, and what's wrong with that, if it isn't all of
+/// it. Edits are refused then.
+pub fn look() -> (Arc<Bias>, Option<String>) {
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let c = refresh(&mut cache, &file(), Duration::ZERO);
+    (c.bias.clone(), c.problem.clone())
 }
 
-/// After a failed read, it's read again at every look, changed or not.
-fn refresh<'a>(cache: &'a mut Option<Cache>, path: &Path) -> &'a Cache {
+/// Looks at the file unless that was less than `recent` ago. After a failed read,
+/// it's read again at every look, changed or not.
+fn refresh<'a>(cache: &'a mut Option<Cache>, path: &Path, recent: Duration) -> &'a Cache {
     let now = match cache.take() {
-        Some(c) if c.checked.elapsed() < RECHECK => c,
+        Some(c) if c.checked.elapsed() < recent => c,
         Some(c) if c.problem.is_none() && modified(path) == c.stamp => Cache { checked: Instant::now(), ..c },
         old => {
             let stamp = modified(path);
@@ -663,10 +673,32 @@ pub(crate) mod tests {
         assert!(b.score("after e", "ae", "Adobe After Effects 2025") > PINNED - 1.);
         assert!(b.score("a", "ae", "Adobe After Effects 2025") > b.score("a", "ai", "Adobe Illustrator"));
         assert!(b.score("blender", "ae", "Adobe After Effects 2025") < 1.);
-        b.move_pin(1, 0);
+        b.move_pin("ai", 0);
         assert!(b.score("a", "ai", "Adobe Illustrator") > b.score("a", "ae", "Adobe After Effects 2025"));
         assert_eq!(b.wanted("ad").len(), 2);
         assert!(b.wanted("zz").is_empty());
+    }
+
+    /// The list may have changed since the user saw it, so it goes by what was
+    /// moved, not by where that was.
+    #[test]
+    fn what_is_moved_is_what_the_user_took() {
+        let mut b = Bias::default();
+        let order = |b: &Bias| (b.pinned.iter().map(|p| p.id.clone()).collect::<Vec<_>>().join(" "), b.nicks.iter().map(|n| n.nick.clone()).collect::<Vec<_>>().join(" "));
+        for id in ["a", "b", "c"] {
+            b.set_pinned(saved(id, id), true);
+            nick(&mut b, id, saved(id, id));
+        }
+        b.move_pin("c", 0);
+        b.move_nick("c", 0);
+        assert_eq!(order(&b), ("c a b".into(), "c a b".into()));
+        b.move_pin("c", 9);
+        b.move_nick("a", 1);
+        assert_eq!(order(&b), ("a b c".into(), "c a b".into()));
+        let before = b.clone();
+        b.move_pin("gone", 0);
+        b.move_nick("gone", 0);
+        assert_eq!(b, before);
     }
 
     #[test]
@@ -1112,10 +1144,7 @@ pub(crate) mod tests {
 
     /// As `current` does, half a second after the last look.
     fn look(cache: &mut Option<Cache>, path: &Path) -> (Arc<Bias>, bool) {
-        if let Some(c) = cache {
-            c.checked = Instant::now().checked_sub(RECHECK).unwrap();
-        }
-        let c = refresh(cache, path);
+        let c = refresh(cache, path, Duration::ZERO);
         (c.bias.clone(), c.problem.is_some())
     }
 
@@ -1134,7 +1163,7 @@ pub(crate) mod tests {
         }
         // Then it can, though it hasn't changed since the failed read.
         drop(held);
-        assert_eq!(refresh(&mut cache, &dir.path()).bias, good); // not looked at yet
+        assert_eq!(refresh(&mut cache, &dir.path(), RECHECK).bias, good); // not looked at yet
         let (now, bad) = look(&mut cache, &dir.path());
         assert!(!bad && now.pin_index("x") == Some(1));
         // An emptied file isn't an empty list.

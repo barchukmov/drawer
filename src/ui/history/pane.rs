@@ -308,6 +308,7 @@ impl History {
             Step::Name(copy) => return self.start_naming(copy, window, cx),
             Step::Play(e) => return self.play(&e, cx),
             Step::Switch(mode) => return shell::switch_to(mode, window, cx),
+            Step::Convert(files) => return shell::convert_files(files, window, cx),
             Step::Begin { meta, work, silence } => (meta, work, silence),
         };
         self.list.focus(window, cx);

@@ -18,13 +18,12 @@ pub(crate) mod chrome;
 pub(crate) mod control;
 pub mod convert;
 mod documents;
-mod edits;
+pub(crate) mod edits;
 mod watch;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
 pub(crate) mod keys;
 pub(crate) mod links;
-#[allow(dead_code)]
 pub(crate) mod names;
 pub(crate) mod offers;
 pub(crate) mod preview;

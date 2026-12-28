@@ -10,7 +10,7 @@ use super::item::{Item, Kinds, Query};
 use super::rank::{Ranked, Ranker};
 use super::registry::Sources;
 use super::source::{Answer, Unanswered};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use std::future::Future;
@@ -110,9 +110,9 @@ pub struct Search<R> {
     running: FuturesUnordered<BoxFuture<'static, Event>>,
     /// What the slow sources' `first` found.
     firsts: Vec<Vec<Item>>,
-    /// The one slow source there is waits for this. If there were more, those
-    /// after the first wouldn't.
-    settled: Option<BoxFuture<'static, ()>>,
+    /// Every slow source waits for this one moment, however soon it has its
+    /// `first`.
+    settled: Shared<BoxFuture<'static, ()>>,
     pub answers: Answers,
     /// Why those that have only their `first` answer among `answers` found no more.
     pub failed: Vec<Unanswered>,
@@ -135,7 +135,7 @@ impl<R: Runner> Search<R> {
             quick: sources.all().iter().map(|s| s.quick()).collect(),
             answers: sources.all().iter().map(|_| None).collect(),
             firsts: sources.all().iter().map(|_| Vec::new()).collect(),
-            settled: Some(bg.timer(SETTLE)),
+            settled: bg.timer(SETTLE).shared(),
             left: sources.all().len(),
             failed: Vec::new(),
             sources,
@@ -197,7 +197,7 @@ impl<R: Runner> Search<R> {
             Event::TimeUp => self.time_up = true,
             Event::First(i, found) => {
                 // Without one, `search` has the answer at hand: no waiting.
-                let settled = self.settled.take().filter(|_| found.is_some());
+                let settled = found.is_some().then(|| self.settled.clone());
                 if let Some(found) = found.filter(|f| !f.is_empty()) {
                     self.firsts[i] = found.clone();
                     let narrowed = self.answers[i].take().and_then(Result::ok).unwrap_or_default();
@@ -208,6 +208,10 @@ impl<R: Runner> Search<R> {
                 self.running.push(self.bg.spawn(async move {
                     if let Some(settled) = settled {
                         settled.await;
+                        // Something else was typed: `next` drops this one's.
+                        if cancel.load(Ordering::Relaxed) {
+                            return Event::Answer(i, Ok(Vec::new()));
+                        }
                     }
                     Event::Answer(i, src.search(&query, &cancel))
                 }));
@@ -562,6 +566,26 @@ mod tests {
         let shown = timed("notes", &clock, vec![files().first(50, Some(&[])).takes(150)]);
         assert_eq!(asked(&clock)[1], at(200, "files all"));
         assert_eq!(first_shown(&shown).0, 350);
+    }
+
+    /// Whichever is the first of them to have a `first`, and also when one hasn't
+    /// any or is later than that.
+    #[test]
+    fn every_slow_source_waits_until_200_ms() {
+        let slow = |name: &str, first: u64, found: Option<&[&str]>| Fake::new(name).finds(&["notes"]).first(first, found).takes(50);
+        let some = Some(&["notes"][..]);
+        let clock = Clock::default();
+        let shown = timed("notes", &clock, vec![slow("a", 40, some), slow("b", 70, some), slow("none", 20, None), slow("nothing", 90, Some(&[])), slow("late", 250, some)]);
+        let whole: Vec<_> = asked(&clock).into_iter().filter(|(_, what)| what.ends_with(" all")).collect();
+        assert_eq!(whole, [at(50, "none all"), at(200, "a all"), at(200, "b all"), at(200, "nothing all"), at(280, "late all")]);
+        assert!(shown.last().unwrap().1.done);
+        // Typed on before that: none of them was asked.
+        let (clock, cancel) = (Clock::default(), Arc::new(AtomicBool::new(false)));
+        let s = Sources::new([slow("a", 40, some), slow("b", 70, some)].map(|f| f.on(&clock).source()));
+        let typed_on = cancel.clone();
+        clock.at(199, move || typed_on.store(true, Ordering::Relaxed));
+        clock.follow(Search::new(s, "notes".into(), 300, cancel, clock.clone()), |_, _, _| {});
+        assert!(!asked(&clock).iter().any(|(_, what)| what.ends_with(" all")), "{:?}", asked(&clock));
     }
 
     #[test]

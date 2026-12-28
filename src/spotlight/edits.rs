@@ -1,25 +1,32 @@
-//! What the search bar reads and writes in the user's files, and looks up on the
-//! disk. All file work is on one thread, in the order it was asked for, so the window
-//! never waits for a disk and a second Ctrl+P comes after the first.
+//! What the search bar and Settings → Search read and write in the user's files,
+//! and look up on the disk. All file work is on one thread, in the order it was
+//! asked for, so no window waits for a disk and a second Ctrl+P comes after the
+//! first. What was asked for is done also if its window closes, or Drawer quits
+//! ([`quit`]).
 //!
-//! The bar itself does none of that. What it shows is what these gave it.
+//! The windows do none of that. What they show is what these gave them.
 
-use super::bias;
+use super::bias::{self, Bias};
+use super::history::{self, Picked};
 use super::keys::Asks;
-use super::names::NameBox;
+use super::names::{self, NameBox, NameError};
 use super::offers::{self, name_box, saved, Target};
 use crate::base::messages::{SendResult, NOT_APPLIED};
 use crate::base::notices::Problem;
 use crate::bindings::{self, Binding};
 use crate::core::commands::After;
 use crate::core::refs::ItemRef;
-use crate::features::saved::still_there;
+use crate::features::saved::{name_in_file, still_there};
 use crate::saved_texts::now as saved_now;
 use crate::search::item::Item;
 use crate::search::registry::Sources;
 use crate::settings::{describe, Hotkey};
+use futures::future::BoxFuture;
+use futures::FutureExt as _;
 use std::future::Future;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static LINE: Asks = Asks::new();
@@ -114,7 +121,7 @@ fn begin(id: &str, target: &Target, sources: &Sources) -> Result<Ready, String> 
                 Err(e)
             }
         },
-        offers::RESET => super::history::reset(&item.id).inspect_err(failed).map(|()| Ready::Changed),
+        offers::RESET => history::reset(&item.id).inspect_err(failed).map(|()| Ready::Changed),
         // Asked again in the edit: nothing removed it before then either.
         _ => {
             let flipped = bias::try_update(|b| {
@@ -139,7 +146,7 @@ fn can_record(item: &Item, sources: &Sources) -> Result<Item, String> {
 pub fn name(mut name: NameBox, typed: String) -> impl Future<Output = Result<(), String>> {
     let done = LINE.run(move || {
         let item = name.item().clone();
-        let save = |edit: super::names::Edit| {
+        let save = |edit: names::Edit| {
             bias::try_update(|b| {
                 still_there(&item, saved_now)?; // it may have been removed while typing
                 edit(b)
@@ -214,6 +221,110 @@ fn bind_now(item: &Item, hotkey: Option<Hotkey>) -> Result<Bound, NotBound> {
     Ok(Bound { notice, warning: told.or_warn(NOT_APPLIED), bindings: super::read_shortcuts() })
 }
 
+// ------------------------------------------------------------ Settings ----
+
+/// The pins, nicknames and folders as Settings shows them.
+#[derive(Clone)]
+pub struct Lists {
+    pub bias: Arc<Bias>,
+    /// What's wrong with their file, if that's not all of it.
+    pub problem: Option<String>,
+    /// Of two, the one that was read later has the higher.
+    pub turn: u64,
+}
+
+fn look() -> Lists {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let (bias, problem) = bias::look();
+    Lists { bias, problem, turn: TURN.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+/// How a change went, with why not in words for the user only, and the lists as
+/// they are after it, if it was to those.
+pub struct Went<T> {
+    pub result: Result<T, String>,
+    pub lists: Option<Lists>,
+}
+
+/// Does this in line. `failure`: for the log, which mustn't have why.
+fn ask<T: Send + 'static>(line: &Asks, failure: &'static str, what: impl FnOnce() -> Went<T> + Send + 'static) -> BoxFuture<'static, Went<T>> {
+    let done = line.run(move || {
+        let went = what();
+        if went.result.is_err() {
+            crate::log!("{failure}");
+        }
+        went
+    });
+    async { done.await.unwrap_or_else(|e| Went { result: Err(e.text), lists: None }) }.boxed()
+}
+
+fn ask_lists(change: impl FnOnce() -> Result<(), NameError> + Send + 'static) -> BoxFuture<'static, Went<()>> {
+    ask(&LINE, "settings: a change to the pins and nicknames failed", || Went { result: change().map_err(|e| e.to_string()), lists: Some(look()) })
+}
+
+/// They're read again: another window, or another program, may have changed them.
+pub fn lists() -> impl Future<Output = Option<Lists>> {
+    let read = LINE.run(look);
+    async { read.await.ok() }
+}
+
+/// Changes them, going by what the file has when it's this one's turn.
+pub fn change(f: impl FnOnce(&mut Bias) + Send + 'static) -> BoxFuture<'static, Went<()>> {
+    ask_lists(|| bias::update(f).map_err(NameError::File))
+}
+
+/// Saves what was typed in a nickname's box. The box is only for the thread that
+/// does: what's typed next is saved in place of this, or not at all if it's the same.
+pub fn save_name(name: Arc<Mutex<NameBox>>, typed: String) -> BoxFuture<'static, Went<()>> {
+    ask_lists(move || {
+        let mut name = name.lock().unwrap_or_else(|p| p.into_inner());
+        // Only a new one needs the item to be there: of one that was removed, a
+        // nickname can still be changed or taken away.
+        let new = name.nick().is_empty().then(|| name.item().clone());
+        name.save(&typed, |edit| match &new {
+            Some(item) => name_in_file(item, edit),
+            None => names::in_file(edit),
+        })
+    })
+}
+
+pub fn remove_name(item: ItemRef, name: String) -> BoxFuture<'static, Went<()>> {
+    ask_lists(move || names::remove(&item, &name))
+}
+
+/// What was picked, and whether the file is damaged. After the picks and resets
+/// that were asked for before.
+pub fn ranks() -> impl Future<Output = (Vec<Picked>, bool)> {
+    let read = LINE.run(history::all);
+    async { read.await.unwrap_or_else(|_| (Vec::new(), true)) }
+}
+
+const NOT_RESET: &str = "settings: the ranks could not be reset";
+
+pub fn reset_rank(id: String) -> BoxFuture<'static, Went<()>> {
+    ask(&LINE, NOT_RESET, move || Went { result: history::reset(&id), lists: None })
+}
+
+/// Gives where the file is as it was, if it was damaged.
+pub fn reset_ranks() -> BoxFuture<'static, Went<Option<PathBuf>>> {
+    ask(&LINE, NOT_RESET, || Went { result: history::reset_all(), lists: None })
+}
+
+pub fn clear_recent() -> BoxFuture<'static, Went<()>> {
+    ask(&LINE, "settings: the recent searches could not be cleared", || Went { result: super::recent::clear(), lists: None })
+}
+
+/// Why something wasn't done, by the tray, as the window it was asked in is gone.
+pub fn tell(why: &str) {
+    use crate::base::messages::{to_tray, ToTray};
+    let toast = ToTray::tell(&crate::base::redact::text(why));
+    drop(LINE.run(move || {
+        if to_tray(&toast) != SendResult::Accepted {
+            crate::log!("settings: the tray didn't take what to say");
+        }
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::{begin, can_record, host, offers, Ready};
@@ -241,6 +352,62 @@ mod tests {
             waiting.await.unwrap();
         });
         assert_eq!(*committed.lock().unwrap(), ["pin", "nickname"]);
+    }
+
+    /// Two changes made while the disk is slow, in Settings and then in the bar,
+    /// and nobody waits for the first: its window closed.
+    #[test]
+    fn what_settings_asks_is_done_in_turn_whoever_waits() {
+        use super::{ask, NameError, Went};
+        use crate::spotlight::bias::{tests::Fixture, Bias};
+        use crate::spotlight::names::{add_in, tests::item};
+        let (line, dir) = (super::Asks::new(), Arc::new(Fixture::new("in-turn")));
+        let (release, blocked) = std::sync::mpsc::channel();
+        drop(line.run(move || blocked.recv().unwrap()));
+        let change = |f: fn(&mut Bias) -> Result<(), NameError>| {
+            let dir = dir.clone();
+            ask(&line, "a test's change was refused", move || {
+                let result = dir.try_update(f).map_err(|e: NameError| e.to_string());
+                Went { result: result.map(|()| dir.load()), lists: None }
+            })
+        };
+        drop(change(|b| add_in(b, &item("a"), "one")));
+        let moved = change(|b| {
+            b.set_pinned(item("a"), true);
+            b.set_pinned(item("b"), true);
+            b.move_pin("b", 0);
+            Ok(())
+        });
+        let refused = change(|b| add_in(b, &item("b"), "ONE"));
+        release.send(()).unwrap();
+        futures::executor::block_on(async {
+            assert!(super::drain(&line, futures::future::pending()).await.is_ok()); // as Drawer quits
+            let b = moved.await.result.unwrap();
+            assert!(b.nicks_of("a").eq(["one"]) && b.pin_index("b") == Some(0) && b.pin_index("a") == Some(1));
+            // Why is for the user, and the file is as it was.
+            assert!(refused.await.result.unwrap_err().contains("nickname of A"));
+            assert!(dir.load() == b);
+        });
+    }
+
+    /// Enter, then the box loses the focus before that's saved: one change. What's
+    /// typed in between is one of the same nickname.
+    #[test]
+    fn a_box_saved_twice_at_once_makes_one_nickname() {
+        use crate::spotlight::bias::tests::Fixture;
+        use crate::spotlight::names::{tests::item, NameBox};
+        let (line, dir) = (super::Asks::new(), Arc::new(Fixture::new("one-box")));
+        let name = Arc::new(Mutex::new(NameBox::new(item("a"), None)));
+        let saved: Vec<_> = ["ae", "ae", "aft"]
+            .map(|typed| {
+                let (name, dir) = (name.clone(), dir.clone());
+                line.run(move || name.lock().unwrap().save(typed, |edit| dir.try_update(edit)))
+            })
+            .into_iter()
+            .map(|done| futures::executor::block_on(done).unwrap())
+            .collect();
+        assert_eq!(saved, [Ok(()), Ok(()), Ok(())]);
+        assert!(dir.load().nicks_of("a").eq(["aft"]));
     }
 
     #[test]

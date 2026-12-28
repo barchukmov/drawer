@@ -32,6 +32,7 @@ use crate::settings::Settings;
 use crate::spotlight::keys::{self, Asks};
 use futures::FutureExt as _;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Those for the window, whatever is selected in it, if anything is.
@@ -158,6 +159,8 @@ pub enum Step {
     /// To play this one's recording, or stop if that's what's playing.
     Play(Arc<dictations::Entry>),
     Switch(Mode),
+    /// To show Convert with these.
+    Convert(Vec<PathBuf>),
     /// To [`begin`] it, and do what comes of it.
     Begin {
         meta: Arc<Meta>,
@@ -174,6 +177,7 @@ impl Chosen {
         Ok(match (act, meta.id.as_str(), row.map(|r| &r.entry)) {
             (Act::Host, copies::NEXT_TYPE, _) => Step::NextFilter,
             (Act::Host, copies::SAVE, Some(Entry::Copy(e))) => Step::Name(e.clone()),
+            (Act::Host, copies::CONVERT, Some(Entry::Copy(e))) => Step::Convert(copies::convertible(&e.content)),
             (Act::Host, said::PLAY, Some(Entry::Dictation(e))) => Step::Play(e.clone()),
             (Act::Host, ..) => return Err("The history can't do that.".into()),
             (Act::Switch(mode), ..) => Step::Switch(mode),
@@ -349,6 +353,9 @@ mod tests {
         assert!(matches!(key(Some(&said), copies::NEXT_TYPE, playing), Step::NextFilter));
         assert!(matches!(key(Some(&copy), copies::SAVE, playing), Step::Name(e) if e.id == "2-1"));
         assert!(matches!(key(Some(&said), said::PLAY, playing), Step::Play(e) if e.id == "2-1"));
+        let mut files = a_copy("2-1", 1, "");
+        files.content.body = Body::Files(vec!["a.mp4".into(), "b.wav".into()]);
+        assert!(matches!(key(Some(&files.into()), copies::CONVERT, playing), Step::Convert(f) if f == [PathBuf::from("a.mp4"), "b.wav".into()]));
         // It stops playing before the recording goes, and only then.
         for (row, id, now, stops) in [(&said, said::REMOVE, playing, true), (&said, said::REMOVE, quiet, false), (&copy, copies::REMOVE, playing, false), (&said, said::COPY, playing, false)] {
             assert!(matches!(key(Some(row), id, now), Step::Begin { silence, .. } if silence == stops), "{id}");
