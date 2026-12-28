@@ -64,7 +64,7 @@ fn record(item: ItemRef, window: &mut Window, cx: &mut App) {
     let r = cx.global_mut::<Recorder>();
     let focus = r.focus.clone();
     if r.item.replace(item).is_none() {
-        messages::mark_recording(find_titled(crate::SETTINGS_TITLE), true);
+        messages::mark_recording(find_titled(super::TITLE), true);
         to_tray(&ToTray::PauseHotkeys(Some(messages::Recorder::Settings)));
     }
     window.focus(&focus, cx);
@@ -77,7 +77,7 @@ pub fn stop(window: &mut Window, cx: &mut App) {
         return;
     }
     let focus = r.focus.clone();
-    messages::mark_recording(find_titled(crate::SETTINGS_TITLE), false);
+    messages::mark_recording(find_titled(super::TITLE), false);
     if let Some(warning) = to_tray(&ToTray::PauseHotkeys(None)).or_warn(messages::STILL_PAUSED) {
         window.push_notification(Notification::warning(warning), cx);
     }

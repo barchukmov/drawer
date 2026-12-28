@@ -11,6 +11,7 @@
 //!
 //! Esc, a right click, or a click without dragging cancels.
 
+use crate::platform::wait::{pump_for, pump_until};
 use crate::platform::wide;
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, TryRecvError};
@@ -531,7 +532,7 @@ unsafe fn own_picture(s: &Shot, i: usize) -> Option<Snip> {
     let (hwnd, outer, part) = (w.hwnd, w.outer, offset(w.seen, s.x, s.y));
     std::thread::Builder::new().name("print-window".into()).spawn(move || tx.send(printed(hwnd as HWND, outer, part))).ok()?;
     let mut got = None;
-    crate::pump_until(PRINT_MS, || match rx.try_recv() {
+    pump_until(PRINT_MS, || match rx.try_recv() {
         Ok(snip) => {
             got = snip;
             true
@@ -564,7 +565,7 @@ pub fn select(abort: impl Fn() -> bool) -> Result<Option<Snip>, String> {
     unsafe {
         // Keep a leftover toast out of the capture.
         crate::toast::hide();
-        crate::pump_for(30);
+        pump_for(30);
         let shot = capture().ok_or("Could not capture the screen")?;
         let (x, y, w, h) = (shot.x, shot.y, shot.w, shot.h);
         SHOT.set(Some(shot));
@@ -588,7 +589,7 @@ pub fn select(abort: impl Fn() -> bool) -> Result<Option<Snip>, String> {
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
         SetTimer(hwnd, 1, 30, None);
-        crate::pump_until(10 * 60_000, || DONE.get().is_some() || abort());
+        pump_until(10 * 60_000, || DONE.get().is_some() || abort());
         let picked = DONE.take().flatten();
         ShowWindow(hwnd, SW_HIDE);
         DestroyWindow(hwnd);

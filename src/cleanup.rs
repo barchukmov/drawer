@@ -1,6 +1,6 @@
 //! Text cleanup: FluidVoice's local model through llama.cpp's llama-server,
 //! or Gemini / Claude in the cloud. Everything here blocks; call it from a
-//! worker thread (`crate::background`).
+//! worker thread (`platform::wait::background`).
 //!
 //! The local model and llama-server.exe are never shipped with drawer:
 //! FluidVoice's model is licensed for personal, non-commercial use only, so

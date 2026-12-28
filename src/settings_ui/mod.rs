@@ -28,6 +28,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+/// The window's title, used to find and focus it.
+pub const TITLE: &str = "Drawer Settings";
+
 struct Current(Settings, Option<String>);
 impl Global for Current {}
 
@@ -45,7 +48,7 @@ pub fn tell(message: &ToTray) -> SendResult {
     if tray.is_null() || unsafe { GetWindowThreadProcessId(tray, std::ptr::null_mut()) } != unsafe { GetCurrentThreadId() } {
         return to_tray(message);
     }
-    if crate::reload_settings(tray) { SendResult::Accepted } else { SendResult::Refused }
+    if crate::tray::requests::reload_settings(tray) { SendResult::Accepted } else { SendResult::Refused }
 }
 
 /// A privacy switch needs the capturing process to say that it follows it: the
@@ -158,7 +161,7 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         ..Default::default()
     };
     let opening = open_window(options, cx, move |window, cx| {
-        window.set_window_title(crate::SETTINGS_TITLE);
+        window.set_window_title(TITLE);
         Theme::sync_system_appearance(Some(window), cx);
         window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
         cx.set_global(match settings::try_load() {
