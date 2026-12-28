@@ -69,20 +69,6 @@ pub fn searched(sources: &Sources) -> Outcome {
 mod tests {
     use super::*;
     use crate::core::refs::ItemRef;
-    use crate::search::registry::Registry;
-    use crate::spotlight::sources::{actions, apps, everything, register, with_pinned};
-
-    #[test]
-    fn its_line_in_the_list_is_all_it_needs() {
-        // The list as it is, without the user's saved items and files.
-        let r = Registry::default();
-        register(&r);
-        let all = r.open(&crate::settings::Settings::default());
-        let names: Vec<&str> = all.all().iter().map(|s| s.name()).collect();
-        assert_eq!(names, ["patterns", "texts", "actions", "apps", "everything", "plugin-1"]);
-        assert_eq!(with_pinned(all.clone()).all()[0].name(), "pinned");
-    }
-
     #[test]
     fn it_is_an_ordinary_row_drawn_plainly() {
         let out = searched(&some(LaunchOutcome::Opened));
@@ -90,7 +76,7 @@ mod tests {
         assert_eq!((out.items.len(), row.title.as_str(), &*row.source), (2, TYPED, "plugin-7"));
         assert!(row.score > out.items[1].score && !row.highlights.is_empty());
         assert!(!row.is_sure()); // Enter waits for the rest
-        assert!(![everything::KIND, apps::KIND, actions::KIND].contains(&row.kind)); // `Views` has no more
+        assert_eq!(row.kind, PLAIN);
     }
 
     /// A pin or a shortcut has a reference, which leads nowhere meanwhile.

@@ -1,9 +1,8 @@
 //! Pinned and nicknamed items, at once: the bias list says which items the
-//! query wants, and their own sources bring them back by id (from a cache
-//! after the first time). The sources' own answers replace these copies
+//! query wants, and their own sources bring them back by id (of a slow source,
+//! from a cache after the first time). The sources' own answers replace these copies
 //! when they come; the ranker drops the duplicate.
 
-use crate::base::refs::SAVED;
 use crate::core::refs::ItemRef;
 use crate::platform::shell::LaunchOutcome;
 use crate::search::item::{Evidence, Item, Query};
@@ -33,8 +32,8 @@ impl Pinned {
     }
 
     fn resolve(&self, saved: &ItemRef) -> Option<Item> {
-        // Saved items are at hand, and Settings may just have changed one.
-        let kept = saved.source != SAVED;
+        // The others have theirs at hand, as they are now.
+        let kept = !self.others.find(&saved.source)?.quick();
         if let Some((item, at)) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|c| c.get(&saved.id)).filter(|_| kept) {
             if at.elapsed() < FRESH {
                 return Some(item.clone());
@@ -43,14 +42,16 @@ impl Pinned {
         let mut item = self.others.resolve(saved)?;
         item.cached = true;
         item.evidence = Evidence::default(); // not of this search
-        CACHE.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(saved.id.clone(), (item.clone(), Instant::now()));
+        if kept {
+            CACHE.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(saved.id.clone(), (item.clone(), Instant::now()));
+        }
         Some(item)
     }
 
-    /// A saved item as it's called now: the list has its name from when it was
+    /// The item as it's called now: the list has its name from when it was
     /// pinned or nicknamed.
     fn renamed(&self, saved: &ItemRef) -> Option<ItemRef> {
-        let item = self.resolve(saved).filter(|_| saved.source == SAVED)?;
+        let item = self.resolve(saved)?;
         Some(ItemRef { source: saved.source.clone(), id: item.id, title: item.title })
     }
 
@@ -90,37 +91,38 @@ impl Source for Pinned {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::registry::Registry;
-    use crate::saved_texts::tests::now_with;
     use crate::search::fake::{item, Fake};
-    use crate::spotlight::links;
-    use crate::spotlight::sources::texts::Texts;
     use std::sync::Arc;
 
-    fn pinned(name: &str, text: &str) -> Pinned {
-        let r: &'static Registry = Box::leak(Box::default());
-        Pinned::new(Sources::new([Arc::new(Texts::new(Ok(now_with(&[(name, text)])), r)) as Arc<dyn Source>]))
+    fn pinned(source: Fake) -> Pinned {
+        Pinned::new(Sources::new([source.source()]))
     }
 
+    fn called(id: &str, title: &str) -> Vec<Item> {
+        vec![Item { id: id.into(), ..item("s", title) }]
+    }
+
+    /// One that has its items at hand is asked each time, as they may just have
+    /// changed. Looking a file up takes longer.
     #[test]
-    fn a_saved_item_is_as_it_is_now() {
-        let item = &now_with(&[("pinned test", "")]).items[0].item_ref();
-        let found = |text: &str| pinned("pinned test", text).resolve(item).unwrap();
-        assert!(links::of(&found("https://a.b")).is_some());
-        let now = found("hunter2");
-        assert!(now.cached && links::of(&now).is_none());
+    fn only_a_slow_source_s_items_are_kept() {
+        let resolved = |source: Fake, id: &str| pinned(source).resolve(&ItemRef { source: "s".into(), id: id.into(), title: "old".into() }).map(|i| (i.title, i.cached));
+        assert_eq!(resolved(Fake::new("s").has(called("pinned-quick", "a")), "pinned-quick"), Some(("a".into(), true)));
+        assert_eq!(resolved(Fake::new("s").has(called("pinned-quick", "b")), "pinned-quick"), Some(("b".into(), true)));
+        assert_eq!(resolved(Fake::new("s"), "pinned-quick"), None);
+        assert_eq!(resolved(Fake::new("s").first(1, None).has(called("pinned-slow", "a")), "pinned-slow"), Some(("a".into(), true)));
+        assert_eq!(resolved(Fake::new("s").first(1, None).has(called("pinned-slow", "b")), "pinned-slow"), Some(("a".into(), true)));
     }
 
     /// The pin and the nickname are for the item, not for its name.
     #[test]
     fn a_renamed_one_is_found_by_its_new_name() {
-        let item = now_with(&[("pinned test", "x")]).items[0].item_ref();
         let mut bias = Bias::default();
-        bias.set_pinned(item.clone(), true);
-        let ids = |p: &Pinned, query: &str| p.found_in(&bias, query).into_iter().map(|i| (i.id, i.title)).collect::<Vec<_>>();
-        let renamed = pinned("ideas", "x");
-        assert_eq!(ids(&renamed, "ide"), [(item.id.clone(), "ideas".to_string())]);
-        assert!(ids(&renamed, "pinned").is_empty());
+        bias.set_pinned(ItemRef { source: "s".into(), id: "pinned-1".into(), title: "pinned test".into() }, true);
+        let renamed = pinned(Fake::new("s").has(called("pinned-1", "ideas")));
+        let ids = |query: &str| renamed.found_in(&bias, query).into_iter().map(|i| (i.id, i.title)).collect::<Vec<_>>();
+        assert_eq!(ids("ide"), [("pinned-1".to_string(), "ideas".to_string())]);
+        assert!(ids("pinned").is_empty());
     }
 
     /// Its row comes back as soon as its source does.

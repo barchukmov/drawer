@@ -5,6 +5,8 @@
 //! another name or other content. When it's removed, what pointed at it stays
 //! and says that it's gone, as with a file.
 
+pub mod search;
+
 use crate::base::gate;
 use crate::base::refs::SAVED;
 use crate::clipboard::store::Copied;
@@ -545,9 +547,9 @@ pub fn name_in_file(item: &ItemRef, edit: Edit) -> Result<(), NameError> {
     })
 }
 
-/// The files a search item stands for, if it's a saved image or files.
-pub fn files(id: &str) -> Vec<PathBuf> {
-    saved_texts::now().ok().and_then(|now| now.of_ref(id).map(|t| t.content().files())).unwrap_or_default()
+/// What to say of what points at a saved item that's gone. None for another's.
+pub fn says_gone(item: &ItemRef) -> Option<&'static str> {
+    (item.source == SAVED).then_some("Missing. This saved item was removed.")
 }
 
 #[cfg(test)]
@@ -557,9 +559,9 @@ mod tests {
     use crate::core::registry::Registry;
     use crate::settings::{Hotkey, OffRule, Settings};
     use crate::spotlight::bias::tests::Fixture;
-    use crate::spotlight::rank::{Ranker as _, Relevance};
-    use crate::spotlight::source::Source as _;
-    use crate::spotlight::sources::texts::Texts;
+    use super::search::Texts;
+    use crate::search::rank::{Ranked, Ranker as _, Relevance};
+    use crate::search::source::Source as _;
     use crate::spotlight::{history, names};
     use saved_texts::store::tests::{formatted, temp, Temp};
     use std::fs;
@@ -670,7 +672,7 @@ mod tests {
         let first = |w: &World| {
             let commands = Registry::default();
             let texts = Texts::new(Ok(w.now()), &commands);
-            let mut items = w.store.entries().iter().map(|t| texts.resolve(&t.id.to_ref()).unwrap()).collect();
+            let mut items = w.store.entries().iter().map(|t| Ranked::new(texts.resolve(&t.id.to_ref()).unwrap(), texts.weight())).collect();
             Relevance.rank("post", &mut items);
             items[0].id.clone()
         };
@@ -975,7 +977,8 @@ mod tests {
         assert_eq!(pointed_at(bound.clone(), Some(&w.now())), (bound.clone(), true));
         assert_eq!(pointed_at(bound.clone(), None), (bound, false)); // not read
         let app = ItemRef { source: "apps".into(), id: "x".into(), title: "X".into() };
-        assert_eq!(pointed_at(app.clone(), Some(&w.now())), (app, false));
+        assert_eq!(pointed_at(app.clone(), Some(&w.now())), (app.clone(), false));
+        assert!(says_gone(&ItemRef { source: SAVED.into(), ..app.clone() }).is_some() && says_gone(&app).is_none());
     }
 
     #[test]

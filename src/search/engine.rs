@@ -10,6 +10,7 @@ use super::item::{Item, Query};
 use super::rank::{Ranked, Ranker};
 use super::registry::Sources;
 use super::source::{Answer, Unanswered};
+use crate::core::commands::Offer;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
@@ -233,6 +234,11 @@ impl Outcome {
     /// What to say of the errors.
     pub fn says(&self) -> Vec<String> {
         self.errors.iter().map(|e| e.text.clone()).collect()
+    }
+
+    /// What would help, of the first that knows.
+    pub fn fix(&self) -> Option<&Offer> {
+        self.errors.iter().find_map(|e| e.fix.as_ref())
     }
 }
 

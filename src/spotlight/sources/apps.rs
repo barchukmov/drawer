@@ -12,9 +12,10 @@
 
 use crate::platform::shell::{self, LaunchOutcome};
 use crate::platform::{com::{Com, ComApartment}, images, wide};
-use crate::search::item::{Evidence, Item, Query};
+use crate::search::item::{Evidence, Icon, Item, Query, PLAIN};
 use crate::search::source::{elevates, only_opens, opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
+use crate::spotlight::links;
 use crate::core::commands::{after_launch, Act, Offer};
 use crate::core::registry::Registry;
 use gpui_kit::{Image, ImageFormat};
@@ -26,8 +27,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 
-/// The view that draws these items.
-pub const KIND: &str = "app";
 pub const NAME: &str = "apps";
 /// Apps beat files that match equally well (for good matches, the ranker adds
 /// what `Weight::Launch` is worth).
@@ -40,17 +39,16 @@ const FIRST_WAIT: Duration = Duration::from_millis(1500);
 const ICON_PX: u32 = 24;
 const APPS_FOLDER: &str = "shell:AppsFolder\\";
 
-/// One app, as the view and activation see it.
-pub struct AppHit {
+/// One app, to open it.
+struct AppHit {
     /// AUMID for Store apps and most desktop apps, else a path that may start
     /// with a known folder's GUID. `shell:AppsFolder\<this>` launches it.
-    pub parsing: String,
+    parsing: String,
     /// What a desktop app's shortcut points at (an exe, a steam:// URL...).
-    pub target: Option<String>,
+    target: Option<String>,
     /// A Store app's package folder.
-    pub package_dir: Option<String>,
-    pub store: bool,
-    pub icon: Option<Arc<Image>>,
+    package_dir: Option<String>,
+    store: bool,
 }
 
 struct Entry {
@@ -80,10 +78,11 @@ static ICONS: Mutex<Option<HashMap<String, Arc<Image>>>> = Mutex::new(None);
 /// Set in the tray, which reads the list only to open apps by shortcut.
 static NO_ICONS: AtomicBool = AtomicBool::new(false);
 
-/// Reads no icons from now on (they cost memory and time, and the tray
-/// shows none).
-pub fn skip_icons() {
+/// In the tray, when a shortcut opens an app: the list, read ahead. No icons from
+/// now on, as they cost memory and time, and the tray shows none.
+pub fn prewarm_for_shortcuts() {
     NO_ICONS.store(true, Ordering::Relaxed);
+    prewarm();
 }
 
 /// Starts reading the app list, so it's ready by the first search. Cheap to
@@ -227,18 +226,30 @@ impl Source for Apps<'_> {
 
     fn offers(&self, item: &Item, _query: &str) -> Option<Vec<Offer>> {
         let Some(hit) = item.data::<AppHit>() else { return Some(Vec::new()) };
-        Some(opens(self.0, &ways(hit), |how| {
+        let open = |how| {
             let item = item.clone();
             Act::Work(Arc::new(move || after_launch(item.data::<AppHit>().map_or(LaunchOutcome::Declined, |hit| launch(hit, &item.title, how)))))
-        }))
+        };
+        // Some are a web page.
+        let url = hit.target.as_deref().and_then(|t| links::copy(self.0, t));
+        Some(opens(self.0, &ways(hit), open).into_iter().chain(url).collect())
     }
 }
 
 /// An app's row, without match marks or boost: only its name. Where it is, or
 /// what Windows calls it, says nothing to anyone.
 fn app_item(app: &Entry) -> Item {
-    let hit = AppHit { parsing: app.parsing.clone(), target: app.target.clone(), package_dir: app.package_dir.clone(), store: app.store(), icon: icon(&app.parsing) };
-    Item::new(NAME, KIND, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), String::new(), 0, Arc::new(hit))
+    let hit = AppHit { parsing: app.parsing.clone(), target: app.target.clone(), package_dir: app.package_dir.clone(), store: app.store() };
+    let mut it = Item::new(NAME, PLAIN, format!("{APPS_FOLDER}{}", app.parsing), app.name.clone(), String::new(), 0, Arc::new(hit));
+    // Its own comes with a later search, if it isn't read yet.
+    it.icon = Some(icon(&app.parsing).map_or_else(|| Icon::Sign("app-window".into()), Icon::Image));
+    it
+}
+
+/// An app that opens `target`, or one of the Store.
+#[cfg(test)]
+pub(crate) fn sample(target: Option<&str>, store: bool) -> Item {
+    app_item(&Entry { name: "X".into(), parsing: "Some.App".into(), target: target.map(Into::into), package_dir: store.then(|| r"C:\Program Files\WindowsApps\X".into()), exe: None })
 }
 
 fn is_file_path(s: &str) -> bool {
@@ -400,6 +411,7 @@ fn load_icons(items: Vec<(String, Com)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::source::{ADMIN, COPY_URL, OPEN, REVEAL};
 
     #[test]
     fn icon_by_apps_folder_id() {
@@ -408,6 +420,26 @@ mod tests {
         let (apps, _) = read_apps();
         let app = apps.first().expect("some app");
         assert!(icon_png(&format!("{APPS_FOLDER}{}", app.parsing), 48).is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n")), "{}", app.parsing);
+    }
+
+    /// Whatever it is, it isn't a file to drag, show or convert.
+    #[test]
+    fn an_app_offers_what_its_target_allows() {
+        let r = crate::search::fake::commands();
+        for (target, store, want) in [
+            (Some("https://a.b"), false, vec![OPEN, COPY_URL]),
+            (Some("steam://rungameid/1"), false, vec![OPEN]),
+            (Some(r"C:\none\a.exe"), false, vec![OPEN, REVEAL, ADMIN]),
+            (None, true, vec![OPEN, REVEAL]),
+            (None, false, vec![OPEN]),
+        ] {
+            let it = sample(target, store);
+            assert_eq!(Apps(&r).offers(&it, "").unwrap().iter().map(|o| o.meta.id.clone()).collect::<Vec<_>>(), want, "{target:?}");
+            assert!(Apps(&r).files(&it).is_empty() && Apps(&r).preview(&it).is_none());
+            assert_eq!((&it.icon, it.kind), (&Some(Icon::Sign("app-window".into())), PLAIN)); // until its own is read
+        }
+        // What another source made isn't an app.
+        assert!(Apps(&r).offers(&crate::search::fake::item(NAME, "x"), "").unwrap().is_empty());
     }
 
     #[test]
@@ -447,8 +479,7 @@ mod tests {
             let items = src.search(&Query { text: q.into(), candidates: 5 }, &AtomicBool::new(false)).unwrap();
             println!("{q:?}:");
             for it in &items {
-                let hit = it.data::<AppHit>().unwrap();
-                println!("  {} [{}] boost {} icon {:?}", it.title, it.subtitle, it.boost, hit.icon.as_ref().map(|i| i.bytes().len()));
+                println!("  {} [{}] boost {} icon {}", it.title, it.subtitle, it.boost, matches!(it.icon, Some(Icon::Image(_))));
             }
         }
         let note = src.search(&Query { text: "note".into(), candidates: 10 }, &AtomicBool::new(false)).unwrap();

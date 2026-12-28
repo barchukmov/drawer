@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const LIMIT: usize = 50;
+/// Of the results, from the best down, to see whether they're still there.
+const LOOKED_UP: usize = 3 * LIMIT;
 
 type Done<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
@@ -168,8 +170,16 @@ impl Drop for Items {
 
 /// The best of what the sources answered so far that can be picked. Reads
 /// the disk (`resolve`): off the UI thread.
-fn best(text: &str, answered: &engine::Answers, all: &Sources, accept: fn(&str) -> bool) -> engine::Outcome {
-    let outcome = engine::merge(text, answered.iter().flatten(), all, &Relevance, LIMIT, |i| accept(&i.id) && all.is_lasting(i));
+fn best(text: &str, answered: &engine::Answers, all: &Sources, accept: fn(&str) -> bool, cancel: &AtomicBool) -> engine::Outcome {
+    let looked = Cell::new(0);
+    let outcome = engine::merge(text, answered.iter().flatten(), all, &Relevance, LIMIT, |i| {
+        // Many may be gone, or on a drive that's slow to say so.
+        if cancel.load(Ordering::Relaxed) || looked.get() >= LOOKED_UP || !accept(&i.id) {
+            return false;
+        }
+        looked.set(looked.get() + 1);
+        all.is_lasting(i)
+    });
     if !outcome.errors.is_empty() {
         crate::log!("settings picker: {} search errors", outcome.errors.len());
     }
@@ -216,10 +226,10 @@ impl Choices for Items {
                 if !p.show {
                     continue;
                 }
-                let (all, text, answers) = (all.clone(), text.clone(), search.answers.clone());
+                let (all, text, answers, cancel_look) = (all.clone(), text.clone(), search.answers.clone(), cancel.clone());
                 let (outcome, sure) = bg
                     .spawn(async move {
-                        let outcome = best(&text, &answers, &all, accept);
+                        let outcome = best(&text, &answers, &all, accept, &cancel_look);
                         let sure = engine::sure(&outcome.items);
                         (outcome, sure)
                     })
@@ -365,7 +375,9 @@ fn window_owners() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{programs, views, Choices, Items, Rc};
+    use super::{best, programs, views, AtomicBool, Choices, Items, Rc, Sources, LOOKED_UP};
+    use crate::search::fake::{item, Fake};
+    use crate::search::item::Item;
 
     #[test]
     fn moving_the_selection_cancels_enter_while_results_are_pending() {
@@ -380,6 +392,16 @@ mod tests {
         items.selected();
         assert!(!items.enter);
         assert!(items.stale);
+    }
+
+    /// All that were found are gone, but the last: it isn't looked for that far,
+    /// nor at all once the search is another.
+    #[test]
+    fn only_so_many_are_looked_up() {
+        let found = |n: usize| -> Vec<Item> { (0..n).map(|i| Item { source_rank: i, ..item("s", &format!("a{i:03}")) }).collect() };
+        let there = |n: usize| found(n).pop().unwrap();
+        let run = |n: usize, cancel: bool| best("a", &vec![Some(Ok(found(n)))], &Sources::new([Fake::new("s").has(vec![there(n)]).source()]), |_| true, &AtomicBool::new(cancel)).items.len();
+        assert_eq!((run(LOOKED_UP, false), run(LOOKED_UP + 1, false), run(LOOKED_UP, true)), (1, 0, 0));
     }
 
     #[test]

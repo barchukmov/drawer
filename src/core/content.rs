@@ -231,6 +231,18 @@ pub fn file_name(path: &str) -> &str {
     path.trim_end_matches('\\').rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or(path)
 }
 
+/// A file's size, in short.
+pub fn size_text(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024. && u < UNITS.len() - 1 {
+        v /= 1024.;
+        u += 1;
+    }
+    if u == 0 { format!("{n} B") } else if v < 10. { format!("{v:.1} {}", UNITS[u]) } else { format!("{v:.0} {}", UNITS[u]) }
+}
+
 /// `text` if it's an address for a browser: not steam:// and the like.
 pub fn web_address(text: &str) -> Option<&str> {
     let text = text.trim();
