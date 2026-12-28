@@ -186,6 +186,7 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
             cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
                     texts::load(cx);
+                    search::load(cx);
                 } else {
                     shortcuts::stop(window, cx);
                 }

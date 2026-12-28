@@ -18,13 +18,12 @@ pub(crate) mod chrome;
 pub(crate) mod control;
 pub mod convert;
 mod documents;
-mod edits;
+pub(crate) mod edits;
 mod watch;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
 pub(crate) mod keys;
 pub(crate) mod links;
-#[allow(dead_code)]
 pub(crate) mod names;
 pub(crate) mod offers;
 pub(crate) mod preview;
@@ -412,7 +411,7 @@ pub async fn appear(size: (f32, f32), ex: gpui_kit::BackgroundExecutor) {
     }
     APPEARING.set(false);
     if hide_unless_focused(h) {
-        crate::log!("search window: Windows didn't give it the focus, so it's hidden");
+        edits::log("search window: Windows didn't give it the focus, so it's hidden");
     }
 }
 
@@ -436,7 +435,7 @@ pub fn watch_focus() {
         }
     }
     if !on_foreground_change(moved) {
-        crate::log!("search window: can't follow the focus");
+        edits::log("search window: can't follow the focus");
     }
 }
 

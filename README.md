@@ -83,6 +83,16 @@ long to appear doesn't take the focus from a window you've gone to meanwhile.
 Any shortcut that works anywhere can be off while a given program is focused. Drawer lets go
 of the keys there, so the program gets them itself.
 
+You can press Enter before the results are there: it waits for the ones for what you typed, and opens the
+first as soon as it's sure which that is. The rows of what you typed before stay until then; Enter opens one of
+those only if you went to it with the arrow keys after typing. Typing on, or closing the window, calls the
+Enter off.
+
+Files come from Everything, so it has to be running. While it isn't, the search says so beside the results of
+the other sources and offers **Start Everything**, which starts it and searches again (Enter does that
+too, if there's no result to open). It's the same in the picker in Settings and in
+[Convert files](#convert-files).
+
 **Settings → Search** has separate controls for search history. **Clear recent searches**
 erases Up-arrow recall from `drawer-searches.txt`. **Show ranking…** lists what you
 picked and how often, to reset one or all of it: that erases the learned query and item counts from

@@ -1,15 +1,17 @@
 //! Settings → Search: the bias list (pins, nicknames, folders up and down),
-//! as the search bar also edits it.
+//! as the search bar also edits it. Its file is read and changed in line with the
+//! bar's edits (`spotlight::edits`), never on this thread: the page shows the
+//! lists as they were read last.
 
 use super::fields::{button_row, pick_path, program_field};
 use super::rows::{row, titled, tool};
 use super::{picker, reveal};
-use crate::bindings::move_to;
 use crate::core::refs::ItemRef;
 use crate::features::saved;
 use crate::icons::{icon, nick_icon};
-use crate::spotlight::bias::{self, Bias, Nick};
-use crate::spotlight::names::{self, NameBox, NameError};
+use crate::spotlight::bias::{Bias, Nick, DEFAULT_BURIED};
+use crate::spotlight::edits::{self, Lists, Went};
+use crate::spotlight::names::NameBox;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -22,55 +24,129 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
+use std::future::Future;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 /// An item picked for a nickname that isn't typed yet.
 struct NewNick(Option<ItemRef>);
 impl Global for NewNick {}
 
+/// The lists, once they were read.
+struct Shown(Option<Lists>);
+impl Global for Shown {}
+
 pub fn closed(cx: &mut App) {
     cx.remove_global::<NewNick>();
+    cx.remove_global::<Shown>();
 }
 
 pub fn init(cx: &mut App) {
     cx.set_global(NewNick(None));
+    cx.set_global(Shown(None));
+    load(cx);
 }
 
-/// After a change to the bias list: redraws, and shows why it wasn't made if it
-/// wasn't. Whether it was.
-fn done(r: Result<(), NameError>, window: &mut Window, cx: &mut App) -> bool {
-    if let Err(e) = &r {
-        // The rest is the user's to put right, and may name an item.
-        if matches!(e, NameError::File(_)) {
-            crate::log!("could not save search preferences");
-        }
-        window.push_notification(Notification::error(crate::base::redact::text(&e.to_string())), cx);
+/// Reads the lists again: the bar may have changed them.
+pub fn load(cx: &mut App) {
+    let read = edits::lists();
+    cx.spawn(async move |cx| {
+        let lists = read.await;
+        cx.update(|cx| {
+            take(lists, cx);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+/// Shows these, unless newer ones came first or the window has closed.
+fn take(lists: Option<Lists>, cx: &mut App) {
+    let Some(new) = lists.filter(|_| cx.has_global::<Shown>()) else { return };
+    let shown = cx.global_mut::<Shown>();
+    if shown.0.as_ref().is_none_or(|old| old.turn < new.turn) {
+        shown.0 = Some(new);
     }
-    window.refresh();
-    r.is_ok()
 }
 
-fn change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias)) {
-    done(bias::update(f).map_err(NameError::File), window, cx);
+/// The lists to show. None: not read yet.
+pub(super) fn lists(cx: &App) -> Option<&Bias> {
+    cx.global::<Shown>().0.as_ref().map(|l| &*l.bias)
 }
 
-/// Saves what's typed in a nickname's box. Whether it could be.
-pub(super) fn save_nick(name: &mut NameBox, typed: &str, window: &mut Window, cx: &mut App) -> bool {
-    let new = name.nick().is_empty().then(|| name.item().clone());
-    let save = |edit: names::Edit| match &new {
-        Some(item) => saved::name_in_file(item, edit),
-        None => names::in_file(edit),
-    };
-    done(name.save(typed, save), window, cx)
+/// Waits for an edit, and shows the lists as they are then, or why it wasn't made.
+/// `then` hears what it gave, or None. If the window has closed meanwhile, the tray
+/// says why.
+pub(super) fn after<T: 'static>(asked: impl Future<Output = Went<T>> + 'static, window: &mut Window, cx: &mut App, then: impl FnOnce(Option<T>, &mut Window, &mut App) + 'static) {
+    window
+        .spawn(cx, async move |cx| {
+            let Went { result, lists } = asked.await;
+            let (value, why) = match result {
+                Ok(value) => (Some(value), None),
+                Err(why) => (None, Some(why)),
+            };
+            let told = why.clone();
+            let shown = cx.update(move |window, cx| {
+                take(lists, cx);
+                if let Some(why) = why {
+                    window.push_notification(Notification::error(crate::base::redact::text(&why)), cx);
+                }
+                then(value, window, cx);
+                window.refresh();
+            });
+            if let (Err(_), Some(why)) = (shown, told) {
+                edits::tell(&why);
+            }
+        })
+        .detach();
+}
+
+fn change(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut Bias) + Send + 'static) {
+    after(edits::change(f), window, cx, |_, _, _| {});
+}
+
+/// What a nickname is typed in, for as long as its row shows.
+pub(super) struct Typing {
+    name: Arc<Mutex<NameBox>>,
+    /// What was asked to be saved last, until that's done.
+    asked: Rc<RefCell<Option<String>>>,
+}
+
+impl Typing {
+    pub fn new(name: NameBox) -> Typing {
+        Typing { name: Arc::new(Mutex::new(name)), asked: Rc::default() }
+    }
+
+    /// Whether this is to be saved. Not if it's on its way: Enter saves it, and
+    /// then the box loses the focus, which would refuse a bad one twice.
+    fn begins(&self, typed: &str) -> bool {
+        let mut asked = self.asked.borrow_mut();
+        let new = asked.as_deref() != Some(typed);
+        *asked = Some(typed.into());
+        new
+    }
+
+    /// Saves what's typed. `then` hears whether it could be.
+    pub fn save(&self, typed: String, window: &mut Window, cx: &mut App, then: impl FnOnce(bool, &mut Window, &mut App) + 'static) {
+        if !self.begins(&typed) {
+            return;
+        }
+        let asked = self.asked.clone();
+        after(edits::save_name(self.name.clone(), typed.clone()), window, cx, move |saved, window, cx| {
+            asked.borrow_mut().take_if(|last| *last == typed);
+            then(saved.is_some(), window, cx);
+        });
+    }
 }
 
 pub(super) fn remove_nick(item: &ItemRef, nick: &str, window: &mut Window, cx: &mut App) {
-    done(names::remove(item, nick), window, cx);
+    after(edits::remove_name(item.clone(), nick.into()), window, cx, |_, _, _| {});
 }
 
 /// What's wrong with the bias list's file, if anything, for where what's in it
 /// is shown (`what`: the panel's search finds it by that).
-pub(super) fn problem_row(what: &'static str) -> Option<SettingItem> {
-    let e = SharedString::from(bias::problem()?);
+pub(super) fn problem_row(what: &'static str, cx: &App) -> Option<SettingItem> {
+    let e = SharedString::from(cx.global::<Shown>().0.as_ref()?.problem.clone()?);
     let row = SettingItem::render(move |_, _, cx| div().w_full().text_sm().text_color(cx.theme().danger).child(e.clone()));
     Some(row.id(SharedString::from(format!("bias-problem-{what}"))).keywords([what]))
 }
@@ -85,16 +161,19 @@ fn add_row(what: &'static str, label: &'static str, name: &'static str, add: fn(
 
 /// A list of saved items: pinned or pushed down. `mv` reorders it, if its
 /// order counts.
-fn item_rows(list: &'static str, items: &[ItemRef], off: (&'static str, &'static str), mv: Option<fn(&mut Bias, usize, usize)>, of: fn(&mut Bias) -> &mut Vec<ItemRef>) -> Vec<SettingItem> {
+fn item_rows(list: &'static str, items: &[ItemRef], off: (&'static str, &'static str), mv: Option<fn(usize, usize, &mut Window, &mut App)>, of: fn(&mut Bias) -> &mut Vec<ItemRef>) -> Vec<SettingItem> {
     let each = |(i, item): (usize, &ItemRef)| {
         let item = item.clone();
         let (id, keywords) = (SharedString::from(format!("{list}-{}", item.id)), [list.to_string(), item.title.clone()]);
         SettingItem::render(move |_, _, cx| {
             let gone = item.id.clone();
-            let remove = tool("remove", off.0, off.1).on_click(move |_, w, cx| change(w, cx, |b| of(b).retain(|s| s.id != gone)));
+            let remove = tool("remove", off.0, off.1).on_click(move |_, w, cx| {
+                let gone = gone.clone();
+                change(w, cx, move |b| of(b).retain(|s| s.id != gone))
+            });
             let content = titled(&item.title, &item.id, [remove]);
             match mv {
-                Some(mv) => row(list, Some(i), &item.title, move |from, to, w, cx| change(w, cx, |b| mv(b, from, to)), content, cx),
+                Some(mv) => row(list, Some(i), &item.title, mv, content, cx),
                 None => content.w_full().into_any_element(),
             }
         })
@@ -104,11 +183,18 @@ fn item_rows(list: &'static str, items: &[ItemRef], off: (&'static str, &'static
     items.iter().enumerate().map(each).collect()
 }
 
+/// The one the user took is the one that moves, whatever is in its place by the
+/// time it's saved.
+fn move_pin(from: usize, to: usize, w: &mut Window, cx: &mut App) {
+    let Some(id) = lists(cx).and_then(|b| Some(b.pinned.get(from)?.id.clone())) else { return };
+    change(w, cx, move |b| b.move_pin(&id, to));
+}
+
 fn pinned_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Pinned";
-    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.pinned, ("pin-off", "Unpin"), Some(Bias::move_pin), |b| &mut b.pinned)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
+    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.pinned, ("pin-off", "Unpin"), Some(move_pin), |b| &mut b.pinned)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
-            change(w, cx, |b| b.set_pinned(item, true))
+            change(w, cx, move |b| b.set_pinned(item, true))
         });
     }))
 }
@@ -117,7 +203,7 @@ fn buried_items_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Pushed-down items";
     SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.buried_items, ("x", "Bring back"), None, |b| &mut b.buried_items)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
-            change(w, cx, |b| b.set_buried(item, true))
+            change(w, cx, move |b| b.set_buried(item, true))
         });
     }))
 }
@@ -195,7 +281,8 @@ fn picture(item: &ItemRef, set: Option<&str>, cx: &App) -> AnyElement {
 /// The picture as a button, with the menu to change it.
 fn icon_button(n: &Nick, cx: &App) -> impl IntoElement {
     fn set(nick: &str, icon: Option<String>, w: &mut Window, cx: &mut App) {
-        change(w, cx, |b| b.set_nick_icon(nick, icon));
+        let nick = nick.to_string();
+        change(w, cx, move |b| b.set_nick_icon(&nick, icon));
     }
     let (nick, has_own) = (n.nick.clone(), n.icon.is_some());
     // No padding: it would leave 16 of the 32 px, and cut the picture.
@@ -222,7 +309,8 @@ fn icon_button(n: &Nick, cx: &App) -> impl IntoElement {
 const NICKS: &str = "Nicknames";
 
 fn move_nick(from: usize, to: usize, w: &mut Window, cx: &mut App) {
-    change(w, cx, |b| move_to(&mut b.nicks, from, to));
+    let Some(nick) = lists(cx).and_then(|b| Some(b.nicks.get(from)?.nick.clone())) else { return };
+    change(w, cx, move |b| b.move_nick(&nick, to));
 }
 
 /// The box of a nickname in the list.
@@ -239,7 +327,7 @@ fn nick_row(i: usize, n: &Nick) -> SettingItem {
     let n = n.clone();
     let (id, keywords) = (SharedString::from(format!("nick-{}", n.nick)), [NICKS.to_string(), n.nick.clone(), n.item.title.clone()]);
     SettingItem::render(move |_, window, cx| {
-        let (name, back, gone) = (RefCell::new(list_box(&n)), n.nick.clone(), n.clone());
+        let (name, before, back, gone) = (Typing::new(list_box(&n)), n.nick.clone(), n.nick.clone(), n.clone());
         let input = name_input(
             "Nickname",
             // With the item: the box stays the one of the item it was made for.
@@ -247,11 +335,13 @@ fn nick_row(i: usize, n: &Nick) -> SettingItem {
             &n.nick,
             false,
             Box::new(move |typed, input, window, cx| {
-                let saved = save_nick(&mut name.borrow_mut(), &typed, window, cx);
-                if !saved {
-                    let nick = name.borrow().nick().to_string();
-                    input.update(cx, |s, cx| s.set_value(nick, window, cx));
-                }
+                let (input, before) = (input.clone(), before.clone());
+                name.save(typed.clone(), window, cx, move |saved, window, cx| {
+                    // Unless something else is typed by now.
+                    if !saved && input.read(cx).value() == typed.as_str() {
+                        input.update(cx, |s, cx| s.set_value(before, window, cx));
+                    }
+                });
             }),
             move |input, window, cx| input.update(cx, |s, cx| s.set_value(back.clone(), window, cx)),
             window,
@@ -277,7 +367,7 @@ fn drop_new_nick(window: &mut Window, cx: &mut App) {
 fn new_nick_row(item: &ItemRef) -> SettingItem {
     let item = item.clone();
     SettingItem::render(move |_, window, cx| {
-        let saved = item.clone();
+        let (saved, name) = (item.clone(), Typing::new(new_box(&item)));
         let input = name_input(
             "Nickname",
             format!("new-nick-{}", item.id),
@@ -288,9 +378,13 @@ fn new_nick_row(item: &ItemRef) -> SettingItem {
                 if cx.global::<NewNick>().0.as_ref() != Some(&saved) {
                     return;
                 }
-                if save_nick(&mut new_box(&saved), &typed, window, cx) {
-                    drop_new_nick(window, cx);
-                }
+                let saved = saved.clone();
+                name.save(typed, window, cx, move |done, window, cx| {
+                    // The user may have picked another one meanwhile.
+                    if done && cx.global::<NewNick>().0.as_ref() == Some(&saved) {
+                        drop_new_nick(window, cx);
+                    }
+                });
             }),
             |_, window, cx| drop_new_nick(window, cx),
             window,
@@ -324,7 +418,10 @@ fn folder_rows(list: &'static str, folders: &[String], of: fn(&mut Bias) -> &mut
         let (id, keywords) = (SharedString::from(format!("{list}-{folder}")), [list.to_string(), folder.clone()]);
         SettingItem::render(move |_, _, _| {
             let gone = folder.clone();
-            let remove = tool("remove", "x", "Remove").on_click(move |_, w, cx| change(w, cx, |b| of(b).retain(|f| *f != gone)));
+            let remove = tool("remove", "x", "Remove").on_click(move |_, w, cx| {
+                let gone = gone.clone();
+                change(w, cx, move |b| of(b).retain(|f| *f != gone))
+            });
             titled(&folder, "", [remove]).w_full()
         })
         .id(id)
@@ -337,7 +434,7 @@ fn favorites_group(b: &Bias) -> SettingGroup {
     const TITLE: &str = "Favorite folders";
     SettingGroup::new().title(TITLE).items(folder_rows(TITLE, &b.favorite_folders, |b| &mut b.favorite_folders)).item(add_row(TITLE, "Add folder…", "folder-plus", |window, cx| {
         pick_path(true, window, cx, |p, w, cx| {
-            change(w, cx, |b| b.set_favorite_folder(&p, true))
+            change(w, cx, move |b| b.set_favorite_folder(&p, true))
         });
     }))
 }
@@ -353,17 +450,22 @@ fn buried_folders_group(b: &Bias) -> SettingGroup {
         let add_text = Button::new("add-text").outline().label("Add").on_click(move |_, w, cx| {
             let v = field.read(cx).value().trim().to_string();
             if !v.is_empty() {
-                field.update(cx, |st, cx| st.set_value("", w, cx));
-                change(w, cx, |b| b.add_buried_folder(&v));
+                let (field, folder) = (field.clone(), v.clone());
+                // It stays in the box if it couldn't be added.
+                after(edits::change(move |b| b.add_buried_folder(&folder)), w, cx, move |done, w, cx| {
+                    if done.is_some() && field.read(cx).value().trim() == v {
+                        field.update(cx, |st, cx| st.set_value("", w, cx));
+                    }
+                });
             }
         });
         let add_folder = Button::new("add-folder")
             .outline()
             .icon(icon("folder-plus"))
             .label("Add folder…")
-            .on_click(|_, w, cx| pick_path(true, w, cx, |p, w, cx| change(w, cx, |b| b.add_buried_folder(&p))));
+            .on_click(|_, w, cx| pick_path(true, w, cx, |p, w, cx| change(w, cx, move |b| b.add_buried_folder(&p))));
         let defaults = Button::new("defaults").outline().icon(icon("rotate-ccw")).label("Restore defaults").on_click(|_, w, cx| {
-            change(w, cx, |b| b.buried_folders = bias::DEFAULT_BURIED.iter().map(|s| s.to_string()).collect())
+            change(w, cx, |b| b.buried_folders = DEFAULT_BURIED.iter().map(|s| s.to_string()).collect())
         });
         h_flex().w_full().gap_2().justify_end().child(Input::new(&input).aria_label("Folder name or path").w_56()).children([add_text, add_folder, defaults])
     });
@@ -374,18 +476,18 @@ fn buried_folders_group(b: &Bias) -> SettingGroup {
 }
 
 pub fn page(cx: &App) -> SettingPage {
-    let b = saved::titled(&bias::current(), super::texts::now(cx));
+    let shown = cx.global::<Shown>().0.as_ref();
+    let b = shown.map(|l| saved::titled(&l.bias, super::texts::now(cx))).unwrap_or_default();
     // Always a group, if an empty one, which doesn't show: the others keep
     // their places, and with them what's being typed.
-    let problem = SettingGroup::new().items(problem_row("Pins and nicknames"));
-    // With nothing to show of the file, only what's wrong: not empty lists.
-    let unknown = bias::problem().is_some() && b.is_unset();
+    let problem = SettingGroup::new().items(problem_row("Pins and nicknames", cx));
+    // With nothing to show of the file, only what's wrong: not empty lists. Nor
+    // before it was read.
+    let unknown = shown.is_none_or(|l| l.problem.is_some() && b.is_unset());
     let lists = [pinned_group(&b), nicknames_group(&b, cx), favorites_group(&b), buried_folders_group(&b), buried_items_group(&b)];
     let ranks = add_row("Ranking", "Show ranking…", "list-ordered", super::ranking::show);
     let clear = add_row("Recent searches", "Clear recent searches", "rotate-ccw", |window, cx| {
-        if let Err(e) = crate::spotlight::recent::clear() {
-            window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
-        }
+        after(edits::clear_recent(), window, cx, |_, _, _| {});
     });
     SettingPage::new("Search").icon(icon("search")).group(problem).groups(lists.map(|g| if unknown { SettingGroup::new() } else { g })).groups([
         SettingGroup::new().title("Ranking").item(ranks),
@@ -397,7 +499,7 @@ pub fn page(cx: &App) -> SettingPage {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{has_windows_icon, is_icon_file, list_box, new_box};
+    use super::{has_windows_icon, is_icon_file, list_box, new_box, Typing};
     use crate::spotlight::names::tests::{item, World};
 
     #[test]
@@ -408,6 +510,17 @@ mod tests {
     #[test]
     fn a_new_nickname_keeps_the_rules() {
         World::new("settings-new", item("x")).check_adds(|| new_box(&item("x")));
+    }
+
+    /// Enter, and then the box loses the focus: refused, it's said once. Typed
+    /// again after that, it's another try.
+    #[test]
+    fn one_that_is_on_its_way_is_not_saved_twice() {
+        let typing = Typing::new(new_box(&item("x")));
+        assert!(typing.begins("ae") && !typing.begins("ae"));
+        assert!(typing.begins("aft") && !typing.begins("aft") && typing.begins("ae"));
+        typing.asked.take();
+        assert!(typing.begins("ae"));
     }
 
     #[test]

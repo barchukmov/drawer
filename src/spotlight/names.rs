@@ -4,7 +4,7 @@
 //! one is refused, never moved. A refused change writes nothing. A [`NameBox`] is
 //! what every editor types them in; emptied, it removes the nickname it showed.
 //!
-//! Each of the four functions edits the file; the `_in` ones are the rules
+//! [`in_file`] and [`remove`] edit the file; the `_in` ones are the rules
 //! themselves, for an edit that does more. A file edited by hand may have the
 //! same name twice.
 
@@ -59,17 +59,6 @@ pub fn look_up_with(f: LookUp) {
     let _ = LOOK_UP.set(f);
 }
 
-/// Gives the item one more nickname, after the others.
-pub fn add(item: &ItemRef, name: &str) -> Result<(), NameError> {
-    bias::try_update(|b| add_in(b, item, name))
-}
-
-/// Changes one of the item's nicknames where it stands; its icon stays. The
-/// item is asked for too, as `old` may be another's by now.
-pub fn rename(item: &ItemRef, old: &str, new: &str) -> Result<(), NameError> {
-    bias::try_update(|b| rename_in(b, item, old, new))
-}
-
 /// Takes one nickname from the item. Fine if it's gone already.
 pub fn remove(item: &ItemRef, name: &str) -> Result<(), NameError> {
     bias::try_update(|b| {
@@ -78,14 +67,7 @@ pub fn remove(item: &ItemRef, name: &str) -> Result<(), NameError> {
     })
 }
 
-/// Takes all of them.
-pub fn clear(item: &ItemRef) -> Result<(), NameError> {
-    bias::try_update(|b| {
-        clear_in(b, item);
-        Ok(())
-    })
-}
-
+/// Gives the item one more nickname, after the others.
 pub fn add_in(b: &mut Bias, item: &ItemRef, name: &str) -> Result<(), NameError> {
     let nick = check(name)?;
     free(b, &nick)?;
@@ -93,6 +75,8 @@ pub fn add_in(b: &mut Bias, item: &ItemRef, name: &str) -> Result<(), NameError>
     Ok(())
 }
 
+/// Changes one of the item's nicknames where it stands; its icon stays. The
+/// item is asked for too, as `old` may be another's by now.
 pub fn rename_in(b: &mut Bias, item: &ItemRef, old: &str, new: &str) -> Result<(), NameError> {
     let at = b.nicks.iter().position(|n| n.item.id == item.id && same(&n.nick, old)).ok_or(NameError::Gone)?;
     let nick = check(new)?;
@@ -105,10 +89,6 @@ pub fn rename_in(b: &mut Bias, item: &ItemRef, old: &str, new: &str) -> Result<(
 
 pub fn remove_in(b: &mut Bias, item: &ItemRef, name: &str) {
     b.nicks.retain(|n| n.item.id != item.id || !same(&n.nick, name));
-}
-
-pub fn clear_in(b: &mut Bias, item: &ItemRef) {
-    b.nicks.retain(|n| n.item.id != item.id);
 }
 
 /// A change to the list that may be refused.
@@ -306,8 +286,24 @@ pub(crate) mod tests {
     /// it's shown and never logged.
     #[test]
     fn no_editor_logs_a_name() {
-        let editors = [include_str!("bar.rs"), include_str!("edits.rs"), include_str!("../settings_ui/search.rs"), include_str!("../settings_ui/texts.rs"), include_str!("bias.rs"), include_str!("names.rs")];
-        let logged: Vec<&str> = editors.iter().flat_map(|s| s.split(concat!("log", "!(")).skip(1)).map(|l| &l[..l.find(");").unwrap_or(l.len())]).collect();
+        // Whoever has a nickname to save or take away, wherever it is.
+        fn read(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() {
+                    read(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    out.push((path.file_name().unwrap().to_string_lossy().into(), std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        let mut all = Vec::new();
+        read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
+        let edits = |text: &str| ["NameBox", "NameError", "name_in_file(", "names::", "bias::try_update("].iter().any(|e| text.contains(e));
+        let editors: Vec<(String, String)> = all.into_iter().filter(|(_, text)| edits(text)).collect();
+        for known in ["bar.rs", "edits.rs", "search.rs", "texts.rs", "bias.rs", "names.rs", "saved.rs", "offers.rs"] {
+            assert!(editors.iter().any(|(name, _)| name == known), "{known}");
+        }
+        let logged: Vec<&str> = editors.iter().map(|(_, text)| text).flat_map(|s| s.split(concat!("log", "!(")).skip(1)).map(|l| &l[..l.find(");").unwrap_or(l.len())]).collect();
         assert!(logged.len() > 10, "{}", logged.len());
         for line in logged {
             for private in ["{e", ", e", "&e", "title", "typed", "nick}", "name}", "result}"] {
@@ -346,7 +342,5 @@ pub(crate) mod tests {
         assert_eq!(b.nicks[0], Nick { nick: "four".into(), item: x.clone(), icon: Some("i".into()) });
         remove_in(&mut b, &x, "FOUR");
         assert!(b.nicks_of("x").eq(["three"]));
-        clear_in(&mut b, &x);
-        assert!(b.nicks.is_empty());
     }
 }

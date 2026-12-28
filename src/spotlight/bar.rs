@@ -1127,6 +1127,16 @@ mod tests {
             assert!(!code(include_str!("../settings_ui/picker.rs")).contains(reads), "{reads}");
             assert!(!code(include_str!("../ui/searching.rs")).contains(reads), "{reads}");
         }
+        // Settings → Search, its ranking and the saved items' nicknames: all by `edits`.
+        for page in [include_str!("../settings_ui/search.rs"), include_str!("../settings_ui/ranking.rs"), include_str!("../settings_ui/texts.rs")] {
+            for reads in ["bias::current", "bias::look", "bias::load", "bias::update", "bias::try_update", "names::in_file", "names::remove", "name_in_file(", "history::reset", "history::all", "recent::", "crate::log!"] {
+                assert!(!code(page).contains(reads), "{reads}");
+            }
+        }
+        // The History reads the shortcuts on a worker, and only uses them here.
+        let history = code(include_str!("../ui/history/pane.rs"));
+        assert!(!history.contains("read_shortcuts(") && !history.contains("try_load(") && !history.contains("bias::"));
+        assert!(history.lines().filter(|l| l.contains("load_shortcuts(")).all(|l| l.contains("background_spawn(")));
         let list = include_str!("../ui/list.rs");
         for drawn in ["fn view<", "fn draw(", "fn menu_layer<"] {
             let body = list.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
