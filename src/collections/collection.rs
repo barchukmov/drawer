@@ -31,6 +31,9 @@ pub trait Policy: Sized + Send + 'static {
     /// Every file an entry can have is `<id>.` and one of these.
     const FILES: &'static [&'static str] = &[];
     const REMOVAL: Removal = Removal::AfterSave;
+    /// Whether a missing list is an empty one until one was seen. If not, it's
+    /// always one that's gone: someone else makes the first.
+    const BEGINS: bool = true;
     /// Whether `recover` has something to do.
     const RECOVERS: bool = false;
 
@@ -58,6 +61,14 @@ pub trait Policy: Sized + Send + 'static {
     }
 }
 
+/// A list with these entries, as its file has it. None if it couldn't be read
+/// back.
+pub fn to_text<P: Policy>(entries: Vec<P::Record>, dir: &Path) -> Option<String> {
+    let mut rows = Rows::default();
+    rows.records = entries;
+    rows.write(dir)
+}
+
 /// The list as saved, for who only shows it; None if there's none.
 pub fn read<P: Policy>(dir: &Path) -> Result<Option<Vec<P::Record>>, Refusal> {
     match storage::read(&dir.join(P::LIST)).map_err(Refusal::List)? {
@@ -66,7 +77,7 @@ pub fn read<P: Policy>(dir: &Path) -> Result<Option<Vec<P::Record>>, Refusal> {
     }
 }
 
-/// A file that goes unless the list on disk has the entry.
+/// A file, and its stem: it goes unless the list on disk has an entry with it.
 type Owed = (String, PathBuf);
 
 pub struct Collection<P: Policy> {
@@ -87,7 +98,7 @@ pub struct Tx<'a, P: Policy> {
     dir: &'a Path,
     policy: &'a P,
     rows: Rows<P::Record>,
-    /// The ids it had on disk; None if there's no list.
+    /// The stems it had on disk; None if there's no list.
     listed: Option<HashSet<String>>,
     staged: &'a mut Staged,
     changed: bool,
@@ -177,7 +188,7 @@ impl<P: Policy> Collection<P> {
                 refresh = fresh.records != self.rows.records;
                 self.rows = fresh.clone();
                 self.settle(old.is_some())?;
-                let listed = old.map(|_| self.rows.records.iter().map(|r| r.id().to_string()).collect());
+                let listed = old.map(|_| self.rows.records.iter().filter_map(|r| r.stem().map(String::from)).collect());
                 let mut tx = Tx { dir: &self.dir, policy: &self.policy, rows: fresh, listed, staged: &mut staged, changed: false, short: None };
                 let value = change(&mut tx)?;
                 let Tx { rows, changed, short, .. } = tx;
@@ -218,7 +229,7 @@ impl<P: Policy> Collection<P> {
         self.owed.append(&mut staged.owed);
         if written {
             let rows = &self.rows;
-            self.owed.retain(|(id, _)| rows.get(id).is_none());
+            self.owed.retain(|(stem, _)| !rows.holds(stem));
         }
         if staged.aside || wanted.is_some() || !self.owed.is_empty() {
             match self.finish(wanted.as_deref()) {
@@ -250,7 +261,7 @@ impl<P: Policy> Collection<P> {
             result = self.parse(now).and_then(|rows| {
                 self.rows = rows;
                 let mut owed = std::mem::take(&mut self.owed);
-                owed.retain(|(id, file)| self.get(id).is_none() && files::delete(file).is_err());
+                owed.retain(|(stem, file)| !self.rows.holds(stem) && files::delete(file).is_err());
                 self.owed = owed;
                 if !self.owed.is_empty() {
                     crate::log!("{}: {} files are in use, to be deleted later", P::NAMES.all, self.owed.len());
@@ -276,7 +287,7 @@ impl<P: Policy> Collection<P> {
                 self.seen = true;
                 Rows::parse(text, &self.dir).map_err(Refusal::Damaged)
             }
-            None if self.seen => Err(Refusal::Lost),
+            None if self.seen || !P::BEGINS => Err(Refusal::Lost),
             None => Ok(Rows::default()),
         }
     }
@@ -290,7 +301,7 @@ impl<P: Policy> Collection<P> {
     /// The files set aside; only with the list locked and just read.
     fn settle(&self, listed: bool) -> Result<(), Refusal> {
         if P::REMOVAL == Removal::SetAside {
-            let left = files::settle(&self.dir, P::FILES, listed, |id| self.get(id).is_some()).map_err(Refusal::File)?;
+            let left = files::settle(&self.dir, P::FILES, listed, |stem| self.rows.holds(stem)).map_err(Refusal::File)?;
             if left > 0 {
                 crate::log!("{}: {left} files set aside are in use", P::NAMES.all);
             }
@@ -382,12 +393,16 @@ impl<P: Policy> Tx<'_, P> {
         self.changed = true;
     }
 
+    /// It gets another stem: the files with the one before go once that's saved.
     pub fn update<T>(&mut self, id: &str, f: impl FnOnce(&mut P::Record) -> T) -> Result<T, Refusal> {
         let at = self.at(id)?;
         let mut new = self.rows.records[at].clone();
         let value = f(&mut new);
         if new.id() != id {
-            return Err(Refusal::Unreadable); // its files would be lost
+            return Err(Refusal::Unreadable); // what points at it would be lost
+        }
+        if new.stem() != self.rows.records[at].stem() {
+            self.let_go(at)?;
         }
         self.rows.records[at] = new;
         self.changed = true;
@@ -400,13 +415,24 @@ impl<P: Policy> Tx<'_, P> {
         if self.policy.busy(&self.rows.records[at]) {
             return Err(Refusal::Busy);
         }
-        if P::REMOVAL == Removal::SetAside {
-            self.staged.aside = true;
-            files::set_aside(self.dir, P::FILES, id).map_err(|_| Refusal::InUse)?;
-        }
-        self.staged.owed.extend(P::FILES.iter().map(|what| (id.to_string(), files::path(self.dir, id, what))));
+        self.let_go(at)?;
         self.changed = true;
         Ok(self.rows.records.remove(at))
+    }
+
+    /// The files of the entry there go once the list is saved, if no other
+    /// entry has them too.
+    fn let_go(&mut self, at: usize) -> Result<(), Refusal> {
+        let Some(stem) = self.rows.records[at].stem() else { return Ok(()) };
+        if self.rows.records.iter().enumerate().any(|(i, r)| i != at && r.stem() == Some(stem)) {
+            return Ok(());
+        }
+        if P::REMOVAL == Removal::SetAside {
+            self.staged.aside = true;
+            files::set_aside(self.dir, P::FILES, stem).map_err(|_| Refusal::InUse)?;
+        }
+        self.staged.owed.extend(P::FILES.iter().map(|what| (stem.to_string(), files::path(self.dir, stem, what))));
+        Ok(())
     }
 
     /// Those past `keep` go ([`Policy::trim`]); one in use waits for the next
@@ -435,35 +461,36 @@ impl<P: Policy> Tx<'_, P> {
         self.short = Some(why.into());
     }
 
+    /// For an entry, or for its files.
     pub fn new_id(&self) -> String {
         new_id::<P>(self.dir, &self.rows)
     }
 
     /// Where a file of an entry is, or would be. For reading: `write_file`
     /// makes them.
-    pub fn file(&self, id: &str, what: &str) -> PathBuf {
-        files::path(self.dir, id, what)
+    pub fn file(&self, stem: &str, what: &str) -> PathBuf {
+        files::path(self.dir, stem, what)
     }
 
     /// A file for an entry that's still to be added. It's on disk before the
     /// list is, and goes again if the entry isn't saved. Entries that are in
     /// the list on disk have their files until another list is saved, so
     /// those can't be written.
-    pub fn write_file(&mut self, id: &str, what: &str, bytes: &[u8]) -> Result<PathBuf, Refusal> {
-        if !is_id(id) || !P::FILES.contains(&what) || self.listed.as_ref().is_some_and(|l| l.contains(id)) {
+    pub fn write_file(&mut self, stem: &str, what: &str, bytes: &[u8]) -> Result<PathBuf, Refusal> {
+        if !is_id(stem) || !P::FILES.contains(&what) || self.listed.as_ref().is_some_and(|l| l.contains(stem)) {
             return Err(Refusal::Request);
         }
-        let path = self.file(id, what);
+        let path = self.file(stem, what);
         files::create(&path, bytes).map_err(Refusal::File)?;
-        self.staged.owed.push((id.into(), path.clone()));
+        self.staged.owed.push((stem.into(), path.clone()));
         Ok(path)
     }
 
-    /// The files that no entry has, as id and what: of an entry that was never
+    /// The files that no entry has, as stem and what: of an entry that was never
     /// saved, or of a list that's gone. For `recover`; they aren't deleted.
     pub fn strays(&self) -> Result<Vec<(String, &'static str)>, Refusal> {
         let all = files::all(self.dir, P::FILES).map_err(Refusal::File)?;
-        Ok(all.into_iter().filter(|f| !f.aside && self.get(&f.id).is_none()).map(|f| (f.id, f.what)).collect())
+        Ok(all.into_iter().filter(|f| !f.aside && !self.rows.holds(&f.id)).map(|f| (f.id, f.what)).collect())
     }
 }
 
@@ -475,7 +502,7 @@ pub fn loose_id<P: Policy>(dir: &Path) -> String {
 fn new_id<P: Policy>(dir: &Path, rows: &Rows<P::Record>) -> String {
     loop {
         let id = some_id();
-        if rows.get(&id).is_none() && !files::any(dir, P::FILES, &id) {
+        if rows.get(&id).is_none() && !rows.holds(&id) && !files::any(dir, P::FILES, &id) {
             return id;
         }
     }

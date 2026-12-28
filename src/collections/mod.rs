@@ -1,6 +1,7 @@
 //! Collections: lists the user builds up over time, each in a folder of its
 //! own: a `.jsonl` file with one entry a line, newest first, and beside it the
-//! files of entries that need them, `<id>.<what>`.
+//! files of entries that need them, `<stem>.<what>`. The stem is the entry's id,
+//! unless the feature says otherwise ([`Record::stem`]).
 //!
 //! A feature brings its entry type ([`Record`]) and its rules ([`Policy`]);
 //! the rest is here:
@@ -24,7 +25,8 @@
 //! 2. **Only a missing list is an empty one,** and only until one was seen. One
 //!    that's gone since isn't written again from memory, which may be old.
 //!    (Both. As in the clipboard, one that was there but damaged or in use
-//!    counts as seen.)
+//!    counts as seen.) With [`Policy::BEGINS`] off, a missing one is never
+//!    empty. (Saved items: what they were before may still be elsewhere.)
 //! 3. **Every change starts from the list as it is on disk,** read with the list
 //!    locked against other threads and processes, and is saved entirely or not
 //!    at all. If not, memory is what's on disk again. (Both.)
@@ -40,7 +42,8 @@
 //!    list has them, or if there's no list to say; else they go. Without a list,
 //!    one that can't come back stops the change. (Dictation.)
 //! 7. **Committed files are never written over.** An entry's files change only
-//!    by giving it a new id. (Clipboard.)
+//!    by giving it a new id, or a new stem. (Clipboard; saved items.) Those with
+//!    a stem that several entries have go with the last of them.
 //! 8. **Without a known limit nothing is trimmed.** The first entry always
 //!    stays, and so do kept ones, which don't count, and ones being worked on,
 //!    which do. (Both; `keep` is an `Option` as in dictation.)
@@ -60,7 +63,7 @@
 //!
 //! Nothing here logs what's in an entry, nor its id: only counts and outcomes.
 
-#![allow(dead_code)] // some of it waits for the saved items to move here
+#![allow(dead_code)] // some of it waits for the saved items to be moved over
 
 mod change;
 mod collection;
@@ -76,7 +79,7 @@ mod tests;
 #[allow(unused_imports)]
 pub use self::{
     change::{Change, Names, Outcome, Refusal},
-    collection::{loose_id, read, Collection, Policy, Removal, Tx},
+    collection::{loose_id, read, to_text, Collection, Policy, Removal, Tx},
     record::{is_id, Record},
     request::{About, Handles, Request},
     worker::{Reply, Worker},

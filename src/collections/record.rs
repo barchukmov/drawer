@@ -9,6 +9,13 @@ pub trait Record: Clone + PartialEq + Send + 'static {
     /// From [`Tx::new_id`](super::Tx::new_id), and never another one later.
     fn id(&self) -> &str;
 
+    /// What its files are named by, `<stem>.<what>`; None if it has none. An
+    /// entry whose content changes while it stays the same one has another
+    /// stem for it each time, from [`Tx::new_id`](super::Tx::new_id) as well.
+    fn stem(&self) -> Option<&str> {
+        Some(self.id())
+    }
+
     /// An object with every field, also those at their default.
     fn to_json(&self) -> Value;
 

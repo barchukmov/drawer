@@ -297,7 +297,7 @@ fn format(tx: &Tx<Copies>, id: &str, what: &str) -> Result<Option<Vec<u8>>, Refu
 }
 
 /// A new entry, still to be added, with its files written.
-fn make(tx: &mut Tx<Copies>, new: Copied, app: String, time: u64, hash: Hash) -> Result<Entry, Refusal> {
+fn make<P: Policy>(tx: &mut Tx<P>, new: Copied, app: String, time: u64, hash: Hash) -> Result<Entry, Refusal> {
     let (body, files) = new.unpack()?;
     let id = tx.new_id();
     for (what, bytes) in files {
@@ -305,6 +305,43 @@ fn make(tx: &mut Tx<Copies>, new: Copied, app: String, time: u64, hash: Hash) ->
     }
     let content = Content { body: placed(body, |what| tx.file(&id, what)), origin: Origin::app(app) };
     Ok(Entry { id, time, pinned: false, content, hash })
+}
+
+// What the saved items (`crate::saved_texts::store`) keep are entries as well,
+// with the same files.
+
+/// Of something just copied, or dropped, for another list.
+pub fn make_new<P: Policy>(tx: &mut Tx<P>, new: Copied) -> Result<Entry, Refusal> {
+    let hash = new.hash();
+    make(tx, new, String::new(), now(), hash)
+}
+
+/// Of an entry of the list in the folder `from`: it can go there while this one
+/// stays.
+pub fn make_copy<P: Policy>(tx: &mut Tx<P>, e: &Entry, from: &Path) -> Result<Entry, Refusal> {
+    let mut files = Vec::new();
+    for &what in Copies::FILES {
+        let bytes = read_optional(&file(from, &e.id, what)).map_err(|err| Refusal::Rule(format!("Could not read that copy: {err}")))?;
+        if bytes.is_none() && needs(&e.content.body) == Some(what) {
+            return Err("That copy is gone.".into());
+        }
+        files.extend(bytes.map(|bytes| (what, bytes)));
+    }
+    let id = tx.new_id();
+    for (what, bytes) in files {
+        tx.write_file(&id, what, &bytes)?;
+    }
+    let content = Content { body: placed(e.content.body.clone(), |what| tx.file(&id, what)), origin: e.content.origin.clone() };
+    Ok(Entry { id, pinned: false, content, ..*e })
+}
+
+/// The file without which there's nothing to copy.
+pub fn needs(body: &Body) -> Option<&'static str> {
+    match body {
+        Body::Image(_) => Some("png"),
+        Body::Text(t) => t.full.as_ref().map(|_| "txt"),
+        Body::Files(_) => None,
+    }
 }
 
 pub fn dir() -> PathBuf {
@@ -357,12 +394,7 @@ pub fn copy_to(e: &Entry, from: &Path, dir: PathBuf) -> Result<Entry, String> {
             _ => {}
         }
     }
-    let needs = match &new.content.body {
-        Body::Image(i) => Some(&i.png),
-        Body::Text(t) => t.full.as_ref(),
-        Body::Files(_) => None,
-    };
-    if needs.is_some_and(|f| !f.exists()) {
+    if needs(&new.content.body).is_some_and(|what| !file(&dir, &new.id, what).exists()) {
         delete_files(&new.id, &dir);
         return Err("That copy is gone.".into());
     }
