@@ -45,9 +45,9 @@ fn item(source: &str, id: &str, title: &str) -> ItemRef {
 fn the_registry_has_every_command() {
     let r = commands();
     let count = |place| (r.of(place).len(), r.defaults(place).len());
-    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (11, 10), (9, 9), (5, 5)]);
+    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (11, 10), (9, 9), (6, 6)]);
     let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
-    assert_eq!(late.iter().map(|b| known_as(&b.item.id)).collect::<Vec<_>>(), ["screenshot", "dictate", "clipboard", "search:copy-url", "clipboard:copy-cleaned", "clipboard:save"]);
+    assert_eq!(late.iter().map(|b| known_as(&b.item.id)).collect::<Vec<_>>(), ["screenshot", "dictate", "clipboard", "search:copy-url", "clipboard:copy-cleaned", "clipboard:save", "dictation:keep"]);
     // What the sources and `bindings` take for granted.
     assert!(r.find(crate::spotlight::sources::actions::OPEN).is_some_and(|c| c.meta.place == Place::Search));
     assert_eq!(bindings::FILES, crate::spotlight::sources::everything::NAME);
@@ -291,7 +291,7 @@ fn search_keys_are_shortcuts_too() {
     assert_eq!(s.search_bindings, defaults(Place::Search));
     assert_eq!(s.shortcut_of(&key("pin").id), Some(ctrl('P')));
     // one key takes another's, as anywhere
-    assert_eq!(s.bind(ctrl('N'), key("pin")), Ok(Some(key("nickname"))));
+    assert_eq!(s.bind(ctrl('N'), key("pin")), Ok(vec![key("nickname")]));
     s.unbind(&key("reset-rank"));
     let again = parse(&to_text(&s));
     assert_eq!(again.search_bindings, s.search_bindings);
@@ -299,9 +299,13 @@ fn search_keys_are_shortcuts_too() {
     assert!(again.bindings.is_empty()); // the tray doesn't get them
     // one that works anywhere takes a search key's, but not the reverse
     let app = item("apps", "x", "X");
-    assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(Some(key("favorite-folder"))));
+    assert_eq!(s.bind(ctrl('F'), app.clone()), Ok(vec![key("favorite-folder")]));
     assert!(s.bind(ctrl('F'), key("favorite-folder")).is_err());
     assert_eq!(s.shortcut_of("x"), Some(ctrl('F')));
+    // It says all that lost it, of whichever window.
+    let lost = s.bind(ctrl('P'), app).unwrap();
+    assert_eq!(lost.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["clipboard:pin", "dictation:play"]);
+    assert_eq!(crate::settings::titles(&lost), "Pin and Play the recording");
 }
 
 #[test]

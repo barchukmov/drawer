@@ -273,8 +273,25 @@ pub fn find_tray() -> HWND {
 }
 
 /// Asks the tray. Waits for its answer, not for the thing to be done.
+#[cfg(not(test))]
 pub fn to_tray(message: &ToTray) -> SendResult {
     send(find_tray(), message, message.lends_foreground(), message.wait_ms())
+}
+
+/// In tests, which must not reach the Drawer that runs on this PC. `asked` has
+/// what this thread sent since it last looked.
+#[cfg(test)]
+pub fn to_tray(message: &ToTray) -> SendResult {
+    ASKED.with_borrow_mut(|a| a.push(message.clone()));
+    SendResult::Accepted
+}
+
+#[cfg(test)]
+thread_local!(static ASKED: std::cell::RefCell<Vec<ToTray>> = const { std::cell::RefCell::new(Vec::new()) });
+
+#[cfg(test)]
+pub fn asked() -> Vec<ToTray> {
+    ASKED.take()
 }
 
 /// Asks the GPUI process, from the tray's.

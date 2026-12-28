@@ -362,13 +362,13 @@ fn picks_entry(ks: &Keystroke) -> bool {
 }
 
 /// Preview tools are a subset of the same offers as the row menu.
-pub fn toolbar<O: Owner<Target = String>>(id: &str, offers: Vec<Offer>, omit: &[&str], appearance: impl Fn(&Offer) -> (bool, &str), cx: &mut Context<O>) -> Div {
+pub fn toolbar<T: Clone + 'static, O: Owner<Target = T>>(target: &T, offers: Vec<Offer>, omit: &[&str], appearance: impl Fn(&Offer) -> (bool, &str), cx: &mut Context<O>) -> Div {
     let theme = cx.theme();
     let (accent, muted) = (theme.primary, theme.muted_foreground);
     let tools = offers.into_iter().filter(|o| !omit.contains(&o.meta.id.as_str())).map(|offer| {
         let (on, sign) = appearance(&offer);
         let tip = SharedString::from(keys::tip(offer.label(), &offer.meta.id));
-        let id = id.to_owned();
+        let target = target.clone();
         div()
             .id(SharedString::from(offer.meta.id.clone()))
             .p_1p5()
@@ -377,7 +377,7 @@ pub fn toolbar<O: Owner<Target = String>>(id: &str, offers: Vec<Offer>, omit: &[
             .hover(|s| s.bg(accent.opacity(0.12)))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(crate::icons::icon(sign).size(px(16.)).text_color(if on { accent } else { muted }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(id.clone(), &offer, window, cx)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick(target.clone(), &offer, window, cx)))
     });
     h_flex().gap_1().flex_shrink_0().children(tools)
 }

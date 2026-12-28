@@ -949,6 +949,40 @@ mod tests {
         assert_eq!((fake::on_clipboard(), fake::pasted()), (vec![], vec![]));
     }
 
+    /// Whether that worked, was cut off or wasn't saved: what's then picked is
+    /// what the list on disk has, so it's no copy as well.
+    #[test]
+    fn after_transcribing_again_what_is_picked_is_what_was_saved() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        type Heard = Result<String, Problem>;
+        let cases: [(&str, fn() -> Heard, TextStep, bool, &str); 4] = [
+            ("done", || Ok("new raw".into()), cleans_to("New."), true, "New."),
+            ("not heard", || Err("No words were heard.".into()), cleans_to("New."), true, "Old."),
+            ("not cleaned", || Ok("new raw".into()), cut_off(), true, "Old."),
+            ("not saved", || Ok("new raw".into()), cleans_to("New."), false, "Old."),
+        ];
+        for (what, heard, step, writable, text) in cases {
+            let (t, mut copies, mut dictations) = histories(&format!("again-{}", what.replace(' ', "-")));
+            let id = dictations.new_id();
+            dictations.recorded(Entry { raw: "old raw".into(), text: "Old.".into(), ..Entry::new(id.clone(), "Zed".into(), 1, State::Done) }, None).outcome.whole().unwrap();
+            dictations.again(&id).outcome.whole().unwrap();
+            let list = t.0.join("dictation").join("history.jsonl");
+            let held = (!writable).then(|| std::fs::File::options().read(true).share_mode(1).open(list).unwrap());
+            let dictations = RefCell::new(dictations);
+            let r = transcribe(|f| dictations.borrow_mut().update(&id, f).outcome.whole().is_ok(), heard, Some(&step), |_| {});
+            if what == "not saved" {
+                assert!(!r.unwrap().saved);
+            }
+            drop(held);
+            let (picked, _) = super::super::picked(&mut dictations.borrow_mut(), &id, false, Baseline::now());
+            let Ok(picked) = picked else { panic!("{what}") };
+            assert_eq!((picked.text.as_str(), picked.saved), (text, true), "{what}");
+            assert_eq!(copy_out(TRAY, picked), None);
+            assert_eq!(fake::text().as_deref(), Some(text));
+            assert_eq!(noticed(&mut copies), [], "{what}");
+        }
+    }
+
     #[test]
     fn a_text_says_whether_it_was_saved() {
         assert!(!refine(|_| false, "um hi".into(), None, |_| {}).saved);

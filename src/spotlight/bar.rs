@@ -633,16 +633,16 @@ impl Bar {
                     Some(h) => s.bind(h, saved),
                     None => {
                         s.unbind(&saved);
-                        Ok(None)
+                        Ok(Vec::new())
                     }
                 }
             }) {
                 Ok((_, taken, told)) => {
                     self.errors.clear();
-                    self.notice = Some(match (hotkey, taken) {
-                        (Some(h), Some(old)) => format!("{} now opens {} (it was {}'s).", describe(h), item.title, old.title),
-                        (Some(h), None) => format!("{} now opens {}.", describe(h), item.title),
-                        (None, _) => format!("{} has no shortcut now.", item.title),
+                    self.notice = Some(match hotkey {
+                        Some(h) if !taken.is_empty() => format!("{} now opens {} (it was for {}).", describe(h), item.title, crate::settings::titles(&taken)),
+                        Some(h) => format!("{} now opens {}.", describe(h), item.title),
+                        None => format!("{} has no shortcut now.", item.title),
                     });
                     self.read_shortcuts();
                     self.errors.extend(told.or_warn(NOT_APPLIED));

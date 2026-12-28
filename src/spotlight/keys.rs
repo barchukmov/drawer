@@ -64,8 +64,7 @@ pub const fn key(mods: u32, vk: u16) -> Option<Hotkey> {
 /// As each process starts.
 pub fn register(to: &Registry) {
     register_rows(to, &super::offers::ROWS);
-    register_rows(to, &crate::clipboard::window::ROWS);
-    register_rows(to, &crate::dictation::window::ROWS);
+    crate::ui::history::commands::register(to);
 }
 
 pub fn register_rows<T>(to: &Registry, rows: &[Row<T>]) {
@@ -255,7 +254,7 @@ pub(crate) mod tests {
         assert_eq!(clipboard, old);
         let mut dictation = of(Place::Dictation);
         dictation.sort();
-        let mut old = want(&[("dictation:copy", "Enter"), ("dictation:copy-raw", "Shift+Enter"), ("dictation:again", "Ctrl+R"), ("dictation:play", "Ctrl+P"), ("dictation:remove", "Delete")]);
+        let mut old = want(&[("dictation:copy", "Enter"), ("dictation:copy-raw", "Shift+Enter"), ("dictation:again", "Ctrl+R"), ("dictation:play", "Ctrl+P"), ("dictation:keep", "Ctrl+K"), ("dictation:remove", "Delete")]);
         old.sort();
         assert_eq!(dictation, old);
     }

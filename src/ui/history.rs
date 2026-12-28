@@ -15,11 +15,16 @@
 //! - what the user asks for goes to the list that has the entry: [`target`].
 //!   Keep is the clipboard's `Pin` and the dictations' `Keep`; Clear is the
 //!   clipboard's alone, and [`Snapshot::clearing`] says what it will do.
+//!
+//! What can be done with a row, and by which keys, is in [`commands`].
+
+pub mod commands;
 
 use super::list::Change;
 use crate::clipboard::store as clips;
 use crate::collections::Record as _;
 use crate::core::content::{Body, Look, Origin};
+use crate::core::refs::Place;
 use crate::dictation::store as dictations;
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -36,6 +41,14 @@ impl Source {
         match self {
             Source::Clipboard => "clipboard:",
             Source::Dictation => "dictation:",
+        }
+    }
+
+    /// Where the keys for its entries are listed.
+    pub fn place(self) -> Place {
+        match self {
+            Source::Clipboard => Place::Clipboard,
+            Source::Dictation => Place::Dictation,
         }
     }
 
@@ -88,6 +101,13 @@ impl Row {
     /// `clipboard:<id>` or `dictation:<id>`: what a list of these selects by.
     pub fn id(&self) -> &String {
         &self.id
+    }
+
+    pub fn source(&self) -> Source {
+        match self.entry {
+            Entry::Copy(_) => Source::Clipboard,
+            Entry::Dictation(_) => Source::Dictation,
+        }
     }
 
     /// Seconds since 1970; 0 if not known, which is before any other.
@@ -295,13 +315,13 @@ mod tests {
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
-    fn copy(id: &str, time: u64, text: &str) -> clips::Entry {
+    pub(super) fn copy(id: &str, time: u64, text: &str) -> clips::Entry {
         let row = json!({"id": id, "kind": "text", "time": time, "app": "Zed", "pinned": false, "text": text, "long": false, "chars": text.chars().count(),
             "files": [], "w": 0, "h": 0, "bytes": text.len(), "hash": 1});
         clips::Entry::from_json(&row, Path::new("")).unwrap()
     }
 
-    fn dictation(id: &str, time: u64, text: &str) -> dictations::Entry {
+    pub(super) fn dictation(id: &str, time: u64, text: &str) -> dictations::Entry {
         dictations::Entry { id: id.into(), time, app: "Blender".into(), text: text.into(), raw: format!("um {text}"), ..Default::default() }
     }
 
@@ -466,6 +486,53 @@ mod tests {
         s.query = "d";
         s.read(opened());
         assert_eq!(s.on(), "dictation:3");
+    }
+
+    /// From the key to the news of what came of it. Both lists have a `2`.
+    #[test]
+    fn a_command_leaves_the_selection_on_its_entry_or_the_next() {
+        use crate::base::messages::{asked, ClipboardVerb, DictationVerb, Request, ToTray};
+        let (r, cfg) = (crate::spotlight::keys::tests::commands(), crate::settings::Settings::default());
+        let now = commands::Now { cfg: &cfg, playing: None };
+        let said = |kept| vec![dictations::Entry { kept, ..dictation("2", 25, "d2") }, dictation("1", 15, "d1")];
+        let mut s = Shown::new(snapshot(vec![copy("3", 30, "c3"), copy("2", 20, "c2"), copy("1", 10, "c1")], said(false)), Filter::All);
+        let press = |s: &Shown, id: &str| {
+            let chosen = commands::by_key(&r, s.list.current(), &r.find(id).unwrap().meta, now).unwrap();
+            let Ok(commands::Step::Begin { work, .. }) = chosen.step(now) else { panic!("{id}") };
+            work().unwrap();
+            asked()
+        };
+        let to_said = |what| [ToTray::Dictation(Request { what, id: "2".into() })];
+
+        s.select("dictation:2");
+        let menu = s.list.current().unwrap().clone();
+        let remove = commands::offers(&r, Some(&menu), now).into_iter().find(|o| o.meta.id == "dictation:remove").unwrap();
+        assert_eq!(press(&s, "dictation:keep"), to_said(DictationVerb::Keep));
+        s.snapshot.dictations(Ok(said(true)));
+        s.read(Change::Refresh);
+        assert_eq!((s.on(), s.list.current().unwrap().kept()), ("dictation:2", true));
+        // Let go where only the kept are shown, it goes from there.
+        s.filter(Filter::Kept);
+        assert_eq!(press(&s, "dictation:keep"), to_said(DictationVerb::Unkeep));
+        s.snapshot.dictations(Ok(said(false)));
+        s.read(Change::Refresh);
+        assert_eq!(s.on(), "-");
+        s.filter(Filter::All);
+
+        // Removed: the row after it, which has the same id in the other list.
+        s.select("dictation:2");
+        assert_eq!(press(&s, "dictation:remove"), to_said(DictationVerb::Remove));
+        s.snapshot.dictations(Ok(said(false)[1..].to_vec()));
+        s.read(Change::Refresh);
+        assert_eq!(s.on(), "clipboard:2");
+        // The menu from before is for the one that went, not for that row.
+        assert_eq!(commands::by_label(&r, &s.snapshot.rows(), &menu, &remove, now).err().unwrap().text, "That dictation is gone.");
+
+        // Copied again, it moves up.
+        assert_eq!(press(&s, "clipboard:copy"), [ToTray::Clipboard(Request { what: ClipboardVerb::Copy, id: "2".into() })]);
+        s.snapshot.copies(Ok(vec![copy("2", 60, "c2"), copy("3", 30, "c3"), copy("1", 10, "c1")]));
+        s.read(Change::Refresh);
+        assert_eq!((s.on(), s.list.cursor.index()), ("clipboard:2", Some(0)));
     }
 
     #[test]
