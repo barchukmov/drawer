@@ -65,13 +65,14 @@ fn pass_on(request: ToWindow) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::messages::List;
 
     #[test]
     fn accepted_only_once_it_is_queued() {
-        assert!(!pass_on(ToWindow::ClipboardChanged)); // nobody listens yet
+        assert!(!pass_on(ToWindow::Changed(List::Clipboard))); // nobody listens yet
         let (tx, mut rx) = unbounded();
         *ASKED.lock().unwrap() = Some(tx);
-        for m in [ToWindow::Toggle(Mode::Convert), ToWindow::Settings(Some(Page::Zip)), ToWindow::DictationsChanged] {
+        for m in [ToWindow::Toggle(Mode::Convert), ToWindow::Settings(Some(Page::Zip)), ToWindow::Changed(List::Dictations)] {
             assert!(pass_on(m));
             assert_eq!(rx.try_recv().ok(), Some(m));
         }

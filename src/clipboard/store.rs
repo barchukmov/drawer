@@ -20,6 +20,27 @@ const INLINE: usize = 16 << 10;
 /// The images together take no more than this; the oldest go first.
 const MAX_IMAGE_BYTES: u64 = 1 << 30;
 
+/// What the list has as the program of what Drawer put on the clipboard.
+pub const DRAWER: &str = "Drawer";
+
+/// What the list says of a text that Drawer made, beside [`DRAWER`].
+const MADE: [(Origin, &str); 3] = [(Origin::Screen, "screen-text"), (Origin::Dictation, "dictation"), (Origin::Cleaned, "cleaned-text")];
+
+/// `app` and `made` of a row. An older build that moves an entry up, copied
+/// again in another program, only knows the first: then that's what counts. So
+/// it does if a newer build made something this one doesn't know; what the row
+/// says of it stays (see `collections`).
+fn origin_of(app: &str, made: Option<&str>) -> Origin {
+    let made = made.filter(|_| app == DRAWER).and_then(|made| MADE.iter().find(|m| m.1 == made));
+    made.map_or_else(|| app.into(), |m| m.0.clone())
+}
+
+/// For an entry that another list has too, where nobody asks what it was made
+/// from: only the program.
+fn elsewhere(origin: &Origin) -> Origin {
+    origin.name().into()
+}
+
 /// A content in the list: `content`, and what the list knows about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -71,6 +92,10 @@ impl Record for Entry {
         if self.hash.version != hash::VERSION {
             row["hash_v"] = self.hash.version.into();
         }
+        // Nor do they know of this one.
+        if let Some((_, made)) = MADE.iter().find(|m| m.0 == self.content.origin) {
+            row["origin"] = (*made).into();
+        }
         row
     }
 
@@ -94,11 +119,12 @@ impl Record for Entry {
             _ => return None,
         };
         let version = v.get("hash_v").map_or(Some(hash::VERSION), Value::as_u64)?;
+        let made = v.get("origin").map_or(Some(None), |made| made.as_str().map(Some))?;
         Some(Entry {
             id: id.into(),
             time: v["time"].as_u64()?,
             pinned: v["pinned"].as_bool()?,
-            content: Content { body: placed(body, |what| file(dir, id, what)), origin: Origin::app(v["app"].as_str()?.into()) },
+            content: Content { body: placed(body, |what| file(dir, id, what)), origin: origin_of(v["app"].as_str()?, made) },
             hash: Hash { version, value: v["hash"].as_u64()? },
         })
     }
@@ -204,7 +230,7 @@ pub enum Edit {
     Pin,
     Unpin,
     Remove,
-    /// Everything but the pinned.
+    /// Everything but the pinned. The dictations are another list's.
     Clear,
 }
 
@@ -222,16 +248,16 @@ impl Handles for Copies {
         match what {
             Edit::Pin | Edit::Unpin => store.update(id, |e| e.pinned = what == Edit::Pin),
             Edit::Remove => store.remove(id),
-            Edit::Clear => store.clear(),
+            Edit::Clear => store.clear().map(|_| ()),
         }
     }
 }
 
 impl Store {
     /// Puts what was copied first. Copied before: the same entry moves up,
-    /// still pinned if it was, with the time and the program of this copy. Then
+    /// still pinned if it was, with the time and the origin of this copy. Then
     /// the oldest past `keep` go; none if it isn't known (None).
-    pub fn copied(&mut self, new: Copied, app: String, keep: Option<usize>) -> Change<()> {
+    pub fn copied(&mut self, new: Copied, from: Origin, keep: Option<usize>) -> Change<()> {
         self.edit(move |tx| {
             let hash = new.hash();
             let old = tx.entries().iter().find(|e| e.hash == hash).map(|e| (e.id.clone(), e.pinned));
@@ -240,16 +266,16 @@ impl Store {
                     // Another entry in its place, as saved files are never written over.
                     let html = if html.is_some() { html } else { format(tx, &id, "html")? };
                     let rtf = if rtf.is_some() { rtf } else { format(tx, &id, "rtf")? };
-                    let newer = make(tx, Copied::Text { text, html, rtf }, app, now(), hash)?;
+                    let newer = make(tx, Copied::Text { text, html, rtf }, from, now(), hash)?;
                     tx.remove(&id)?;
                     tx.insert_first(Entry { pinned, ..newer })?;
                 }
                 (Some((id, _)), _) => {
-                    tx.update(&id, |e| (e.time, e.content.origin) = (now(), Origin::app(app)))?;
+                    tx.update(&id, |e| (e.time, e.content.origin) = (now(), from))?;
                     tx.to_front(&id)?;
                 }
                 (None, new) => {
-                    let new = make(tx, new, app, now(), hash)?;
+                    let new = make(tx, new, from, now(), hash)?;
                     tx.insert_first(new)?;
                 }
             }
@@ -299,13 +325,13 @@ fn format(tx: &Tx<Copies>, id: &str, what: &str) -> Result<Option<Vec<u8>>, Refu
 }
 
 /// A new entry, still to be added, with its files written.
-fn make<P: Policy>(tx: &mut Tx<P>, new: Copied, app: String, time: u64, hash: Hash) -> Result<Entry, Refusal> {
+fn make<P: Policy>(tx: &mut Tx<P>, new: Copied, origin: Origin, time: u64, hash: Hash) -> Result<Entry, Refusal> {
     let (body, files) = new.unpack()?;
     let id = tx.new_id();
     for (what, bytes) in files {
         tx.write_file(&id, what, &bytes)?;
     }
-    let content = Content { body: placed(body, |what| tx.file(&id, what)), origin: Origin::app(app) };
+    let content = Content { body: placed(body, |what| tx.file(&id, what)), origin };
     Ok(Entry { id, time, pinned: false, content, hash })
 }
 
@@ -319,7 +345,7 @@ pub fn make_new<P: Policy>(tx: &mut Tx<P>, new: Copied) -> Result<Entry, Refusal
         return Err("That image is damaged.".into());
     }
     let hash = new.hash();
-    make(tx, new, String::new(), now(), hash)
+    make(tx, new, Origin::Unknown, now(), hash)
 }
 
 /// Of an entry of the list in the folder `from`: it can go there while this one
@@ -341,7 +367,7 @@ pub fn make_copy<P: Policy>(tx: &mut Tx<P>, e: &Entry, from: &Path) -> Result<En
     for (what, bytes) in files {
         tx.write_file(&id, what, &bytes)?;
     }
-    let content = Content { body: placed(e.content.body.clone(), |what| tx.file(&id, what)), origin: e.content.origin.clone() };
+    let content = Content { body: placed(e.content.body.clone(), |what| tx.file(&id, what)), origin: elsewhere(&e.content.origin) };
     Ok(Entry { id, pinned: false, content, ..*e })
 }
 
@@ -370,7 +396,7 @@ pub fn dir() -> PathBuf {
 
 /// The list as saved, to show it; empty if there's none yet.
 pub fn read(dir: &Path) -> Result<Vec<Entry>, String> {
-    collections::read::<Copies>(dir).map(Option::unwrap_or_default).map_err(|why| why.about(&Copies::NAMES))
+    collections::read::<Copies>(dir).map(Option::unwrap_or_default).map_err(|why| Copies::says(&why))
 }
 
 pub fn file(dir: &Path, id: &str, what: &str) -> PathBuf {
@@ -403,7 +429,7 @@ pub fn write_to(new: Copied, dir: PathBuf) -> Result<Entry, String> {
 /// A copy of an entry, its files copied from one folder to the other.
 pub fn copy_to(e: &Entry, from: &Path, dir: PathBuf) -> Result<Entry, String> {
     let id = loose(&dir)?;
-    let content = Content { body: placed(e.content.body.clone(), |what| file(&dir, &id, what)), origin: e.content.origin.clone() };
+    let content = Content { body: placed(e.content.body.clone(), |what| file(&dir, &id, what)), origin: elsewhere(&e.content.origin) };
     let new = Entry { id, pinned: false, content, ..*e };
     for what in Copies::FILES {
         match std::fs::copy(file(from, &e.id, what), file(&dir, &new.id, what)) {
@@ -441,7 +467,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::base::storage::cut::{self, How};
     use crate::base::storage::Step;
-    use crate::collections::{Outcome, Request, Worker};
+    use crate::base::messages::Request;
+    use crate::collections::{Cleared, Outcome, Worker};
     use crate::core::content::{Icon, Look};
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -647,6 +674,76 @@ pub(crate) mod tests {
         assert_eq!(rows.lines().nth(1), Some(row.to_string().as_str()));
         row["hash_v"] = json!("2");
         assert!(Entry::from_json(&row, &t.0).is_none());
+    }
+
+    #[test]
+    fn what_drawer_made_says_so_and_older_builds_read_it() {
+        let (t, mut s) = temp("origin");
+        for (new, from) in [("a", Origin::Screen), ("b", Origin::Dictation), ("c", Origin::Cleaned), ("d", DRAWER.into()), ("e", Origin::Unknown)] {
+            s.copied(text(new), from, None).outcome.whole().unwrap();
+        }
+        let rows = |s: &Store| -> Vec<Value> { fs::read_to_string(list(s.dir())).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
+        let said: Vec<_> = rows(&s).iter().map(|r| (r["app"].as_str().unwrap().to_string(), r.get("origin").cloned())).collect();
+        let drawer = |made: Option<&str>| (DRAWER.to_string(), made.map(Value::from));
+        assert_eq!(said, [(String::new(), None), drawer(None), drawer(Some("cleaned-text")), drawer(Some("dictation")), drawer(Some("screen-text"))]);
+        assert_eq!(read(&t.0).unwrap(), s.entries());
+        assert_eq!(s.entries().last().unwrap().content.origin, Origin::Screen);
+
+        // Copied again elsewhere, it's from there, and nothing is left of it.
+        add(&mut s, text("a"), "Zed", 10).unwrap();
+        assert_eq!((rows(&s)[0]["app"].as_str(), rows(&s)[0].get("origin")), (Some("Zed"), None));
+        s.copied(text("a"), Origin::Cleaned, None).outcome.whole().unwrap();
+        assert_eq!(rows(&s)[0]["origin"], "cleaned-text");
+    }
+
+    /// Rows that builds before and after this one make of it.
+    #[test]
+    fn an_origin_this_build_cannot_use_stays_in_the_list() {
+        let (t, mut s) = temp("origin-other");
+        add(&mut s, text("a"), DRAWER, 10).unwrap();
+        let good = s.entries()[0].to_json();
+        // An older build copied it again in Zed; a newer one has more of them.
+        for (app, made) in [("Zed", "cleaned-text"), (DRAWER, "translation"), (DRAWER, "")] {
+            let mut row = good.clone();
+            (row["app"], row["origin"]) = (app.into(), made.into());
+            fs::write(list(&t.0), format!("{row}\n")).unwrap();
+            assert_eq!(read(&t.0).unwrap()[0].content.origin, Origin::App(app.into()));
+            let id = id(&s, 0);
+            edit(&mut s, Edit::Pin, &id).unwrap();
+            row["pinned"] = true.into();
+            assert_eq!(fs::read_to_string(list(&t.0)).unwrap(), format!("{row}\n"));
+        }
+        for bad in [Value::Null, json!(1), json!(["screen-text"])] {
+            let mut row = good.clone();
+            row["origin"] = bad;
+            assert!(Entry::from_json(&row, &t.0).is_none());
+        }
+    }
+
+    /// The saved items' rows are read by who knows of no origin.
+    #[test]
+    fn an_origin_stays_in_the_history() {
+        let (t, mut s) = temp("origin-elsewhere");
+        s.copied(text("a"), Origin::Screen, None).outcome.whole().unwrap();
+        let e = s.entries()[0].clone();
+        let copies = [copy_to(&e, &t.0, t.0.join("saved")).unwrap(), s.edit(|tx| make_copy(tx, &e, &t.0)).outcome.whole().unwrap()];
+        for copy in copies {
+            assert_eq!((copy.content.origin.name(), copy.to_json().get("origin")), (DRAWER, None));
+        }
+    }
+
+    #[test]
+    fn clearing_says_what_became_of_them() {
+        let (_t, mut s) = temp("cleared");
+        for new in ["pin", "1", "2"] {
+            add(&mut s, text(new), "X", 10).unwrap();
+        }
+        let pin = id(&s, 2);
+        edit(&mut s, Edit::Pin, &pin).unwrap();
+        let cleared = |gone| Cleared { gone, kept: 1, ..Default::default() };
+        assert!(matches!(s.clear().outcome, Outcome::Committed(c) if c == cleared(2)));
+        assert!(matches!(s.clear().outcome, Outcome::Unchanged(c) if c == cleared(0)));
+        assert_eq!(texts(&s), ["pin"]);
     }
 
     #[test]
@@ -886,7 +983,7 @@ pub(crate) mod tests {
             images(&t.0, &sizes);
             fs::write(t.0.join("2.png"), "").unwrap();
             let mut s = open(&t.0).unwrap();
-            s.copied(text("new"), String::new(), keep).outcome.whole().unwrap();
+            s.copied(text("new"), Origin::Unknown, keep).outcome.whole().unwrap();
             let ids: Vec<String> = s.entries()[1..].iter().map(|e| e.id.clone()).collect();
             (ids.join(" "), t.0.join("2.png").exists())
         };

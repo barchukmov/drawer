@@ -5,6 +5,8 @@
 //! Any process can send one, so the receiver checks what's asked before it
 //! accepts. It answers while the sender waits, so it only checks and queues:
 //! accepted never means done.
+//!
+//! At the end of the way in, what the tray's own threads post to its window.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
@@ -24,6 +26,18 @@ pub const TRAY_CLASS: PCWSTR = w!("DrawerMsgWindow");
 /// The class of the GPUI process's message-only window.
 pub const WINDOW_CLASS: PCWSTR = w!("DrawerSpotlightControl");
 
+/// How many requests of other processes may wait in one queue.
+pub const MAX_WAITING: usize = 64;
+
+/// Something to do with an entry of a list, by its id; the id is empty if it's
+/// about all of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request<V> {
+    pub what: V,
+    pub id: String,
+}
+
 /// To the tray's process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,8 +49,8 @@ pub enum ToTray {
         /// Of a launch: the search it was found with, to count once it opened.
         picked: Option<String>,
     },
-    Clipboard { what: ClipboardVerb, id: String },
-    Dictation { what: DictationVerb, id: String },
+    Clipboard(Request<ClipboardVerb>),
+    Dictation(Request<DictationVerb>),
     Convert(Conversion),
     /// Run a command for texts (`patterns`) on a text of its form.
     Pattern { id: String, text: String },
@@ -62,7 +76,7 @@ impl ToTray {
     /// front, and what these start may need another window there.
     fn lends_foreground(&self) -> bool {
         match self {
-            ToTray::Run { .. } | ToTray::Clipboard { .. } | ToTray::Dictation { .. } | ToTray::Convert(_) | ToTray::Pattern { .. } => true,
+            ToTray::Run { .. } | ToTray::Clipboard(_) | ToTray::Dictation(_) | ToTray::Convert(_) | ToTray::Pattern { .. } => true,
             ToTray::Calibrate { .. } | ToTray::PauseHotkeys(_) | ToTray::SettingsChanged { .. } | ToTray::Quit | ToTray::WindowReady | ToTray::OpenSettings => false,
         }
     }
@@ -95,6 +109,8 @@ pub enum ClipboardVerb {
     ImportCopyq,
     /// One of the user's saved items (`crate::saved_texts`), by name.
     CopySaved,
+    /// The same, if it's still the link it was when that was offered.
+    CopySavedLink(LinkMark),
     /// A web address, which is the id.
     CopyUrl,
     /// What the text step with this id (`core::steps`) makes of its text goes
@@ -104,6 +120,27 @@ pub enum ClipboardVerb {
     StepSaved(String),
 }
 
+/// Tells one link from another without saying it: it may hold a key. For the
+/// processes of one build; another's never match, which only refuses.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkMark(u64);
+
+impl LinkMark {
+    pub fn of(link: &str) -> LinkMark {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let mut h = DefaultHasher::new();
+        link.hash(&mut h);
+        LinkMark(h.finish())
+    }
+}
+
+/// Requests are logged, and this is of what may be a key.
+impl std::fmt::Debug for LinkMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkMark")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DictationVerb {
     /// The cleaned-up text (the raw one if there's none) to the clipboard.
@@ -111,8 +148,13 @@ pub enum DictationVerb {
     CopyRaw,
     /// Transcribes the recording and cleans it up again.
     Again,
+    /// It stays whatever the limit and Clear say, until it's Unkeep or Remove.
+    /// Each says what the user wants, as the clipboard's Pin and Unpin do.
+    Keep,
+    Unkeep,
     /// The entry and its recording.
     Remove,
+    /// All but the kept.
     Clear,
 }
 
@@ -140,8 +182,27 @@ pub enum ToWindow {
     Toggle(Mode),
     /// On one of its pages, or as it is.
     Settings(Option<Page>),
-    ClipboardChanged,
-    DictationsChanged,
+    /// Read it again, if it shows. Hearing it once too often does no harm.
+    /// Written as the list's name alone: see [`List`].
+    #[serde(untagged)]
+    Changed(List),
+}
+
+/// The lists that the tray writes and the windows show. Their names in a
+/// message are whole messages of builds from before [`ToWindow::Changed`],
+/// with the same [`TAG`]: a window of one still runs while drawer updates
+/// itself, and would show an old list if it didn't know them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum List {
+    #[serde(rename = "ClipboardChanged")]
+    Clipboard,
+    #[serde(rename = "DictationsChanged")]
+    Dictations,
+}
+
+#[cfg(test)]
+impl List {
+    pub const ALL: [List; 2] = [List::Clipboard, List::Dictations];
 }
 
 impl ToWindow {
@@ -150,7 +211,7 @@ impl ToWindow {
     fn lends_foreground(&self) -> bool {
         match self {
             ToWindow::Toggle(_) | ToWindow::Settings(_) => true,
-            ToWindow::ClipboardChanged | ToWindow::DictationsChanged => false,
+            ToWindow::Changed(_) => false,
         }
     }
 }
@@ -222,6 +283,13 @@ pub fn to_window(message: &ToWindow) -> SendResult {
     send(window, message, message.lends_foreground(), TO_WINDOW_MS)
 }
 
+/// From the thread of a list, after it's saved. If it isn't taken, no window
+/// runs, which reads the list when it shows it; or the window is stuck, and may
+/// show the old list until it's opened again or the next change.
+pub fn changed(list: List) {
+    to_window(&ToWindow::Changed(list));
+}
+
 fn send(to: HWND, message: &impl Serialize, lend_foreground: bool, wait_ms: u32) -> SendResult {
     if to.is_null() {
         return SendResult::NotRunning;
@@ -260,6 +328,19 @@ fn encode(message: &impl Serialize) -> Option<Vec<u8>> {
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     serde_json::from_slice(bytes).ok()
 }
+
+// What the tray's threads post to its window, without anything in it: each
+// means that there's something in a queue. `main` has 6 and 12, `ui` 1.
+
+/// A launch failed (`jobs::show_failures`).
+pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
+/// The clipboard window asked for something (`clipboard::next_request`), or
+/// something it asked for failed.
+pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
+/// News from dictation's threads, or a text to paste (`dictation::session`).
+pub const WM_DICTATION: u32 = WM_APP + 9;
+/// A task has something to say (`tasks`).
+pub const WM_TASK: u32 = WM_APP + 11;
 
 /// The pages of Settings, in the order it lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,14 +399,15 @@ mod tests {
         all.extend([None, Some(Recorder::Settings), Some(Recorder::Search)].map(ToTray::PauseHotkeys));
         all.extend([None, Some(true), Some(false)].map(|expect_capture| ToTray::SettingsChanged { expect_capture }));
         use ClipboardVerb as C;
-        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard { what, id: "1-1".into() }));
+        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopySavedLink(LinkMark(u64::MAX)), C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard(Request { what, id: "1-1".into() })));
         use DictationVerb as D;
-        all.extend([D::Copy, D::CopyRaw, D::Again, D::Remove, D::Clear].map(|what| ToTray::Dictation { what, id: "1-1".into() }));
+        all.extend([D::Copy, D::CopyRaw, D::Again, D::Keep, D::Unkeep, D::Remove, D::Clear].map(|what| ToTray::Dictation(Request { what, id: "1-1".into() })));
         all
     }
 
     fn every_to_window() -> Vec<ToWindow> {
-        let mut all = vec![ToWindow::Settings(None), ToWindow::ClipboardChanged, ToWindow::DictationsChanged];
+        let mut all = vec![ToWindow::Settings(None)];
+        all.extend(List::ALL.map(ToWindow::Changed));
         all.extend(Mode::ALL.map(ToWindow::Toggle));
         all.extend(Page::ALL.map(|p| ToWindow::Settings(Some(p))));
         all
@@ -341,12 +423,58 @@ mod tests {
         }
     }
 
+    /// A build that's being replaced writes `json` for `message`, and reads it.
+    fn as_ever<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(message: T, json: &str) {
+        assert_eq!(String::from_utf8(encode(&message).unwrap()).unwrap(), json);
+        assert_eq!(decode(json.as_bytes()), Some(message));
+    }
+
+    #[test]
+    fn a_request_is_written_as_ever() {
+        use {ClipboardVerb as C, DictationVerb as D};
+        for (what, json) in [
+            (C::Copy, r#""Copy""#),
+            (C::CopyPlain, r#""CopyPlain""#),
+            (C::ReadImage, r#""ReadImage""#),
+            (C::Pin, r#""Pin""#),
+            (C::Unpin, r#""Unpin""#),
+            (C::Remove, r#""Remove""#),
+            (C::Clear, r#""Clear""#),
+            (C::ImportCopyq, r#""ImportCopyq""#),
+            (C::CopySaved, r#""CopySaved""#),
+            (C::CopyUrl, r#""CopyUrl""#),
+            (C::Step("x".into()), r#"{"Step":"x"}"#),
+            (C::StepSaved("x".into()), r#"{"StepSaved":"x"}"#),
+        ] {
+            as_ever(ToTray::Clipboard(Request { what, id: "1-1".into() }), &format!(r#"{{"Clipboard":{{"what":{json},"id":"1-1"}}}}"#));
+        }
+        for (what, json) in [(D::Copy, "Copy"), (D::CopyRaw, "CopyRaw"), (D::Again, "Again"), (D::Keep, "Keep"), (D::Unkeep, "Unkeep"), (D::Remove, "Remove"), (D::Clear, "Clear")] {
+            as_ever(ToTray::Dictation(Request { what, id: String::new() }), &format!(r#"{{"Dictation":{{"what":"{json}","id":""}}}}"#));
+        }
+    }
+
+    #[test]
+    fn news_for_a_window_is_written_as_ever() {
+        as_ever(ToWindow::Changed(List::Clipboard), r#""ClipboardChanged""#);
+        as_ever(ToWindow::Changed(List::Dictations), r#""DictationsChanged""#);
+        as_ever(ToWindow::Toggle(Mode::Clipboard), r#"{"Toggle":"Clipboard"}"#);
+        as_ever(ToWindow::Settings(None), r#"{"Settings":null}"#);
+        as_ever(ToWindow::Settings(Some(Page::Ocr)), r#"{"Settings":"Ocr"}"#);
+    }
+
+    #[test]
+    fn a_link_s_mark_says_nothing_of_it() {
+        let mark = LinkMark::of("https://a.b/?key=1");
+        assert!(mark == LinkMark::of("https://a.b/?key=1") && mark != LinkMark::of("https://a.b/?key=2"));
+        assert_eq!(format!("{:?}", ClipboardVerb::CopySavedLink(mark)), "CopySavedLink(LinkMark)");
+    }
+
     #[test]
     fn what_is_not_a_message_is_refused() {
-        for bad in [&b""[..], b"zed", b"3", b"{}", b"\xff", br#""Nope""#, br#""Quit" "Quit""#, br#"{"Run":{}}"#, br#"{"Run":{"command":"zed","args":[]}}"#, br#"{"Clipboard":{"what":"Burn","id":""}}"#, br#"{"PauseHotkeys":1}"#] {
+        for bad in [&b""[..], b"zed", b"3", b"{}", b"\xff", br#""Nope""#, br#""Quit" "Quit""#, br#"{"Run":{}}"#, br#"{"Run":{"command":"zed","args":[]}}"#, br#"{"Clipboard":{"what":"Burn","id":""}}"#, br#"{"Clipboard":{"what":"Clear"}}"#, br#"{"Dictation":{"what":"Clear","id":"","x":1}}"#, br#"{"PauseHotkeys":1}"#] {
             assert_eq!(decode::<ToTray>(bad), None, "{}", String::from_utf8_lossy(bad));
         }
-        for bad in [&b""[..], br#"{"Toggle":"Nope"}"#, br#"{"Settings":3}"#, br#""Quit""#] {
+        for bad in [&b""[..], br#"{"Toggle":"Nope"}"#, br#"{"Settings":3}"#, br#"{"Changed":"ClipboardChanged"}"#, br#""Clipboard""#, br#""Quit""#] {
             assert_eq!(decode::<ToWindow>(bad), None, "{}", String::from_utf8_lossy(bad));
         }
     }
@@ -354,11 +482,11 @@ mod tests {
     #[test]
     fn only_what_needs_the_foreground_gets_it() {
         for m in every_to_tray() {
-            let want = matches!(m, ToTray::Run { .. } | ToTray::Clipboard { .. } | ToTray::Dictation { .. } | ToTray::Convert(_) | ToTray::Pattern { .. });
+            let want = matches!(m, ToTray::Run { .. } | ToTray::Clipboard(_) | ToTray::Dictation(_) | ToTray::Convert(_) | ToTray::Pattern { .. });
             assert_eq!(m.lends_foreground(), want, "{m:?}");
         }
         for m in every_to_window() {
-            assert_eq!(m.lends_foreground(), !matches!(m, ToWindow::ClipboardChanged | ToWindow::DictationsChanged), "{m:?}");
+            assert_eq!(m.lends_foreground(), !matches!(m, ToWindow::Changed(_)), "{m:?}");
         }
     }
 
@@ -468,7 +596,12 @@ mod tests {
             tx.send(make() as isize).unwrap();
             let _ = wait.recv(); // no messages meanwhile
         });
-        assert_eq!(ask(rx.recv().unwrap() as HWND, &all[0]), SendResult::Refused);
+        let h = rx.recv().unwrap() as HWND;
+        assert_eq!(ask(h, &all[0]), SendResult::Refused);
+        // Nor does the tray wait longer than it should.
+        let asked = std::time::Instant::now();
+        assert_eq!(send(h, &ToWindow::Changed(List::Dictations), false, TO_WINDOW_MS), SendResult::Refused);
+        assert!(asked.elapsed() < std::time::Duration::from_millis(TO_TRAY_MS.into()));
         drop(done);
         stuck.join().unwrap();
         assert_eq!(GOT.take(), []);

@@ -1,172 +1,292 @@
-//! Other processes of Drawer: older ones, and ones still ending.
+//! Hidden Windows helpers. Start them on a worker thread.
 
-use std::path::{Path, PathBuf};
+pub mod others;
+
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::ops::ControlFlow;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::Foundation::{SetLastError, HANDLE};
+use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
-// windows-sys gates these behind a feature of their own, and turning one on
-// rebuilds GPUI.
-#[repr(C)]
-#[allow(non_snake_case)]
-struct PROCESSENTRY32W {
-    dwSize: u32,
-    cntUsage: u32,
-    th32ProcessID: u32,
-    th32DefaultHeapID: usize,
-    th32ModuleID: u32,
-    cntThreads: u32,
-    th32ParentProcessID: u32,
-    pcPriClassBase: i32,
-    dwFlags: u32,
-    szExeFile: [u16; 260],
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
-const TH32CS_SNAPPROCESS: u32 = 2;
-
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
-    fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
-    fn Process32NextW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
-}
-
-/// The processes there are, with their programs' names; None if Windows
-/// doesn't say.
-fn all() -> Option<Vec<(u32, String)>> {
-    let mut found = Vec::new();
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut more = Process32FirstW(snapshot, &mut e);
-        while more != 0 {
-            let end = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
-            found.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..end])));
-            more = Process32NextW(snapshot, &mut e);
-        }
-        CloseHandle(snapshot);
-    }
-    (!found.is_empty()).then_some(found)
-}
-
-enum Runs {
-    From(PathBuf),
-    /// It's there, but Windows doesn't say from where.
-    Somewhere,
-    Ended,
-}
-
-fn runs(pid: u32) -> Runs {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
-        if h.is_null() {
-            const ERROR_INVALID_PARAMETER: i32 = 87; // there's no such process
-            let gone = std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
-            return if gone { Runs::Ended } else { Runs::Somewhere };
-        }
-        let mut buf = vec![0u16; 32768];
-        let mut len = buf.len() as u32;
-        let named = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
-        let ended = WaitForSingleObject(h, 0) == 0;
-        CloseHandle(h);
-        match (ended, named) {
-            (true, _) => Runs::Ended,
-            (false, true) => Runs::From(String::from_utf16_lossy(&buf[..len as usize]).into()),
-            (false, false) => Runs::Somewhere,
+/// For callers which still manage a raw job handle and check for null.
+pub fn new_job() -> HANDLE {
+    match Job::new() {
+        Ok(job) => job.0.into_raw_handle(),
+        Err(e) => {
+            unsafe { SetLastError(e.raw_os_error().unwrap_or_default() as u32) };
+            std::ptr::null_mut()
         }
     }
 }
 
-/// The other processes of a program in `dir` whose name begins with `name`. An
-/// exe that was renamed while it ran is still in there. One that Windows says
-/// too little of counts too; None if it says nothing at all.
-fn others(dir: &Path, name: &str) -> Option<Vec<u32>> {
-    let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into()).as_os_str().to_ascii_lowercase();
-    let dir = full(dir);
-    let ours = |(pid, exe): &(u32, String)| {
-        *pid != std::process::id()
-            && exe.to_ascii_lowercase().starts_with(name)
-            && match runs(*pid) {
-                Runs::Ended => false,
-                Runs::Somewhere => true,
-                Runs::From(exe) => exe.parent().is_none_or(|p| full(p) == dir),
+/// Closing the last handle ends every member, including descendants.
+pub struct Job(OwnedHandle);
+
+impl Job {
+    pub fn new() -> io::Result<Self> {
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
             }
-    };
-    Some(all()?.into_iter().filter(ours).map(|(pid, _)| pid).collect())
+            let job = Self(OwnedHandle::from_raw_handle(handle));
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &info as *const _ as _, std::mem::size_of_val(&info) as u32) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+
+    pub fn terminate(&self) {
+        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+    }
+
+    /// The optional outer owner (e.g. a task) gets first claim while the
+    /// child is suspended. Our job then nests inside it, even for a shim.
+    pub fn spawn(&self, command: &mut Command, canceled: &dyn Fn() -> bool, spawned: impl FnOnce(&Child)) -> Result<Child, HelperError> {
+        self.spawn_with(command, canceled, spawned, |process| unsafe { NtResumeProcess(process) })
+    }
+
+    fn spawn_with(&self, command: &mut Command, canceled: &dyn Fn() -> bool, spawned: impl FnOnce(&Child), resume: impl FnOnce(HANDLE) -> i32) -> Result<Child, HelperError> {
+        check_cancel(canceled)?;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let pending = Pending(Some(command.spawn()?));
+        let child = pending.0.as_ref().unwrap();
+        spawned(child);
+        check_cancel(canceled)?;
+        let process = child.as_raw_handle();
+        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) } == 0 {
+            let error = io::Error::last_os_error();
+            check_cancel(canceled)?;
+            return Err(error.into());
+        }
+        check_cancel(canceled)?;
+        let status = resume(process);
+        // A concurrent stop may have missed assignment, or raced resume.
+        if canceled() {
+            self.terminate();
+            return Err(HelperError::Canceled);
+        }
+        if status < 0 {
+            return Err(io::Error::other(format!("Could not resume helper ({status:#x})")).into());
+        }
+        Ok(pending.release())
+    }
 }
 
-/// Waits until no other Drawer runs from `dir`; false if one still does after
-/// `patience`, or that can't be told. `ask` is called once if there's any, to
-/// have it end.
-pub fn wait_until_alone(dir: &Path, patience: Duration, ask: impl FnOnce()) -> bool {
-    wait_for(|| others(dir, "drawer"), patience, ask)
+/// Until ownership passes to the caller, even a failure before job assignment
+/// must reap the child. Dropping a std Child alone only closes its handles.
+struct Pending(Option<Child>);
+
+impl Pending {
+    fn release(mut self) -> Child {
+        self.0.take().unwrap()
+    }
 }
 
-fn wait_for(others: impl Fn() -> Option<Vec<u32>>, patience: Duration, ask: impl FnOnce()) -> bool {
-    let end = Instant::now() + patience;
-    let mut ask = Some(ask);
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum HelperError {
+    Failed(io::Error),
+    Canceled,
+    TooLong,
+    /// A line callback asked to stop, e.g. ffmpeg reached a size limit.
+    Stopped,
+}
+
+impl From<io::Error> for HelperError {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn check_cancel(canceled: &dyn Fn() -> bool) -> Result<(), HelperError> {
+    if canceled() { Err(HelperError::Canceled) } else { Ok(()) }
+}
+
+#[derive(Clone, Copy)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+type OnLine<'a> = Box<dyn FnMut(&str) -> ControlFlow<()> + 'a>;
+
+/// One finite operation, with a private job. Nonzero exits still return
+/// Output so callers can interpret status and diagnostics themselves.
+pub struct Helper<'a> {
+    command: Command,
+    timeout: Option<Duration>,
+    spawned: Option<&'a dyn Fn(&Child)>,
+    lines: [Option<OnLine<'a>>; 2],
+}
+
+impl<'a> Helper<'a> {
+    pub fn new(exe: impl AsRef<OsStr>) -> Self {
+        Self::from_command(Command::new(exe))
+    }
+
+    /// Preserve arguments, environment and current directory. The job
+    /// supplies the creation flags and all three standard streams.
+    pub fn from_command(command: Command) -> Self {
+        Self { command, timeout: None, spawned: None, lines: [None, None] }
+    }
+
+    pub fn args(mut self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Self {
+        self.command.args(args);
+        self
+    }
+
+    pub fn timeout(mut self, time: Duration) -> Self {
+        self.timeout = Some(time);
+        self
+    }
+
+    /// Register an additional owner while the child is suspended.
+    pub fn on_spawn(mut self, spawned: &'a dyn Fn(&Child)) -> Self {
+        self.spawned = Some(spawned);
+        self
+    }
+
+    /// Called on the thread running the helper. Lines omit LF or CRLF,
+    /// replace invalid UTF-8, and include a final unterminated line.
+    /// Keep callbacks short. Break stops the whole job.
+    pub fn on_line(mut self, stream: Stream, f: impl FnMut(&str) -> ControlFlow<()> + 'a) -> Self {
+        self.lines[stream as usize] = Some(Box::new(f));
+        self
+    }
+
+    /// Blocks the calling worker. Both pipes are drained independently,
+    /// including when a shim exits before its children finish writing.
+    pub fn run(mut self, canceled: &dyn Fn() -> bool) -> Result<Output, HelperError> {
+        check_cancel(canceled)?;
+        let start = Instant::now();
+        thread::scope(|scope| {
+            // On every exit drop the receiver and close the job BEFORE the
+            // scope joins the readers. Either a send or a read may be blocked.
+            let job = Job::new()?;
+            let child = job.spawn(&mut self.command, canceled, |child| {
+                if let Some(take) = self.spawned {
+                    take(child);
+                }
+            })?;
+            let mut held = Pending(Some(child));
+            let child = held.0.as_mut().unwrap();
+            let (tx, rx) = sync_channel(16);
+            let stdout = child.stdout.take().expect("piped");
+            let stderr = child.stderr.take().expect("piped");
+            let out = tx.clone();
+            thread::Builder::new().spawn_scoped(scope, move || drain(stdout, Stream::Stdout, out))?;
+            thread::Builder::new().spawn_scoped(scope, move || drain(stderr, Stream::Stderr, tx))?;
+
+            let mut pipes = self.lines.map(Capture::new);
+            let mut open = 2;
+            loop {
+                check_cancel(canceled)?;
+                let mut wait = Duration::from_millis(5);
+                if let Some(timeout) = self.timeout {
+                    let left = timeout.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        return Err(HelperError::TooLong);
+                    }
+                    wait = wait.min(left);
+                }
+                if open == 0 {
+                    if let Some(status) = child.try_wait()? {
+                        check_cancel(canceled)?;
+                        let [stdout, stderr] = pipes.map(|p| p.bytes);
+                        return Ok(Output { status, stdout, stderr });
+                    }
+                    thread::sleep(wait);
+                    continue;
+                }
+                match rx.recv_timeout(wait) {
+                    Ok((stream, chunk)) => {
+                        let chunk = chunk?;
+                        if chunk.is_empty() {
+                            open -= 1;
+                        }
+                        pipes[stream as usize].push(&chunk)?;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Helper reader stopped").into()),
+                }
+            }
+        })
+    }
+}
+
+/// An empty chunk signals EOF on just this pipe.
+fn drain(mut pipe: impl Read, stream: Stream, tx: SyncSender<(Stream, io::Result<Vec<u8>>)>) {
+    let mut buffer = [0; 16 * 1024];
     loop {
-        if others().is_some_and(|o| o.is_empty()) {
-            return true;
+        match pipe.read(&mut buffer) {
+            Ok(n) => {
+                if tx.send((stream, Ok(buffer[..n].to_vec()))).is_err() || n == 0 {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = tx.send((stream, Err(e)));
+                break;
+            }
         }
-        if let Some(ask) = ask.take() {
-            ask();
+    }
+}
+
+struct Capture<'a> {
+    bytes: Vec<u8>,
+    line_start: usize,
+    callback: Option<OnLine<'a>>,
+}
+
+impl<'a> Capture<'a> {
+    fn new(callback: Option<OnLine<'a>>) -> Self {
+        Self { bytes: Vec::new(), line_start: 0, callback }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), HelperError> {
+        let offset = self.bytes.len();
+        self.bytes.extend_from_slice(chunk);
+        let Some(callback) = &mut self.callback else { return Ok(()) };
+        for (i, &byte) in chunk.iter().enumerate() {
+            if byte == b'\n' {
+                let line = &self.bytes[self.line_start..offset + i];
+                if callback(&String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line))).is_break() {
+                    return Err(HelperError::Stopped);
+                }
+                self.line_start = offset + i + 1;
+            }
         }
-        if Instant::now() >= end {
-            return false;
+        if chunk.is_empty() && self.line_start < offset && callback(&String::from_utf8_lossy(&self.bytes[self.line_start..])).is_break() {
+            return Err(HelperError::Stopped);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::windows::process::CommandExt as _;
-    use std::process::{Command, Stdio};
-
-    const CHILD: &str = "DRAWER_PROCESS_CHILD";
-
-    /// What the test below runs as another process; nothing by itself.
-    #[test]
-    fn stays_until_told() {
-        if std::env::var_os(CHILD).is_some() {
-            let _ = std::io::stdin().read_line(&mut String::new());
-        }
-    }
-
-    #[test]
-    fn waits_for_another_copy_also_if_it_was_renamed() {
-        let dir = std::env::temp_dir().join(format!("drawer-process-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let (exe, old) = (dir.join("drawer.exe"), dir.join("drawer.old-1.exe"));
-        // A copy would be big; a hard link has its own place too.
-        let this = std::env::current_exe().unwrap();
-        std::fs::hard_link(&this, &exe).or_else(|_| std::fs::copy(&this, &exe).map(drop)).unwrap();
-        let test = concat!(module_path!(), "::stays_until_told").split_once("::").unwrap().1;
-        let mut child = Command::new(&exe)
-            .args(["--exact", test])
-            .env(CHILD, "1")
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let ours = || others(&dir, "drawer").unwrap();
-        assert_eq!(ours(), [child.id()]);
-        assert!(others(&dir, "other").unwrap().is_empty() && others(&dir.join(".."), "drawer").unwrap().iter().all(|p| *p != child.id()));
-        std::fs::rename(&exe, &old).unwrap();
-        assert_eq!(ours(), [child.id()]);
-
-        assert!(!wait_until_alone(&dir, Duration::from_millis(100), || {}));
-        let stdin = child.stdin.take();
-        assert!(wait_until_alone(&dir, Duration::from_secs(20), || drop(stdin)));
-        child.wait().unwrap();
-        assert!(ours().is_empty() && !wait_for(|| None, Duration::ZERO, || {}));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
+mod tests;

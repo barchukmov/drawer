@@ -1,6 +1,6 @@
 //! The list in memory, and changing it: a transaction on what's on disk.
 
-use super::change::{Change, Names, Outcome, Refusal};
+use super::change::{Change, Cleared, Names, Outcome, Refusal};
 use super::files;
 use super::record::{is_id, some_id, Record};
 use super::rows::Rows;
@@ -36,6 +36,11 @@ pub trait Policy: Sized + Send + 'static {
     const BEGINS: bool = true;
     /// Whether `recover` has something to do.
     const RECOVERS: bool = false;
+
+    /// Why something wasn't done, for the user.
+    fn says(why: &Refusal) -> String {
+        why.about(&Self::NAMES)
+    }
 
     /// Whether the user wants it kept: it's not trimmed, nor cleared.
     fn stays(&self, _: &Self::Record) -> bool {
@@ -116,6 +121,12 @@ impl<P: Policy> Collection<P> {
     /// Fails if there's a list that can't be read, rather than start an empty
     /// one over it. Writes only what `recover` changes.
     pub fn open(dir: PathBuf, policy: P) -> Result<Self, Refusal> {
+        Self::recover(dir, policy, &mut false)
+    }
+
+    /// The same. `changed`: the list on disk is another one now, also if it
+    /// can't be opened after all.
+    pub(super) fn recover(dir: PathBuf, policy: P, changed: &mut bool) -> Result<Self, Refusal> {
         assert!(P::LIST.ends_with(".jsonl") && !P::FILES.iter().any(|f| f.ends_with("gone")));
         std::fs::create_dir_all(&dir).map_err(Refusal::File)?;
         let in_use = if P::RECOVERS { Some(in_use(&dir).map_err(Refusal::File)?) } else { None };
@@ -127,7 +138,9 @@ impl<P: Policy> Collection<P> {
             Some(Err(TryLockError::Error(e))) => return Err(Refusal::File(e)),
         };
         let mut c = Collection { dir, policy, rows: Rows::default(), seen: false, owed: Vec::new(), _in_use: in_use };
-        c.edit(|tx| if alone { tx.policy.recover(tx) } else { Ok(()) }).outcome.whole()?;
+        let recovered = c.edit(|tx| if alone { tx.policy.recover(tx) } else { Ok(()) }).outcome;
+        *changed = recovered.saved();
+        recovered.whole()?;
         if let Some(lock) = &c._in_use {
             if alone {
                 lock.unlock().map_err(Refusal::File)?;
@@ -331,11 +344,8 @@ impl<P: Policy> Collection<P> {
     }
 
     /// Everything but the kept, and what's being worked on.
-    pub fn clear(&mut self) -> Change<()> {
-        self.edit(|tx| {
-            tx.clear();
-            Ok(())
-        })
+    pub fn clear(&mut self) -> Change<Cleared> {
+        self.edit(|tx| Ok(tx.clear()))
     }
 }
 
@@ -446,15 +456,25 @@ impl<P: Policy> Tx<'_, P> {
     }
 
     /// Everything but the kept, and what's being worked on. If some are in use,
-    /// the change is a partial one. Returns how many went.
-    pub fn clear(&mut self) -> usize {
-        let goes = |e: &&P::Record| !self.policy.stays(e) && !self.policy.busy(e);
-        let ids: Vec<String> = self.entries().iter().filter(goes).map(|e| e.id().into()).collect();
-        let gone = ids.iter().filter(|id| self.remove(id).is_ok()).count();
-        if gone < ids.len() {
-            self.fell_short(Refusal::SomeInUse(ids.len() - gone));
+    /// the change is a partial one.
+    pub fn clear(&mut self) -> Cleared {
+        let mut done = Cleared::default();
+        let mut ids: Vec<String> = Vec::new();
+        for e in self.entries() {
+            if self.policy.stays(e) {
+                done.kept += 1;
+            } else if self.policy.busy(e) {
+                done.busy += 1;
+            } else {
+                ids.push(e.id().into());
+            }
         }
-        gone
+        done.gone = ids.iter().filter(|id| self.remove(id).is_ok()).count();
+        done.in_use = ids.len() - done.gone;
+        if done.in_use > 0 {
+            self.fell_short(Refusal::SomeInUse(done.in_use));
+        }
+        done
     }
 
     /// The rest is still to be saved, but the user should hear of this.

@@ -11,13 +11,8 @@ use crate::spotlight::source::Source;
 use crate::spotlight::sources;
 use crate::spotlight::view::Views;
 use crate::spotlight::views;
-use gpui_kit::component::{
-    button::Button,
-    h_flex,
-    list::{List, ListDelegate, ListItem, ListState},
-    notification::Notification,
-    ActiveTheme as _, IndexPath, WindowExt as _,
-};
+use crate::ui::list::{Change, List, Owner, Policy};
+use gpui_kit::component::{button::Button, h_flex, input::Input, notification::Notification, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -37,26 +32,112 @@ fn finish<T: 'static>(picked: T, done: &Done<T>, window: &mut Window, cx: &mut A
     window.defer(cx, move |window, cx| done(picked, window, cx));
 }
 
-/// Shows a searchable list in a popup, its search box focused. Escape or a
-/// click outside closes it.
-pub(super) fn open<D: ListDelegate>(delegate: D, placeholder: &'static str, footer: Option<Rc<dyn Fn() -> Button>>, window: &mut Window, cx: &mut App) {
-    let list = cx.new(|cx| ListState::new(delegate, window, cx).searchable(true));
-    list.update(cx, |l, cx| {
-        let first = (l.delegate().items_count(0, cx) > 0).then(IndexPath::default);
-        l.set_selected_index(first, window, cx);
+/// The dialog owns focus and dismissal. Its rows and keys are the same as
+/// in the search window, including stopping at the ends.
+pub(super) struct Picker<D: Choices> {
+    pub list: List<D::Row>,
+    choices: D,
+    _keys: Subscription,
+    search: Option<Task<()>>,
+}
+
+pub(super) trait Choices: Sized + 'static {
+    type Row: 'static;
+    const POLICY: Policy = Policy::Stay;
+    const EMPTY: &'static str = "";
+
+    fn id(row: &Self::Row) -> &String;
+    fn search(picker: &mut Picker<Self>, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>);
+    fn row(&self, item: &Self::Row, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement;
+    fn selected(&mut self) {}
+    fn confirm(&mut self, _list: &List<Self::Row>, _window: &mut Window, _cx: &mut App) {}
+}
+
+impl<D: Choices> Owner for Picker<D> {
+    type Row = D::Row;
+    type Target = ();
+
+    fn list(&mut self) -> &mut List<D::Row> {
+        &mut self.list
+    }
+
+    fn query_changed(&mut self, _: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.list.query(cx);
+        D::search(self, query.trim(), window, cx);
+        cx.notify();
+    }
+
+    fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.list.rows().get(ix) else { return div().into_any_element() };
+        // The ranking stays open after a click. Its keys need the input focused.
+        let row = row.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
+        self.choices.row(item, row, cx)
+    }
+
+    fn selected(&mut self, _: &mut Context<Self>) {
+        self.choices.selected();
+    }
+
+    fn clicked(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.choices.confirm(&self.list, window, cx);
+    }
+}
+
+impl<D: Choices> Render for Picker<D> {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let input = Input::new(&self.list.input).prefix(icon("search").text_color(cx.theme().muted_foreground)).cleanable(true).p_0().appearance(false);
+        let rows = self.list.view("choices", "search", D::EMPTY, cx);
+        v_flex()
+            .size_full()
+            .child(div().px_2().border_b_1().border_color(cx.theme().border).child(input))
+            .child(div().flex_1().min_h_0().child(rows))
+            .children(self.list.warning().map(|e| crate::spotlight::chrome::message("triangle-alert", e.to_owned(), cx)))
+    }
+}
+
+pub(super) fn open<D: Choices>(
+    choices: D,
+    rows: Vec<D::Row>,
+    placeholder: &'static str,
+    footer: Option<Rc<dyn Fn() -> Button>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Picker<D>> {
+    let picker = cx.new(|cx: &mut Context<Picker<D>>| {
+        let mut list = List::new(D::POLICY, D::id, placeholder, window, cx);
+        list.replace(rows, Change::Reset(None));
+        let focus = list.input.focus_handle(cx);
+        let weak = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |ev, window, cx| {
+            if !focus.is_focused(window) {
+                return;
+            }
+            let _ = weak.update(cx, |picker, cx| match ev.keystroke.key.as_str() {
+                // Escape belongs to the dialog, even when the query has text.
+                "escape" => {}
+                "enter" => {
+                    cx.stop_propagation();
+                    picker.choices.confirm(&picker.list, window, cx);
+                }
+                key => picker.navigate(key, window, cx),
+            });
+        });
+        Picker { choices, list, _keys: keys, search: None }
     });
+    let list = picker.clone();
     let opening = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if opening.replace(false) {
-            list.update(cx, |l, cx| l.focus(window, cx));
+            list.update(cx, |p, cx| p.list.focus(window, cx));
         }
         dialog
             .close_button(false)
             .w(px(560.))
             .p_2()
-            .child(div().h(px(400.)).child(List::new(&list).search_placeholder(placeholder)))
+            .child(div().h(px(400.)).child(list.clone()))
             .when_some(footer.as_ref(), |d, footer| d.footer(h_flex().justify_end().child(footer())))
     });
+    picker
 }
 
 // ------------------------------------------------------------- items ----
@@ -65,13 +146,11 @@ pub(super) fn open<D: ListDelegate>(delegate: D, placeholder: &'static str, foot
 /// its id passes `accept` and its source can bring it back by id (the tray
 /// opens saved items that way).
 pub fn pick_item(accept: fn(&str) -> bool, window: &mut Window, cx: &mut App, done: impl Fn(ItemRef, &mut Window, &mut App) + 'static) {
-    let items = Items { items: Vec::new(), selected: None, views: views::standard(), accept, stale: false, enter: false, cancel: Arc::default(), done: Rc::new(done) };
-    open(items, "Search apps, files and folders", None, window, cx);
+    let items = Items { views: views::standard(), accept, stale: false, enter: false, cancel: Arc::default(), done: Rc::new(done) };
+    open(items, vec![], "Search apps, files and folders", None, window, cx);
 }
 
 struct Items {
-    items: Vec<Item>,
-    selected: Option<usize>,
     views: Views,
     accept: fn(&str) -> bool,
     /// The rows are still for the query before the one in the box.
@@ -90,62 +169,47 @@ impl Drop for Items {
 
 /// The best of what the sources answered so far that can be picked. Reads
 /// the disk (`resolve`): off the UI thread.
-fn best(text: &str, answered: &engine::Answers, all: &[Arc<dyn Source>], accept: fn(&str) -> bool) -> Vec<Item> {
-    let outcome = engine::merge(text, answered.iter().flatten(), &Relevance, LIMIT);
+fn best(text: &str, answered: &engine::Answers, all: &[Arc<dyn Source>], accept: fn(&str) -> bool) -> engine::Outcome {
+    let mut outcome = engine::merge(text, answered.iter().flatten(), &Relevance, LIMIT);
     if !outcome.errors.is_empty() {
         crate::log!("settings picker: {} search errors", outcome.errors.len());
     }
-    let mut items = outcome.items;
-    items.retain(|i| accept(&i.id) && all.iter().any(|s| s.name() == i.source && s.resolve(&i.id).is_some()));
-    items
-}
-
-/// Where the selection goes when later results come in: it follows the item
-/// the user moved to; untouched, it stays on the top result.
-fn keep_selected<S: PartialEq>(old: &[S], selected: Option<usize>, new: &[S]) -> Option<usize> {
-    let moved_to = selected.filter(|&i| i > 0).and_then(|i| old.get(i));
-    moved_to.and_then(|id| new.iter().position(|n| n == id)).or((!new.is_empty()).then_some(0))
+    outcome.items.retain(|i| accept(&i.id) && all.iter().any(|s| s.name() == i.source && s.resolve(&i.id).is_some()));
+    outcome
 }
 
 impl Items {
-    fn pick(&self, ix: usize, window: &mut Window, cx: &mut App) {
-        let Some(item) = self.items.get(ix) else { return };
+    fn pick(&self, item: &Item, window: &mut Window, cx: &mut App) {
         let saved = ItemRef { source: item.source.to_string(), id: item.id.clone(), title: item.title.clone() };
         finish(saved, &self.done, window, cx);
     }
-
-    fn show(list: &mut ListState<Self>, items: Vec<Item>, window: &mut Window, cx: &mut Context<ListState<Self>>) {
-        let d = list.delegate_mut();
-        let ids = |items: &[Item]| items.iter().map(|i| i.id.clone()).collect::<Vec<String>>();
-        let at = keep_selected(&ids(&d.items), d.selected, &ids(&items));
-        d.items = items;
-        d.stale = false;
-        list.set_selected_index(at.map(|row| IndexPath::default().row(row)), window, cx);
-        cx.notify();
-    }
 }
 
-impl ListDelegate for Items {
-    type Item = ListItem;
+impl Choices for Items {
+    type Row = Item;
+    const POLICY: Policy = Policy::Follow;
 
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.items.len()
+    fn id(item: &Item) -> &String {
+        &item.id
     }
 
-    fn perform_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<ListState<Self>>) -> Task<()> {
-        // Stop the search in flight; its results would be stale.
-        self.cancel.store(true, Ordering::Relaxed);
+    fn search(picker: &mut Picker<Self>, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let d = &mut picker.choices;
+        d.cancel.store(true, Ordering::Relaxed);
+        picker.search = None;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = cancel.clone();
-        self.enter = false;
+        d.cancel = cancel.clone();
+        d.enter = false;
         let text = query.to_string();
-        self.stale = !text.is_empty();
+        d.stale = !text.is_empty();
+        picker.list.follow();
+        picker.list.input.update(cx, |input, cx| input.set_loading(d.stale, window, cx));
         if text.is_empty() {
-            self.items.clear();
-            return Task::ready(());
+            picker.list.replace(vec![], Change::Reset(None));
+            return;
         }
-        let accept = self.accept;
-        cx.spawn_in(window, async move |list, cx| {
+        let accept = d.accept;
+        picker.search = Some(cx.spawn_in(window, async move |list, cx| {
             let bg = cx.background_executor().clone();
             let all = sources::all(&crate::settings::load());
             let mut search = engine::Search::new(all.clone(), text.clone(), LIMIT, cancel.clone(), bg.clone());
@@ -155,50 +219,50 @@ impl ListDelegate for Items {
                     continue;
                 }
                 let (all, text, answers) = (all.clone(), text.clone(), search.answers.clone());
-                let (items, sure) = bg
+                let (outcome, sure) = bg
                     .spawn(async move {
-                        let items = best(&text, &answers, &all, accept);
-                        let sure = engine::sure(&text, &items);
-                        (items, sure)
+                        let outcome = best(&text, &answers, &all, accept);
+                        let sure = engine::sure(&text, &outcome.items);
+                        (outcome, sure)
                     })
                     .await;
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                if items.is_empty() && !p.done {
+                if outcome.items.is_empty() && !p.done {
                     continue; // keep the rows until there are others
                 }
-                let _ = list.update_in(cx, |list, window, cx| {
-                    Self::show(list, items, window, cx);
-                    let d = list.delegate_mut();
+                let _ = list.update_in(cx, |picker, window, cx| {
+                    let d = &mut picker.choices;
+                    let change = if std::mem::take(&mut d.stale) { Change::Reset(None) } else { Change::Refresh };
+                    picker.list.results(outcome.items, &outcome.errors, change);
+                    if p.done {
+                        picker.list.input.update(cx, |input, cx| input.set_loading(false, window, cx));
+                    }
+                    cx.notify();
                     if (p.done || sure) && std::mem::take(&mut d.enter) {
-                        d.pick(0, window, cx);
+                        if let Some(item) = picker.list.current() {
+                            d.pick(item, window, cx);
+                        }
                     }
                 });
             }
-        })
+        }));
     }
 
-    fn render_item(&mut self, ix: IndexPath, _: &mut Window, cx: &mut Context<ListState<Self>>) -> Option<ListItem> {
-        let item = self.items.get(ix.row)?;
-        let row = h_flex().w_full().child(self.views.get(item.kind).row(item, cx));
-        Some(ListItem::new(ix.row).h(px(48.)).rounded(cx.theme().radius).child(row))
+    fn row(&self, item: &Item, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement {
+        row.child(h_flex().w_full().child(self.views.get(item.kind).row(item, cx))).into_any_element()
     }
 
-    fn render_empty(&mut self, _: &mut Window, _: &mut Context<ListState<Self>>) -> impl IntoElement {
-        div()
+    fn selected(&mut self) {
+        self.enter = false;
     }
 
-    fn set_selected_index(&mut self, ix: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
-        self.selected = ix.map(|i| i.row);
-    }
-
-    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
-        match self.selected {
-            // The top row, but of the query before: wait for this one's.
-            Some(0) | None if self.stale => self.enter = true,
-            Some(i) => self.pick(i, window, cx),
-            None => {}
+    fn confirm(&mut self, list: &List<Item>, window: &mut Window, cx: &mut App) {
+        if self.stale && !list.moved() {
+            self.enter = true;
+        } else if let Some(item) = list.current() {
+            self.pick(item, window, cx);
         }
     }
 }
@@ -225,60 +289,41 @@ pub fn pick_program(window: &mut Window, cx: &mut App, done: impl Fn(String, &mu
             });
         })
     };
-    open(Programs { shown: all.clone(), all, selected: None, done }, "Search running programs", Some(Rc::new(browse)), window, cx);
+    open(Programs { done }, all, "Search running programs", Some(Rc::new(browse)), window, cx);
 }
 
 struct Programs {
-    all: Vec<String>,
-    shown: Vec<String>,
-    selected: Option<usize>,
     done: Done<String>,
 }
 
-impl ListDelegate for Programs {
-    type Item = ListItem;
+impl Choices for Programs {
+    type Row = String;
 
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.shown.len()
+    fn id(name: &String) -> &String {
+        name
     }
 
-    fn perform_search(&mut self, query: &str, window: &mut Window, cx: &mut Context<ListState<Self>>) -> Task<()> {
+    fn search(picker: &mut Picker<Self>, query: &str, _: &mut Window, _: &mut Context<Picker<Self>>) {
         let q = query.to_lowercase();
-        self.shown = self.all.iter().filter(|p| p.to_lowercase().contains(&q)).cloned().collect();
-        // The list moves the selection itself right after this, by the rows
-        // it had before; put it on the first match once that's done.
-        let first = (!self.shown.is_empty()).then(IndexPath::default);
-        cx.spawn_in(window, async move |list, cx| {
-            let _ = list.update_in(cx, |list, window, cx| {
-                list.set_selected_index(first, window, cx);
-                cx.notify();
-            });
-        })
+        let indices = picker.list.all().iter().enumerate().filter_map(|(i, name)| name.to_lowercase().contains(&q).then_some(i)).collect();
+        picker.list.arrange(indices, Change::Reset(None));
     }
 
-    fn render_item(&mut self, ix: IndexPath, _: &mut Window, cx: &mut Context<ListState<Self>>) -> Option<ListItem> {
-        let name = self.shown.get(ix.row)?.clone();
-        let row = h_flex()
+    fn row(&self, name: &String, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement {
+        let content = h_flex()
             .w_full()
             .gap_3()
             .items_center()
             .text_sm()
             .child(icon("app-window").size(px(16.)).text_color(cx.theme().muted_foreground))
-            .child(div().flex_1().min_w_0().truncate().child(name));
-        Some(ListItem::new(ix.row).h(px(36.)).rounded(cx.theme().radius).child(row))
+            .child(div().flex_1().min_w_0().truncate().child(name.clone()));
+        row.h(px(36.)).child(content).into_any_element()
     }
 
-    fn render_empty(&mut self, _: &mut Window, _: &mut Context<ListState<Self>>) -> impl IntoElement {
-        div()
-    }
-
-    fn set_selected_index(&mut self, ix: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
-        self.selected = ix.map(|i| i.row);
-    }
-
-    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
-        let Some(name) = self.selected.and_then(|i| self.shown.get(i)) else { return };
-        finish(name.clone(), &self.done, window, cx);
+    fn confirm(&mut self, list: &List<String>, window: &mut Window, cx: &mut App) {
+        if let Some(name) = list.current() {
+            finish(name.clone(), &self.done, window, cx);
+        }
     }
 }
 
@@ -321,20 +366,26 @@ fn window_owners() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{keep_selected, programs};
+    use super::{programs, views, Choices, Items, Rc};
+
+    #[test]
+    fn moving_the_selection_cancels_enter_while_results_are_pending() {
+        let mut items = Items {
+            views: views::standard(),
+            accept: |_| true,
+            stale: true,
+            enter: true,
+            cancel: Default::default(),
+            done: Rc::new(|_, _, _| unreachable!()),
+        };
+        items.selected();
+        assert!(!items.enter);
+        assert!(items.stale);
+    }
 
     #[test]
     fn programs_are_offered_once() {
         let exes = ["chrome.exe", "Zed.exe", "pid 4", "drawer.exe", "Chrome.exe", "AfterFX.exe"].map(String::from).to_vec();
         assert_eq!(programs(exes), ["AfterFX.exe", "chrome.exe", "Zed.exe"]);
-    }
-
-    #[test]
-    fn selection_follows_only_a_moved_to_item() {
-        assert_eq!(keep_selected(&["a", "b"], Some(0), &["c", "a"]), Some(0));
-        assert_eq!(keep_selected(&["a", "b"], Some(1), &["c", "a", "b"]), Some(2));
-        assert_eq!(keep_selected(&["a", "b"], Some(1), &["c"]), Some(0));
-        assert_eq!(keep_selected(&["a"], Some(0), &[]), None);
-        assert_eq!(keep_selected(&[], None, &["a"]), Some(0));
     }
 }

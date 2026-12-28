@@ -9,18 +9,18 @@
 //! the clipboard and the keyboard.
 
 use super::mic::{self, Mic};
-use super::store::{self, Entry, State, Store};
-use super::{engine, wav, worker};
+use super::store::{self, Dictations, Entry, State, Store};
+use super::{engine, wav, HISTORY};
 use crate::actions::{self, Ctx};
-use crate::base::{notices::{Button, Problem}, redact};
-use crate::collections::{self, Refusal};
+use crate::base::{messages::WM_DICTATION, notices::{Button, Problem}, redact};
+use crate::collections::{self, Policy as _, Refusal};
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, Target, To, Why};
 use crate::core::steps;
 use crate::core::text::{Cancel, Change, Stage, StepContext, TextStep};
 use crate::settings::{self, Settings};
 use crate::ui::{self, Kind};
-use crate::{cleanup, log, WM_DICTATION};
+use crate::{cleanup, log};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -85,7 +85,16 @@ struct Live {
 /// A text on its way out.
 enum Out {
     Paste(Heard),
-    Copy(String, Baseline),
+    Copy(Picked),
+}
+
+/// A text the user picked in the window.
+pub struct Picked {
+    pub text: String,
+    /// The dictation history has it.
+    pub saved: bool,
+    /// The user's last copy as they asked.
+    pub since: Baseline,
 }
 
 /// What became of a recording: the text, for the window it was meant for.
@@ -106,7 +115,7 @@ enum Event {
     Step(&'static str),
     Finished(Result<Heard, (Problem, Kind)>),
     /// For the clipboard: the window asked.
-    Copy(String, Baseline),
+    Copy(Picked),
     /// What the window asked for failed.
     Failed(String),
 }
@@ -145,9 +154,9 @@ pub fn listen(tray: HWND) {
 }
 
 /// From the store's thread: puts a text on the clipboard as soon as no job
-/// is using it. `since`: when the user asked.
-pub fn copy(text: String, since: Baseline) {
-    post(Event::Copy(text, since));
+/// is using it.
+pub fn copy(picked: Picked) {
+    post(Event::Copy(picked));
 }
 
 pub fn say(error: &str) {
@@ -356,7 +365,7 @@ pub fn on_events(hwnd: HWND) -> bool {
                     show_status();
                 }
             }
-            Event::Copy(text, since) => OUT.with_borrow_mut(|o| o.push_back(Out::Copy(text, since))),
+            Event::Copy(picked) => OUT.with_borrow_mut(|o| o.push_back(Out::Copy(picked))),
             Event::Failed(e) => {
                 ui::notify(&e, Kind::Error);
                 settle(hwnd);
@@ -392,7 +401,7 @@ pub fn job_ended(hwnd: HWND) {
 pub fn deliver(hwnd: HWND) {
     while let Some(out) = OUT.with_borrow_mut(VecDeque::pop_front) {
         let said = match out {
-            Out::Copy(text, since) => copy_out(hwnd, text, since),
+            Out::Copy(picked) => copy_out(hwnd, picked),
             Out::Paste(heard) => Some(paste(hwnd, heard)),
         };
         if let Some((text, kind)) = said {
@@ -404,14 +413,17 @@ pub fn deliver(hwnd: HWND) {
     }
 }
 
-fn request(text: String, to: To, since: Baseline) -> Request {
-    Request { what: "Dictation", content: Content::plain(text, Origin::Dictation), to, since, history: Record::History }
+/// `saved`: this text is in the dictation history. Then it's there, and not in
+/// the clipboard's as well. If it couldn't be saved, that has the only one.
+fn request(text: String, saved: bool, to: To, since: Baseline) -> Request {
+    let history = if saved { Record::Kept } else { Record::History };
+    Request { what: "Dictation", content: Content::plain(text, Origin::Dictation), to, since, history }
 }
 
 /// What the user picked in the window. Returns what to say, if it isn't on the
 /// clipboard now.
-fn copy_out(hwnd: HWND, text: String, since: Baseline) -> Option<(Problem, Kind)> {
-    let outcome = delivery::deliver(hwnd, request(text, To::Pick, since));
+fn copy_out(hwnd: HWND, Picked { text, saved, since }: Picked) -> Option<(Problem, Kind)> {
+    let outcome = delivery::deliver(hwnd, request(text, saved, To::Pick, since));
     (outcome != Outcome::Copied(Why::CopyRequested)).then(|| outcome.notice(""))
 }
 
@@ -419,7 +431,7 @@ fn copy_out(hwnd: HWND, text: String, since: Baseline) -> Option<(Problem, Kind)
 fn paste(hwnd: HWND, h: Heard) -> (Problem, Kind) {
     let done = format!("Dictated\n{}", h.text.split_whitespace().take(60).collect::<Vec<_>>().join(" "));
     log!("dictation: {} characters, {}", h.text.chars().count(), if h.saved { "saved" } else { "not saved" });
-    let outcome = delivery::deliver(hwnd, request(h.text, To::Replace(h.target), h.since));
+    let outcome = delivery::deliver(hwnd, request(h.text, h.saved, To::Replace(h.target), h.since));
     let as_asked = matches!(outcome, Outcome::Pasted { .. });
     let (went, kind) = outcome.notice(done);
     let Some(note) = h.note else { return (went, kind) };
@@ -483,7 +495,7 @@ fn not_kept(why: &Refusal) {
     static TOLD: AtomicBool = AtomicBool::new(false);
     log!("dictation: could not save recording or history: {why:?}");
     if matches!(why, Refusal::Lost) && !TOLD.swap(true, Ordering::Relaxed) {
-        say(&store::about(why));
+        say(&Dictations::says(why));
     }
 }
 
@@ -493,7 +505,7 @@ type Edit = Box<dyn FnOnce(&mut Entry) + Send>;
 /// no entry, or not any more.
 fn save(id: Option<&str>, f: Edit) -> bool {
     let Some(id) = id.map(str::to_string) else { return false };
-    match worker().and_then(|w| w.change(move |s| s.update(&id, f)).wait().whole()) {
+    match HISTORY.worker().and_then(|w| w.change(move |s| s.update(&id, f)).wait().whole()) {
         Ok(()) => true,
         Err(Refusal::Missing) => false,
         Err(why) => {
@@ -505,7 +517,7 @@ fn save(id: Option<&str>, f: Edit) -> bool {
 
 /// Writes the recording, then the list. Without them there's still the text.
 fn keep(samples: &[i16], app: String, keep: Option<usize>, state: State) -> Option<String> {
-    let kept = worker().and_then(|w| {
+    let kept = HISTORY.worker().and_then(|w| {
         let (id, dir) = w.read(|s| Ok((s.new_id(), s.dir().to_path_buf()))).wait().whole()?;
         wav::write(&store::recording(&dir, &id), samples).map_err(Refusal::File)?;
         let new = Entry::new(id.clone(), app, wav::ms(samples), state);
@@ -787,12 +799,129 @@ mod tests {
     #[test]
     fn picked_in_the_window_it_is_only_copied() {
         let since = Baseline::now();
-        assert_eq!(copy_out(TRAY, "um hi".into(), since), None);
+        let pick = |saved| copy_out(TRAY, Picked { text: "um hi".into(), saved, since });
+        assert_eq!(pick(false), None);
         assert_eq!((fake::text().as_deref(), fake::pressed(b'V' as u16)), (Some("um hi"), 0));
         assert!(clip::restored() != clip::seq()); // for the history, too
         fake::copies(OTHER, "newer");
-        assert!(copy_out(TRAY, "um hi".into(), since).is_some());
+        assert!(pick(true).is_some());
         assert_eq!(fake::text().as_deref(), Some("newer"));
+    }
+
+    // Once in the histories: as a dictation if that's saved, else as a copy.
+
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type Copies = crate::clipboard::store::Store;
+
+    /// Both lists, in folders of the test's.
+    fn histories(name: &str) -> (Temp, Copies, Store) {
+        let t = Temp(std::env::temp_dir().join(format!("drawer-test-once-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&t.0);
+        let copies = Copies::open(t.0.join("clipboard"), crate::clipboard::store::Copies).unwrap();
+        let dictations = Store::open(t.0.join("dictation"), Dictations).unwrap();
+        (t, copies, dictations)
+    }
+
+    /// What the clipboard history has once it noticed what's there now, which
+    /// `OTHER` put there if Drawer didn't.
+    fn noticed(copies: &mut Copies) -> Vec<(String, Origin)> {
+        crate::clipboard::notice(copies, "Zed");
+        copies.entries().iter().map(|e| (e.content.text().unwrap().unwrap().into_owned(), e.content.origin.clone())).collect()
+    }
+
+    fn zed(text: &str) -> (String, Origin) {
+        (text.into(), Origin::App("Zed".into()))
+    }
+
+    fn unsaved(text: &str) -> (String, Origin) {
+        (text.into(), Origin::Dictation)
+    }
+
+    #[test]
+    fn a_saved_dictation_is_no_copy_and_one_that_was_not_is() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let steps: [(fn() -> Option<TextStep>, &str); 3] = [(|| Some(cleans_to("Hi.")), "Hi."), (|| Some(cut_off()), "um hi"), (|| None, "um hi")];
+        for (n, (step, text)) in steps.into_iter().enumerate() {
+            for saved in [true, false] {
+                let (t, mut copies, mut dictations) = histories(&format!("pasted-{n}-{saved}"));
+                // The user copied the same before, and that stays as it is.
+                fake::copies(OTHER, text);
+                assert_eq!(noticed(&mut copies), [zed(text)]);
+                let before = copies.entries().to_vec();
+                let id = dictations.new_id();
+                dictations.recorded(Entry::new(id.clone(), "Zed".into(), 1, State::Working), None).outcome.whole().unwrap();
+                let list = t.0.join("dictation").join("history.jsonl");
+                let held = (!saved).then(|| std::fs::File::options().read(true).share_mode(1).open(list).unwrap());
+                let dictations = RefCell::new(dictations);
+                let save = |f| dictations.borrow_mut().update(&id, f).outcome.whole().is_ok();
+                let r = transcribe(save, || Ok("um hi".into()), step().as_ref(), |_| {}).unwrap();
+                assert_eq!((r.text.as_str(), r.saved), (text, saved));
+                paste(TRAY, Heard { text: r.text, saved: r.saved, target: THERE, since: Baseline::now(), note: None });
+                assert_eq!(fake::text().as_deref(), Some(text));
+                assert_eq!(noticed(&mut copies), [if saved { zed(text) } else { unsaved(text) }]);
+                assert_eq!(copies.entries() == before, saved);
+                drop(held);
+            }
+        }
+    }
+
+    #[test]
+    fn a_recording_that_could_not_be_saved_leaves_its_text_as_a_copy() {
+        let (_t, mut copies, _) = histories("no-entry");
+        let r = refine(|f| save(None, f), "um hi".into(), Some(&cleans_to("Hi.")), |_| {});
+        paste(TRAY, Heard { text: r.text, saved: r.saved, target: THERE, since: Baseline::now(), note: None });
+        assert_eq!(noticed(&mut copies), [unsaved("Hi.")]);
+    }
+
+    /// It goes by who put it there, never by what it says.
+    #[test]
+    fn the_same_text_copied_in_another_program_is_a_copy() {
+        let (_t, mut copies, _) = histories("same-text");
+        dictate("um hi", None, Baseline::now());
+        assert_eq!(noticed(&mut copies), []);
+        fake::copies(OTHER, "um hi");
+        assert_eq!(noticed(&mut copies), [zed("um hi")]);
+        // Also right before it: what's there as the history looks is ours.
+        fake::copies(OTHER, "other");
+        dictate("um hi", None, Baseline::now());
+        assert_eq!(noticed(&mut copies), [zed("um hi")]);
+        // Put back after a paste, the user's copy is theirs again.
+        let since = Baseline::now();
+        fake::copies(OTHER, "newer");
+        dictate("um hi", None, since);
+        assert_eq!(noticed(&mut copies)[0].0, "newer");
+    }
+
+    #[test]
+    fn picked_or_held_it_is_decided_as_it_was_saved() {
+        for saved in [true, false] {
+            let (_t, mut copies, _) = histories(&format!("picked-{saved}"));
+            let expected = |text| if saved { vec![] } else { vec![unsaved(text)] };
+            let pick = |text: &str, since| copy_out(TRAY, Picked { text: text.into(), saved, since });
+            assert_eq!(pick("one", Baseline::now()), None);
+            assert_eq!(noticed(&mut copies), expected("one"));
+            copies.clear().outcome.whole().unwrap();
+
+            // Each had to wait for its button, a pasted one for another window.
+            let since = Baseline::now();
+            fake::copies(OTHER, "newer");
+            let (picked, _) = pick("two", since).unwrap();
+            fake::set_front(OTHER);
+            let (pasted, _) = paste(TRAY, Heard { text: "three".into(), saved, target: THERE, since, note: None });
+            for (notice, text) in [(picked, "two"), (pasted, "three")] {
+                let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
+                held::copy(TRAY, id, Baseline::now()).unwrap();
+                assert_eq!(fake::text().as_deref(), Some(text));
+                assert_eq!(noticed(&mut copies), expected(text));
+                copies.clear().outcome.whole().unwrap();
+            }
+        }
     }
 
     /// Old text is only replaced by new text that's final.

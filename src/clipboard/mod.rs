@@ -13,10 +13,11 @@ pub mod store;
 pub mod window;
 
 use crate::actions::Ctx;
+use crate::clip::Made;
 pub use crate::base::messages::ClipboardVerb as Do;
-use crate::base::messages::{to_tray, to_window, Mode, ToTray, ToWindow};
+use crate::base::messages::{changed, to_tray, List, Mode, Request, ToTray, MAX_WAITING, WM_CLIPBOARD_ASKED};
 use crate::base::notices::{Kind as Toast, Problem};
-use crate::collections::{self, is_id, Change, Outcome, Policy as _, Refusal, Reply, Worker};
+use crate::collections::{is_id, Change, Outcome, Owned, Policy as _, Refusal, Reply};
 use crate::core::content::{web_address, Body, Content, Origin};
 use crate::core::delivery::{self, deliver, Baseline, Record, To, Why};
 use crate::core::formats::Formats;
@@ -26,101 +27,101 @@ use crate::platform::wait::{background, receive};
 use crate::saved_texts::SavedText;
 use crate::{settings, spotlight, ui};
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use store::{Copied, Copies, Edit, Store};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Starts the search window's process showing the clipboard history.
 pub const SHOW: &str = "--show-clipboard";
-/// How many requests may wait for their turn.
-const MAX_WAITING: usize = 64;
 
 // One owner serializes capture and user edits; the tray never holds a store
 // lock or does disk work inside a synchronous window message.
-static WORKER: OnceLock<Worker<Copies>> = OnceLock::new();
-static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
-/// What didn't work of what the worker was asked for, to show on the tray's
+static HISTORY: Owned<Copies> = Owned::new();
+static REQUESTS: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// What didn't work of what the history was asked for, to show on the tray's
 /// thread: toasts are its own.
 static PROBLEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Waits until it's open. If it can't be, what's asked of it later says why.
 fn open_store() -> Result<(), Refusal> {
-    let changed = || {
-        to_window(&ToWindow::ClipboardChanged); // it may not be running
-    };
-    let (worker, opened) = Worker::start(store::dir(), Copies, changed)?;
-    WORKER.set(worker).map_err(|_| "Clipboard history already started.")?;
-    opened.wait().whole()
+    HISTORY.open(store::dir(), Copies, || changed(List::Clipboard))?.wait().whole()
 }
 
-fn worker() -> Result<&'static Worker<Copies>, Refusal> {
-    WORKER.get().ok_or("Clipboard history isn't available.".into())
+/// Where a copy came from. `ours`: as what Drawer put it there, if it did.
+fn origin(ours: Option<Record>, app: impl FnOnce() -> String) -> Origin {
+    match ours {
+        Some(Record::Made(Made::Screen)) => Origin::Screen,
+        Some(Record::Made(Made::Dictation)) => Origin::Dictation,
+        Some(Record::Made(Made::Cleaned)) => Origin::Cleaned,
+        Some(Record::History | Record::Kept | Record::Private) => store::DRAWER.into(),
+        None => app().into(),
+    }
 }
 
 /// Puts a copy in the history. For the thread that watches the clipboard.
-fn record(new: Copied, app: String) -> Result<(), Refusal> {
+fn record(new: Copied, ours: Option<Record>, app: impl FnOnce() -> String) -> Result<(), Refusal> {
+    let from = origin(ours, app);
     // The limit once it's its turn: an import before it may have raised it.
-    let add = |s: &mut Store| s.copied(new, app, settings::get().clipboard_limit());
-    worker()?.change(add).wait().whole()
+    let add = |s: &mut Store| s.copied(new, from, settings::get().clipboard_limit());
+    HISTORY.worker()?.change(add).wait().whole()
+}
+
+/// What the thread that watches the clipboard does with what's on it now, which
+/// `app` put there if Drawer didn't.
+#[cfg(test)]
+pub(crate) fn notice(s: &mut Store, app: &str) {
+    if let Some((new, ours)) = capture::to_keep(crate::platform::fake::TRAY) {
+        s.copied(new, origin(ours, || app.into()), None).outcome.whole().unwrap();
+    }
 }
 
 /// The tray can keep servicing messages while the store commits.
 fn wait<T>(reply: Reply<T>) -> Result<T, String> {
     let outcome = receive(reply.into_receiver()).unwrap_or(Outcome::Refused(Refusal::Stopped));
-    outcome.whole().map_err(said)
-}
-
-fn said(why: Refusal) -> String {
-    why.about(&Copies::NAMES)
+    outcome.whole().map_err(|why| Copies::says(&why))
 }
 
 fn look<T: Send + 'static>(f: impl FnOnce(&Store) -> Result<T, Refusal> + Send + 'static) -> Result<T, String> {
-    wait(worker().map_err(said)?.read(f))
+    wait(HISTORY.worker().map_err(|why| Copies::says(&why))?.read(f))
 }
 
 fn change<T: Send + 'static>(f: impl FnOnce(&mut Store) -> Change<T> + Send + 'static) -> Result<T, String> {
-    wait(worker().map_err(said)?.change(f))
+    wait(HISTORY.worker().map_err(|why| Copies::says(&why))?.change(f))
 }
 
-/// Something to do with an entry, by id.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Request {
-    pub what: Do,
-    id: String,
-    /// The user's last copy as they asked. It may wait for a job.
+/// A request that uses the clipboard, until no other job does.
+pub struct Waiting {
+    pub request: Request<Do>,
+    /// The user's last copy as they asked.
     since: Baseline,
 }
 
 /// Acceptance only. A committed edit triggers a refresh; errors are shown by the tray.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Clipboard { what, id: id.into() }).or_refused("That didn't work; the copy may be gone already.")
+    to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work; the copy may be gone already.")
 }
 
 /// The synchronous message only queues a request: a change goes to the worker,
 /// and what uses the clipboard waits for its turn here. Each entry is looked up
 /// in the list then, before anything is read or changed.
-pub fn asked(tray: HWND, what: Do, id: String) -> bool {
-    let edit = match what {
+pub fn asked(tray: HWND, request: Request<Do>) -> bool {
+    let edit = match request.what {
         Do::Pin => Edit::Pin,
         Do::Unpin => Edit::Unpin,
         Do::Remove => Edit::Remove,
         Do::Clear => Edit::Clear,
         _ => {
             // Saved items are in the settings, not in the history.
-            let without = matches!(what, Do::CopySaved | Do::StepSaved(_) | Do::CopyUrl);
-            return valid(&what, &id, &settings::get().saved_texts) && (without || WORKER.get().is_some()) && queue(tray, Request { what, id, since: Baseline::now() });
+            let without = matches!(request.what, Do::CopySaved | Do::CopySavedLink(_) | Do::StepSaved(_) | Do::CopyUrl);
+            return valid(&request, &settings::get().saved_texts) && (without || HISTORY.worker().is_ok()) && queue(tray, Waiting { request, since: Baseline::now() });
         }
     };
     let tray = tray as usize;
-    let done = move |outcome: Outcome<()>| {
-        if let Some(why) = outcome.problem() {
-            crate::log!("clipboard: {what:?} failed: {why:?}");
-            PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()).push(why.about(&Copies::NAMES));
-            wake(tray as HWND);
-        }
-    };
-    WORKER.get().is_some_and(|w| w.ask(collections::Request { what: edit, id }, done).is_ok())
+    HISTORY.asked(Request { what: edit, id: request.id }, move |why| {
+        PROBLEMS.lock().unwrap_or_else(|p| p.into_inner()).push(why);
+        wake(tray as HWND);
+    })
 }
 
 /// In the tray, whatever else it's doing.
@@ -130,15 +131,15 @@ pub fn show_problems() {
 }
 
 fn wake(tray: HWND) -> bool {
-    unsafe { PostMessageW(tray, crate::WM_CLIPBOARD_ASKED, 0, 0) != 0 }
+    unsafe { PostMessageW(tray, WM_CLIPBOARD_ASKED, 0, 0) != 0 }
 }
 
-/// Of what waits here. The worker checks what it's asked for itself.
-fn valid(what: &Do, id: &str, saved: &[SavedText]) -> bool {
+/// Of what waits here. The history checks what it's asked for itself.
+fn valid(Request { what, id }: &Request<Do>, saved: &[SavedText]) -> bool {
     let is_saved = || crate::saved_texts::find(saved, id).is_some();
     match what {
         Do::ImportCopyq => id.is_empty(),
-        Do::CopySaved => is_saved(),
+        Do::CopySaved | Do::CopySavedLink(_) => is_saved(), // `run` says if it changed
         Do::CopyUrl => web_address(id).is_some(),
         Do::Copy | Do::CopyPlain | Do::ReadImage => is_id(id),
         Do::Step(step) => step_of(step).is_ok() && is_id(id),
@@ -152,7 +153,7 @@ fn step_of(id: &str) -> Result<&'static TextStep, &'static str> {
     steps::for_kept().find(|s| s.meta.id == id).ok_or("There's no such command")
 }
 
-fn queue(tray: HWND, request: Request) -> bool {
+fn queue(tray: HWND, request: Waiting) -> bool {
     let mut queue = REQUESTS.lock().unwrap_or_else(|p| p.into_inner());
     if queue.len() >= MAX_WAITING || !wake(tray) {
         return false;
@@ -167,20 +168,21 @@ pub fn resume(hwnd: HWND) {
     }
 }
 
-pub fn next_request() -> Option<Request> {
+pub fn next_request() -> Option<Waiting> {
     REQUESTS.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
 }
 
 /// In the tray: does what was asked. Some of it uses the clipboard, so one at
 /// a time with the other jobs that do.
-pub fn run(hwnd: HWND, Request { what, id, since }: Request) -> Result<(), Problem> {
+pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting) -> Result<(), Problem> {
     let say = |stage: Stage| ui::progress(stage.says());
     let notice = match what {
         Do::ImportCopyq => return import_copyq().map_err(Into::into),
-        Do::Pin | Do::Unpin | Do::Remove | Do::Clear => return Err("That can't be done now.".into()), // the worker's
+        Do::Pin | Do::Unpin | Do::Remove | Do::Clear => return Err("That can't be done now.".into()), // the history does it
         Do::Copy | Do::CopyPlain | Do::ReadImage => copy(hwnd, what, id, since)?,
         Do::CopyUrl => copy_url(hwnd, &id, since)?,
         Do::CopySaved => Some(copy_saved(hwnd, &saved(&id)?, since)?),
+        Do::CopySavedLink(link) => Some(copy_saved(hwnd, crate::saved_texts::same_link(&settings::get().saved_texts, &id, link)?, since)?),
         Do::Step(step) => {
             let content = look(move |s| Ok(s.get(&id).ok_or("That copy is gone.")?.content.clone()))?;
             Some(step_on(hwnd, step_of(&step)?, content, false, since, &say)?)
@@ -318,6 +320,7 @@ mod tests {
     #[test]
     fn only_requests_about_our_ids() {
         let saved = [SavedText::plain("Address", "x")];
+        let valid = |what: &Do, id: &str, saved: &[SavedText]| valid(&Request { what: what.clone(), id: id.into() }, saved);
         for what in [Do::Copy, Do::CopyPlain, Do::ReadImage] {
             assert!(valid(&what, "1766400000000-3", &saved));
             for bad in ["", "Address", r"..\..\x", "1 1"] {
@@ -327,6 +330,8 @@ mod tests {
         assert!(valid(&Do::ImportCopyq, "", &saved) && !valid(&Do::ImportCopyq, "1-1", &saved));
         assert!(valid(&Do::CopySaved, "Address", &saved));
         assert!(!valid(&Do::CopySaved, "Gone", &saved) && !valid(&Do::CopySaved, "", &saved));
+        let link = Do::CopySavedLink(crate::base::messages::LinkMark::of("https://a.b"));
+        assert!(valid(&link, "Address", &saved) && !valid(&link, "Gone", &saved));
         assert!(valid(&Do::CopyUrl, "https://a.b/c", &saved));
         for bad in ["", "a.b", "steam://run/1", "file:///C:/x", "https://a.b\r\nmore"] {
             assert!(!valid(&Do::CopyUrl, bad, &saved), "{bad}");
@@ -338,7 +343,7 @@ mod tests {
         assert!(!valid(&Do::Step(steps::CLEAN.into()), "Address", &saved) && !valid(&Do::StepSaved(steps::CLEAN.into()), "1-1", &saved));
         // No history is open here: all of these need it.
         for (what, id) in [(Do::Clear, ""), (Do::Pin, "1-1"), (Do::Unpin, "1-1"), (Do::Remove, "1-1"), (Do::Copy, "1-1"), (Do::Step(steps::CLEAN.into()), "1-1"), (Do::ImportCopyq, "")] {
-            assert!(!asked(std::ptr::null_mut(), what, id.into()));
+            assert!(!asked(std::ptr::null_mut(), Request { what, id: id.into() }));
         }
     }
 
@@ -371,15 +376,43 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_edit_is_told_and_the_window_keeps_what_it_shows() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Temp(std::env::temp_dir().join(format!("drawer-test-clip-failed-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&t.0);
+        let (history, (tell, told)) = (Owned::new(), std::sync::mpsc::channel());
+        history.open(t.0.clone(), Copies, move || tell.send(()).unwrap()).unwrap().wait().whole().unwrap();
+        let w = history.worker().unwrap();
+        w.change(|s| s.copied(Copied::Text { text: "a".into(), html: None, rtf: None }, "Zed".into(), None)).wait().whole().unwrap();
+        told.recv().unwrap();
+        let before = store::read(&t.0).unwrap();
+        let ask = |what| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(history.asked(Request { what, id: before[0].id.clone() }, move |why| tx.send(why).unwrap()));
+            rx.recv().ok()
+        };
+        let held = std::fs::File::options().read(true).share_mode(1).open(t.0.join("history.jsonl")).unwrap();
+        for what in [Edit::Pin, Edit::Remove] {
+            assert!(ask(what).unwrap().starts_with("Could not save the clipboard history"));
+        }
+        w.read(|_| Ok(())).wait().whole().unwrap();
+        assert!(told.try_recv().is_err() && store::read(&t.0).unwrap() == before);
+        drop(held);
+        assert_eq!(ask(Edit::Pin), None);
+        told.recv().unwrap();
+        assert!(store::read(&t.0).unwrap()[0].pinned);
+    }
+
+    #[test]
     fn only_so_many_wait() {
         // Without a window, the messages go to this thread, which ends.
         let here = std::ptr::null_mut();
-        let copy = |id: &str| Request { what: Do::Copy, id: id.into(), since: Baseline::now() };
+        let copy = |id: &str| Waiting { request: Request { what: Do::Copy, id: id.into() }, since: Baseline::now() };
         for i in 0..MAX_WAITING {
             assert!(queue(here, copy(&i.to_string())));
         }
         assert!(!queue(here, copy("more")));
-        assert_eq!(next_request().unwrap().id, "0");
+        assert_eq!(next_request().unwrap().request.id, "0");
         assert!(queue(here, copy("more")));
         REQUESTS.lock().unwrap().clear();
     }

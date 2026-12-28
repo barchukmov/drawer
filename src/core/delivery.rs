@@ -13,13 +13,13 @@
 //! On the tray's thread, in a job that has the clipboard and the keyboard to
 //! itself (`exclusive` in main).
 
-use super::content::{Body, Content};
+use super::content::{Body, Content, Origin};
 use super::formats::Formats;
 use super::held;
 use crate::actions::Ctx;
 use crate::base::notices::{Button, HeldId, Kind, Problem};
 pub use crate::clip::{Baseline, Record};
-use crate::clip::{self, Loan, Refusal, Saved, Since, Written};
+use crate::clip::{self, Loan, Made, Refusal, Saved, Since, Written};
 use crate::platform::wait::{background, pump_for, pump_until};
 use crate::platform::window::in_front;
 use crate::settings::{self, Settings};
@@ -38,7 +38,19 @@ pub struct Request {
     pub content: Content,
     pub to: To,
     pub since: Baseline,
+    /// What becomes of it in the clipboard history. Decided here, once: it goes
+    /// with the result also if that's held and copied much later.
     pub history: Record,
+}
+
+/// For the history, what the content's origin is.
+fn recorded(history: Record, origin: &Origin) -> Record {
+    match (history, origin) {
+        (Record::History, Origin::Screen) => Record::Made(Made::Screen),
+        (Record::History, Origin::Dictation) => Record::Made(Made::Dictation),
+        (Record::History, Origin::Cleaned) => Record::Made(Made::Cleaned),
+        _ => history,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,8 +176,9 @@ fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
         Ok(f) => f,
         Err(e) => return Outcome::Failed(e.into()),
     };
+    let record = recorded(r.history, &r.content.origin);
     let (target, lcid, swap) = match r.to {
-        To::Copy | To::Pick => return copy(hwnd, r.what, formats, r.to == To::Pick, r.since, r.history),
+        To::Copy | To::Pick => return copy(hwnd, r.what, formats, r.to == To::Pick, r.since, record),
         To::Replace(t) => (t, None, false),
         To::Swap(t, lcid) => (t, Some(lcid), true),
     };
@@ -181,7 +194,7 @@ fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
         // Without a newer copy the text is there to stay, and nothing is owed.
         paste(hwnd, window, &text, lcid, (!swap).then_some(r.since), cfg, &mut loan)
     };
-    let outcome = settle(hwnd, r.what, formats, r.history, landed, loan, swap, r.since);
+    let outcome = settle(hwnd, r.what, formats, record, landed, loan, swap, r.since);
     log!("{}: {} characters, {}", r.what, text.chars().count(), logged(&outcome));
     outcome
 }
@@ -474,6 +487,31 @@ mod tests {
             assert_eq!((fake::text().as_deref(), fake::on_clipboard().len()), (Some("newer"), 2));
             held_is_result(outcome, Why::NewerCopy);
         }
+    }
+
+    /// It says so also after it was held.
+    #[test]
+    fn the_history_hears_what_a_result_is() {
+        let run = |origin, history| {
+            let since = Baseline::now();
+            let request = |to| Request { content: Content::plain("result".into(), Clone::clone(&origin)), history, ..request(to, since) };
+            deliver(TRAY, request(To::Copy));
+            let copied = clip::written();
+            mine("newer");
+            assert_eq!(clip::written(), None);
+            let Outcome::Held(id, _) = deliver(TRAY, request(To::Copy)) else { panic!() };
+            assert_eq!(clip::written(), None);
+            held::copy(TRAY, id, Baseline::now()).unwrap();
+            assert_eq!(clip::written(), copied);
+            copied.unwrap()
+        };
+        for (origin, made) in [(Origin::Screen, Made::Screen), (Origin::Dictation, Made::Dictation), (Origin::Cleaned, Made::Cleaned)] {
+            assert_eq!(run(origin.clone(), Record::History), Record::Made(made));
+            for other in [Record::Kept, Record::Private] {
+                assert_eq!(run(origin.clone(), other), other);
+            }
+        }
+        assert_eq!(run(Origin::Unknown, Record::History), Record::History);
     }
 
     // What isn't a newer copy, and what is.

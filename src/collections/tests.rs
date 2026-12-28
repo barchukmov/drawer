@@ -3,6 +3,7 @@
 //! away.
 
 use super::*;
+use crate::base::messages::{Request, MAX_WAITING};
 use crate::base::storage::{cut, Step};
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -65,7 +66,7 @@ impl Handles for Notes {
             Do::Show if c.get(id).is_some() => Change::none(()),
             Do::Show => Change::refused(Refusal::Missing),
             Do::Remove => c.remove(id),
-            Do::Clear => c.clear(),
+            Do::Clear => c.clear().map(|_| ()),
         }
     }
 }
@@ -262,7 +263,7 @@ fn a_failed_save_changes_nothing() {
             failed(&|c| add_full(c, "b", Some(1)).map(|_| ())); // it would push `a` out
             failed(&|c| c.update(&a, |n| n.text = "x".into()));
             failed(&|c| c.remove(&a));
-            failed(&|c| c.clear());
+            failed(&|c| c.clear().map(|_| ()));
         }
         // The system's own no.
         let t = temp(&format!("held-{name}"));
@@ -382,7 +383,7 @@ fn a_file_in_use_keeps_its_entry_or_goes_later() {
     whole(&c, &["b", "a"]);
     // The rest of a clear is done and shown, and the user hears of it.
     let change = c.clear();
-    assert!(matches!(change, Change { outcome: Outcome::Partial((), Refusal::SomeInUse(1)), refresh: true }));
+    assert!(matches!(change, Change { outcome: Outcome::Partial(Cleared { gone: 1, kept: 0, busy: 0, in_use: 1 }, Refusal::SomeInUse(1)), refresh: true }));
     whole(&c, &["a"]);
     assert!(!names(&t.0).iter().any(|n| n.starts_with(&b)));
     // None of it is done: that's no change.
@@ -461,7 +462,7 @@ fn a_damaged_list_is_left_alone() {
             Some(n) => matches!(why, Refusal::Damaged(l) if *l == n),
             None => matches!(why, Refusal::List(_)), // not text
         };
-        for change in [c.remove(&a), c.clear(), c.update(&a, |_| panic!()), c.add(Note::new("1-1", ""), Some(1))] {
+        for change in [c.remove(&a), c.clear().map(|_| ()), c.update(&a, |_| panic!()), c.add(Note::new("1-1", ""), Some(1))] {
             assert!(change.refresh && change.outcome.problem().is_some_and(check), "{change:?}");
         }
         assert!(check(&c.reload().unwrap_err()) && check(&read::<Notes>(&t.0).unwrap_err()));
@@ -485,7 +486,7 @@ fn a_list_gone_meanwhile_is_not_begun_again() {
     fs::rename(list(&t.0), &moved).unwrap();
     let files = names(&t.0);
     for c in [&mut opened_before, &mut c, &mut opened_after] {
-        for change in [c.remove(&a), c.clear(), add_full(c, "new", Some(1)).map(|_| ())] {
+        for change in [c.remove(&a), c.clear().map(|_| ()), add_full(c, "new", Some(1)).map(|_| ())] {
             assert!(matches!(change, Change { outcome: Outcome::Refused(Refusal::Lost), refresh: true }));
         }
         assert!(matches!(c.reload(), Err(Refusal::Lost)));
@@ -649,7 +650,7 @@ fn only_a_known_limit_trims() {
     whole(&c, &["7", "0"]);
     assert_eq!(names(&t.0).len(), 1 + 2 * 2);
     // Clearing leaves it, removing doesn't.
-    c.clear().outcome.whole().unwrap();
+    assert_eq!(c.clear().outcome.whole().unwrap(), Cleared { gone: 1, kept: 1, ..Default::default() });
     whole(&c, &["0"]);
     c.remove(&ids[0]).outcome.whole().unwrap();
     whole(&c, &[]);
@@ -660,7 +661,7 @@ fn only_a_known_limit_trims() {
     c.update(&a, |n| n.busy = true).outcome.whole().unwrap();
     assert!(matches!(c.remove(&a).outcome, Outcome::Refused(Refusal::Busy)));
     add_full(&mut c, "b", Some(1)).outcome.whole().unwrap();
-    c.clear().outcome.whole().unwrap();
+    assert_eq!(c.clear().outcome.whole().unwrap(), Cleared { gone: 1, busy: 1, ..Default::default() });
     whole(&c, &["a"]);
 }
 
@@ -730,7 +731,7 @@ fn requests_are_checked_then_wait_their_turn() {
     ask(Do::Show, &id).unwrap();
     ask(Do::Remove, &id).unwrap();
     ask(Do::Show, &id).unwrap(); // gone by then
-    for _ in 3..worker::MAX_WAITING {
+    for _ in 3..MAX_WAITING {
         ask(Do::Clear, "").unwrap();
     }
     assert!(matches!(ask(Do::Clear, ""), Err(Refusal::Request)));
@@ -744,6 +745,151 @@ fn requests_are_checked_then_wait_their_turn() {
     assert_eq!(count(&w, &news), 1);
 }
 
+/// A window may have read the list as the crash left it, just before.
+#[test]
+fn what_opening_finished_is_told_once_and_first() {
+    let t = temp("recovered");
+    let left = |text: &str| {
+        let mut c = open(&t, Tapes);
+        let id = added(&mut c, text);
+        c.update(&id, |n| n.busy = true).outcome.whole().unwrap();
+    };
+    let start = || {
+        let (tell, told) = mpsc::channel();
+        let dir = t.0.clone();
+        // As a window would, it reads the list when it hears of it.
+        let changed = move || tell.send(read::<Tapes>(&dir).unwrap().unwrap()).unwrap();
+        let (w, opened) = Worker::start(t.0.clone(), Tapes, changed).unwrap();
+        (w, opened.wait().whole(), told)
+    };
+    left("a");
+    let (w, opened, told) = start();
+    opened.unwrap();
+    w.change(|c| add_full(c, "b", None)).wait().whole().unwrap();
+    drop(w);
+    let told: Vec<_> = told.iter().map(|all| all.iter().map(|n| (n.text.clone(), n.busy)).collect::<Vec<_>>()).collect();
+    assert_eq!(told, [vec![("a".to_string(), false)], vec![("b".into(), false), ("a".into(), false)]]);
+
+    // Nothing was cut off, though there's a list; or it isn't ours to say.
+    let (w, opened, told) = start();
+    opened.unwrap();
+    drop(w);
+    assert_eq!(told.iter().count(), 0);
+    left("c");
+    let other = open_beside(&t);
+    let (w, opened, told) = start();
+    opened.unwrap();
+    drop((w, other));
+    assert_eq!(told.iter().count(), 0);
+
+    // It couldn't be saved, so there's nothing new to read.
+    let held = hold(&list(&t.0));
+    let (w, opened, told) = start();
+    assert!(matches!(opened, Err(Refusal::Unavailable(_))));
+    drop((w, held));
+    assert_eq!(told.iter().count(), 0);
+}
+
+/// Another process that has the folder open, in the middle of something.
+fn open_beside(t: &Temp) -> File {
+    let lock = File::options().write(true).create(true).truncate(false).open(t.0.join("in-use.lock")).unwrap();
+    lock.lock_shared().unwrap();
+    lock
+}
+
+/// The one who asked hears first, then the windows, then comes what's next.
+#[test]
+fn notices_come_in_the_order_of_the_changes() {
+    let t = temp("notice-order");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (seen, dir) = (events.clone(), t.0.clone());
+    let changed = move || {
+        let all = read::<Notes>(&dir).unwrap().unwrap();
+        seen.lock().unwrap().push(format!("shows {}", all.iter().map(|n| n.text.as_str()).collect::<String>()));
+    };
+    let notes = Owned::new();
+    notes.open(t.0.clone(), Notes, changed).unwrap().wait().whole().unwrap();
+    let w = notes.worker().unwrap();
+    let (go, wait) = mpsc::channel::<()>();
+    let busy = w.read(move |_| wait.recv().map_err(|_| Refusal::Stopped));
+    let (seen, note) = (events.clone(), |id: &str| Note::new(id, &id[..1]));
+    let (a, b) = (note("1-1"), note("2-2"));
+    drop(w.change(|c| c.add(a, None)));
+    for (what, id) in [(Do::Remove, "9-9"), (Do::Remove, "1-1"), (Do::Show, "1-1")] {
+        let seen = seen.clone();
+        assert!(notes.asked(Request { what, id: id.into() }, move |why| seen.lock().unwrap().push(why)));
+    }
+    drop(w.change(|c| c.add(b, None)));
+    assert!(events.lock().unwrap().is_empty()); // it's only queued
+    go.send(()).unwrap();
+    busy.wait().whole().unwrap();
+    w.read(|_| Ok(())).wait().whole().unwrap();
+    assert_eq!(*events.lock().unwrap(), ["shows 1", "That note is gone.", "shows ", "That note is gone.", "shows 2"]);
+}
+
+#[test]
+fn a_failed_save_is_told_to_who_asked_and_to_no_window() {
+    let t = temp("unsaved");
+    let news = Arc::new(Mutex::new(0));
+    let (more, notes) = (news.clone(), Owned::new());
+    let ask = |what, id: &str| {
+        let (tx, rx) = mpsc::channel();
+        notes.asked(Request { what, id: id.into() }, move |why| tx.send(why).unwrap()).then(|| rx.recv().ok())
+    };
+    assert_eq!(ask(Do::Clear, ""), None); // it isn't open yet
+    assert!(notes.worker().is_err_and(|why| why.about(&Notes::NAMES) == "Drawer can't use the notes now."));
+    notes.open(t.0.clone(), Notes, move || *more.lock().unwrap() += 1).unwrap().wait().whole().unwrap();
+    assert!(notes.open(t.0.clone(), Notes, || panic!()).is_err());
+    let w = notes.worker().unwrap();
+    let id = w.change(|c| add_full(c, "a", None)).wait().whole().unwrap();
+    assert_eq!(count(w, &news), 1);
+
+    let held = hold(&list(&t.0));
+    assert!(ask(Do::Remove, &id).unwrap().unwrap().starts_with("Could not save the notes"));
+    assert!(matches!(w.change(|c| add_full(c, "b", None)).wait(), Outcome::Refused(Refusal::List(_))));
+    assert_eq!((count(w, &news), read::<Notes>(&t.0).unwrap().unwrap().len()), (0, 1));
+    drop(held);
+    // One that can't be read isn't an empty one, nor saved as one. What the
+    // windows show may be another, so they look, and find the same.
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = File::options().read(true).share_mode(0).open(list(&t.0)).unwrap();
+    assert!(ask(Do::Clear, "").unwrap().unwrap().starts_with("Could not read the notes"));
+    assert!(matches!(read::<Notes>(&t.0), Err(Refusal::List(_))));
+    assert_eq!(count(w, &news), 1);
+    drop(held);
+    assert_eq!(read::<Notes>(&t.0).unwrap().unwrap().len(), 1);
+    assert_eq!((ask(Do::Remove, &id), count(w, &news)), (Some(None), 1));
+}
+
+/// Only where a panic unwinds, as in tests. In a release build it ends the
+/// process, and who asked with it, so this says nothing about that.
+#[test]
+fn who_asked_hears_also_if_the_thread_ends() {
+    let t = temp("stopped");
+    let (w, news) = worker(&t);
+    let (go, wait) = mpsc::channel::<()>();
+    let broken = w.change(move |_| -> Change<()> {
+        let _ = wait.recv();
+        panic!("as a mistake in a feature would")
+    });
+    let (tx, rx) = mpsc::channel();
+    let ask = || {
+        let tx = tx.clone();
+        w.ask(Request { what: Do::Clear, id: String::new() }, move |o| tx.send(o).unwrap())
+    };
+    ask().unwrap();
+    let waiting = w.change(|c| c.clear());
+    go.send(()).unwrap();
+    assert!(matches!(broken.wait(), Outcome::Refused(Refusal::Stopped)));
+    assert!(matches!(waiting.wait(), Outcome::Refused(Refusal::Stopped)));
+    assert!(matches!(rx.recv().unwrap(), Outcome::Refused(Refusal::Stopped)));
+    // From then on nothing is accepted, so nobody waits to hear.
+    assert!((0..=MAX_WAITING).all(|_| matches!(ask(), Err(Refusal::Stopped))));
+    drop(tx);
+    assert!(rx.recv().is_err());
+    assert_eq!(*news.lock().unwrap(), 0);
+}
+
 #[test]
 fn a_collection_that_cannot_be_opened_says_so_each_time() {
     let t = temp("unavailable");
@@ -755,6 +901,8 @@ fn a_collection_that_cannot_be_opened_says_so_each_time() {
     fs::remove_file(list(&t.0)).unwrap(); // it's not begun again, either
     let refused = w.change(|c| add_full(c, "a", None)).wait().whole().unwrap_err();
     assert_eq!(refused.about(&Notes::NAMES), why);
+    // Nor does it pass for an empty one.
+    assert!(matches!(w.read(|c| Ok(c.entries().len())).wait(), Outcome::Refused(Refusal::Unavailable(_))));
     assert!(!list(&t.0).exists());
 }
 

@@ -4,13 +4,11 @@
 //! so that neither can hold up the other. The sound is the clock; without
 //! any, the wall clock is.
 
-use crate::platform::NtResumeProcess;
+use crate::platform::process::{HelperError, Job};
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Read};
-use std::os::windows::io::AsRawHandle as _;
-use std::os::windows::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,9 +18,8 @@ use windows_sys::Win32::Media::Audio::{
     waveOutClose, waveOutGetPosition, waveOutOpen, waveOutPause, waveOutPrepareHeader, waveOutReset, waveOutRestart, waveOutUnprepareHeader, waveOutWrite, CALLBACK_EVENT, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_DONE,
 };
 use windows_sys::Win32::Media::{MMTIME, MMTIME_0, TIME_SAMPLES};
-use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 
 /// More pictures a second than this are thinned out.
@@ -168,13 +165,13 @@ struct Shared {
     /// Set for anything the player's thread should look at.
     event: Handle,
     /// Has the ffmpegs, and whatever they start (Scoop's is only a shim).
-    job: Handle,
+    job: std::io::Result<Job>,
 }
 
 impl Shared {
     fn new(from: f64, length: f64) -> Shared {
         let event = Handle(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
-        let job = Handle(crate::platform::new_job());
+        let job = Job::new();
         Shared { stop: AtomicBool::new(false), clock: Mutex::new(Clock { at: from, since: None, paused: false, end: if length > 0. { length.max(from) } else { f64::INFINITY } }), event, job }
     }
 
@@ -211,7 +208,9 @@ impl Shared {
     }
 
     fn kill(&self) {
-        unsafe { TerminateJobObject(self.job.0, 1) };
+        if let Ok(job) = &self.job {
+            job.terminate();
+        }
     }
 }
 
@@ -284,19 +283,11 @@ impl Stream {
 
 /// In the job before it runs, or a shim could start the real one outside it.
 fn start(shared: &Shared, ffmpeg: &Path, args: Vec<OsString>) -> Result<Child, String> {
-    let mut run = Command::new(ffmpeg);
-    run.args(args).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = run.spawn().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
-    let h = child.as_raw_handle() as HANDLE;
-    if unsafe { AssignProcessToJobObject(shared.job.0, h) == 0 || NtResumeProcess(h) < 0 } {
-        let _ = child.kill();
-        return Err("Could not start ffmpeg".into());
-    }
-    // Stopped meanwhile: the drop didn't see this one.
-    if shared.stopped() {
-        shared.kill();
-    }
-    Ok(child)
+    let job = shared.job.as_ref().map_err(|e| format!("Could not start playing: {e}"))?;
+    job.spawn(Command::new(ffmpeg).args(args), &|| shared.stopped(), |_| {}).map_err(|e| match e {
+        HelperError::Failed(e) => format!("Could not start ffmpeg: {e}"),
+        _ => "Could not start ffmpeg".into(),
+    })
 }
 
 /// The last thing ffmpeg said, without which of its parts did.
@@ -533,7 +524,7 @@ fn wait(event: HANDLE, timer: HANDLE, time: Duration) {
 
 /// Plays until the end, or until it's stopped.
 fn run(shared: &Arc<Shared>, ffmpeg: &Path, file: &Path, source: &Source, from: f64, max: (u32, u32), on: &dyn Fn(Event)) -> Result<(), String> {
-    if shared.event.0.is_null() || shared.job.0.is_null() {
+    if shared.event.0.is_null() {
         return Err("Could not start playing".into());
     }
     let timer = Handle(unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) });

@@ -11,7 +11,7 @@ use super::bar::{self, Bar};
 use super::chrome::{HEIGHT, WIDTH};
 use super::control::{self, Mode};
 use super::convert::{self, Convert};
-use crate::base::messages::{to_tray, SendResult, ToTray, ToWindow};
+use crate::base::messages::{to_tray, List, SendResult, ToTray, ToWindow};
 use crate::clipboard::window::Clipboard;
 use crate::dictation::window::Dictation;
 use futures::StreamExt as _;
@@ -180,6 +180,15 @@ impl Shell {
         cx.notify();
     }
 
+    /// The tray changed a list. One that doesn't show is read when it does.
+    fn changed(&mut self, list: List, cx: &mut Context<Self>) {
+        match (list, self.mode) {
+            (List::Clipboard, Mode::Clipboard) => self.clip.update(cx, |c, cx| c.changed(cx)),
+            (List::Dictations, Mode::Dictation) => self.dictation.update(cx, |d, cx| d.changed(cx)),
+            _ => {}
+        }
+    }
+
     /// The window's size in this mode, for what it shows now.
     fn wanted(&self, cx: &App) -> (f32, f32) {
         match self.mode {
@@ -332,19 +341,11 @@ pub fn run(show: Option<Mode>) {
                 let Some((shell, handle)) = cx.update(|cx| cx.try_global::<Current>().and_then(|c| Some((c.0.upgrade()?, c.1)))) else { continue };
                 match request {
                     ToWindow::Settings(page) => cx.update(|cx| crate::settings_ui::open(page, cx)).await,
-                    ToWindow::ClipboardChanged => {
+                    ToWindow::Changed(list) => {
                         let _ = handle.update(cx, |_, window, cx| {
-                            if window.is_window_active() && shell.read(cx).mode == Mode::Clipboard {
-                                let clip = shell.read(cx).clip.clone();
-                                clip.update(cx, |c, cx| c.changed(cx));
-                            }
-                        });
-                    }
-                    ToWindow::DictationsChanged => {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            if window.is_window_active() && shell.read(cx).mode == Mode::Dictation {
-                                let dictation = shell.read(cx).dictation.clone();
-                                dictation.update(cx, |d, cx| d.changed(cx));
+                            // Else it's read when the window activates.
+                            if window.is_window_active() {
+                                shell.update(cx, |s, cx| s.changed(list, cx));
                             }
                         });
                     }

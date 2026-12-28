@@ -8,20 +8,19 @@ use crate::core::commands::{Act, After, Meta, Offer};
 use crate::core::refs::Place;
 use crate::core::registry;
 use crate::icons::{bundled, icon};
-use crate::spotlight::chrome::{self, LIST_PAD, PAGE};
-use crate::spotlight::keys::{self, key, Can, Row};
+use crate::spotlight::chrome;
+use crate::ui::list::{self, Change, List, Owner, Policy};
+use crate::spotlight::keys::{self, key, Asks, Can, Row};
 use crate::spotlight::views::{ago, key_hint};
 use crate::{actions, bindings};
 use futures::channel::oneshot;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _,
-    input::{InputEvent, InputState},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -186,6 +185,9 @@ pub static ROWS: [Row<Target>; 5] = [
     },
 ];
 
+/// All that's offered here but Play asks the tray.
+static ASKS: Asks = Asks::new();
+
 fn offers(t: &Target) -> Vec<Offer> {
     keys::offers(registry::shared(), &ROWS, t)
 }
@@ -193,7 +195,12 @@ fn offers(t: &Target) -> Vec<Offer> {
 /// What a button does, shown when the dictation was as it was. `now`: what's
 /// offered for that one, None if it's gone.
 fn chosen(now: Option<Vec<Offer>>, shown: &Offer) -> Result<Offer, Problem> {
-    keys::by_label(&now.ok_or("That dictation is gone.")?, shown)
+    let now = now.ok_or("That dictation is gone.")?;
+    // Play and Stop share a host action that toggles the current state.
+    if crate::core::commands::offered(&now, &shown.meta)?.label() != shown.label() {
+        return Err("Playback has changed.".into());
+    }
+    Ok(shown.clone())
 }
 
 fn when(e: &Entry) -> Option<SystemTime> {
@@ -240,12 +247,7 @@ fn play_now(file: Option<PathBuf>) -> Result<(), String> {
 }
 
 pub(crate) struct Dictation {
-    input: Entity<InputState>,
-    all: Rc<Vec<Entry>>,
-    shown: Vec<usize>,
-    /// The selected entry's id.
-    selected: Option<String>,
-    scroll: UniformListScrollHandle,
+    list: List<Entry, String>,
     error: Option<String>,
     /// What a small copy button last did (the entry's id, the command's), to
     /// show that it did.
@@ -256,26 +258,18 @@ pub(crate) struct Dictation {
     dictate_keys: Option<String>,
     /// Only the latest read counts, and only while this mode shows.
     _read: Option<Task<()>>,
-    _subs: Vec<Subscription>,
 }
 
 impl Dictation {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search what you dictated"));
-        let subs = vec![
-            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
-                if let InputEvent::Change = ev {
-                    this.selected = None;
-                    this.arrange(cx);
-                }
-            }),
-        ];
-        Dictation { input, all: Rc::default(), shown: Vec::new(), selected: None, scroll: UniformListScrollHandle::new(), error: None, copied: None, playing: None, dictate_keys: None, _read: None, _subs: subs }
+        let list = List::new(Policy::Stay, |e: &Entry| &e.id, "Search what you dictated", window, cx);
+        Self { list, copied: None, playing: None, dictate_keys: None, error: None, _read: None }
     }
 
     /// The window closed, or switched to another mode.
     pub(crate) fn closed(&mut self) {
         self._read = None;
+        self.list.close_menu();
         self.stop();
     }
 
@@ -283,13 +277,9 @@ impl Dictation {
     pub(crate) fn opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shortcuts = crate::spotlight::read_shortcuts();
         self.dictate_keys = bindings::of(&shortcuts, actions::DICTATE).map(|b| crate::settings::describe(b.hotkey));
-        self.input.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.focus(window, cx);
-        });
+        self.list.clear(window, cx);
         self.error = None;
         self.copied = None;
-        self.selected = None;
         // Here and now, so the first frame isn't an empty list.
         self.loaded(store::read(&store::dir()), cx);
     }
@@ -303,63 +293,24 @@ impl Dictation {
         }));
     }
 
-    fn loaded(&mut self, list: Result<Vec<Entry>, String>, cx: &mut Context<Self>) {
-        match list {
-            Ok(all) => {
-                // Where the selection was, before the list it's found in changes.
-                let was = self.at();
-                self.all = Rc::new(all);
-                if self.playing.as_ref().is_some_and(|(id, _)| !self.all.iter().any(|e| &e.id == id)) {
-                    self.stop();
-                }
-                self.place(was, cx);
+    fn loaded(&mut self, result: Result<Vec<Entry>, String>, cx: &mut Context<Self>) {
+        let query = self.list.query(cx);
+        let change = Change::Refresh;
+        if let Ok(all) = &result {
+            if self.playing.as_ref().is_some_and(|(id, _)| !all.iter().any(|e| &e.id == id)) {
+                self.stop();
             }
-            Err(e) => self.fail(e, cx),
+        } else {
+            crate::log!("dictation window: reading the history failed");
         }
-    }
-
-    fn arrange(&mut self, cx: &mut Context<Self>) {
-        let was = self.at();
-        self.place(was, cx);
-    }
-
-    /// Lists what matches. If the selection is gone (removed, filtered out),
-    /// selects the one now at its place `was`.
-    fn place(&mut self, was: Option<usize>, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value().to_string();
-        self.shown = matching(&self.all, &query);
-        let there = self.selected.as_ref().is_some_and(|id| self.shown.iter().any(|&i| &self.all[i].id == id));
-        if !there {
-            let ix = was.unwrap_or(0).min(self.shown.len().saturating_sub(1));
-            self.selected = self.shown.get(ix).map(|&i| self.all[i].id.clone());
-        }
-        self.scroll_to_selected();
+        self.list.read(result, change, |all| matching(all, &query));
         cx.notify();
     }
 
-    /// The selection's place in the list.
-    fn at(&self) -> Option<usize> {
-        let id = self.selected.as_ref()?;
-        self.shown.iter().position(|&i| self.all.get(i).is_some_and(|e| &e.id == id))
-    }
-
-    fn current(&self) -> Option<&Entry> {
-        let id = self.selected.as_ref()?;
-        self.all.iter().find(|e| &e.id == id)
-    }
-
-    fn scroll_to_selected(&self) {
-        if let Some(ix) = self.at() {
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-        }
-    }
-
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(&i) = self.shown.get(ix.min(self.shown.len().saturating_sub(1))) else { return };
-        self.selected = Some(self.all[i].id.clone());
-        self.error = None;
-        self.copied = None;
-        self.scroll_to_selected();
+    fn arrange(&mut self, change: Change, cx: &mut Context<Self>) {
+        let query = self.list.query(cx);
+        let all = self.list.all();
+        self.list.arrange(matching(all, &query), change);
         cx.notify();
     }
 
@@ -370,15 +321,15 @@ impl Dictation {
 
     /// A key, or a click that stands for one: does this to the selected entry.
     fn run(&mut self, command: &Meta, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.current().cloned() else { return };
+        let Some(e) = self.list.current().cloned() else { return };
         let target = self.target(e);
         self.perform(keys::by_key(&offers(&target), command), target, false, window, cx);
     }
 
     /// A button of this entry. `stays`: the window does, after a copy.
     fn press_tool(&mut self, id: &str, shown: &Offer, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |s, cx| s.focus(window, cx));
-        let Some(now) = self.all.iter().find(|e| e.id == id).cloned() else {
+        self.list.focus(window, cx);
+        let Some(now) = self.list.rows().find(id).cloned() else {
             return self.perform(chosen(None, shown), Target { entry: Entry::default(), playing: false }, stays, window, cx);
         };
         let target = self.target(now);
@@ -397,13 +348,13 @@ impl Dictation {
             Act::Switch(mode) => return crate::spotlight::shell::switch_to(mode, window, cx),
             Act::Work(work) => work,
         };
-        self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.list.focus(window, cx);
         if meta.id == REMOVE && target.playing {
             self.stop(); // the file can't go while it's being played
             cx.notify();
         }
         let session = crate::spotlight::session();
-        let done = keys::work(&meta, work);
+        let done = ASKS.work(&meta, work);
         cx.spawn(async move |this, cx| {
             let result = done.await;
             if !session.is_current() {
@@ -464,66 +415,19 @@ impl Dictation {
     }
 
     pub(crate) fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        let m = &ks.modifiers;
-        let typed = !self.input.read(cx).value().is_empty();
-        // In a query, Delete alone edits it.
-        let edits = typed && ks.key == "delete" && !m.modified();
-        let command = bindings::pressed(&ks.key, m.control, m.alt, m.shift, m.platform).and_then(|h| keys::pressed(Place::Dictation, h));
-        if let Some(command) = command.filter(|_| !edits) {
+        if self.menu_key(ks, window, cx) {
+            return;
+        }
+        let command = self.list.binding(Place::Dictation, ks, cx);
+        if let Some(command) = command {
             match command {
-                Ok(command) => self.run(&command.meta, window, cx),
+                Ok(command) => self.run(&command, window, cx),
                 Err(missing) => self.fail(missing.text, cx),
             }
             cx.stop_propagation();
             return;
         }
-        let at = self.at().unwrap_or(0);
-        match ks.key.as_str() {
-            "down" => self.select(at + 1, cx),
-            "up" => self.select(at.saturating_sub(1), cx),
-            "pagedown" => self.select(at + PAGE, cx),
-            "pageup" => self.select(at.saturating_sub(PAGE), cx),
-            // As in the bar: the first Esc clears, the next one closes.
-            "escape" if typed => self.input.update(cx, |s, cx| s.set_value("", window, cx)),
-            "escape" => hide(),
-            _ => return,
-        }
-        if ks.key == "escape" && typed {
-            self.arrange(cx); // set_value doesn't say it changed
-        }
-        cx.stop_propagation();
-    }
-
-    fn row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(e) = self.shown.get(ix).and_then(|&i| self.all.get(i)) else { return div().into_any_element() };
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let selected = self.selected.as_ref() == Some(&e.id);
-        let below = [e.app.clone(), when(e).map(ago).unwrap_or_default(), length(e.ms)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        let (name, own) = title(e);
-        let sign = if matches!(e.state, State::Failed(_)) { "triangle-alert" } else { "mic" };
-        let lead = div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.)).bg(theme.muted).child(icon(sign).size(px(16.)).text_color(muted));
-        chrome::row(selected, cx)
-            .id(ix)
-            .child(lead)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().text_sm().truncate().when(!own, |d| d.text_color(muted)).child(name))
-                    .child(div().text_xs().truncate().text_color(muted).child(below)),
-            )
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                this.select(ix, cx);
-                if ev.click_count() >= 2 {
-                    if let Some(copy) = keys::meta(COPY) {
-                        this.run(&copy, window, cx);
-                    }
-                } else {
-                    this.input.update(cx, |s, cx| s.focus(window, cx));
-                }
-            }))
-            .into_any_element()
+        self.navigate(&ks.key, window, cx);
     }
 
     /// A labelled text with its own copy button.
@@ -567,8 +471,10 @@ impl Dictation {
         body = body.child(column);
         let about = if best(e).is_empty() { length(e.ms) } else { format!("{} · {}", length(e.ms), words(best(e))) };
         // The texts have the copy buttons.
-        let tools: Vec<_> = offers.into_iter().filter(|o| ![COPY, COPY_RAW].contains(&o.meta.id.as_str())).map(|o| tool(&target, o, cx)).collect();
-        let tools = h_flex().gap_1().flex_shrink_0().children(tools);
+        let tools = list::toolbar(&e.id, offers, &[COPY, COPY_RAW], |o| {
+            let on = target.playing && o.meta.id == PLAY;
+            (on, if on { "square" } else { bundled(&o.meta.icon) })
+        }, cx);
         v_flex().size_full().min_w_0().child(body).child(
             h_flex()
                 .px_3()
@@ -587,23 +493,57 @@ impl Dictation {
     }
 }
 
-/// A button for something this dictation has; its keys show on hover.
-fn tool(t: &Target, offer: Offer, cx: &mut Context<Dictation>) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let (accent, muted) = (theme.primary, theme.muted_foreground);
-    let on = t.playing && offer.meta.id == PLAY;
-    let tip = SharedString::from(keys::tip(offer.label(), &offer.meta.id));
-    let sign = icon(if on { "square" } else { bundled(&offer.meta.icon) });
-    let id = t.entry.id.clone();
-    div()
-        .id(SharedString::from(offer.meta.id.clone()))
-        .p_1p5()
-        .rounded(px(6.))
-        .when(on, |d| d.bg(accent.opacity(0.18)))
-        .hover(|s| s.bg(accent.opacity(0.12)))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .child(sign.size(px(16.)).text_color(if on { accent } else { muted }))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.press_tool(&id, &offer, false, window, cx)))
+impl Owner for Dictation {
+    type Row = Entry;
+    type Target = String;
+
+    fn list(&mut self) -> &mut List<Entry, String> {
+        &mut self.list
+    }
+
+    fn query_changed(&mut self, cleared: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.arrange(if cleared { Change::Refresh } else { Change::Reset(None) }, cx);
+    }
+
+    fn selected(&mut self, _: &mut Context<Self>) {
+        self.error = None;
+        self.copied = None;
+    }
+
+    fn clicked(&mut self, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(command) = self.list.history_click(ev, COPY, window, cx) {
+            self.run(&command, window, cx);
+        }
+    }
+
+    fn menu(&self) -> Option<(String, Vec<Offer>)> {
+        let e = self.list.current()?;
+        Some((e.id.clone(), offers(&self.target(e.clone()))))
+    }
+
+    fn pick(&mut self, id: String, shown: &Offer, window: &mut Window, cx: &mut Context<Self>) {
+        self.press_tool(&id, shown, false, window, cx);
+    }
+
+    fn row(&self, ix: usize, row: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(e) = self.list.rows().get(ix) else { return div().into_any_element() };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let below = [e.app.clone(), when(e).map(ago).unwrap_or_default(), length(e.ms)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let (name, own) = title(e);
+        let sign = if matches!(e.state, State::Failed(_)) { "triangle-alert" } else { "mic" };
+        let lead = div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.)).bg(theme.muted).child(icon(sign).size(px(16.)).text_color(muted));
+        row
+            .child(lead)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().truncate().when(!own, |d| d.text_color(muted)).child(name))
+                    .child(div().text_xs().truncate().text_color(muted).child(below)),
+            )
+            .into_any_element()
+    }
 }
 
 fn hide() {
@@ -612,39 +552,23 @@ fn hide() {
 
 impl Render for Dictation {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = match (self.shown.is_empty(), self.all.is_empty()) {
-            (false, _) => None,
-            (_, true) => Some(match &self.dictate_keys {
-                Some(keys) => format!("Nothing dictated yet. Press {keys} to dictate."),
-                None => "Nothing dictated yet".into(),
-            }),
-            _ => Some("No matches".into()),
+        let empty = match &self.dictate_keys {
+            Some(keys) => format!("Nothing dictated yet. Press {keys} to dictate."),
+            None => "Nothing dictated yet".into(),
         };
-        let preview = self.current().cloned().filter(|_| empty.is_none()).map(|e| self.preview(&e, cx).into_any_element());
-        let this = cx.entity().downgrade();
-        let list = uniform_list("dictations", self.shown.len(), move |range, _, cx| {
-            let rows = this.update(cx, |this, cx| range.map(|ix| this.row(ix, cx)).collect());
-            rows.unwrap_or_default()
-        })
-        .track_scroll(&self.scroll)
-        .size_full();
+        let preview = self.list.current().map(|e| self.preview(e, cx).into_any_element());
+        let list = self.list.view("dictations", "mic", &empty, cx);
         // Only what the selected one has.
-        let target = self.current().cloned().filter(|_| !self.shown.is_empty()).map(|e| self.target(e));
+        let target = self.list.current().cloned().map(|e| self.target(e));
         let offers = target.as_ref().map_or(Vec::new(), offers);
         let play = if target.is_some_and(|t| t.playing) { "Stop" } else { "Play" };
         let hints = [(COPY, "Copy"), (COPY_RAW, "Copy raw"), (AGAIN, "Transcribe again"), (PLAY, play), (REMOVE, "Remove")];
         let hints = hints.into_iter().filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id));
         let hints: Vec<_> = hints.filter_map(|(c, what)| key_hint(c, what, cx)).collect();
-        let list = match empty {
-            Some(text) => chrome::message("mic", text, cx).into_any_element(),
-            None => div().size_full().py(px(LIST_PAD)).child(list).into_any_element(),
-        };
-        chrome::frame(cx)
-            .child(chrome::header("mic", &self.input, vec![], cx))
-            .child(chrome::line(cx))
-            .child(chrome::body(list, preview, cx))
-            .child(chrome::line(cx))
-            .child(chrome::footer(self.error.as_deref(), hints, cx))
+        let top = chrome::header("mic", &self.list.input, vec![], cx);
+        let filters = None;
+        let bottom = chrome::footer(self.error.as_deref().or(self.list.warning()), hints, cx);
+        chrome::history(top, filters, list, preview, bottom, cx).children(self.list.menu_layer(cx))
     }
 }
 
@@ -696,6 +620,17 @@ mod tests {
         }
         let play = |playing| offered(&entry("a", "", "", State::Done), playing).into_iter().find(|o| o.meta.id == "dictation:play").unwrap().label().to_string();
         assert_eq!((play(false), play(true)), ("Play the recording".into(), "Stop".into()));
+    }
+
+    #[test]
+    fn a_stale_stop_cannot_restart_playback() {
+        let e = entry("a", "", "", State::Done);
+        let playback = |playing| offered(&e, playing).into_iter().find(|o| o.meta.id == super::PLAY).unwrap();
+        let stop = playback(true);
+        assert_eq!(stop.label(), "Stop");
+        assert!(chosen(Some(offered(&e, true)), &stop).is_ok());
+        assert!(chosen(Some(offered(&e, false)), &stop).is_err());
+        assert!(chosen(Some(offered(&e, true)), &playback(false)).is_err());
     }
 
     #[test]

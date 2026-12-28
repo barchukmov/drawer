@@ -41,6 +41,9 @@ pub struct Entry {
     /// Cleaned up; empty if that failed or is off.
     pub text: String,
     pub state: State,
+    /// The user wants it kept: the limit and Clear leave it, and it doesn't
+    /// count for the limit.
+    pub kept: bool,
 }
 
 pub const INTERRUPTED: &str = "Drawer was closed before this finished";
@@ -77,11 +80,16 @@ impl Record for Entry {
             State::Failed(e) => ("failed", e.as_str()),
             State::Cancelled => ("cancelled", ""),
         };
-        json!({"id": self.id, "time": self.time, "app": self.app, "ms": self.ms, "raw": self.raw, "text": self.text, "state": state, "error": why})
+        let mut row = json!({"id": self.id, "time": self.time, "app": self.app, "ms": self.ms, "raw": self.raw, "text": self.text, "state": state, "error": why});
+        // Rows have always been without it, and stay so byte for byte.
+        if self.kept {
+            row["kept"] = true.into();
+        }
+        row
     }
 
-    /// Every build so far wrote all of these, so one that's missing or isn't
-    /// what it should be is damage.
+    /// Every build so far wrote all of these but `kept`, so one that's missing
+    /// or isn't what it should be is damage.
     fn from_json(v: &Value, _: &Path) -> Option<Entry> {
         let s = |k: &str| v[k].as_str().map(str::to_string);
         let n = |k: &str| v[k].as_u64();
@@ -93,7 +101,9 @@ impl Record for Entry {
             "cancelled" => State::Cancelled,
             _ => return None,
         };
-        Some(Entry { id: s("id")?, time: n("time")?, app: s("app")?, ms: n("ms")?, raw: s("raw")?, text: s("text")?, state })
+        // A wrong one could be a recording the user wants, and would be trimmed.
+        let kept = v.get("kept").map_or(Some(false), Value::as_bool)?;
+        Some(Entry { id: s("id")?, time: n("time")?, app: s("app")?, ms: n("ms")?, raw: s("raw")?, text: s("text")?, state, kept })
     }
 }
 
@@ -109,6 +119,18 @@ impl Policy for Dictations {
     const FILES: &'static [&'static str] = &["wav"];
     const REMOVAL: Removal = Removal::SetAside;
     const RECOVERS: bool = true;
+
+    fn says(why: &Refusal) -> String {
+        match why {
+            // Unlike another collection's, its files make a new list.
+            Refusal::Lost => "The list of dictations is gone (history.jsonl in Drawer's dictation folder), so nothing more is kept. Put it back, or restart Drawer to make a new one from the recordings.".into(),
+            why => why.about(&Self::NAMES),
+        }
+    }
+
+    fn stays(&self, e: &Entry) -> bool {
+        e.kept
+    }
 
     fn busy(&self, e: &Entry) -> bool {
         e.state == State::Working
@@ -153,12 +175,18 @@ impl Store {
             // entry and taken it for one that was cut off.
             match tx.get(&new.id).map(Entry::untouched_since_found) {
                 None => tx.insert_first(new)?,
-                Some(true) => tx.update(&new.id.clone(), |e| *e = new)?,
+                Some(true) => tx.update(&new.id.clone(), |e| *e = Entry { kept: e.kept, ..new })?,
                 Some(false) => {}
             }
             tx.trim(keep);
             Ok(())
         })
+    }
+
+    /// Whether the user wants it kept. Not any more, it goes with the next one
+    /// that's recorded, if it's past the limit then.
+    pub fn keep(&mut self, id: &str, kept: bool) -> Change<()> {
+        self.update(id, |e| e.kept = kept)
     }
 
     /// To be transcribed again: what it has stays until that's done.
@@ -180,16 +208,7 @@ pub fn recording(dir: &Path, id: &str) -> PathBuf {
 
 /// The list as saved, to show it; empty if there's none yet.
 pub fn read(dir: &Path) -> Result<Vec<Entry>, String> {
-    collections::read::<Dictations>(dir).map(Option::unwrap_or_default).map_err(|why| about(&why))
-}
-
-/// For the user.
-pub fn about(why: &Refusal) -> String {
-    match why {
-        // Unlike another collection's, its files make a new list.
-        Refusal::Lost => "The list of dictations is gone (history.jsonl in Drawer's dictation folder), so nothing more is kept. Put it back, or restart Drawer to make a new one from the recordings.".into(),
-        why => why.about(&Dictations::NAMES),
-    }
+    collections::read::<Dictations>(dir).map(Option::unwrap_or_default).map_err(|why| Dictations::says(&why))
 }
 
 #[cfg(test)]
@@ -197,7 +216,7 @@ mod tests {
     use super::*;
     use crate::base::storage::cut::{self, How};
     use crate::base::storage::Step;
-    use crate::collections::Outcome;
+    use crate::collections::{Cleared, Outcome};
     use std::fs::{self, File};
 
     struct Temp(PathBuf);
@@ -285,7 +304,7 @@ mod tests {
     }
 
     fn clear(s: &mut Store) -> Result<(), Refusal> {
-        s.clear().outcome.whole()
+        s.clear().outcome.whole().map(|_| ())
     }
 
     fn interrupted() -> State {
@@ -426,6 +445,92 @@ mod tests {
         assert!(recording(s.dir(), &third).exists());
     }
 
+    fn keep(s: &mut Store, id: &str, kept: bool) {
+        s.keep(id, kept).outcome.whole().unwrap();
+    }
+
+    #[test]
+    fn kept_ones_outlive_the_limit_a_restart_and_a_clear() {
+        let (_t, mut s) = temp("kept");
+        let first = add(&mut s, 2);
+        done(&mut s, &first);
+        keep(&mut s, &first, true);
+        for _ in 0..2 {
+            let mut last = Vec::new();
+            for _ in 0..3 {
+                let id = add(&mut s, 2);
+                done(&mut s, &id);
+                last.insert(0, id);
+            }
+            // It doesn't take the place of one of the two.
+            assert_eq!(ids(&s), [&last[0], &last[1], &first]);
+            s = again(s);
+            assert!(s.get(&first).unwrap().kept && recording(s.dir(), &first).exists());
+            assert_eq!(s.entries(), read(s.dir()).unwrap());
+        }
+        let cleared = |gone, busy| Cleared { gone, kept: 1, busy, in_use: 0 };
+        assert!(matches!(s.clear().outcome, Outcome::Committed(c) if c == cleared(2, 0)));
+        assert!(matches!(s.clear().outcome, Outcome::Unchanged(c) if c == cleared(0, 0)));
+        let working = add(&mut s, 2);
+        assert!(matches!(s.clear().outcome, Outcome::Unchanged(c) if c == cleared(0, 1)));
+        assert_eq!(ids(&s), [&working, &first]);
+        assert!(recording(s.dir(), &first).exists());
+        // Transcribed again, it's kept still.
+        s.again(&first).outcome.whole().unwrap();
+        s = again(s);
+        assert!(s.get(&first).unwrap().kept && s.get(&first).unwrap().state == interrupted());
+
+        // Not kept any more, it goes when the next one comes, as any other.
+        keep(&mut s, &first, false);
+        assert_eq!(ids(&s), [&working, &first]);
+        let next = add(&mut s, 1);
+        assert_eq!(ids(&s), [&next]);
+        assert!(!recording(s.dir(), &first).exists());
+    }
+
+    #[test]
+    fn a_kept_one_can_be_removed_and_one_in_use_is_told_apart() {
+        let (_t, mut s) = temp("kept-remove");
+        let all: Vec<String> = (0..3).map(|_| add(&mut s, 10)).collect();
+        all.iter().for_each(|id| done(&mut s, id));
+        keep(&mut s, &all[0], true);
+        let playing = hold(&recording(s.dir(), &all[1]));
+        let outcome = s.clear().outcome;
+        assert!(matches!(outcome, Outcome::Partial(Cleared { gone: 1, kept: 1, busy: 0, in_use: 1 }, Refusal::SomeInUse(1))), "{outcome:?}");
+        assert_eq!(ids(&s), [&all[1], &all[0]]);
+        drop(playing);
+        remove(&mut s, &all[0]).unwrap();
+        assert!(!recording(s.dir(), &all[0]).exists());
+        assert!(matches!(s.keep(&all[0], true).outcome, Outcome::Refused(Refusal::Missing)));
+    }
+
+    /// Only the rows that are kept say so.
+    #[test]
+    fn keep_is_the_only_change_to_an_older_list() {
+        let t = folder("kept-older");
+        let rows = [DONE, FAILED, CANCELLED].map(|r| format!("{r}\n")).concat();
+        fs::write(list(&t.0), &rows).unwrap();
+        let mut s = open(&t.0).unwrap();
+        assert!(s.entries().iter().all(|e| !e.kept));
+        keep(&mut s, "1766400000002-1", true);
+        let kept = rows.replace(FAILED, &FAILED.replace('}', r#","kept":true}"#));
+        assert_eq!(fs::read_to_string(list(&t.0)).unwrap(), kept);
+        keep(&mut s, "1766400000002-1", true);
+        assert_eq!(fs::read_to_string(list(&t.0)).unwrap(), kept);
+        keep(&mut s, "1766400000002-1", false);
+        assert_eq!(fs::read_to_string(list(&t.0)).unwrap(), rows);
+        // Written out, the default is no other row.
+        fs::write(list(&t.0), rows.replace(FAILED, &FAILED.replace('}', r#","kept":false}"#))).unwrap();
+        keep(&mut s, "1766400000002-1", true);
+        assert_eq!(fs::read_to_string(list(&t.0)).unwrap(), kept);
+        for bad in ["null", "1", "\"true\""] {
+            let damaged = kept.replace(r#""kept":true"#, &format!(r#""kept":{bad}"#));
+            fs::write(list(&t.0), &damaged).unwrap();
+            assert!(matches!(open(&t.0), Err(Refusal::Damaged(2))) && s.recorded(new("9-9", State::Done), Some(1)).outcome.whole().is_err());
+            assert_eq!(fs::read_to_string(list(&t.0)).unwrap(), damaged);
+        }
+    }
+
     /// And their recordings neither.
     #[test]
     fn without_a_known_limit_nothing_is_trimmed() {
@@ -516,7 +621,7 @@ mod tests {
         let before = a.entries().to_vec();
         let id = a.new_id();
         record(&a, &id, 3);
-        let changes = [a.recorded(new(&id, State::Working), Some(1)), a.update(&first, |_| panic!()), a.again(&first), a.remove(&first), a.clear(), b.clear()];
+        let changes = [a.recorded(new(&id, State::Working), Some(1)), a.update(&first, |_| panic!()), a.again(&first), a.remove(&first), a.clear().map(|_| ()), b.clear().map(|_| ())];
         for change in changes {
             assert!(matches!(change, Change { outcome: Outcome::Refused(Refusal::Lost), refresh: true }), "{change:?}");
         }
@@ -563,9 +668,10 @@ mod tests {
         record(&a, &id, 3);
         assert!(a.edit(|tx| Dictations.recover(tx)).outcome.saved());
         assert_eq!(a.entries()[0].state, interrupted());
+        keep(&mut a, &id, true); // the user was quick
         a.recorded(new(&id, State::Working), Some(10)).outcome.whole().unwrap();
         let e = &a.entries()[0];
-        assert_eq!((a.entries().len(), e.app.as_str(), e.ms, &e.state), (1, "Zed", 1500, &State::Working));
+        assert_eq!((a.entries().len(), e.app.as_str(), e.ms, &e.state, e.kept), (1, "Zed", 1500, &State::Working, true));
         assert_eq!(read(a.dir()).unwrap(), a.entries());
         // One with a text by now keeps it.
         set(&mut a, &id, |e| (e.raw, e.state) = ("hi".into(), State::Done)).unwrap();

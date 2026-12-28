@@ -1,5 +1,9 @@
 //! Tray icon and notifications.
 
+#[allow(dead_code)] // Until the one window over both histories shows it.
+pub(crate) mod history;
+pub(crate) mod list;
+
 use crate::settings;
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::*;
@@ -258,11 +262,24 @@ pub fn set_busy(text: Option<&str>) {
 
 pub use crate::base::notices::Kind;
 use crate::base::notices::{Button, HeldId, Problem};
+use crate::tasks::{self, News, Snapshot};
 use crate::core::held;
 
 /// A result or error. A line break ends the title.
 pub fn notify(message: impl Into<Problem>, kind: Kind) {
     crate::toast::show(message, kind);
+}
+
+/// WM_TASK. Only an explicit request can replace another toast with progress.
+pub fn show_task_news() {
+    for item in tasks::take_news() {
+        match item {
+            News::Progress { snapshot, reveal } => crate::toast::task(&snapshot, reveal),
+            News::Canceled => notify("Canceled", Kind::Hint),
+            News::End(Ok(f)) => crate::toast::done(&f.text, f.button),
+            News::End(Err(e)) => notify(e, Kind::Error),
+        }
+    }
 }
 
 /// A step of a job in progress: tray icon turns orange and the toast says it.
@@ -300,7 +317,7 @@ pub fn on_tray(hwnd: HWND, lp: LPARAM) {
 /// What the menu offers, in its order.
 #[derive(Clone, Debug, PartialEq)]
 enum Pick {
-    Cancel(u64),
+    Action(Button),
     CopyHeld(HeldId),
     /// Those listed: more may come while the menu is open.
     ForgetHeld(Vec<HeldId>),
@@ -315,8 +332,8 @@ enum Row {
 
 /// Every running task with its Cancel and every held result with its Copy, as
 /// their toasts may be gone, and Settings.
-fn menu_rows(tasks: Vec<(u64, String)>, held: Vec<(HeldId, String)>) -> Vec<Row> {
-    let mut rows: Vec<Row> = tasks.iter().map(|(id, text)| Row::Item(cancel_label(text), Pick::Cancel(*id))).collect();
+fn menu_rows(tasks: Vec<Snapshot>, held: Vec<(HeldId, String)>) -> Vec<Row> {
+    let mut rows: Vec<Row> = tasks.iter().map(|task| Row::Item(cancel_label(task.text()), Pick::Action(task.cancel_button()))).collect();
     if let Some((newest, what)) = held.first() {
         rows.push(Row::Item(format!("Copy last result: {what}"), Pick::CopyHeld(*newest)));
         let mut all: Vec<Row> = held.iter().map(|(id, what)| Row::Item(format!("Copy: {what}"), Pick::CopyHeld(*id))).collect();
@@ -355,7 +372,7 @@ unsafe fn build_menu(rows: &[Row], picks: &mut Vec<Pick>) -> HMENU {
 fn show_menu(hwnd: HWND) {
     // Tasks and results come and go while it's open: a choice is for one that
     // was listed.
-    let rows = menu_rows(crate::tasks::running(), held::list());
+    let rows = menu_rows(tasks::running(), held::list());
     let mut picks = Vec::new();
     let picked = unsafe {
         let menu = build_menu(&rows, &mut picks);
@@ -371,7 +388,7 @@ fn show_menu(hwnd: HWND) {
     match picked.checked_sub(1).and_then(|i| picks.get(i)) {
         None => {}
         Some(Pick::Settings) => open_settings(),
-        Some(Pick::Cancel(id)) => crate::tasks::cancel(*id),
+        Some(Pick::Action(button)) => activate(button.clone()),
         Some(Pick::CopyHeld(id)) => crate::copy_held(hwnd, *id),
         Some(Pick::ForgetHeld(ids)) => held::forget(ids),
     }
@@ -388,6 +405,7 @@ fn cancel_label(text: &str) -> String {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
+    use crate::base::notices::TaskId;
 
     #[test]
     fn a_task_is_one_plain_line_in_the_menu() {
@@ -411,10 +429,10 @@ mod menu_tests {
     fn held_results_are_offered_the_last_first() {
         assert_eq!(shown(&menu_rows(vec![], vec![])), [("Settings…".into(), Some(Pick::Settings))]);
         let held = vec![(HeldId(2), "Dictation, just now".to_string()), (HeldId(1), "Cleaned text, 3 min ago".into())];
-        let rows = menu_rows(vec![(7, "Converting".into())], held);
+        let rows = menu_rows(vec![Snapshot::new(TaskId(7), "Converting")], held);
         let (first, second) = (Some(Pick::CopyHeld(HeldId(2))), Some(Pick::CopyHeld(HeldId(1))));
         assert_eq!(shown(&rows), [
-            ("Cancel: Converting".to_string(), Some(Pick::Cancel(7))),
+            ("Cancel: Converting".to_string(), Some(Pick::Action(Button::CancelTask(TaskId(7))))),
             ("Copy last result: Dictation, just now".into(), first.clone()),
             ("Results not copied yet".into(), None),
             ("> Copy: Dictation, just now".into(), first.clone()),
@@ -450,7 +468,7 @@ impl Button {
 
 pub fn activate(button: Button) {
     match button {
-        Button::CancelTask(id) => crate::tasks::cancel(id.0),
+        Button::CancelTask(id) => tasks::cancel(id),
         Button::Settings(page) => show_settings(Some(page)),
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),

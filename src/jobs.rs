@@ -4,6 +4,7 @@
 //! what comes of it to the user through `core::delivery`. Opening something waits for other programs (Explorer, a UAC
 //! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
+use crate::base::messages::WM_LAUNCH_FAILED;
 use crate::base::notices::{Button, Problem};
 use crate::platform::shell::LaunchOutcome;
 use crate::core::commands::{Ctx, Global, How, Run};
@@ -15,7 +16,7 @@ use crate::settings;
 use crate::spotlight::{history, recent};
 use crate::ui::{self, Kind};
 use crate::{background, clip, log, ocr, programs, pump_for, tools};
-use crate::{PENDING_HOTKEY, WM_LAUNCH_FAILED};
+use crate::PENDING_HOTKEY;
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -93,7 +94,7 @@ pub fn record_pick(query: &str, id: &str) {
 
 /// An action's or a launch's error, fit to show. It may name a file, a link or
 /// a saved item, so the log gets only what failed and after how long.
-fn failed(what: &str, since: Instant, e: Problem) -> Problem {
+pub fn failed(what: &str, since: Instant, e: Problem) -> Problem {
     log!("{what} failed after {} ms", since.elapsed().as_millis());
     Problem { text: crate::base::redact::text(&e.text), ..e }
 }

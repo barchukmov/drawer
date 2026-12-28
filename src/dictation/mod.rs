@@ -19,9 +19,10 @@ pub mod window;
 use crate::actions::Ctx;
 use crate::core::delivery::Baseline;
 pub use crate::base::messages::DictationVerb as Do;
-use crate::base::messages::{to_tray, to_window, Mode, ToTray, ToWindow};
-use crate::collections::{About, Change, Handles, Outcome, Refusal, Request, Worker};
-use std::sync::OnceLock;
+use crate::base::messages::{changed, to_tray, List, Mode, Request, ToTray};
+use crate::collections::{About, Change, Handles, Owned, Refusal};
+use session::Picked;
+use std::fmt;
 use store::{Dictations, Store};
 use windows_sys::Win32::Foundation::HWND;
 
@@ -29,31 +30,22 @@ use windows_sys::Win32::Foundation::HWND;
 pub const SHOW: &str = "--show-dictation";
 
 /// The list has a thread of its own, as the clipboard history does: the tray
-/// never waits for the disk.
-static WORKER: OnceLock<Worker<Dictations>> = OnceLock::new();
+/// never waits for the disk. Only the threads of `session` wait for what it
+/// does, not the tray's, nor its own.
+static HISTORY: Owned<Dictations> = Owned::new();
 
 /// In the tray, once: the list, with what a crash or a restart cut off. If it
 /// can't be opened, what's asked of it later says why.
 pub fn open_store() {
-    let changed = || {
-        to_window(&ToWindow::DictationsChanged); // it may not be running
-    };
-    match Worker::start(store::dir(), Dictations, changed) {
-        Ok((worker, _)) => drop(WORKER.set(worker)),
-        Err(why) => crate::log!("could not open dictation history: {why:?}"),
+    if let Err(why) = HISTORY.open(store::dir(), Dictations, || changed(List::Dictations)) {
+        crate::log!("could not open dictation history: {why:?}");
     }
-}
-
-/// Only the threads of `session` wait for what it does, not the tray's, nor
-/// the store's own.
-fn worker() -> Result<&'static Worker<Dictations>, Refusal> {
-    WORKER.get().ok_or("The dictation history isn't available.".into())
 }
 
 /// From the window (or Settings): asks the tray. Only that it's accepted: the
 /// list says how it went, and the tray shows what didn't.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Dictation { what, id: id.into() }).or_refused("The dictation history isn't available.")
+    to_tray(&ToTray::Dictation(Request { what, id: id.into() })).or_refused("The dictation history isn't available.")
 }
 
 /// What the window asks for, and the user's last copy as they did.
@@ -63,41 +55,51 @@ pub struct Asked {
     since: Baseline,
 }
 
+impl fmt::Debug for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.what.fmt(f)
+    }
+}
+
 impl Handles for Dictations {
     type Verb = Asked;
 
     fn about(Asked { what, .. }: Asked) -> About {
         match what {
-            Do::Copy | Do::CopyRaw | Do::Again | Do::Remove => About::Entry,
+            Do::Copy | Do::CopyRaw | Do::Again | Do::Keep | Do::Unkeep | Do::Remove => About::Entry,
             Do::Clear => About::All,
         }
     }
 
     fn run(store: &mut Store, Asked { what, since }: Asked, id: &str) -> Change<()> {
         match what {
-            Do::Copy | Do::CopyRaw => match text_of(store, id, what == Do::CopyRaw) {
-                Ok(text) => Change::none(session::copy(text, since)),
-                Err(why) => Change::refused(why),
-            },
+            Do::Copy | Do::CopyRaw => {
+                let (picked, refresh) = picked(store, id, what == Do::CopyRaw, since);
+                Change { refresh, ..picked.map_or_else(Change::refused, |p| Change::none(session::copy(p))) }
+            }
             Do::Again => session::start_again(store, id),
+            Do::Keep | Do::Unkeep => store.keep(id, what == Do::Keep),
             Do::Remove => store.remove(id),
-            Do::Clear => store.clear(),
+            Do::Clear => store.clear().map(|_| ()),
         }
     }
 }
 
 /// In the tray: passes on what the window asks for. Any process can ask, so
 /// the worker checks it, and the entry is looked up in the list there.
-pub fn asked(tray: HWND, what: Do, id: String) -> bool {
+pub fn asked(tray: HWND, Request { what, id }: Request<Do>) -> bool {
     session::listen(tray);
     let request = Request { what: Asked { what, since: Baseline::now() }, id };
-    let done = move |outcome: Outcome<()>| {
-        if let Some(why) = outcome.problem() {
-            crate::log!("dictation {what:?} failed: {why:?}");
-            session::say(&store::about(why));
-        }
-    };
-    worker().and_then(|w| w.ask(request, done)).is_ok()
+    HISTORY.asked(request, |why| session::say(&why))
+}
+
+/// The text to copy, and whether the window is to read the list again. The
+/// clipboard history needn't have it only if the list on disk does: if that
+/// can't be read now, all there is of the text may be what's in memory here.
+fn picked(s: &mut Store, id: &str, raw: bool, since: Baseline) -> (Result<Picked, Refusal>, bool) {
+    let read = s.reload();
+    let (saved, refresh) = (read.is_ok(), read.unwrap_or(true));
+    (text_of(s, id, raw).map(|text| Picked { text, saved, since }), refresh)
 }
 
 fn text_of(s: &Store, id: &str, raw: bool) -> Result<String, Refusal> {
@@ -121,6 +123,7 @@ pub fn toggle_window(_: &Ctx) -> Result<(), String> {
 mod tests {
     use super::store::{Entry, State};
     use super::*;
+    use crate::collections::{Policy as _, Worker};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -164,7 +167,7 @@ mod tests {
             while self.told.try_recv().is_ok() {}
             let (tx, rx) = mpsc::channel();
             let request = Request { what: Asked { what, since: Baseline::now() }, id: id.into() };
-            self.worker.ask(request, move |o| tx.send(o.whole().map_err(|why| store::about(&why))).unwrap()).ok()?;
+            self.worker.ask(request, move |o| tx.send(o.whole().map_err(|why| Dictations::says(&why))).unwrap()).ok()?;
             let went = rx.recv().unwrap();
             self.worker.read(|_| Ok(())).wait().whole().unwrap(); // it's told by then
             Some((went, self.told.try_recv().is_ok()))
@@ -175,14 +178,14 @@ mod tests {
     fn only_known_requests_about_our_ids() {
         let t = folder("requests");
         let tray = Tray::new(&t);
-        for what in [Do::Copy, Do::CopyRaw, Do::Again, Do::Remove] {
+        for what in [Do::Copy, Do::CopyRaw, Do::Again, Do::Keep, Do::Unkeep, Do::Remove] {
             assert_eq!(tray.ask(what, "1766400000000-3"), Some((Err("That dictation is gone.".into()), false)));
             for bad in ["", r"..\..\x", "1 1", &"1".repeat(41)] {
                 assert_eq!(tray.ask(what, bad), None, "{what:?} {bad}");
             }
         }
         assert_eq!((tray.ask(Do::Clear, ""), tray.ask(Do::Clear, "1-1")), (Some((Ok(()), false)), None));
-        assert!(!asked(std::ptr::null_mut(), Do::Clear, "1-1".into()));
+        assert!(!asked(std::ptr::null_mut(), Request { what: Do::Clear, id: "1-1".into() }));
     }
 
     /// The window reads the list again whenever it may show another one, also
@@ -211,6 +214,75 @@ mod tests {
         let (went, shown) = tray.ask(Do::Clear, "").unwrap();
         assert!(went.unwrap_err().contains("make a new one from the recordings") && shown);
         assert!(!t.0.join("history.jsonl").exists());
+    }
+
+    #[test]
+    fn keep_and_unkeep_say_what_the_user_wants() {
+        let t = folder("keep");
+        let tray = Tray::new(&t);
+        let id = tray.worker.change(|s| Change::none(add(s, State::Done, None))).wait().whole().unwrap();
+        // Twice asked is not the other way around, and shows nothing new.
+        for (what, kept) in [(Do::Keep, true), (Do::Unkeep, false)] {
+            assert_eq!([tray.ask(what, &id), tray.ask(what, &id)], [Some((Ok(()), true)), Some((Ok(()), false))]);
+            assert_eq!(store::read(&t.0).unwrap()[0].kept, kept);
+        }
+        tray.ask(Do::Keep, &id);
+        assert_eq!(tray.ask(Do::Clear, ""), Some((Ok(()), false))); // that it stays is no problem
+        assert_eq!(tray.ask(Do::Remove, &id), Some((Ok(()), true)));
+    }
+
+    /// The clipboard history leaves a copy out only if this one has the text on
+    /// disk, whatever is in memory.
+    #[test]
+    fn a_picked_text_is_saved_only_if_the_list_on_disk_has_it() {
+        let t = folder("picked");
+        let mut s = Store::open(t.0.clone(), Dictations).unwrap();
+        let id = add(&mut s, State::Done, None);
+        s.update(&id, |e| (e.raw, e.text) = ("um hi".into(), "Hi.".into())).outcome.whole().unwrap();
+        let pick = |s: &mut Store, raw| {
+            let (picked, refresh) = picked(s, &id, raw, Baseline::now());
+            (picked.map(|p| (p.text, p.saved)).map_err(|why| Dictations::says(&why)), refresh)
+        };
+        assert_eq!(pick(&mut s, false), (Ok(("Hi.".into(), true)), false));
+        assert_eq!(pick(&mut s, true), (Ok(("um hi".into(), true)), false));
+        let list = t.0.join("history.jsonl");
+        let good = fs::read(&list).unwrap();
+        fs::write(&list, "{").unwrap();
+        assert_eq!(pick(&mut s, false), (Ok(("Hi.".into(), false)), true));
+        fs::remove_file(&list).unwrap();
+        assert_eq!(pick(&mut s, true), (Ok(("um hi".into(), false)), true));
+        // Another Drawer transcribed it again, and then took it out.
+        fs::write(&list, String::from_utf8(good).unwrap().replace("Hi.", "Hello.")).unwrap();
+        assert_eq!(pick(&mut s, false), (Ok(("Hello.".into(), true)), true));
+        fs::write(&list, "").unwrap();
+        assert_eq!(pick(&mut s, false), (Err("That dictation is gone.".into()), true));
+    }
+
+    /// The window may be up before the list is open.
+    #[test]
+    fn a_window_that_was_faster_hears_what_a_crash_cut_off() {
+        let t = folder("faster");
+        let id = {
+            let mut s = Store::open(t.0.clone(), Dictations).unwrap();
+            add(&mut s, State::Working, None)
+        };
+        assert_eq!(store::read(&t.0).unwrap()[0].state, State::Working); // it shows
+        let tray = Tray::new(&t);
+        tray.told.recv().unwrap();
+        assert_eq!(store::read(&t.0).unwrap()[0].state, State::Failed(store::INTERRUPTED.into()));
+        tray.worker.read(|_| Ok(())).wait().whole().unwrap();
+        assert!(tray.told.try_recv().is_err());
+
+        // Not saved: the user hears of it, and the window keeps what it shows.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::File::options().read(true).share_mode(1).open(t.0.join("history.jsonl")).unwrap();
+        for what in [Do::Remove, Do::Again] {
+            let (went, shown) = tray.ask(what, &id).unwrap();
+            assert!(went.unwrap_err().starts_with("Could not save the dictations") && !shown, "{what:?}");
+        }
+        drop(held);
+        assert!(store::recording(&t.0, &id).exists() && store::read(&t.0).unwrap().len() == 1);
+        assert_eq!(tray.ask(Do::Remove, &id), Some((Ok(()), true)));
     }
 
     /// As at a start where drawer.ini can't be read: its defaults say 200.
