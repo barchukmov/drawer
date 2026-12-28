@@ -132,11 +132,15 @@ pub struct Fake {
     first: Option<(u64, Option<Vec<Item>>)>,
     takes: u64,
     answer: Answer,
+    /// What can be brought back by its id: only these, in place of all it finds.
+    there: Option<Vec<String>>,
+    /// Each time that was asked of it.
+    looked_up: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fake {
     pub fn new(name: &str) -> Fake {
-        Fake { name: name.into(), weight: Weight::Ordinary, clock: Clock::default(), provisional: None, first: None, takes: 0, answer: Ok(Vec::new()) }
+        Fake { name: name.into(), weight: Weight::Ordinary, clock: Clock::default(), provisional: None, first: None, takes: 0, answer: Ok(Vec::new()), there: None, looked_up: Arc::default() }
     }
 
     pub fn on(self, clock: &Clock) -> Fake {
@@ -171,6 +175,16 @@ impl Fake {
     /// Makes it a slow one.
     pub fn first(self, ms: u64, titles: Option<&[&str]>) -> Fake {
         Fake { first: Some((ms, titles.map(|t| items(&self.name, t)))), ..self }
+    }
+
+    /// Only these are still there.
+    pub fn only(self, titles: &[&str]) -> Fake {
+        Fake { there: Some(items(&self.name, titles).into_iter().map(|i| i.id).collect()), ..self }
+    }
+
+    /// The ids that are looked up, as they are.
+    pub fn looked_up(&self) -> Arc<Mutex<Vec<String>>> {
+        self.looked_up.clone()
     }
 
     pub fn source(self) -> Arc<dyn Source> {
@@ -216,6 +230,10 @@ impl Source for Fake {
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
+        self.looked_up.lock().unwrap().push(id.into());
+        if self.there.as_ref().is_some_and(|t| !t.iter().any(|t| t == id)) {
+            return None;
+        }
         self.answer.as_ref().ok()?.iter().find(|i| i.id == id).cloned()
     }
 }

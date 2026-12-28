@@ -10,7 +10,6 @@ use super::item::{Item, Query};
 use super::rank::{Ranked, Ranker};
 use super::registry::Sources;
 use super::source::{Answer, Unanswered};
-use crate::core::commands::Offer;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
@@ -234,16 +233,6 @@ impl Outcome {
     pub fn empty() -> Outcome {
         Outcome { items: Vec::new(), errors: Vec::new() }
     }
-
-    /// What to say of the errors.
-    pub fn says(&self) -> Vec<String> {
-        self.errors.iter().map(|e| e.text.clone()).collect()
-    }
-
-    /// What would help, of the first that knows.
-    pub fn fix(&self) -> Option<&Offer> {
-        self.errors.iter().find_map(|e| e.fix.as_ref())
-    }
 }
 
 /// Merges the sources answered so far, ranks all of it, and keeps the best
@@ -274,6 +263,10 @@ mod tests {
     use crate::settings::Settings;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    fn says(found: &Outcome) -> Vec<&str> {
+        found.errors.iter().map(|e| e.text.as_str()).collect()
+    }
 
     #[test]
     fn results_are_held_for_the_slow_source() {
@@ -380,7 +373,7 @@ mod tests {
     fn a_failure_is_told_beside_the_results() {
         let s = sources([Fake::new("files").fails("It isn't running."), Fake::new("apps").weight(Weight::Launch).finds(&["Notes"])]);
         let found = all_of("not running", &s, 9, |_| true);
-        assert_eq!(found.says(), ["It isn't running."]);
+        assert_eq!(says(&found), ["It isn't running."]);
         assert_eq!(titles(&found), ["Notes"]); // no row says it, whatever is typed
         assert!(found.errors[0].fix.is_none());
     }
@@ -554,7 +547,7 @@ mod tests {
         assert!(last.done && titles == &["notes.txt"]);
         // With nothing to keep, the failure is what it answers.
         let s = sources([Fake::new("files").fails("busy").first(100, Some(&[]))]);
-        assert_eq!(all_of("notes", &s, 9, |_| true).says(), ["busy"]);
+        assert_eq!(says(&all_of("notes", &s, 9, |_| true)), ["busy"]);
     }
 
     /// When Enter may open the first row, by the list so far.

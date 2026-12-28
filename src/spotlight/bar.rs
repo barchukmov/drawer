@@ -488,13 +488,14 @@ impl Bar {
             self.shown = Arc::new(shown);
             cx.notify();
         }
-        self.saving += 1;
+        let edits = ![offers::SHORTCUT, offers::NICKNAME].contains(&id); // these come after more keys
+        self.saving += usize::from(edits);
         let (opening, typed) = (super::session(), self.session.query().to_string());
         let done = edits::host(id.to_string(), target, self.session.sources().clone());
         cx.spawn_in(window, async move |this, cx| {
             let ready = done.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.saving -= 1;
+                this.saving -= usize::from(edits);
                 // The box is only taken over if the user still means that row.
                 let same = opening.is_current() && this.session.query() == typed && this.list.current().is_some_and(|r| r.id == row);
                 let free = this.naming.is_none() && this.recording.is_none();
@@ -504,7 +505,9 @@ impl Bar {
                     Ok(Ready::Record(_) | Ready::Name(_)) => {}
                     Ok(Ready::Changed) => this.changed(cx),
                     Err(e) => {
-                        this.changed(cx); // it isn't as it was shown
+                        if edits {
+                            this.changed(cx); // it isn't as it was shown
+                        }
                         this.show_error(e, cx);
                     }
                 }
@@ -1017,16 +1020,22 @@ mod tests {
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
     }
 
-    /// `bias::current` may look at the file, and read it.
+    /// These may wait for a disk. The rows and the pins they're drawn with come
+    /// from a worker (`search::session`), and the rest from `edits`.
     #[test]
-    fn drawing_never_looks_at_the_bias_file() {
-        let bar = include_str!("bar.rs").split("mod tests {").next().unwrap();
+    fn the_window_s_thread_never_reads_a_file() {
+        let code = |source: &'static str| source.split("mod tests {").next().unwrap();
+        let bar = code(include_str!("bar.rs")).replace("use super::bias::Bias;", ""); // what a pin is, not the file
+        for reads in ["bias::", "history::", "recent::", "still_there(", "is_lasting(", "resolve(", "read_shortcuts(", "load(&", "try_load(", "edit_confirmed(", "check_free(", "record_pick("] {
+            assert!(!bar.contains(reads), "{reads}");
+        }
+        for reads in ["bias::", "is_lasting(", "resolve(", "sources::all("] {
+            assert!(!code(include_str!("../settings_ui/picker.rs")).contains(reads), "{reads}");
+            assert!(!code(include_str!("../ui/searching.rs")).contains(reads), "{reads}");
+        }
         let list = include_str!("../ui/list.rs");
-        for (source, drawn) in [
-            (bar, "fn render("), (bar, "fn row("), (bar, "fn bias_controls("), (bar, "fn footer("),
-            (list, "fn view<"), (list, "fn draw("), (list, "fn menu_layer<"),
-        ] {
-            let body = source.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
+        for drawn in ["fn view<", "fn draw(", "fn menu_layer<"] {
+            let body = list.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
             assert!(!body.contains("bias::"), "{drawn}");
         }
     }
