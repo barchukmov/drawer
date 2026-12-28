@@ -375,4 +375,6 @@ impl<'a> Capture<'a> {
 }
 
 #[cfg(test)]
+pub mod fake;
+#[cfg(test)]
 mod tests;

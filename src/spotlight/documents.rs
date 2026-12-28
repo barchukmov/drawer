@@ -2,15 +2,17 @@
 //! adds them: PDF and Illustrator files (Windows' own PDF reader), Photoshop
 //! files (ffmpeg), Blender's saved picture, and what Office files say.
 
+use crate::platform::process::{Helper, HelperError};
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command};
+use std::time::Duration;
 
 /// Of a part of an Office file, only so much is unpacked.
 const PART_BYTES: u64 = 4 * 1024 * 1024;
 const PICTURE_BYTES: u64 = 32 * 1024 * 1024;
-const FRAME_TIME: std::time::Duration = std::time::Duration::from_secs(4);
+const FRAME_TIME: Duration = Duration::from_secs(4);
 const SLIDES: usize = 40;
 const ROWS: usize = 200;
 
@@ -25,10 +27,11 @@ pub fn is_document(ext: &str) -> bool {
 }
 
 /// The preview of a file of one of these kinds, `px` wide or high at most.
-pub fn read(path: &Path, ext: &str, px: u32) -> Option<Found> {
+/// One that takes a program is given up once `canceled` says so.
+pub fn read(path: &Path, ext: &str, px: u32, canceled: &dyn Fn() -> bool) -> Option<Found> {
     match ext {
         "pdf" | "ai" => pdf(path, px).map(Found::Png),
-        "psd" | "psb" => frame(path, px).map(Found::Png),
+        "psd" | "psb" => frame(path, px, canceled).map(Found::Png),
         "blend" => blender(path).map(Found::Png),
         "docx" | "docm" => Office::open(path)?.word().map(Found::Text),
         "pptx" | "pptm" => {
@@ -73,33 +76,19 @@ fn render(path: &Path, px: u32) -> windows::core::Result<Vec<u8>> {
 }
 
 /// A Photoshop file's picture, a video's, or a sound's cover, by ffmpeg.
-pub fn frame(path: &Path, px: u32) -> Option<Vec<u8>> {
-    use std::os::windows::process::CommandExt as _;
+pub fn frame(path: &Path, px: u32, canceled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    frame_with(&crate::programs::FFMPEG.locate().ok()?, path, px, FRAME_TIME, canceled, &|_| {}).ok().flatten()
+}
+
+/// None if what came isn't a whole picture.
+fn frame_with(ffmpeg: &Path, path: &Path, px: u32, time: Duration, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Option<Vec<u8>>, HelperError> {
     // Of a video, the most typical frame near the start: the first is often black.
     let fit = format!("thumbnail=24,scale='min({px},iw)':'min({px},ih)':force_original_aspect_ratio=decrease");
-    let mut child = Command::new(crate::programs::FFMPEG.locate().ok()?)
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .args(["-an", "-frames:v", "1", "-vf", &fit, "-c:v", "png", "-f", "image2pipe", "-"])
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
-    let read = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        out.read_to_end(&mut b).map(|_| b)
-    });
+    let mut run = Command::new(ffmpeg);
+    run.args(["-nostdin", "-v", "error", "-i"]).arg(path).args(["-an", "-frames:v", "1", "-vf", &fit, "-c:v", "png", "-f", "image2pipe", "-"]);
     // The other previews wait for this one.
-    let start = std::time::Instant::now();
-    while !read.is_finished() && start.elapsed() < FRAME_TIME {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    read.join().ok()?.ok().filter(|b| b.ends_with(b"IEND\xAE\x42\x60\x82"))
+    let out = Helper::from_command(run).timeout(time).on_spawn(spawned).run(canceled)?;
+    Ok(Some(out.stdout).filter(|b| b.ends_with(b"IEND\xAE\x42\x60\x82")))
 }
 
 /// The picture Blender saves near the start of a file (its "TEST" block). None
@@ -315,6 +304,68 @@ fn rows(xml: &str, shared: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::process::fake::{self, Owner, Tool, LIMIT};
+
+    /// All that a text would be spoiled by.
+    const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n\0\xff\xfe\x80\r\n\n\x1aIEND\xAE\x42\x60\x82";
+
+    /// No test, but ffmpeg.
+    #[test]
+    fn fake_ffmpeg() {
+        use std::io::Write as _;
+        let Some(run) = fake::playing() else { return };
+        let whole = if run.args.contains("cut.psd") { &PICTURE[..PICTURE.len() - 1] } else { PICTURE };
+        std::io::stdout().write_all(whole).unwrap();
+        run.maybe_hang();
+        run.end(0);
+    }
+
+    fn fake_ffmpeg_in(name: &str) -> Tool {
+        Tool::new(name, "spotlight::documents::tests::fake_ffmpeg")
+    }
+
+    #[test]
+    fn a_picture_comes_byte_for_byte() {
+        let tool = fake_ffmpeg_in("frame");
+        let frame = |name: &str| frame_with(&tool.exe(), Path::new(name), 100, LIMIT, &|| false, &|_| {}).unwrap();
+        let png = frame("a.psd").unwrap();
+        // What's before it is the test harness's.
+        assert!(png.ends_with(PICTURE), "{png:?}");
+        assert_eq!(frame("cut.psd"), None);
+    }
+
+    #[test]
+    #[ignore = "runs ffmpeg"]
+    fn a_real_video_has_a_picture() {
+        let clip = std::env::temp_dir().join(format!("drawer-frame-{}.mkv", std::process::id()));
+        let ffmpeg = crate::programs::FFMPEG.locate().unwrap();
+        let made = Helper::new(&ffmpeg).args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:d=1"]).args([&clip]).run(&|| false).unwrap();
+        let png = frame(&clip, 100, &|| false);
+        std::fs::remove_file(&clip).unwrap();
+        assert!(made.status.success());
+        assert_eq!(png::Decoder::new(std::io::Cursor::new(png.unwrap())).read_info().unwrap().info().size(), (100, 56));
+    }
+
+    #[test]
+    fn a_picture_not_waited_for_leaves_no_program() {
+        let (tool, owner) = (fake_ffmpeg_in("frame-canceled"), Owner::new());
+        tool.hang_at(1);
+        let end = frame_with(&tool.exe(), Path::new("a.psd"), 100, LIMIT, &|| tool.hangs(), &|c| owner.take(c));
+        assert!(matches!(end, Err(HelperError::Canceled)), "{end:?}");
+        assert!(owner.all_gone(), "{:?}", owner.count());
+        let end = frame_with(&tool.exe(), Path::new("a.psd"), 100, LIMIT, &|| true, &|_| panic!("started"));
+        assert!(matches!(end, Err(HelperError::Canceled)), "{end:?}");
+        assert_eq!(tool.runs().len(), 1);
+    }
+
+    #[test]
+    fn a_picture_that_takes_too_long_leaves_no_program() {
+        let (tool, owner) = (fake_ffmpeg_in("frame-slow"), Owner::new());
+        tool.hang_at(1);
+        let end = frame_with(&tool.exe(), Path::new("a.psd"), 100, Duration::from_secs(2), &|| false, &|c| owner.take(c));
+        assert!(matches!(end, Err(HelperError::TooLong)), "{end:?}");
+        assert!(owner.all_gone(), "{:?}", owner.count());
+    }
 
     #[test]
     fn office_text() {
@@ -357,7 +408,7 @@ mod tests {
             let files = crate::spotlight::sources::everything::newest(if ext == "psd" { "psd size:>3mb" } else { ext }, 8);
             let got: Vec<_> = files.iter().map(|p| {
                 let t = std::time::Instant::now();
-                let what = match read(p, ext, 1024) {
+                let what = match read(p, ext, 1024, &|| false) {
                     Some(Found::Png(b)) => {
                         let mut d = png::Decoder::new(std::io::Cursor::new(b));
                         d.set_transformations(png::Transformations::normalize_to_color8());

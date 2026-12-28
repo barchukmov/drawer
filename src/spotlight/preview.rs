@@ -6,6 +6,7 @@
 use super::documents::{self, Found};
 use super::sources::everything::FileHit;
 use crate::media;
+use futures::channel::oneshot;
 use gpui_kit::*;
 use std::io::Read as _;
 use std::os::windows::fs::MetadataExt as _;
@@ -63,39 +64,48 @@ fn extension(path: &Path) -> Option<String> {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
 }
 
-type Job = (PathBuf, SvgRenderer, futures::channel::oneshot::Sender<Option<Content>>);
+type Job<S> = (PathBuf, S, oneshot::Sender<Option<Content>>);
 
 /// The file's preview; none if it can't be read as what its name says, or a
-/// newer request took its place.
+/// newer request took its place. Dropped before it's there, it's given up.
 pub async fn load(path: PathBuf, svg: SvgRenderer) -> Option<Content> {
-    static READER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    static READER: OnceLock<mpsc::Sender<Job<SvgRenderer>>> = OnceLock::new();
     let reader = READER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel();
         let run = move || {
             let _com = crate::platform::com::ComApartment::enter();
-            while let Ok(job) = rx.recv() {
-                let (path, svg, done) = rx.try_iter().last().unwrap_or(job);
-                let _ = done.send(read(&path, svg));
-            }
+            serve(rx, read);
         };
         let _ = std::thread::Builder::new().name("previews".into()).spawn(run);
         tx
     });
-    let (tx, rx) = futures::channel::oneshot::channel();
+    let (tx, rx) = oneshot::channel();
     reader.send((path, svg, tx)).ok()?;
     rx.await.ok().flatten()
 }
 
-fn read(path: &Path, svg: SvgRenderer) -> Option<Content> {
+/// Reads the newest request each time. The last argument of `read` says
+/// whether anyone still waits for it.
+fn serve<S>(requests: mpsc::Receiver<Job<S>>, read: impl Fn(&Path, S, &dyn Fn() -> bool) -> Option<Content>) {
+    while let Ok(job) = requests.recv() {
+        let (path, svg, done) = requests.try_iter().last().unwrap_or(job);
+        if !done.is_canceled() {
+            let content = read(&path, svg, &|| done.is_canceled());
+            let _ = done.send(content);
+        }
+    }
+}
+
+fn read(path: &Path, svg: SvgRenderer, canceled: &dyn Fn() -> bool) -> Option<Content> {
     if extension(path).is_some_and(|e| is_media(&e)) {
         start_of(path, 1)?;
-        let png = crate::platform::images::thumbnail_png(&path.to_string_lossy(), PICTURE_PX).or_else(|| documents::frame(path, PICTURE_PX));
+        let png = crate::platform::images::thumbnail_png(&path.to_string_lossy(), PICTURE_PX).or_else(|| documents::frame(path, PICTURE_PX, canceled));
         return Some(Content::Media(png.and_then(|b| Image::from_bytes(ImageFormat::Png, b).to_image_data(svg).ok())));
     }
     if let Some(ext) = extension(path).filter(|e| documents::is_document(e)) {
         start_of(path, 1)?; // it's on this disk
         let picture = |format, bytes| Image::from_bytes(format, bytes).to_image_data(svg.clone()).ok().map(Content::Picture);
-        return match documents::read(path, &ext, PICTURE_PX) {
+        return match documents::read(path, &ext, PICTURE_PX, canceled) {
             Some(Found::Png(b)) => picture(ImageFormat::Png, b),
             Some(Found::Jpeg(b)) => picture(ImageFormat::Jpeg, b),
             Some(Found::Text(t)) => text_of(t.as_bytes()).map(|t| Content::Text(t.into())),
@@ -165,7 +175,37 @@ fn text_of(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{could, start_of, text_of, FileHit, TEXT_CHARS, TEXT_LINES};
+    use super::{could, mpsc, oneshot, serve, start_of, text_of, Content, FileHit, TEXT_CHARS, TEXT_LINES};
+    use crate::platform::process::fake::{until, LIMIT};
+
+    /// As when another file is selected while one is read.
+    #[test]
+    fn reading_stops_once_nobody_waits() {
+        let (requests, all) = mpsc::channel();
+        let (told, reads) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            serve(all, |path, (), canceled| {
+                let name = path.to_str().unwrap().to_string();
+                told.send(name.clone()).unwrap();
+                (name != "slow" || !until(canceled)).then(|| Content::Text(name.into()))
+            })
+        });
+        let ask = |name: &str| {
+            let (tx, rx) = oneshot::channel();
+            requests.send((name.into(), (), tx)).unwrap();
+            rx
+        };
+        let slow = ask("slow");
+        assert_eq!(reads.recv_timeout(LIMIT).unwrap(), "slow");
+        drop(ask("gone"));
+        drop(slow);
+        let next = futures::executor::block_on(ask("next")).unwrap();
+        assert!(matches!(next, Some(Content::Text(t)) if t == "next"));
+        drop(requests);
+        reader.join().unwrap();
+        // One nobody waited for wasn't begun.
+        assert_eq!(reads.iter().collect::<Vec<_>>(), ["next"]);
+    }
 
     #[test]
     fn reads_texts_in_their_encodings() {

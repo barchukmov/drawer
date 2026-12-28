@@ -1,18 +1,19 @@
 //! Makes another kind of file of an image, video or sound, with ffmpeg.
 
+use crate::platform::process::{Helper, HelperError, Stream};
 use crate::platform::wide_path;
 use crate::media::{self, Info, Video};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
-use std::os::windows::process::CommandExt as _;
+use std::io::{ErrorKind, Read as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -226,10 +227,13 @@ fn forward(t: &(f64, f64)) -> bool {
 
 const TOO_SMALL: &str = "It can't be made that small";
 const NOTHING: &str = "There's nothing in that part";
+const CANCELED: &str = "Canceled";
 
-/// Converts, beside the source and under a name of its own. `spawned` gets each
-/// ffmpeg as it starts: killing it stops the whole. `progress` is in percent.
-pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, spawned: &dyn Fn(&Child), progress: &mut dyn FnMut(u32)) -> Result<PathBuf, String> {
+/// Converts, beside the source and under a name of its own. Once
+/// `canceled` says so, ffmpeg is ended and nothing is left; it's asked until
+/// the file gets its name. `spawned` gets each ffmpeg as it starts, for its
+/// task to own it. `progress` is in percent.
+pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child), progress: &mut dyn FnMut(u32)) -> Result<PathBuf, String> {
     // ffmpeg runs in another folder, and a full path can't look like an option.
     let file = std::path::absolute(&job.file).map_err(|e| e.to_string())?;
     if !file.is_file() {
@@ -257,7 +261,7 @@ pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, spawned: &dyn Fn(&Child), 
     };
     let ffmpeg = std::path::absolute(ffmpeg).map_err(|e| e.to_string())?;
     let files = Files::new(&file)?;
-    let mut work = Work { ffmpeg: &ffmpeg, info, job, file: &file, files: &files, spawned, meter: Meter::new(progress), length: 0., tone: false };
+    let mut work = Work { ffmpeg: &ffmpeg, info, job, file: &file, files: &files, canceled, spawned, meter: Meter::new(progress), length: 0., tone: false };
     work.length = work.seconds()?;
     work.tone = work.tones()?;
     match kind {
@@ -265,17 +269,20 @@ pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, spawned: &dyn Fn(&Child), 
         Kind::Image => work.image()?,
         Kind::Video => work.video()?,
     }
-    let made = publish(&files.out, &file, job.format.ext())?;
+    let made = publish(&files.out, &file, job.format.ext(), canceled)?;
     work.meter.done();
     Ok(made)
 }
 
 /// Moves the finished file to the first free name. Windows itself refuses a
 /// name that is taken, so one that appears meanwhile is safe too.
-fn publish(from: &Path, source: &Path, ext: &str) -> Result<PathBuf, String> {
+fn publish(from: &Path, source: &Path, ext: &str, canceled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
     let stem = source.file_stem().unwrap_or_default();
     let (mut n, mut tries) = (1, 0);
     loop {
+        if canceled() {
+            return Err(CANCELED.into());
+        }
         let mut name = stem.to_os_string();
         name.push(if n == 1 { format!(".{ext}") } else { format!(" {n}.{ext}") });
         let to = source.with_file_name(name);
@@ -283,10 +290,7 @@ fn publish(from: &Path, source: &Path, ext: &str) -> Result<PathBuf, String> {
             n += 1;
             continue;
         }
-        if unsafe { MoveFileExW(wide_path(from).as_ptr(), wide_path(&to).as_ptr(), 0) } != 0 {
-            return Ok(to);
-        }
-        let e = std::io::Error::last_os_error();
+        let Err(e) = move_new(from, &to) else { return Ok(to) };
         match e.raw_os_error() {
             Some(80 | 183) => n += 1,
             // An antivirus may be looking at it.
@@ -299,12 +303,24 @@ fn publish(from: &Path, source: &Path, ext: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// The files used on the way, gone when this is.
+/// Never replaces anything.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if unsafe { MoveFileExW(wide_path(from).as_ptr(), wide_path(to).as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The files used on the way, gone when this is. It's made only once they are,
+/// so it never removes one that isn't its own.
 struct Files {
     /// What ffmpeg writes.
     out: PathBuf,
     /// The best so far, while looking for a better one.
     best: PathBuf,
+    /// Whether that one is there.
+    kept: Cell<bool>,
     /// For what the first of two passes leaves; ffmpeg runs in it.
     dir: PathBuf,
 }
@@ -313,39 +329,56 @@ impl Files {
     fn new(source: &Path) -> Result<Files, String> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        let id = format!("convert-{}-{}-{now:x}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-        let files = Files { out: source.with_file_name(format!("{id}.part")), best: source.with_file_name(format!("{id}.best.part")), dir: std::env::temp_dir().join(id) };
-        fs::create_dir(&files.dir).map_err(|e| format!("Could not make a temporary folder: {e}"))?;
+        Files::named(source, &format!("convert-{}-{}-{now:x}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    fn named(source: &Path, id: &str) -> Result<Files, String> {
+        let (out, best, dir) = (source.with_file_name(format!("{id}.part")), source.with_file_name(format!("{id}.best.part")), std::env::temp_dir().join(id));
+        fs::create_dir(&dir).map_err(|e| format!("Could not make a temporary folder: {e}"))?;
         // Asked now, so that a folder that can't be written to says so at once.
-        fs::File::create_new(&files.out).map_err(|e| match e.kind() {
-            ErrorKind::PermissionDenied => "The folder can't be written to".into(),
-            ErrorKind::StorageFull => "The disk is full".to_string(),
-            _ => format!("Could not write beside it: {e}"),
-        })?;
-        Ok(files)
+        if let Err(e) = fs::File::create_new(&out) {
+            let _ = fs::remove_dir(&dir);
+            return Err(match e.kind() {
+                ErrorKind::PermissionDenied => "The folder can't be written to".into(),
+                ErrorKind::StorageFull => "The disk is full".to_string(),
+                _ => format!("Could not write beside it: {e}"),
+            });
+        }
+        Ok(Files { out, best, kept: Cell::new(false), dir })
     }
 
     fn keep(&self) -> Result<(), String> {
-        fs::rename(&self.out, &self.best).map_err(|e| e.to_string())
+        // Only one of its own is replaced.
+        let moved = if self.kept.get() { fs::rename(&self.out, &self.best) } else { move_new(&self.out, &self.best) };
+        moved.map_err(|e| e.to_string())?;
+        self.kept.set(true);
+        Ok(())
     }
 
     fn take(&self) -> Result<(), String> {
-        fs::rename(&self.best, &self.out).map_err(|e| e.to_string())
+        fs::rename(&self.best, &self.out).map_err(|e| e.to_string())?;
+        self.kept.set(false);
+        Ok(())
     }
 }
 
 impl Drop for Files {
     fn drop(&mut self) {
-        for f in [&self.out, &self.best] {
-            // Held for a moment by an antivirus, or by a killed ffmpeg.
-            for _ in 0..20 {
-                match fs::remove_file(f) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
-                    _ => break,
-                }
-            }
+        gone(|| fs::remove_file(&self.out));
+        if self.kept.get() {
+            gone(|| fs::remove_file(&self.best));
         }
-        let _ = fs::remove_dir_all(&self.dir);
+        gone(|| fs::remove_dir_all(&self.dir));
+    }
+}
+
+/// Again for a while: an antivirus may hold it for a moment.
+fn gone(remove: impl Fn() -> std::io::Result<()>) {
+    for _ in 0..20 {
+        match remove() {
+            Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
+            _ => break,
+        }
     }
 }
 
@@ -434,6 +467,7 @@ struct Work<'a> {
     job: &'a Job,
     file: &'a Path,
     files: &'a Files,
+    canceled: &'a dyn Fn() -> bool,
     spawned: &'a dyn Fn(&Child),
     meter: Meter<'a>,
     /// Of the result, in seconds; 0 if not known.
@@ -451,49 +485,39 @@ impl Work<'_> {
     /// Runs ffmpeg once. `share` is the part of what's left on the meter that
     /// it takes; past `most` bytes it's stopped.
     fn run(&mut self, args: &[OsString], share: f64, most: Option<u64>) -> Result<Ran, String> {
-        let mut child = Command::new(self.ffmpeg)
-            .args(["-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-stats_period", "0.2"])
-            .args(args)
-            .current_dir(&self.files.dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
-        (self.spawned)(&child);
-        let mut stderr = child.stderr.take().expect("piped");
-        let errors = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = stderr.read_to_end(&mut b);
-            String::from_utf8_lossy(&b).into_owned()
-        });
+        let mut run = Command::new(self.ffmpeg);
+        run.args(["-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-stats_period", "0.2"]).args(args).current_dir(&self.files.dir);
         let (from, span) = (self.meter.at, (99. - self.meter.at) * share);
+        let (length, meter) = (self.length, &mut self.meter);
         let mut ran = Ran::default();
-        for line in BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok) {
-            let line = String::from_utf8_lossy(&line);
-            let Some((key, value)) = line.trim().split_once('=') else { continue };
+        let step = |line: &str| {
+            let Some((key, value)) = line.trim().split_once('=') else { return ControlFlow::Continue(()) };
             match (key, value.trim().parse::<i64>()) {
                 ("out_time_us", Ok(t)) => {
                     ran.seconds = ran.seconds.max(t as f64 / 1e6);
-                    if self.length > 0. {
-                        self.meter.say(from + span * (ran.seconds / self.length).min(1.));
+                    if length > 0. {
+                        meter.say(from + span * (ran.seconds / length).min(1.));
                     }
                 }
                 ("frame", Ok(n)) => ran.frames = Some(n.max(0) as u64),
-                ("total_size", Ok(n)) if !ran.over && most.is_some_and(|m| n > m as i64) => {
+                ("total_size", Ok(n)) if most.is_some_and(|m| n > m as i64) => {
                     ran.over = true;
-                    let _ = child.kill();
+                    return ControlFlow::Break(());
                 }
                 _ => {}
             }
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        let errors = errors.join().unwrap_or_default();
-        if !status.success() && !ran.over {
-            // Windows' own codes for a crash.
-            let crashed = status.code().is_some_and(|c| c as u32 >= 0xc000_0000);
-            return Err(if crashed && errors.trim().is_empty() { "ffmpeg crashed".into() } else { why(&errors) });
+            ControlFlow::Continue(())
+        };
+        match Helper::from_command(run).on_spawn(self.spawned).on_line(Stream::Stdout, step).run(self.canceled) {
+            Ok(out) if !out.status.success() => {
+                let errors = String::from_utf8_lossy(&out.stderr);
+                // Windows' own codes for a crash.
+                let crashed = out.status.code().is_some_and(|c| c as u32 >= 0xc000_0000);
+                return Err(if crashed && errors.trim().is_empty() { "ffmpeg crashed".into() } else { why(&errors) });
+            }
+            // Too big is an answer, too: the next run may be smaller.
+            Ok(_) | Err(HelperError::Stopped) => {}
+            Err(e) => return Err(media::unfinished(e, "ffmpeg")),
         }
         self.meter.at = from + span;
         self.meter.say(self.meter.at);
@@ -525,10 +549,7 @@ impl Work<'_> {
         if !hdr || matches!(self.job.format, H265 | ProRes) || self.job.format.makes() == Kind::Sound {
             return Ok(false);
         }
-        let mut run = Command::new(self.ffmpeg);
-        run.args(["-v", "error", "-filters"]);
-        // `spawned` has it like any other ffmpeg, so that stops it too.
-        let out = media::ask(run, media::PROBE_TIME, &|| false, self.spawned).map_err(|e| e.say("ffmpeg"))?;
+        let out = Helper::new(self.ffmpeg).args(["-v", "error", "-filters"]).timeout(media::PROBE_TIME).on_spawn(self.spawned).run(self.canceled).map_err(|e| media::unfinished(e, "ffmpeg"))?;
         let all = String::from_utf8_lossy(&out.stdout);
         Ok([" zscale ", " tonemap "].iter().all(|f| all.contains(f)))
     }
@@ -1236,7 +1257,11 @@ fn why(errors: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::process::fake::{self, Owner, Tool};
     use std::cell::RefCell;
+    use std::os::windows::process::CommandExt as _;
+    use std::time::Instant;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     fn job(file: &Path, format: Format, goal: Goal) -> Job {
         Job { file: file.into(), format, goal, size: Size::Same, crop: None, trim: None }
@@ -1375,6 +1400,170 @@ mod tests {
         }
     }
 
+    // With one that's made up, to stop it just where it's wanted.
+
+    /// No test, but that ffmpeg. All it makes is 100 bytes.
+    #[test]
+    fn fake_ffmpeg() {
+        let Some(run) = fake::playing() else { return };
+        if ["-filters", "-show_entries"].iter().any(|a| run.args.contains(a)) {
+            println!(" .. zscale\n .. tonemap ");
+            run.maybe_hang();
+            run.end(0);
+        }
+        println!("frame=5\nout_time_us=500000\ntotal_size=100");
+        if run.args.contains("huge.mkv") && run.args.contains("-crf") {
+            println!("total_size=99999999999");
+            std::thread::sleep(fake::LIMIT * 2);
+        }
+        let quoted = run.args.trim_end().strip_suffix('"').and_then(|a| a.rsplit('"').next());
+        match quoted.or(run.args.split_whitespace().last()).unwrap() {
+            // The first of two passes.
+            "-" => run.write(Path::new("passes-0.log"), b"log"),
+            out => run.write(Path::new(out), &[b'x'; 100]),
+        }
+        run.end(0);
+    }
+
+    fn fake_ffmpeg_in(name: &str) -> Tool {
+        Tool::new(name, "convert::tests::fake_ffmpeg")
+    }
+
+    fn picture(hdr: bool, side: u32, length: f64) -> Info {
+        let video = Video { width: side, height: side, fps: 30., codec: "H.264".into(), id: "h264".into(), hdr, deep: false, alpha: false, rgb: false };
+        Info { length, video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false }
+    }
+
+    /// The names of a conversion's own files say where its folder is.
+    fn no_folder_of(parts: &[String]) -> bool {
+        parts.iter().all(|p| !std::env::temp_dir().join(p.split(".").next().unwrap()).exists())
+    }
+
+    #[test]
+    fn canceled_at_any_stage_leaves_no_program_and_no_file() {
+        let (plain, hdr, endless) = (picture(false, 1000, 4.), picture(true, 1000, 4.), picture(false, 1000, 0.));
+        // Made smaller for its size, and so read anew for each.
+        let large = picture(false, 2000, 4.);
+        let sized = Goal::Bytes(500_000);
+        // Which run is stopped, and what's beside the source then.
+        let stages = [
+            ("only", &plain, Goal::High, 1, 1),
+            ("length", &endless, Goal::High, 1, 1),
+            ("filters", &hdr, Goal::High, 1, 1),
+            ("after-filters", &hdr, Goal::High, 2, 1),
+            ("first-pass", &plain, sized, 1, 1),
+            ("second-pass", &plain, sized, 2, 1),
+            // One that fits is kept by now.
+            ("again-first-pass", &large, sized, 3, 1),
+            ("again-second-pass", &large, sized, 4, 2),
+        ];
+        std::thread::scope(|s| {
+            for (name, info, goal, nth, parts) in stages {
+                s.spawn(move || {
+                    let (d, tool, owner) = (Dir::new(name), fake_ffmpeg_in(name), Owner::new());
+                    let source = d.0.join("c.mkv");
+                    fs::write(&source, "source").unwrap();
+                    fs::write(d.0.join("c.mp4"), "mine").unwrap();
+                    tool.hang_at(nth);
+                    let seen = RefCell::new(Vec::new());
+                    let canceled = || {
+                        let hangs = tool.hangs();
+                        if hangs && seen.borrow().is_empty() {
+                            *seen.borrow_mut() = d.leftovers();
+                        }
+                        hangs
+                    };
+                    let made = convert(&tool.exe(), info, &job(&source, H264, goal), &canceled, &|c| owner.take(c), &mut |_| {});
+                    assert_eq!(made, Err(CANCELED.into()), "{name}");
+                    assert_eq!((tool.runs().len(), seen.borrow().len()), (nth, parts), "{name}: {:?}", tool.runs());
+                    assert!(owner.all_gone(), "{name}: {:?}", owner.count());
+                    let mut names = d.names();
+                    names.sort();
+                    assert_eq!(names, ["c.mkv", "c.mp4"], "{name}");
+                    assert_eq!((fs::read(&source).unwrap(), fs::read(d.0.join("c.mp4")).unwrap()), (b"source".to_vec(), b"mine".to_vec()));
+                    assert!(no_folder_of(&seen.borrow()), "{name}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn canceled_before_it_starts_runs_nothing() {
+        let (d, tool) = (Dir::new("early"), fake_ffmpeg_in("early"));
+        let source = d.0.join("c.mkv");
+        fs::write(&source, "source").unwrap();
+        let made = convert(&tool.exe(), &picture(true, 1000, 4.), &job(&source, H264, Goal::High), &|| true, &|_| panic!("started"), &mut |_| {});
+        assert_eq!(made, Err(CANCELED.into()));
+        assert!(tool.runs().is_empty() && d.names() == ["c.mkv"], "{:?}", d.names());
+    }
+
+    /// Too big, one run is ended with all it started, but not the whole.
+    #[test]
+    fn past_a_size_the_next_run_goes_on() {
+        let (d, tool, owner) = (Dir::new("huge"), fake_ffmpeg_in("huge"), Owner::new());
+        let source = d.0.join("huge.mkv");
+        fs::write(&source, "source").unwrap();
+        let made = convert(&tool.exe(), &picture(false, 64, 4.), &job(&source, H264, Goal::Bytes(400_000)), &|| false, &|c| owner.take(c), &mut |_| {}).unwrap();
+        assert_eq!((made.file_name().unwrap().to_str(), fs::read(&made).unwrap()), (Some("huge.mp4"), vec![b'x'; 100]));
+        let runs = tool.runs();
+        assert!(runs[0].contains("-crf") && runs.len() > 2 && runs[1..].iter().all(|r| r.contains("-pass")), "{runs:?}");
+        assert!(owner.all_gone() && d.leftovers().is_empty(), "{:?} {:?}", owner.count(), d.names());
+    }
+
+    /// Failed, it leaves nothing either.
+    #[test]
+    fn a_program_that_wont_start_leaves_nothing() {
+        let d = Dir::new("no-ffmpeg");
+        let source = d.0.join("c.mkv");
+        fs::write(&source, "source").unwrap();
+        let made = convert(&d.0.join("ffmpeg.exe"), &picture(false, 64, 4.), &job(&source, H264, Goal::High), &|| false, &|_| {}, &mut |_| {});
+        assert!(made.as_ref().is_err_and(|e| e.starts_with("Could not start ffmpeg: ")), "{made:?}");
+        assert_eq!(d.names(), ["c.mkv"]);
+    }
+
+    #[test]
+    fn a_file_of_the_same_name_is_never_removed() {
+        let d = Dir::new("taken");
+        let source = d.0.join("c.mkv");
+        let id = d.0.file_name().unwrap().to_str().unwrap().replace("test", "own");
+        let (out, best) = (d.0.join(format!("{id}.part")), d.0.join(format!("{id}.best.part")));
+        fs::write(&out, "mine").unwrap();
+        assert!(Files::named(&source, &id).is_err());
+        assert!(fs::read(&out).unwrap() == b"mine" && no_folder_of(std::slice::from_ref(&id)));
+        fs::remove_file(&out).unwrap();
+
+        fs::write(&best, "mine").unwrap();
+        let files = Files::named(&source, &id).unwrap();
+        assert!(files.keep().is_err());
+        drop(files);
+        assert!(fs::read(&best).unwrap() == b"mine" && !out.exists());
+        fs::remove_file(&best).unwrap();
+
+        // Its own it does replace, and remove.
+        let files = Files::named(&source, &id).unwrap();
+        for text in ["one", "two"] {
+            fs::write(&out, text).unwrap();
+            files.keep().unwrap();
+        }
+        assert_eq!(fs::read(&best).unwrap(), b"two");
+        files.take().unwrap();
+        // Another's, once it isn't there any more.
+        fs::write(&best, "mine").unwrap();
+        drop(files);
+        assert_eq!(fs::read(&best).unwrap(), b"mine");
+        assert!(!out.exists() && no_folder_of(&[id]));
+    }
+
+    #[test]
+    fn canceled_at_the_last_moment_gives_no_name() {
+        let d = Dir::new("last-moment");
+        let part = d.0.join("x.part");
+        fs::write(&part, "whole").unwrap();
+        assert_eq!(publish(&part, &d.0.join("c.mkv"), "mp4", &|| true), Err(CANCELED.into()));
+        assert_eq!(d.names(), ["x.part"]);
+        assert_eq!(publish(&part, &d.0.join("c.mkv"), "mp4", &|| false), Ok(d.0.join("c.mp4")));
+    }
+
     // With the real ffmpeg: cargo test --release -- --ignored
 
     fn tool(name: &str) -> PathBuf {
@@ -1428,7 +1617,7 @@ mod tests {
     fn try_run(job: &Job) -> Result<PathBuf, String> {
         let info = probed(&job.file)?;
         let mut all = Vec::new();
-        let made = convert(&tool("ffmpeg.exe"), &info, job, &|_| {}, &mut |p| all.push(p));
+        let made = convert(&tool("ffmpeg.exe"), &info, job, &|| false, &|_| {}, &mut |p| all.push(p));
         assert!(all.windows(2).all(|w| w[0] < w[1]) && all.iter().all(|p| *p <= 100), "{all:?}");
         if made.is_ok() {
             assert_eq!(all.last(), Some(&100));
@@ -1976,11 +2165,11 @@ mod tests {
         assert_eq!(d.names().iter().filter(|n| n.ends_with(".wav")).count(), 8);
 
         let info = probed(&clip).unwrap();
-        let gone = convert(&tool("ffmpeg.exe"), &info, &job(&d.0.join("gone.mp4"), Mp3, Goal::High), &|_| {}, &mut |_| {});
+        let gone = convert(&tool("ffmpeg.exe"), &info, &job(&d.0.join("gone.mp4"), Mp3, Goal::High), &|| false, &|_| {}, &mut |_| {});
         assert_eq!(gone, Err("The file isn't there any more".into()));
         let junk = d.0.join("junk.mp4");
         fs::write(&junk, vec![7; 5000]).unwrap();
-        let bad = convert(&tool("ffmpeg.exe"), &info, &job(&junk, H264, Goal::High), &|_| {}, &mut |_| {});
+        let bad = convert(&tool("ffmpeg.exe"), &info, &job(&junk, H264, Goal::High), &|| false, &|_| {}, &mut |_| {});
         println!("{bad:?}");
         assert!(bad.unwrap_err().contains("damaged"));
         assert!(d.leftovers().is_empty(), "{:?}", d.names());
@@ -1988,37 +2177,29 @@ mod tests {
 
     #[test]
     #[ignore = "runs ffmpeg"]
-    fn killed_it_leaves_nothing() {
+    fn canceled_it_leaves_nothing() {
         let d = Dir::new("killed");
         let clip = d.make("c.mkv", "-f lavfi -i testsrc2=s=1280x720:d=4:r=60,noise=alls=30:allf=t -c:v libx264 -preset ultrafast");
         let info = probed(&clip).unwrap();
         // In the only pass, in the first of two and in the second.
         for (goal, nth) in [(Goal::High, 1), (Goal::Bytes(500_000), 1), (Goal::Bytes(500_000), 2)] {
-            let (count, dirs) = (RefCell::new(0), RefCell::new(String::new()));
+            let (count, dirs, since) = (Cell::new(0), RefCell::new(String::new()), Cell::new(None::<Instant>));
             let made = convert(
                 &tool("ffmpeg.exe"),
                 &info,
                 &job(&clip, H265, goal),
-                &|child| {
-                    *count.borrow_mut() += 1;
-                    if *count.borrow() == nth {
+                &|| since.get().is_some_and(|t| t.elapsed() > Duration::from_millis(400)),
+                &|_| {
+                    count.set(count.get() + 1);
+                    if count.get() == nth {
                         *dirs.borrow_mut() = d.leftovers().join("");
-                        let id = child.id();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(400));
-                            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-                            unsafe {
-                                let h = OpenProcess(PROCESS_TERMINATE, 0, id);
-                                TerminateProcess(h, 1);
-                                windows_sys::Win32::Foundation::CloseHandle(h);
-                            }
-                        });
+                        since.set(Some(Instant::now()));
                     }
                 },
                 &mut |_| {},
             );
-            assert_eq!(made, Err("It was stopped".into()));
-            assert_eq!(*count.borrow(), nth);
+            assert_eq!(made, Err(CANCELED.into()));
+            assert_eq!(count.get(), nth);
             assert_eq!(d.names(), ["c.mkv"]);
             let part = dirs.borrow().trim_end_matches(".part").to_string();
             assert!(!part.is_empty() && !std::env::temp_dir().join(part).exists());

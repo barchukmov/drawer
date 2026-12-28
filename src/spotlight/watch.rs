@@ -187,10 +187,8 @@ impl Watch {
             return;
         }
         self._probe = Some(cx.spawn(async move |this, cx| {
-            // Gone with this task, when another file shows: ffprobe is ended then.
-            let wanted = Arc::new(());
-            let still = Arc::downgrade(&wanted);
-            let info = cx.background_executor().spawn(async move { media::probe(&file, &|| still.strong_count() == 0, &|_| {}) }).await;
+            // This task goes when another file shows, and ffprobe with it.
+            let info = media::probe_apart(file).await.unwrap_or_else(|_| Err("Could not start ffprobe".into()));
             let _ = this.update(cx, |this, cx| {
                 this.info = Some(info.map_err(|e| crate::base::redact::text(&e.to_string())));
                 this.at = this.edit().trim.map_or(0., |t| t.0);

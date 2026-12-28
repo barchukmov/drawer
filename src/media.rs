@@ -1,16 +1,11 @@
 //! What a video or audio file is, asked of ffprobe.
 
-use crate::platform::{new_job, NtResumeProcess};
-use std::io::Read;
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::os::windows::process::CommandExt as _;
-use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+use crate::base::notices::Problem;
+use crate::platform::process::{Helper, HelperError};
+use futures::channel::oneshot;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::Duration;
 
 /// How long ffprobe, or ffmpeg asked what it can do, has to answer. A slow or
 /// sleeping disk takes seconds.
@@ -109,11 +104,11 @@ fn codec(name: &str) -> String {
 
 /// Asks ffprobe about the file, giving up once `canceled` says so. `spawned`
 /// gets ffprobe as it starts, for a task's Cancel to end it too.
-pub fn probe(file: &Path, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, crate::base::notices::Problem> {
+pub fn probe(file: &Path, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, Problem> {
     probe_with(&crate::programs::ffprobe()?, file, PROBE_TIME, canceled, spawned).map_err(Into::into)
 }
 
-fn probe_with(ffprobe: &Path, file: &Path, time: Duration, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, String> {
+pub(crate) fn probe_with(ffprobe: &Path, file: &Path, time: Duration, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, String> {
     let what = "format=duration,nb_stream_groups:stream=index,codec_type,codec_name,width,height,avg_frame_rate,pix_fmt,color_transfer,bits_per_raw_sample:stream_disposition=attached_pic:stream_tags=alpha_mode:stream_side_data=rotation:frame=media_type:frame_side_data=rotation";
     let mut run = Command::new(ffprobe);
     run.args(["-v", "error"])
@@ -121,109 +116,34 @@ fn probe_with(ffprobe: &Path, file: &Path, time: Duration, canceled: &dyn Fn() -
         // One frame: a photo's rotation is only there.
         .args(["-read_intervals", "%+#1", "-show_entries", what, "-of", "json", "-i"])
         .arg(file);
-    let out = ask(run, time, canceled, spawned).map_err(|e| e.say("ffprobe"))?;
+    let out = Helper::from_command(run).timeout(time).on_spawn(spawned).run(canceled).map_err(|e| unfinished(e, "ffprobe"))?;
     parse(&out.stdout).ok_or_else(|| "It can't be read".into())
 }
 
-/// Why a program that was asked something gave no answer.
-#[derive(Debug)]
-pub enum NoAnswer {
-    Failed(std::io::Error),
-    TooLong,
-    Canceled,
+/// Like [`probe`], on a thread of its own. Letting go of the answer before
+/// it's there ends ffprobe.
+pub fn probe_apart(file: PathBuf) -> oneshot::Receiver<Result<Info, Problem>> {
+    apart(move |canceled| probe(&file, canceled, &|_| {}))
 }
 
-impl NoAnswer {
-    pub fn say(self, program: &str) -> String {
-        match self {
-            NoAnswer::Failed(e) => format!("Could not start {program}: {e}"),
-            NoAnswer::TooLong => format!("{program} took too long"),
-            NoAnswer::Canceled => "Canceled".into(),
-        }
-    }
-}
-
-/// Ends the program with it, however the wait for it goes.
-struct Held(Child);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        // Over already, neither does anything.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Runs a program to its end, hidden, and gives back what it wrote. It's in a
-/// job of its own before it runs, so past `time`, or once `canceled` says so,
-/// it ends together with whatever it started, and nothing it had written is
-/// used. `spawned` gets it while it's still held, for another owner to take it
-/// too.
-pub fn ask(mut program: Command, time: Duration, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Output, NoAnswer> {
-    if canceled() {
-        return Err(NoAnswer::Canceled);
-    }
-    let job = new_job();
-    if job.is_null() {
-        return Err(NoAnswer::Failed(std::io::Error::last_os_error()));
-    }
-    // Closed, it ends what's in it.
-    let job = unsafe { OwnedHandle::from_raw_handle(job as _) };
-    program.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // Declared after the job, so it goes first and the job ends the rest.
-    let mut child = Held(program.spawn().map_err(NoAnswer::Failed)?);
-    spawned(&child.0);
-    hear(&job, &mut child.0, time, canceled)
-}
-
-/// Takes the held program into the job, lets it run and waits for it.
-fn hear(job: &OwnedHandle, child: &mut Child, time: Duration, canceled: &dyn Fn() -> bool) -> Result<Output, NoAnswer> {
-    let process = child.as_raw_handle() as HANDLE;
-    // Refused, the program itself is still ended in time, though not what it
-    // started.
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle() as _, process) } == 0 {
-        crate::log!("a program couldn't be put in a job: {}", std::io::Error::last_os_error());
-    }
-    if unsafe { NtResumeProcess(process) } < 0 {
-        return Err(NoAnswer::Failed(std::io::Error::other("it couldn't be let run")));
-    }
-    let until = Instant::now() + time;
-    let pipes = [drain(child.stdout.take()), drain(child.stderr.take())];
-    let mut got = [None, None];
-    loop {
-        if canceled() {
-            return Err(NoAnswer::Canceled);
-        }
-        for (got, pipe) in got.iter_mut().zip(&pipes) {
-            if got.is_none() {
-                *got = pipe.try_recv().ok();
-            }
-        }
-        // Its output ends only when what it started is done with it too.
-        if got.iter().all(Option::is_some) {
-            if let Some(status) = child.try_wait().map_err(NoAnswer::Failed)? {
-                let [stdout, stderr] = got.map(Option::unwrap_or_default);
-                return Ok(Output { status, stdout, stderr });
-            }
-        }
-        if Instant::now() >= until {
-            return Err(NoAnswer::TooLong);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Reads all along, on a thread: a full pipe would stop the program.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut all = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut all);
-        }
-        let _ = tx.send(all);
-    });
+fn apart<T: Send + 'static>(f: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static) -> oneshot::Receiver<T> {
+    let (tx, rx) = oneshot::channel();
+    let run = move || {
+        let end = f(&|| tx.is_canceled());
+        let _ = tx.send(end);
+    };
+    // Without a thread the answer is lost, which the one waiting is told.
+    let _ = std::thread::Builder::new().name("probe".into()).spawn(run);
     rx
+}
+
+/// Why a program came to no end of its own, for the user.
+pub fn unfinished(e: HelperError, program: &str) -> String {
+    match e {
+        HelperError::Failed(e) => format!("Could not start {program}: {e}"),
+        HelperError::TooLong => format!("{program} took too long"),
+        HelperError::Canceled | HelperError::Stopped => "Canceled".into(),
+    }
 }
 
 /// What makes ffmpeg take "%d" in a picture's name as it is, not as a number
@@ -281,121 +201,8 @@ fn parse(json: &[u8]) -> Option<Info> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use windows_sys::Win32::System::JobObjects::{JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION};
-
-    /// A job like a task's, to see what became of a program and all it started.
-    struct Owner(OwnedHandle);
-
-    impl Owner {
-        fn new() -> Owner {
-            Owner(unsafe { OwnedHandle::from_raw_handle(new_job() as _) })
-        }
-
-        fn job(&self) -> HANDLE {
-            self.0.as_raw_handle() as _
-        }
-
-        /// For a moment after it was terminated, a job may still refuse.
-        fn take(&self, child: &Child) {
-            let until = Instant::now() + Duration::from_secs(5);
-            while unsafe { AssignProcessToJobObject(self.job(), child.as_raw_handle() as _) } == 0 {
-                let e = std::io::Error::last_os_error();
-                assert!(e.kind() == std::io::ErrorKind::PermissionDenied && Instant::now() < until, "{e}");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        /// How many programs it has had, and how many run.
-        fn count(&self) -> (u32, u32) {
-            let mut i: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
-            let ok = unsafe { QueryInformationJobObject(self.job(), JobObjectBasicAccountingInformation, &mut i as *mut _ as *mut _, std::mem::size_of_val(&i) as u32, std::ptr::null_mut()) };
-            assert_ne!(ok, 0);
-            (i.TotalProcesses, i.ActiveProcesses)
-        }
-
-        fn all_gone(&self) -> bool {
-            let until = Instant::now() + Duration::from_secs(5);
-            while self.count().1 > 0 && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            self.count().1 == 0
-        }
-    }
-
-    fn cmd(args: &[&str]) -> Command {
-        let mut c = Command::new("cmd");
-        c.arg("/c").args(args);
-        c
-    }
-
-    /// Half a minute, in a program of its own that cmd starts.
-    fn slow() -> Command {
-        cmd(&["ping", "-n", "30", "127.0.0.1", ">nul"])
-    }
-
-    #[test]
-    fn a_slow_program_is_ended_with_what_it_started() {
-        let owner = Owner::new();
-        let t = Instant::now();
-        let end = ask(slow(), Duration::from_secs(1), &|| false, &|c| owner.take(c));
-        assert!(matches!(end, Err(NoAnswer::TooLong)), "{end:?}");
-        assert!(t.elapsed() >= Duration::from_secs(1) && t.elapsed() < Duration::from_secs(10));
-        assert!(owner.count().0 >= 2 && owner.all_gone(), "{:?}", owner.count());
-        assert_eq!(end.unwrap_err().say("ffprobe"), "ffprobe took too long");
-    }
-
-    #[test]
-    fn cancel_ends_a_program_mid_wait() {
-        let owner = Owner::new();
-        let t = Instant::now();
-        // Once cmd has started ping.
-        let end = ask(slow(), Duration::from_secs(25), &|| owner.count().1 >= 2, &|c| owner.take(c));
-        assert!(matches!(end, Err(NoAnswer::Canceled)), "{end:?}");
-        assert!(t.elapsed() < Duration::from_secs(10) && owner.all_gone(), "{:?}", owner.count());
-        // Asked before it starts, nothing does.
-        let end = ask(slow(), Duration::from_secs(25), &|| true, &|_| panic!("started"));
-        assert!(matches!(end, Err(NoAnswer::Canceled)), "{end:?}");
-    }
-
-    /// As a task's Cancel ends ffmpeg's answer about its filters.
-    #[test]
-    fn another_owner_can_end_it_and_take_what_comes_next() {
-        let owner = Owner::new();
-        // Held until it's taken: over already, no job would have it.
-        let next = || {
-            let mut c = cmd(&["exit"]).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn().unwrap();
-            owner.take(&c);
-            assert!(unsafe { NtResumeProcess(c.as_raw_handle() as HANDLE) } >= 0);
-            assert!(c.wait().unwrap().success());
-        };
-        next();
-        let job = owner.job() as isize;
-        let stop = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            unsafe { TerminateJobObject(job as _, 1) };
-        });
-        let t = Instant::now();
-        let out = ask(slow(), Duration::from_secs(25), &|| false, &|c| owner.take(c)).unwrap();
-        stop.join().unwrap();
-        assert!(!out.status.success() && t.elapsed() < Duration::from_secs(10) && owner.all_gone());
-        assert!(ask(cmd(&["exit"]), PROBE_TIME, &|| false, &|c| owner.take(c)).unwrap().status.success());
-        next();
-    }
-
-    #[test]
-    fn gives_back_all_a_program_wrote() {
-        // More than a pipe holds, on both.
-        let file = std::env::temp_dir().join(format!("drawer-ask-{}.txt", std::process::id()));
-        let wrote = "0123456789abcdef".repeat(20_000);
-        std::fs::write(&file, &wrote).unwrap();
-        let name = file.to_str().unwrap();
-        let out = ask(cmd(&["type", name, "&", "type", name, "1>&2", "&", "exit", "3"]), PROBE_TIME, &|| false, &|_| {});
-        std::fs::remove_file(&file).unwrap();
-        let out = out.unwrap();
-        assert_eq!(out.status.code(), Some(3));
-        assert!(out.stdout.starts_with(wrote.as_bytes()) && out.stderr.starts_with(wrote.as_bytes()));
-    }
+    use crate::platform::process::fake::{until, Owner, LIMIT};
+    use std::sync::Arc;
 
     const JSON: &str = r#"{"streams":[{"codec_name":"aac","codec_type":"audio"}],"format":{"duration":"65.5"}}"#;
 
@@ -433,14 +240,34 @@ mod tests {
     /// All of the answer is there, but ffprobe doesn't end: it isn't used.
     #[test]
     fn a_hung_or_canceled_ffprobe_says_nothing() {
-        let hangs = Fake::new("hangs", "ping -n 30 127.0.0.1 >nul");
+        let hangs = Fake::new("hangs", "ping -n 120 127.0.0.1 >nul");
         let owner = Owner::new();
         assert_eq!(hangs.probe(Duration::from_secs(2), &|| false, &|c| owner.take(c)), Err("ffprobe took too long".into()));
-        assert!(owner.count().0 >= 2 && owner.all_gone(), "{:?}", owner.count());
+        assert!(owner.all_gone(), "{:?}", owner.count());
+        // Once cmd has started ping.
         let owner = Owner::new();
-        let t = Instant::now();
-        assert_eq!(hangs.probe(PROBE_TIME, &|| owner.count().1 >= 2, &|c| owner.take(c)), Err("Canceled".into()));
-        assert!(t.elapsed() < Duration::from_secs(10) && owner.all_gone(), "{:?}", owner.count());
+        assert_eq!(hangs.probe(LIMIT, &|| owner.count().1 >= 2, &|c| owner.take(c)), Err("Canceled".into()));
+        assert!(owner.all_gone(), "{:?}", owner.count());
+        // Asked before it starts, nothing does.
+        assert_eq!(hangs.probe(LIMIT, &|| true, &|_| panic!("started")), Err("Canceled".into()));
+    }
+
+    /// As when another file is shown before the answer is there.
+    #[test]
+    fn an_answer_nobody_waits_for_ends_ffprobe() {
+        let hangs = Arc::new(Fake::new("apart", "ping -n 120 127.0.0.1 >nul"));
+        let owner = Arc::new(Owner::new());
+        let (tool, job) = (hangs.clone(), owner.clone());
+        let answer = apart(move |canceled| tool.probe(LIMIT * 2, canceled, &|c| job.take(c)));
+        assert!(until(|| owner.count().1 >= 2));
+        drop(answer);
+        assert!(owner.all_gone(), "{:?}", owner.count());
+        // The thread lets go of it, too.
+        assert!(until(|| Arc::strong_count(&hangs) == 1));
+
+        let quick = Fake::new("apart-quick", "exit /b 0");
+        let answer = apart(move |canceled| quick.probe(LIMIT, canceled, &|_| {}));
+        assert_eq!(futures::executor::block_on(answer).unwrap().unwrap().length, 65.5);
     }
 
     #[test]

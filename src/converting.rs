@@ -8,9 +8,11 @@ use crate::pdf::{self, Split};
 use crate::spotlight::views::size_text;
 use crate::tasks::{self, Finished, Task};
 use crate::base::notices::{Button, Problem};
-use crate::{media, programs};
+use crate::media::{self, Info};
+use crate::programs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use windows_sys::Win32::Foundation::HWND;
 
 /// A [`Conversion`] that was checked.
@@ -107,13 +109,17 @@ fn run(r: &Request, task: &Task) -> Result<Finished, Problem> {
 }
 
 fn files(jobs: &[Job], task: &Task) -> Result<Finished, Problem> {
-    let ffmpeg = programs::FFMPEG.locate()?;
+    let (canceled, own) = (|| task.canceled(), |child: &Child| task.own(child));
+    files_with(&programs::FFMPEG.locate()?, &|file| media::probe(file, &canceled, &own), jobs, task, &own)
+}
+
+fn files_with(ffmpeg: &Path, probe: &dyn Fn(&Path) -> Result<Info, Problem>, jobs: &[Job], task: &Task, own: &dyn Fn(&Child)) -> Result<Finished, Problem> {
     let (mut made, mut failed) = (Vec::new(), Vec::new());
     for (i, job) in jobs.iter().enumerate() {
         let what = if jobs.len() > 1 { format!("Converting {} of {}", i + 1, jobs.len()) } else { "Converting".into() };
         let say = |p: u32| task.say(format!("{what}, {p}%\n{}", name(&job.file)));
         say(0);
-        let done = media::probe(&job.file, &|| task.canceled(), &|child| task.own(child)).and_then(|info| convert::convert(&ffmpeg, &info, job, &|child| task.own(child), &mut |p| say(p)).map_err(Problem::from));
+        let done = probe(&job.file).and_then(|info| convert::convert(ffmpeg, &info, job, &|| task.canceled(), own, &mut |p| say(p)).map_err(Problem::from));
         if task.canceled() {
             return Err("Canceled".into());
         }
@@ -145,8 +151,12 @@ fn files(jobs: &[Job], task: &Task) -> Result<Finished, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::notices::TaskId;
     use crate::convert::{Format, Goal, Size};
+    use crate::platform::process::fake::{until, Owner, Tool, LIMIT};
     use serde_json::json;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::Arc;
 
     /// What the tray makes of it.
     fn crossed(r: &Request) -> Option<Request> {
@@ -216,17 +226,130 @@ mod tests {
         use std::os::windows::process::CommandExt as _;
         let probe = programs::ffprobe().unwrap();
         for (what, exe, args) in [("ffprobe", probe.as_path(), "-version"), ("where", Path::new(r"C:\Windows\System32\where.exe"), "/?")] {
-            for flags in [0, 0x0800_0000] {
-                let all: Vec<String> = (0..4).map(|_| {
-                    let t = std::time::Instant::now();
-                    let mut c = std::process::Command::new(exe).arg(args).creation_flags(flags).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
-                    let started = t.elapsed().as_millis();
-                    c.wait().unwrap();
-                    format!("{started}/{}", t.elapsed().as_millis())
-                }).collect();
-                println!("{what} {flags:x}: {all:?} ms");
-            }
+            let all: Vec<String> = (0..4).map(|_| {
+                let t = std::time::Instant::now();
+                let mut c = std::process::Command::new(exe).arg(args).creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+                let started = t.elapsed().as_millis();
+                c.wait().unwrap();
+                format!("{started}/{}", t.elapsed().as_millis())
+            }).collect();
+            println!("{what}: {all:?} ms");
         }
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("drawer-converting-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+
+        fn file(&self, name: &str, text: &str) -> PathBuf {
+            std::fs::write(self.0.join(name), text).unwrap();
+            self.0.join(name)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut all: Vec<String> = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// As the tray does it, with the button of its toast.
+    fn as_task(name: &str, work: impl FnOnce(&Task, &dyn Fn()) -> Result<Finished, Problem> + Send + 'static) -> (TaskId, Receiver<Result<String, String>>) {
+        let ((tell, told), (end, ended)) = (channel(), channel());
+        let id = tasks::start(std::ptr::null_mut(), format!("test {name}"), "Testing", "Testing", move |task| {
+            let id = told.recv().unwrap();
+            let result = work(task, &|| tasks::cancel(id));
+            end.send(result.as_ref().map(|f| f.text.clone()).map_err(|e| e.text.clone())).unwrap();
+            result
+        });
+        tell.send(id).unwrap();
+        (id, ended)
+    }
+
+    #[test]
+    fn cancel_ends_ffmpeg_and_keeps_what_was_done_before() {
+        let dir = Folder::new("batch");
+        let tool = Arc::new(Tool::new("batch", "convert::tests::fake_ffmpeg"));
+        let jobs: Vec<Job> = ["a.mkv", "b.mkv", "c.mkv"].map(|n| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None }).into();
+        dir.file("b.mp4", "mine");
+        tool.hang_at(2);
+        let owner = Arc::new(Owner::new());
+        let (ffmpeg, job) = (tool.exe(), owner.clone());
+        let (id, ended) = as_task("batch", move |task, _| {
+            let video = media::Video { width: 64, height: 64, fps: 30., codec: "H.264".into(), id: "h264".into(), hdr: false, deep: false, alpha: false, rgb: false };
+            files_with(&ffmpeg, &|_| Ok(Info { length: 4., video: Some(video.clone()), audio: None, deep_audio: false, cover: None, tiles: false }), &jobs, task, &|c| {
+                task.own(c);
+                job.take(c);
+            })
+        });
+        assert!(until(|| tool.hangs()));
+        assert!(dir.names().iter().any(|n| n.ends_with(".part")));
+        tasks::cancel(id);
+        assert_eq!(ended.recv_timeout(LIMIT), Ok(Err("Canceled".into())));
+        assert!(owner.all_gone(), "{:?}", owner.count());
+        assert_eq!((dir.names(), tool.runs().len()), (["a.mkv", "a.mp4", "b.mkv", "b.mp4", "c.mkv"].map(String::from).into(), 2));
+        assert_eq!((std::fs::read(dir.0.join("a.mp4")).unwrap().len(), std::fs::read(dir.0.join("b.mp4")).unwrap()), (100, b"mine".to_vec()));
+    }
+
+    #[test]
+    fn cancel_ends_ffprobe_and_nothing_is_converted() {
+        let dir = Folder::new("probe");
+        let tool = Arc::new(Tool::new("batch-probe", "convert::tests::fake_ffmpeg"));
+        let job = Job { file: dir.file("a.mkv", "a"), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None };
+        tool.hang_at(1);
+        let ffprobe = tool.exe();
+        let (id, ended) = as_task("probe", move |task, _| {
+            files_with(&ffprobe, &|file| media::probe_with(&ffprobe, file, LIMIT * 2, &|| task.canceled(), &|c| task.own(c)).map_err(Problem::from), &[job], task, &|_| panic!("converted"))
+        });
+        assert!(until(|| tool.hangs()));
+        tasks::cancel(id);
+        assert_eq!(ended.recv_timeout(LIMIT), Ok(Err("Canceled".into())));
+        assert_eq!((dir.names(), tool.runs().len()), (vec!["a.mkv".to_string()], 1));
+    }
+
+    /// With pages in it, some of them written by then.
+    #[test]
+    fn cancel_takes_back_a_pdf() {
+        let dir = Folder::new("pdf");
+        let mut pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/MediaBox[0 0 200 100]/Count 4/Kids[3 0 R 4 0 R 5 0 R 6 0 R]>>endobj\n".to_string();
+        (3..7).for_each(|n| pdf += &format!("{n} 0 obj<</Type/Page/Parent 2 0 R>>endobj\n"));
+        pdf += "trailer<</Root 1 0 R>>\n%%EOF";
+        let (a, b) = (dir.file("a.pdf", &pdf), dir.file("b.pdf", &pdf));
+        dir.file("a combined.pdf", "mine");
+        std::fs::create_dir(dir.0.join("a pages")).unwrap();
+        let before = dir.names();
+        for (what, at) in [("Combining", 0), ("Combining", 60), ("Combining", 100), ("Separating", 0), ("Separating", 60), ("Separating", 100)] {
+            let (files, folder) = ([a.clone(), b.clone()], dir.0.clone());
+            let (_, ended) = as_task("pdf", move |task, cancel| {
+                let mut progress = pdf_progress(task, what, String::new());
+                let mut step = |p| {
+                    if p >= at && !task.canceled() {
+                        // Something is there to take back.
+                        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), if p == 0 { 4 } else { 5 });
+                        cancel();
+                    }
+                    progress(p)
+                };
+                let made = if what == "Combining" { pdf::combine(&files, &mut step) } else { pdf::separate(&files[0], &Split::EachPage, &mut step) };
+                Ok(Finished { text: made?.display().to_string(), button: None })
+            });
+            assert_eq!(ended.recv_timeout(LIMIT), Ok(Err("Canceled".into())), "{what} at {at}");
+            assert_eq!(dir.names(), before, "{what} at {at}");
+        }
+        assert_eq!(std::fs::read(dir.0.join("a combined.pdf")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(dir.0.join("a pages")).unwrap().count(), 0);
     }
 
     #[test]

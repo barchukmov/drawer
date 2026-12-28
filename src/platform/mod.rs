@@ -13,7 +13,7 @@ pub mod window;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-pub use process::{new_job, NtResumeProcess};
+pub use process::new_job;
 
 /// NUL-terminated UTF-16, preserving even unpaired surrogates in native paths.
 pub fn wide<S: AsRef<OsStr> + ?Sized>(s: &S) -> Vec<u16> {
