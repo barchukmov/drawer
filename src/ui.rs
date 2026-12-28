@@ -275,9 +275,12 @@ pub fn shows() {
     crate::base::show::on(crate::base::show::Screen { notify: crate::toast::show, progress, listening, set_busy, hide: crate::toast::hide });
 }
 
-/// WM_TASK. Only an explicit request can replace another toast with progress.
-pub fn show_task_news() {
+/// Only an explicit request can replace another toast with progress. Whether
+/// anything was put in the toast's place.
+pub fn show_task_news() -> bool {
+    let mut any = false;
     for item in tasks::take_news() {
+        any |= !matches!(item, News::Progress { reveal: false, .. });
         match item {
             News::Progress { snapshot, reveal } => crate::toast::task(&snapshot, reveal),
             News::Canceled(Some(hint)) => notify(format!("Canceled\n{hint}"), Kind::Hint),
@@ -286,6 +289,7 @@ pub fn show_task_news() {
             News::End(Err(e)) => notify(e, Kind::Error),
         }
     }
+    any
 }
 
 /// A step of a job in progress: tray icon turns orange and the toast says it.

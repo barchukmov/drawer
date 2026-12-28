@@ -9,7 +9,7 @@ use crate::base::notices::HeldId;
 use crate::core::commands::Ctx;
 use crate::core::held;
 use crate::core::registry::Registry;
-use crate::{actions, calibrate, clip, clipboard, converting, dictation, log, patterns, settings, spotlight, ui};
+use crate::{actions, calibrate, clip, clipboard, converting, dictation, jobs, log, patterns, settings, spotlight, ui};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use windows_sys::Win32::Foundation::HWND;
@@ -177,6 +177,20 @@ pub fn on_clipboard(hwnd: HWND) {
     });
 }
 
+/// WM_TASK, or the timer if that got lost. A recording shows again after it.
+pub fn on_task_news(hwnd: HWND) {
+    if ui::show_task_news() {
+        dictation::session::interrupted(hwnd, exclusive::busy());
+    }
+}
+
+/// WM_LAUNCH_FAILED.
+pub fn on_launch_failed(hwnd: HWND) {
+    if jobs::show_failures() {
+        dictation::session::interrupted(hwnd, exclusive::busy());
+    }
+}
+
 /// WM_DICTATION. A text waits while another job runs: `exclusive` asks again
 /// after it.
 pub fn on_dictation(hwnd: HWND) {
@@ -217,7 +231,7 @@ pub fn on_held(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{base, core, platform, register_commands, saved_texts};
+    use crate::{base, core, platform, register_commands, saved_texts, tasks};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, VK_F9};
 
     #[test]
@@ -354,6 +368,7 @@ mod tests {
             }
             session::on_timer(hwnd, session::TIMER_STATUS, exclusive::busy());
         };
+        ui::shows();
         session::pretend_to_listen();
         assert_eq!(toast::kind(), Some(Kind::Listening));
         import_ends();
@@ -363,6 +378,20 @@ mod tests {
         // So it does after what a closed window had to say.
         do_asked(hwnd, Asked::Tell("Not saved".into()));
         assert_eq!(toast::kind(), Some(Kind::Error));
+        status_timer();
+        assert_eq!(toast::kind(), Some(Kind::Listening));
+
+        // And after a task's end: another test's thread may take that first.
+        let mut n = 0;
+        while toast::kind() != Some(Kind::Info) {
+            n += 1;
+            let done = || Ok(tasks::Finished { text: "Downloaded".into(), button: None });
+            tasks::start(std::ptr::null_mut(), format!("while listening {n}"), "Testing", "Testing", move |_| done());
+            while toast::kind() == Some(Kind::Task) || tasks::has_news() {
+                on_task_news(hwnd);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         status_timer();
         assert_eq!(toast::kind(), Some(Kind::Listening));
 

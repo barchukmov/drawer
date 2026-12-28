@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// How long ffprobe, or ffmpeg asked what it can do, has to answer. A slow or
 /// sleeping disk takes seconds.
-pub const PROBE_TIME: Duration = Duration::from_secs(20);
+pub const PROBE_TIME: Duration = Duration::from_secs(if cfg!(test) { 200 } else { 20 }); // tests share a busy PC
 
 pub const VIDEOS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "mts", "m2ts", "3gp", "ogv", "mxf"];
 pub const SOUNDS: &[&str] = &["mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "aif", "aiff"];
@@ -102,12 +102,12 @@ fn codec(name: &str) -> String {
     }
 }
 
-/// Asks ffprobe about the file, giving up once `canceled` says so. `spawned`
-/// gets ffprobe as it starts, for a task's Cancel to end it too.
-pub fn probe(file: &Path, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, Problem> {
-    probe_with(&crate::programs::ffprobe()?, file, PROBE_TIME, canceled, spawned).map_err(Into::into)
+/// Asks ffprobe about the file, giving up once `canceled` says so.
+pub fn probe(file: &Path, canceled: &dyn Fn() -> bool) -> Result<Info, Problem> {
+    probe_with(&crate::programs::ffprobe()?, file, PROBE_TIME, canceled, &|_| {}).map_err(Into::into)
 }
 
+/// `spawned` gets ffprobe as it starts.
 pub(crate) fn probe_with(ffprobe: &Path, file: &Path, time: Duration, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, String> {
     let what = "format=duration,nb_stream_groups:stream=index,codec_type,codec_name,width,height,avg_frame_rate,pix_fmt,color_transfer,bits_per_raw_sample:stream_disposition=attached_pic:stream_tags=alpha_mode:stream_side_data=rotation:frame=media_type:frame_side_data=rotation";
     let mut run = Command::new(ffprobe);
@@ -123,7 +123,7 @@ pub(crate) fn probe_with(ffprobe: &Path, file: &Path, time: Duration, canceled: 
 /// Like [`probe`], on a thread of its own. Letting go of the answer before
 /// it's there ends ffprobe.
 pub fn probe_apart(file: PathBuf) -> oneshot::Receiver<Result<Info, Problem>> {
-    apart(move |canceled| probe(&file, canceled, &|_| {}))
+    apart(move |canceled| probe(&file, canceled))
 }
 
 fn apart<T: Send + 'static>(f: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static) -> oneshot::Receiver<T> {

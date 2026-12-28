@@ -12,7 +12,6 @@ use crate::media::{self, Info};
 use crate::programs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use windows_sys::Win32::Foundation::HWND;
 
 /// A [`Conversion`] that was checked.
@@ -108,19 +107,31 @@ fn run(r: &Request, task: &Task) -> Result<Finished, Problem> {
     }
 }
 
+/// After "Canceled", if some of the files were done by then.
+const KEPT: &str = "The files converted before that are kept";
+
 fn files(jobs: &[Job], task: &Task) -> Result<Finished, Problem> {
-    let (canceled, own) = (|| task.canceled(), |child: &Child| task.own(child));
-    files_with(&programs::FFMPEG.locate()?, &|file| media::probe(file, &canceled, &own), jobs, task, &own)
+    let ffmpeg = programs::FFMPEG.locate()?;
+    let canceled = || task.canceled();
+    each_file(jobs, task, &|job, say| {
+        let info = media::probe(&job.file, &canceled)?;
+        Ok(convert::convert(&ffmpeg, &info, job, &canceled, &|_| {}, say)?)
+    })
 }
 
-fn files_with(ffmpeg: &Path, probe: &dyn Fn(&Path) -> Result<Info, Problem>, jobs: &[Job], task: &Task, own: &dyn Fn(&Child)) -> Result<Finished, Problem> {
+/// `convert` does one, and says how far it is.
+fn each_file(jobs: &[Job], task: &Task, convert: &dyn Fn(&Job, &mut dyn FnMut(u32)) -> Result<PathBuf, Problem>) -> Result<Finished, Problem> {
     let (mut made, mut failed) = (Vec::new(), Vec::new());
     for (i, job) in jobs.iter().enumerate() {
         let what = if jobs.len() > 1 { format!("Converting {} of {}", i + 1, jobs.len()) } else { "Converting".into() };
         let say = |p: u32| task.say(format!("{what}, {p}%\n{}", name(&job.file)));
         say(0);
-        let done = probe(&job.file).and_then(|info| convert::convert(ffmpeg, &info, job, &|| task.canceled(), own, &mut |p| say(p)).map_err(Problem::from));
-        if task.canceled() {
+        let done = convert(job, &mut |p| say(p));
+        if done.is_ok() {
+            task.cancel_hint(KEPT);
+        }
+        // Too late for the last file: then it's all done.
+        if task.canceled() && (done.is_err() || i + 1 < jobs.len()) {
             return Err("Canceled".into());
         }
         match done {
@@ -191,7 +202,7 @@ mod tests {
         let end = run(&crossed(&Request::Files(jobs)).unwrap(), &Task::alone()).unwrap();
         println!("{}", end.text);
         assert!(end.text.starts_with("4 converted, 1 not\ngone.mp4: "), "{}", end.text);
-        let is = |name: &str| media::probe(&dir.join(name), &|| false, &|_| {}).unwrap();
+        let is = |name: &str| media::probe(&dir.join(name), &|| false).unwrap();
         let size = |i: &media::Info| i.video.as_ref().map(|v| (v.width, v.height));
         let small = is("קליפ 1 2.mp4");
         println!("{} | {} | {} | {}", small.line(), is("קליפ 1.webm").line(), is("קליפ 1.mp3").line(), is("photo.webp").line());
@@ -289,10 +300,8 @@ mod tests {
         let (ffmpeg, job) = (tool.exe(), owner.clone());
         let (id, ended) = as_task("batch", move |task, _| {
             let video = media::Video { width: 64, height: 64, fps: 30., codec: "H.264".into(), id: "h264".into(), hdr: false, deep: false, alpha: false, rgb: false };
-            files_with(&ffmpeg, &|_| Ok(Info { length: 4., video: Some(video.clone()), audio: None, deep_audio: false, cover: None, tiles: false }), &jobs, task, &|c| {
-                task.own(c);
-                job.take(c);
-            })
+            let info = Info { length: 4., video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false };
+            each_file(&jobs, task, &|one, say| Ok(convert::convert(&ffmpeg, &info, one, &|| task.canceled(), &|c| job.take(c), say)?))
         });
         assert!(until(|| tool.hangs()));
         assert!(dir.names().iter().any(|n| n.ends_with(".part")));
@@ -303,6 +312,26 @@ mod tests {
         assert_eq!((std::fs::read(dir.0.join("a.mp4")).unwrap().len(), std::fs::read(dir.0.join("b.mp4")).unwrap()), (100, b"mine".to_vec()));
     }
 
+    /// The file has its name by then: it stays, and the toast leads to it.
+    #[test]
+    fn canceled_after_the_last_file_it_is_done() {
+        let dir = Folder::new("late");
+        let job = |n: &str| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None };
+        for (jobs, end) in [(vec![job("a.mkv")], Ok("a.mp4")), (vec![job("b.mkv"), job("c.mkv")], Err("Canceled"))] {
+            let (_, ended) = as_task("late", move |task, cancel| {
+                each_file(&jobs, task, &|job, _| {
+                    let made = job.file.with_extension("mp4");
+                    std::fs::write(&made, "made").unwrap();
+                    cancel();
+                    Ok(made)
+                })
+            });
+            let says = ended.recv_timeout(LIMIT).unwrap().map(|text| text.lines().last().unwrap().to_string());
+            assert_eq!(says, end.map(String::from).map_err(String::from));
+        }
+        assert_eq!(dir.names(), ["a.mkv", "a.mp4", "b.mkv", "b.mp4", "c.mkv"]);
+    }
+
     #[test]
     fn cancel_ends_ffprobe_and_nothing_is_converted() {
         let dir = Folder::new("probe");
@@ -311,7 +340,10 @@ mod tests {
         tool.hang_at(1);
         let ffprobe = tool.exe();
         let (id, ended) = as_task("probe", move |task, _| {
-            files_with(&ffprobe, &|file| media::probe_with(&ffprobe, file, LIMIT * 2, &|| task.canceled(), &|c| task.own(c)).map_err(Problem::from), &[job], task, &|_| panic!("converted"))
+            each_file(&[job], task, &|job, _| {
+                media::probe_with(&ffprobe, &job.file, LIMIT * 2, &|| task.canceled(), &|_| {})?;
+                panic!("converted")
+            })
         });
         assert!(until(|| tool.hangs()));
         tasks::cancel(id);

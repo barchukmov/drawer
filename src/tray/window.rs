@@ -6,7 +6,7 @@ use crate::base::messages::{self, ToTray, WM_CLIPBOARD_ASKED, WM_DICTATION, WM_L
 use crate::core::{held, registry};
 use crate::platform::wide;
 use crate::saved_texts::migration;
-use crate::{cleanup, clip, clipboard, dictation, jobs, log, settings, spotlight, tasks, toast, ui, update};
+use crate::{cleanup, clip, clipboard, dictation, log, settings, spotlight, tasks, toast, ui, update};
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -57,8 +57,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLIPBOARD_ASKED => requests::on_clipboard(hwnd),
         WM_DICTATION => requests::on_dictation(hwnd),
         requests::WM_HELD => requests::on_held(hwnd),
-        WM_TASK => ui::show_task_news(),
-        WM_LAUNCH_FAILED => jobs::show_failures(),
+        WM_TASK => requests::on_task_news(hwnd),
+        WM_LAUNCH_FAILED => requests::on_launch_failed(hwnd),
         WM_TIMER if on_timer(hwnd, wp) => {}
         ui::WM_TRAY => ui::on_tray(hwnd, lp),
         _ if msg == TASKBAR_CREATED.get() => ui::add_tray(hwnd), // Explorer restarted
@@ -98,6 +98,9 @@ fn on_timer(hwnd: HWND, id: usize) -> bool {
         hotkeys::TIMER_RECORDING => hotkeys::on_recording_timer(hwnd),
         dictation::session::TIMER_HOLD | dictation::session::TIMER_STATUS => dictation::session::on_timer(hwnd, id, exclusive::busy()),
         TIMER_UPDATE => {
+            if tasks::has_news() {
+                requests::on_task_news(hwnd); // its message got lost
+            }
             // Restarting would lose what's being said, or cut off a job: this
             // timer runs inside one while it waits (a screen capture, say).
             // So would a result nobody has copied yet.

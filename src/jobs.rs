@@ -135,17 +135,20 @@ pub fn launched(r: Result<LaunchOutcome, futures::channel::oneshot::Canceled>) -
     r.unwrap_or_else(|_| LaunchOutcome::Failed("Could not start a thread to open it.".into()))
 }
 
-/// On WM_LAUNCH_FAILED. Leaves the tray icon alone: it may be another job's.
-pub fn show_failures() {
+/// Leaves the tray icon alone: it may be another job's. Whether there were any.
+pub fn show_failures() -> bool {
     let errors = std::mem::take(&mut *FAILURES.lock().unwrap_or_else(|p| p.into_inner()));
-    if let Some(error) = errors.into_iter().reduce(|mut first, next| {
+    let error = errors.into_iter().reduce(|mut first, next| {
         first.text.push(' ');
         first.text.push_str(&next.text);
         first.button = first.button.or(next.button);
         first
-    }) {
+    });
+    let any = error.is_some();
+    if let Some(error) = error {
         ui::notify(error, Kind::Error);
     }
+    any
 }
 
 // The actions' entry points (see `actions`).

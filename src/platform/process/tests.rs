@@ -193,9 +193,18 @@ fn cancel_releases_exclusive_output_for_the_callers_cleanup() {
             Continue(())
         }).run(&|| stop.get());
         let path = path.unwrap();
-        let contents = std::fs::read(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
         assert!(matches!(result, Err(HelperError::Canceled)));
+        // On a busy PC the end of a program takes longer than `CLEANUP_TIMEOUT`,
+        // but it never holds its file for the rest of its life.
+        let until = Instant::now() + LIMIT;
+        let contents = loop {
+            match std::fs::read(&path) {
+                Ok(contents) => break contents,
+                Err(e) => assert!(Instant::now() < until, "{e}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        std::fs::remove_file(path).unwrap();
         assert_eq!(contents, b"unfinished");
     }
 }

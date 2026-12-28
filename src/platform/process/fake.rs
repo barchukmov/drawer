@@ -76,7 +76,11 @@ pub struct Playing {
 pub fn playing() -> Option<Playing> {
     let dir = PathBuf::from(std::env::var_os(FOLDER)?);
     let args = std::env::var(ARGS).unwrap_or_default();
-    let n = (1..).find(|n| std::fs::File::create_new(run(&dir, *n)).is_ok()).unwrap();
+    let n = (1..).find(|n| match std::fs::File::create_new(run(&dir, *n)) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => panic!("{e}"), // no number may be left out
+    }).unwrap();
     std::fs::write(run(&dir, n), &args).unwrap();
     // After the test harness's own words.
     println!();

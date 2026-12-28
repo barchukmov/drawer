@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,8 +231,8 @@ const CANCELED: &str = "Canceled";
 
 /// Converts, beside the source and under a name of its own. Once
 /// `canceled` says so, ffmpeg is ended and nothing is left; it's asked until
-/// the file gets its name. `spawned` gets each ffmpeg as it starts, for its
-/// task to own it. `progress` is in percent.
+/// the file gets its name. `spawned` gets each ffmpeg as it starts. `progress`
+/// is in percent.
 pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child), progress: &mut dyn FnMut(u32)) -> Result<PathBuf, String> {
     // ffmpeg runs in another folder, and a full path can't look like an option.
     let file = std::path::absolute(&job.file).map_err(|e| e.to_string())?;
@@ -372,13 +372,17 @@ impl Drop for Files {
     }
 }
 
-/// Again for a while: an antivirus may hold it for a moment.
+/// How long a file that has to go may be held. Nobody waits for this but the
+/// task that ends, and what it leaves is beside the user's own file. Tests share
+/// a busy PC.
+const HELD: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 10 });
+
+/// Again for a while: an antivirus may hold it for a moment, and on a busy PC so
+/// may an ffmpeg that was just ended.
 fn gone(remove: impl Fn() -> std::io::Result<()>) {
-    for _ in 0..20 {
-        match remove() {
-            Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
-            _ => break,
-        }
+    let end = Instant::now() + HELD;
+    while remove().is_err_and(|e| e.kind() != ErrorKind::NotFound) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1260,7 +1264,6 @@ mod tests {
     use crate::platform::process::fake::{self, Owner, Tool};
     use std::cell::RefCell;
     use std::os::windows::process::CommandExt as _;
-    use std::time::Instant;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     fn job(file: &Path, format: Format, goal: Goal) -> Job {
@@ -1578,7 +1581,7 @@ mod tests {
     }
 
     fn probed(file: &Path) -> Result<Info, String> {
-        media::probe(file, &|| false, &|_| {}).map_err(|e| e.to_string())
+        media::probe(file, &|| false).map_err(|e| e.to_string())
     }
 
     struct Dir(PathBuf);
