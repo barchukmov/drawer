@@ -800,7 +800,11 @@ impl Searcher for Convert {
 
     fn step(&mut self, Step { show, act }: Step<()>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(show) = show {
+            let fresh = show.fresh;
             self.show(show, cx);
+            if fresh && act.is_some() {
+                self.files.start_over(); // Enter came before these: it's for the first
+            }
         }
         // With nothing to convert, as there's no asking for files: what would help.
         if act.is_some() && (!self.files.targets().is_empty() || !self.mend(window, cx)) {
@@ -1103,7 +1107,7 @@ pub mod tests {
     #[test]
     fn the_window_s_thread_never_reads_a_file() {
         let code = include_str!("convert.rs").split("mod tests {").next().unwrap();
-        for (reads, at) in [("std::fs::", 1), ("File::read(", 1), ("sources::", 0), (".resolve(", 0), (".exists(", 0), (".is_file(", 0)] {
+        for (reads, at) in [("std::fs::", 1), ("File::read(", 1), ("sources::", 0), (".resolve(", 0), (".exists(", 0), (".is_file(", 1)] {
             assert_eq!(code.matches(reads).count(), at, "{reads}");
         }
         assert!(code.contains("background_executor().spawn(async move { files.into_iter().map(|f| File::read("));

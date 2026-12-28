@@ -9,8 +9,9 @@
 //!   and merges what they found.
 //! - `rank`: orders that. What it works out for one query is in
 //!   [`rank::Ranked`], around the item, and never in the item itself.
-//! - `session`: one search box and what it found, for the bar and the picker in
-//!   Settings alike. It says what to show, and when Enter opens it.
+//! - `session`: one search box and what it found, for the bar, the picker in
+//!   Settings and Convert alike. It says what to show, and when Enter opens it. It
+//!   searches everything, or lists the files of some kinds.
 //!
 //! **Adding a source.** One that finds things and opens them is a file with a
 //! `Source` of `name`, `search` and `activate`, and a line in the list of sources
