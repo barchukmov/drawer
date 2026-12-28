@@ -77,6 +77,15 @@ impl<R: 'static, T: 'static> List<R, T> {
         self.model.read_error.as_deref()
     }
 
+    /// Some sources can return both usable rows and a read failure.
+    pub fn warn(&mut self, error: &str) {
+        self.model.read_error = Some(crate::base::redact::text(error));
+    }
+
+    pub fn moved(&self) -> bool {
+        self.model.cursor.moved()
+    }
+
     pub fn read(&mut self, result: Result<Vec<R>, String>, change: Change, filter: impl FnOnce(&[R]) -> Vec<usize>) {
         self.model.read(result.map_err(|e| crate::base::redact::text(&e)), change, filter);
         self.reveal();
@@ -89,6 +98,12 @@ impl<R: 'static, T: 'static> List<R, T> {
     pub fn arrange(&mut self, visible: Vec<usize>, change: Change) {
         self.model.arrange(visible, change);
         self.reveal();
+    }
+
+    /// A local change to the source and its filtered order, published together.
+    pub fn edit(&mut self, update: impl FnOnce(&mut Vec<R>) -> Vec<usize>) {
+        let visible = update(&mut self.model.all);
+        self.arrange(visible, Change::Refresh);
     }
 
     pub fn reorder(&mut self, order: impl FnOnce(&mut Vec<R>)) {

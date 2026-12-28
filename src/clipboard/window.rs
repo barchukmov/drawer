@@ -702,15 +702,10 @@ impl Render for Clipboard {
             }
             None => ("clipboard-list", vec![]),
         };
-        chrome::frame(cx)
-            .child(chrome::header(sign, &self.list.input, extras, cx))
-            .child(chrome::line(cx))
-            .child(h_flex().flex_shrink_0().gap_1().px_3().py_2().children(filters))
-            .child(chrome::line(cx))
-            .child(chrome::body(list, preview, cx))
-            .child(chrome::line(cx))
-            .child(chrome::footer(self.error.as_deref().or(self.list.read_error()), hints, cx))
-            .children(self.list.menu_layer(cx))
+        let top = chrome::header(sign, &self.list.input, extras, cx);
+        let filters = Some(h_flex().flex_shrink_0().gap_1().px_3().py_2().children(filters));
+        let bottom = chrome::footer(self.error.as_deref().or(self.list.read_error()), hints, cx);
+        chrome::history(top, filters, list, preview, bottom, cx).children(self.list.menu_layer(cx))
     }
 }
 

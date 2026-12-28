@@ -563,13 +563,10 @@ impl Render for Dictation {
         let hints = [(COPY, "Copy"), (COPY_RAW, "Copy raw"), (AGAIN, "Transcribe again"), (PLAY, play), (REMOVE, "Remove")];
         let hints = hints.into_iter().filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id));
         let hints: Vec<_> = hints.filter_map(|(c, what)| key_hint(c, what, cx)).collect();
-        chrome::frame(cx)
-            .child(chrome::header("mic", &self.list.input, vec![], cx))
-            .child(chrome::line(cx))
-            .child(chrome::body(list, preview, cx))
-            .child(chrome::line(cx))
-            .child(chrome::footer(self.error.as_deref().or(self.list.read_error()), hints, cx))
-            .children(self.list.menu_layer(cx))
+        let top = chrome::header("mic", &self.list.input, vec![], cx);
+        let filters = None;
+        let bottom = chrome::footer(self.error.as_deref().or(self.list.read_error()), hints, cx);
+        chrome::history(top, filters, list, preview, bottom, cx).children(self.list.menu_layer(cx))
     }
 }
 

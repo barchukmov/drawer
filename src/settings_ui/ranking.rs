@@ -3,6 +3,8 @@
 
 use super::rows::tool;
 use super::{cfg, picker};
+use super::picker::{Choices, Picker};
+use crate::ui::list::Change;
 use crate::icons::icon;
 use crate::spotlight::history::{self, Picked};
 use crate::spotlight::item::Item;
@@ -11,9 +13,8 @@ use crate::spotlight::{sources, views};
 use gpui_kit::component::{
     button::Button,
     h_flex,
-    list::{ListDelegate, ListItem, ListState},
     notification::Notification,
-    ActiveTheme as _, IndexPath, WindowExt as _,
+    ActiveTheme as _, WindowExt as _,
 };
 use gpui_kit::*;
 use std::rc::Rc;
@@ -22,7 +23,6 @@ use std::sync::Arc;
 /// How many of the typed queries a row names.
 const QUERIES: usize = 3;
 
-#[derive(Clone)]
 struct Entry {
     /// Its place among all, from 1.
     place: usize,
@@ -54,8 +54,14 @@ pub fn show(window: &mut Window, cx: &mut App) {
             let (all, damaged) = look.await;
             let _ = cx.update(|window, cx| {
                 let footer = (damaged || !all.is_empty()).then(|| Rc::new(reset_all) as Rc<dyn Fn() -> Button>);
-                let ranking = Ranking { shown: all.clone(), all, damaged, views: views::standard(), selected: None };
-                picker::open(ranking, "Search the ranking", footer, window, cx);
+                let ranking = Ranking { views: views::standard() };
+                let picker = picker::open(ranking, all, "Search the ranking", footer, window, cx);
+                if damaged {
+                    picker.update(cx, |p, cx| {
+                        p.list.warn("Could not read the ranks. Reset all ranks to back up the file and start over.");
+                        cx.notify();
+                    });
+                }
             });
         })
         .detach();
@@ -74,53 +80,45 @@ fn reset_all() -> Button {
 }
 
 struct Ranking {
-    all: Vec<Entry>,
-    shown: Vec<Entry>,
-    damaged: bool,
     views: Views,
-    selected: Option<usize>,
 }
 
 fn matches(e: &Entry, q: &str) -> bool {
     e.item.title.to_lowercase().contains(q) || e.picked.queries.iter().any(|t| t.contains(q))
 }
 
-impl ListDelegate for Ranking {
-    type Item = ListItem;
+impl Choices for Ranking {
+    type Row = Entry;
+    const EMPTY: &'static str = "Nothing picked yet";
 
-    fn items_count(&self, _: usize, _: &App) -> usize {
-        self.shown.len()
+    fn id(e: &Entry) -> &String { &e.picked.id }
+
+    fn search(picker: &mut Picker<Self>, query: &str, _: &mut Window, _: &mut Context<Picker<Self>>) {
+        let q = query.to_lowercase();
+        let indices = picker.list.all().iter().enumerate().filter_map(|(i, e)| matches(e, &q).then_some(i)).collect();
+        picker.list.arrange(indices, Change::Reset(None));
     }
 
-    fn perform_search(&mut self, query: &str, _: &mut Window, cx: &mut Context<ListState<Self>>) -> Task<()> {
-        let q = query.trim().to_lowercase();
-        self.shown = self.all.iter().filter(|e| matches(e, &q)).cloned().collect();
-        cx.notify();
-        Task::ready(())
-    }
-
-    fn render_item(&mut self, ix: IndexPath, _: &mut Window, cx: &mut Context<ListState<Self>>) -> Option<ListItem> {
-        let e = self.shown.get(ix.row)?;
+    fn row(&self, e: &Entry, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement {
         let (muted, id) = (cx.theme().muted_foreground, e.picked.id.clone());
-        let reset = tool("reset", "rotate-ccw", "Reset its rank").on_click(cx.listener(move |list, _, window, cx| {
+        let reset = tool("reset", "rotate-ccw", "Reset its rank").on_click(cx.listener(move |picker, _, window, cx| {
             cx.stop_propagation();
             if let Err(e) = history::reset(&id) {
                 return window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
             }
-            let d = list.delegate_mut();
-            d.all.retain(|e| e.picked.id != id);
-            d.shown.retain(|e| e.picked.id != id);
-            for (i, e) in d.all.iter_mut().enumerate() {
-                e.place = i + 1;
-            }
-            for e in &mut d.shown {
-                e.place = d.all.iter().position(|a| a.picked.id == e.picked.id).map_or(e.place, |i| i + 1);
-            }
+            let q = picker.list.query(cx).trim().to_lowercase();
+            picker.list.edit(|all| {
+                all.retain(|e| e.picked.id != id);
+                for (i, e) in all.iter_mut().enumerate() {
+                    e.place = i + 1;
+                }
+                all.iter().enumerate().filter_map(|(i, e)| matches(e, &q).then_some(i)).collect()
+            });
             cx.notify();
         }));
         let typed = e.picked.queries.iter().take(QUERIES).cloned().collect::<Vec<_>>().join(", ");
         let small = || div().flex_shrink_0().text_xs().text_color(muted);
-        let row = h_flex()
+        let content = h_flex()
             .w_full()
             .gap_3()
             .items_center()
@@ -129,21 +127,6 @@ impl ListDelegate for Ranking {
             .child(small().max_w(px(140.)).truncate().child(typed))
             .child(small().w_8().text_right().child(format!("{}×", e.picked.times)))
             .child(reset);
-        Some(ListItem::new(ix.row).h(px(48.)).rounded(cx.theme().radius).child(row))
-    }
-
-    fn render_empty(&mut self, _: &mut Window, cx: &mut Context<ListState<Self>>) -> impl IntoElement {
-        let message = if !self.all.is_empty() {
-            "No matches"
-        } else if self.damaged {
-            "Could not read the ranks. Reset all ranks to back up the file and start over."
-        } else {
-            "Nothing picked yet"
-        };
-        div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(message)
-    }
-
-    fn set_selected_index(&mut self, ix: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
-        self.selected = ix.map(|i| i.row);
+        row.child(content).into_any_element()
     }
 }

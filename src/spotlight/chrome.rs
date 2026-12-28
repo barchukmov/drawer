@@ -61,6 +61,17 @@ pub fn body(list: AnyElement, preview: Option<AnyElement>, cx: &App) -> Div {
         .child(div().flex_1().h_full().min_w_0().children(preview))
 }
 
+/// The two histories have a fixed frame. Only Clipboard adds a filter strip.
+pub fn history(top: Div, filters: Option<Div>, list: AnyElement, preview: Option<AnyElement>, bottom: Div, cx: &App) -> Div {
+    frame(cx)
+        .child(top)
+        .when_some(filters, |d, filters| d.child(line(cx)).child(filters))
+        .child(line(cx))
+        .child(body(list, preview, cx))
+        .child(line(cx))
+        .child(bottom)
+}
+
 /// A row's box: rounded, the accent when selected, half of it on hover.
 /// The caller adds its id, content and handlers.
 pub fn row(selected: bool, cx: &App) -> Div {
