@@ -148,7 +148,7 @@ pub static ROWS: [Row<Target>; 9] = [
     Row {
         id: NEXT_TYPE,
         title: "Next type",
-        subtitle: "All, copies, text, links, files, images, dictations, screen text, kept",
+        subtitle: "All, text, links, files, images, dictations, screen text, kept",
         keywords: "filter kind tab",
         icon: "chevron-right",
         key: key(0, VK_TAB),

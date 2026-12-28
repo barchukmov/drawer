@@ -33,7 +33,7 @@ gpui_kit::assets::icon_assets!(
         Shield,
         ListOrdered,
         Tag,
-        // clipboard history
+        // History
         Bookmark,
         ClipboardList,
         Link,

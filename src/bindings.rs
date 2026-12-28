@@ -221,7 +221,7 @@ pub fn record(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool, at: Wher
     if plain && key == "escape" {
         return Recorded::Cancel;
     }
-    // Delete removes a copy in the clipboard history, so there it's a key.
+    // Delete removes an entry of the History, so there it's a key.
     if plain && (key == "backspace" || key == "delete" && !matches!(at, Where::Clipboard | Where::Dictation)) {
         return Recorded::Clear;
     }

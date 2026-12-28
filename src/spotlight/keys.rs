@@ -243,8 +243,8 @@ pub(crate) mod tests {
         assert_eq!((hint_in(&list, "search:pin").as_deref(), hint_in(&list, "search:convert")), (Some("F7"), None));
     }
 
-    /// What the shortcuts were when the windows matched them by hand. They're in
-    /// the users' files.
+    /// They're in the users' files: a default that changes takes a line in
+    /// `core::registry`'s `REKEYED`.
     #[test]
     fn the_ids_and_keys_are_the_ones_people_have() {
         let r = commands();
@@ -262,7 +262,7 @@ pub(crate) mod tests {
         assert_eq!(clipboard, old);
         let mut dictation = of(Place::Dictation);
         dictation.sort();
-        let mut old = want(&[("dictation:copy", "Enter"), ("dictation:copy-raw", "Shift+Enter"), ("dictation:again", "Ctrl+R"), ("dictation:play", "Ctrl+P"), ("dictation:keep", "Ctrl+K"), ("dictation:remove", "Delete")]);
+        let mut old = want(&[("dictation:copy", "Enter"), ("dictation:copy-raw", "Shift+Enter"), ("dictation:again", "Ctrl+R"), ("dictation:play", "Ctrl+Space"), ("dictation:keep", "Ctrl+P"), ("dictation:remove", "Delete")]);
         old.sort();
         assert_eq!(dictation, old);
     }

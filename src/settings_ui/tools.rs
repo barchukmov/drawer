@@ -17,9 +17,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-// What the lists' `clear` does, said before it does.
-const CLEARS_COPIES: &str = "Kept copies stay. The others can't be brought back.";
-const CLEARS_DICTATIONS: &str = "Kept ones stay. The others' texts and recordings are deleted, and can't be brought back.";
+/// What Clear does, said before it does.
+const CLEARS: &str = "What you kept stays. All other copies, dictations and their recordings are deleted, and can't be brought back.";
 
 /// Asks the tray, then closes this window, also if the tray is gone.
 fn ask_and_close(message: &ToTray, window: &mut Window) {
@@ -27,12 +26,21 @@ fn ask_and_close(message: &ToTray, window: &mut Window) {
     window.remove_window();
 }
 
-pub fn clipboard(cx: &App) -> SettingPage {
+/// Asks for the whole History to be cleared: it's two lists on disk, and each
+/// is asked whatever the other says. Returns why not.
+fn clear_history() -> Vec<String> {
+    [crate::clipboard::ask(crate::clipboard::Do::Clear, ""), crate::dictation::ask(crate::dictation::Do::Clear, "")].into_iter().filter_map(Result::err).collect()
+}
+
+pub fn history(cx: &App) -> SettingPage {
     let clear = SettingItem::render(|_, _, _| {
-        button_row(Button::new("clear-clipboard").outline().label("Clear history…").on_click(|_, window, cx| {
+        button_row(Button::new("clear-history").outline().label("Clear history…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
-                dialog.confirm().title("Clear the clipboard history?").description(CLEARS_COPIES).ok_text("Clear").on_ok(|_, window, cx| {
-                    if let Err(e) = crate::clipboard::ask(crate::clipboard::Do::Clear, "") {
+                dialog.confirm().title("Clear the History?").description(CLEARS).ok_text("Clear").on_ok(|_, window, cx| {
+                    // The same for both, if the tray is gone.
+                    let mut problems = clear_history();
+                    problems.dedup();
+                    for e in problems {
                         window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
                     }
                     true
@@ -40,32 +48,18 @@ pub fn clipboard(cx: &App) -> SettingPage {
             });
         }))
     });
-    SettingPage::new("Clipboard").icon(icon("clipboard-list")).groups([super::texts::group(cx), SettingGroup::new().title("History").items([
+    let entries = SettingGroup::new().items([
         SettingItem::new("Remember what's copied", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, |s| s.clip_history = v))),
         number_field("Copies to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
-        clear.keywords(["Clear history"]),
-    ])])
+        number_field("Dictations to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32),
+        clear.keywords(["Clear history", "clipboard", "dictations", "recordings"]),
+    ]);
+    SettingPage::new("History").icon(icon("clipboard-list")).groups([entries, super::texts::group(cx)])
 }
 
 pub fn dictation() -> SettingPage {
-    let clear = SettingItem::render(|_, _, _| {
-        button_row(Button::new("clear-dictations").outline().label("Clear dictations…").on_click(|_, window, cx| {
-            window.open_alert_dialog(cx, |dialog, _, _| {
-                dialog.confirm().title("Clear the dictations?").description(CLEARS_DICTATIONS).ok_text("Clear").on_ok(|_, window, cx| {
-                    if let Err(e) = crate::dictation::ask(crate::dictation::Do::Clear, "") {
-                        window.push_notification(Notification::error(crate::base::redact::text(&e)), cx);
-                    }
-                    true
-                })
-            });
-        }))
-    });
     SettingPage::new("Dictation").icon(icon("mic")).groups([
-        SettingGroup::new().items([
-            SettingItem::new("Clean up dictated text", SettingField::switch(|cx| cfg(cx).dictation_clean, |v, cx| update(cx, |s| s.dictation_clean = v))),
-            number_field("Recordings to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32),
-            clear.keywords(["Clear dictations"]),
-        ]),
+        SettingGroup::new().item(SettingItem::new("Clean up dictated text", SettingField::switch(|cx| cfg(cx).dictation_clean, |v, cx| update(cx, |s| s.dictation_clean = v)))),
         SettingGroup::new().title("Speech engine").items([
             program_field(&programs::SPEECH_ENGINE),
             program_field(&programs::SPEECH_MODEL),
@@ -220,7 +214,15 @@ pub fn drawer() -> SettingPage {
 mod tests {
     #[test]
     fn clearing_says_first_what_stays() {
-        assert!(super::CLEARS_COPIES.starts_with("Kept copies stay."));
-        assert!(super::CLEARS_DICTATIONS.starts_with("Kept ones stay."));
+        assert!(super::CLEARS.starts_with("What you kept stays."));
+    }
+
+    #[test]
+    fn one_clear_is_for_copies_and_dictations() {
+        use crate::base::messages::{asked, ClipboardVerb, DictationVerb, Request, ToTray};
+        asked();
+        assert!(super::clear_history().is_empty());
+        let id = String::new;
+        assert_eq!(asked(), [ToTray::Clipboard(Request { what: ClipboardVerb::Clear, id: id() }), ToTray::Dictation(Request { what: DictationVerb::Clear, id: id() })]);
     }
 }
