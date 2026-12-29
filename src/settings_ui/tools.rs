@@ -156,6 +156,7 @@ pub fn dictation(s: &Settings) -> SettingPage {
     let clean = s.is_on(Feature::Cleanup).then(|| switch_field("Clean up dictated text", |s| s.dictation_clean, |s, v| s.dictation_clean = v));
     page(Page::Dictation).groups([
         SettingGroup::new().items(clean).item(number_field("Dictations to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32)),
+        SettingGroup::new().title("Microphone").items([super::microphone::choose(), super::microphone::test()]),
         SettingGroup::new().title("Recording").items([
             number_between("Hold time (ms)", 200., 3000., |s| s.dictation_hold_ms as u64, |s, v| s.dictation_hold_ms = v as u32),
             number_between("Longest recording (minutes)", 1., 60., |s| s.dictation_minutes as u64, |s, v| s.dictation_minutes = v as u32),

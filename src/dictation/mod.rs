@@ -10,7 +10,7 @@
 
 pub mod engine;
 mod mic;
-pub use mic::loudness;
+pub use mic::{default_name, devices, loudness, name_of, Device, Failure, Mic, News};
 pub mod session;
 pub mod store;
 mod wav;

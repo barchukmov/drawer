@@ -251,6 +251,11 @@ clipboard. If the cleanup fails you get the text as it was heard.
 A dictation can be up to 10 minutes long; **Settings → Dictation** changes that (up to an hour), how long a press counts
 as holding (half a second), and whether the text is pasted or only copied.
 
+**Microphone:** Windows' default one, or the one you choose in **Settings → Dictation**. *Test* there shows
+how loud it is as you talk, for up to a minute, and keeps nothing; *No sound* means nothing at all comes from
+it: it's muted, or it's an input with nothing plugged in. If the chosen one isn't connected, Drawer says so
+rather than record another.
+
 **What it needs:** [FluidVoice](https://github.com/altic-dev/FluidVoice) installed, with its
 *fluid-speech-mini* model downloaded in it. Drawer uses FluidVoice's speech engine
 ([parakeet.cpp](https://github.com/mudler/parakeet.cpp), MIT) and that model from where FluidVoice

@@ -416,6 +416,8 @@ settings! {
 
         /// Clean up what's dictated before pasting it.
         dictation_clean: bool = true, "dictation_cleanup" as flag(), above "\n; Dictation. Empty paths: where FluidVoice has them.\n";
+        /// The microphone, by Windows' id for it (`dictation::mic`); empty = Windows' default.
+        microphone: String = String::new(), "microphone" as text();
         /// Dictations kept, with their recordings.
         dictation_keep: u32 = 200, "dictation_keep" as number();
         /// A recording stops after this long.
@@ -1060,10 +1062,10 @@ mod tests {
     #[test]
     fn values_read_as_they_always_did() {
         let mut keys: Vec<&str> = Settings::VALUES.iter().map(|v| v.key).collect();
-        assert_eq!(keys.len(), 42);
+        assert_eq!(keys.len(), 43);
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 42);
+        assert_eq!(keys.len(), 43);
         // A number that isn't one leaves the last good one; only "1" is on; a
         // model is never nothing; an engine's name is in any case.
         let s = super::parse("copy_ms=500\ncopy_ms=soon\n vision_limit = 7 \nfluid_port=70000\nclipboard_history=true\ndictation_cleanup=1\ngemini_model=\nanthropic_model=m\ncleanup_engine=CLOUD\ncleanup_engine=x\nvision_key=a=b\nvision_langs=\n", &NoCommands);
@@ -1269,7 +1271,7 @@ mod tests {
             assert!(s.non_latin_cloud && s.dictation_paste && !s.screenshot_save && s.clip_skip.is_empty());
             assert_eq!((s.cloud_first, s.message_time, s.message_corner), (Cloud::Gemini, MessageTime::Normal, Corner::BottomRight));
             assert_eq!((s.image_limit(), s.search_results, s.recent_limit(), s.dictation_minutes, s.dictation_hold_ms), (1 << 30, 50, 100, 10, 500));
-            assert!([&s.cloud_prompt, &s.local_prompt, &s.screenshot_folder].iter().all(|v| v.is_empty()) && s.download_folder().is_none());
+            assert!([&s.cloud_prompt, &s.local_prompt, &s.screenshot_folder, &s.microphone].iter().all(|v| v.is_empty()) && s.download_folder().is_none());
         }
         let s = parse("dictation_minutes=900\nsearch_results=0\nfluid_port=1\nrecent_searches=lots\nclipboard_image_mb=x\ndownload_folder=here\n");
         assert_eq!((s.dictation_minutes, s.search_results, s.fluid_port), (60, 10, LOWEST_PORT));

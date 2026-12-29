@@ -189,7 +189,7 @@ fn start(ctx: &Ctx) -> Result<(), Problem> {
     let n = COUNT.get() + 1;
     COUNT.set(n);
     let since = Instant::now();
-    let mic = Mic::open(Duration::from_secs(cfg.dictation_minutes as u64 * 60), move |news| {
+    let mic = Mic::open(&cfg.microphone, Duration::from_secs(cfg.dictation_minutes as u64 * 60), move |news| {
         post(match news {
             mic::News::Started => {
                 log!("dictation: listening after {} ms", since.elapsed().as_millis());
@@ -564,10 +564,14 @@ fn keep(samples: &[i16], app: String, keep: Option<usize>, state: State) -> Opti
 
 const MICROPHONE: Button = Button::Windows("ms-settings:privacy-microphone");
 
+/// Which one, and whether it hears anything.
+const CHOOSE: Button = Button::Settings(Page::Dictation);
+
 impl From<mic::Failure> for Problem {
     fn from(failure: mic::Failure) -> Self {
         match failure {
             mic::Failure::NoDevice => Problem::new("No microphone", Button::Windows("ms-settings:sound")),
+            mic::Failure::NotConnected(name) => Problem::new(format!("{name} is not connected"), CHOOSE),
             mic::Failure::Driver(code) => Problem::new(format!("Could not use the microphone (error {code})"), MICROPHONE),
         }
     }
@@ -577,12 +581,13 @@ const UNHEARD: &str = "Nothing heard";
 const NOT_CLEANED: &str = "Not cleaned up";
 
 /// Why a recording isn't worth transcribing. The engine would make words up.
-fn unheard(samples: &[i16]) -> Option<Problem> {
+/// `from`: the microphone's name.
+fn unheard(samples: &[i16], from: impl FnOnce() -> Option<String>) -> Option<Problem> {
     if wav::ms(samples) < SHORTEST_MS {
         return Some(UNHEARD.into());
     }
-    if samples.iter().all(|&s| s == samples[0]) {
-        return Some(Problem::new("No sound", MICROPHONE));
+    if mic::no_sound(samples) {
+        return Some(Problem::new(from().map_or("No sound".into(), |name| format!("No sound from {name}")), CHOOSE));
     }
     wav::silent(samples).then(|| UNHEARD.into())
 }
@@ -590,8 +595,9 @@ fn unheard(samples: &[i16]) -> Option<Problem> {
 fn new(mic: Mic, target: Target, app: String, since: Baseline) -> Result<Heard, (Problem, Kind)> {
     let cfg = settings::get();
     let error = |e: Problem| (e, Kind::Error);
+    let device = mic.device().to_string();
     let (samples, end) = mic.finish().map_err(|e| error(e.into()))?;
-    if let Some(why) = unheard(&samples) {
+    if let Some(why) = unheard(&samples, || mic::name(&device)) {
         log!("dictation: {} ms, not used", wav::ms(&samples));
         return Err((why, Kind::Hint));
     }
@@ -626,7 +632,7 @@ fn too_long(minutes: u32) -> Problem {
 /// A recording given up with Esc, kept to be transcribed later if wanted.
 fn cancelled(mic: Mic, app: String) {
     let Ok((samples, _)) = mic.finish().inspect_err(|_| log!("dictation: microphone failed")) else { return };
-    if unheard(&samples).is_some() {
+    if unheard(&samples, || None).is_some() {
         log!("dictation: {} ms, not kept", wav::ms(&samples));
         return;
     }
@@ -738,11 +744,12 @@ mod tests {
 
     #[test]
     fn nothing_heard_is_not_transcribed() {
-        assert_eq!(unheard(&[]), Some(UNHEARD.into()));
-        assert_eq!(unheard(&tone(400, 5000.)), Some(UNHEARD.into()));
-        assert_eq!(unheard(&vec![0; 32_000]).unwrap().button, Some(MICROPHONE));
-        assert_eq!(unheard(&tone(2000, 15.)), Some(UNHEARD.into()));
-        assert_eq!(unheard(&tone(600, 500.)), None);
+        let heard = |samples: &[i16]| unheard(samples, || Some("Line in".into()));
+        assert_eq!(heard(&[]), Some(UNHEARD.into()));
+        assert_eq!(heard(&tone(400, 5000.)), Some(UNHEARD.into()));
+        assert_eq!(heard(&vec![0; 32_000]), Some(Problem::new("No sound from Line in", CHOOSE)));
+        assert_eq!(heard(&tone(2000, 15.)), Some(UNHEARD.into()));
+        assert_eq!(heard(&tone(600, 500.)), None);
     }
 
     use crate::clip;
