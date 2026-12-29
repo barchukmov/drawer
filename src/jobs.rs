@@ -210,11 +210,11 @@ pub fn screenshot(c: &Ctx) -> Result<(), Problem> {
     let (notice, kind) = match saved {
         None => outcome.notice("Screenshot copied"),
         Some(Ok(path)) => outcome.notice(Problem::new("Screenshot copied and saved", Button::ShowFile(path))),
-        Some(Err(_)) => {
+        Some(Err(e)) => {
             log!("could not save the capture");
             let (notice, _) = outcome.notice("Screenshot copied");
             let button = notice.button.unwrap_or(Button::Settings(crate::base::messages::Page::Ocr));
-            (Problem::new(format!("{}\nNot saved", notice.text), button), Kind::Error)
+            (Problem::new(format!("{}\nNot saved: {e}", notice.text), button), Kind::Error)
         }
     };
     ui::notify(notice, kind);

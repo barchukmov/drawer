@@ -150,7 +150,7 @@ pub fn uses_cloud(start: &str, whole: bool, cfg: &CleanConfig) -> Option<bool> {
 
 fn problem(e: CleanError) -> Problem {
     match e {
-        CleanError::NoKey => Problem { text: "Cloud cleanup needs a Gemini or Anthropic API key.".into(), button: Some(Button::Settings(Page::Refinement)) },
+        CleanError::NoKey => Problem { text: "No Gemini or Anthropic API key".into(), button: Some(Button::Settings(Page::Refinement)) },
         CleanError::EngineFailed(why) => why.into(),
         CleanError::TooLong => "The text is too long to clean up".into(),
         CleanError::PromptTooLong => Problem::new("Your prompt for the local model is too long. Shorten it.", Button::Settings(Page::Refinement)),

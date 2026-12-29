@@ -395,8 +395,8 @@ fn show_menu(hwnd: HWND) {
         None => {}
         Some(Pick::Settings) => open_settings(),
         Some(Pick::Restart) => {
-            if crate::update::restart(hwnd).is_err() {
-                notify("Could not restart Drawer", Kind::Error);
+            if let Err(e) = crate::update::restart(hwnd) {
+                notify(format!("Could not restart Drawer\n{e}"), Kind::Error);
             }
         }
         Some(Pick::Quit) => unsafe {

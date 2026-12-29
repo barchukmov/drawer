@@ -53,9 +53,9 @@ fn copy_read(hwnd: HWND, Read { raw, step }: Read, words: Option<Words>, since: 
 /// The text as it was read went out instead: like this.
 fn raw_fallback(error: Problem, raw: Outcome) -> Problem {
     match raw {
-        Outcome::Copied(Why::CopyRequested) => Problem { text: "Text copied, not cleaned up".into(), ..error },
-        Outcome::Held(id, _) => Problem::new("Not cleaned up", Button::CopyHeld(id)),
-        _ => Problem { text: "Not cleaned up".into(), ..error },
+        Outcome::Copied(Why::CopyRequested) => error.failed("Text copied, not cleaned up"),
+        Outcome::Held(id, _) => Problem::new(error.failed("Not cleaned up").to_string(), Button::CopyHeld(id)),
+        _ => error.failed("Not cleaned up"),
     }
 }
 
@@ -64,7 +64,7 @@ mod tests {
     use super::*;
     use crate::clip;
     use crate::core::held;
-    use crate::core::steps::tests::{cleans_to, cut_off};
+    use crate::core::steps::tests::{cleans_to, cut_off, CUT_OFF};
     use crate::platform::fake::{self, OTHER, TRAY};
 
     /// What the user had copied before.
@@ -101,13 +101,13 @@ mod tests {
     fn a_read_text_that_cannot_be_cleaned_is_copied_raw() {
         mine();
         let e = read("um one", Some(&cut_off()), Baseline::now()).unwrap_err();
-        assert_eq!(e.text, "Text copied, not cleaned up");
+        assert_eq!(e.text, format!("Text copied, not cleaned up\n{CUT_OFF}"));
         assert_eq!(fake::text().as_deref(), Some("um one"));
         // Something else was copied meanwhile: then it's kept for its button.
         let since = Baseline::now();
         let had = mine();
         let e = read("um one", Some(&cut_off()), since).unwrap_err();
-        assert!(e.text == "Not cleaned up", "{e}");
+        assert_eq!(e.text, format!("Not cleaned up\n{CUT_OFF}"));
         assert_eq!(fake::on_clipboard(), had);
         let Some(Button::CopyHeld(id)) = e.button else { panic!() };
         held::copy(TRAY, id, Baseline::now()).unwrap();

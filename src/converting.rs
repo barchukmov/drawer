@@ -185,7 +185,7 @@ fn run(r: &Request, folder: Option<&Path>, place: Option<&Place>, task: &Task, n
             if !task.canceled() {
                 news.failed(0, &e);
             }
-            Err(title.into())
+            Err(Problem::from(e).failed(title))
         }
     }
 }
@@ -259,16 +259,17 @@ fn each_file(jobs: &[Job], task: &Task, news: &News, convert: &dyn Fn(&Job, &mut
                 // Not why: that can name the user's files.
                 crate::log!("converting: file {} of {} failed", i + 1, jobs.len());
                 news.failed(i, &e.text);
-                failed.push(e);
+                failed.push((name(&job.file), e));
             }
         }
     }
     let Some(last) = made.last().cloned() else {
-        let title = if failed.len() == 1 { format!("Could not convert\n{}", name(&jobs[0].file)) } else { format!("Could not convert {} files", failed.len()) };
-        return Err(Problem { text: title, ..failed.remove(0) });
+        let n = failed.len();
+        let (file, e) = failed.remove(0);
+        return Err(if n == 1 { e.failed(format!("Could not convert {file}")) } else { e.failed(&file).failed(format!("Could not convert {n} files")) });
     };
     let text = match (made.len(), failed.first()) {
-        (n, Some(_)) => format!("{n} converted, {} failed", failed.len()),
+        (n, Some((file, e))) => e.clone().failed(file).failed(format!("{n} converted, {} failed", failed.len())).text,
         (1, None) => format!("Converted\n{}", name(&last)),
         (n, None) => format!("{n} files converted"),
     };
@@ -391,7 +392,7 @@ mod tests {
         ];
         let end = run(&crossed(&Request::Files(jobs)).unwrap(), None, None, &Task::alone(), &nobody()).unwrap();
         println!("{}", end.text);
-        assert_eq!(end.text, "4 converted, 1 failed");
+        assert!(end.text.starts_with("4 converted, 1 failed\ngone.mp4: "), "{}", end.text);
         let is = |name: &str| media::probe(&dir.join(name), &|| false).unwrap();
         let size = |i: &media::Info| i.video.as_ref().map(|v| (v.width, v.height));
         let small = is("קליפ 1 2.mp4");
@@ -416,7 +417,7 @@ mod tests {
         assert_eq!(pdf::pages(&whole), Ok(3));
         println!("{} | {}", ask(Request::Separate(whole.clone(), None)).unwrap().text, ask(Request::Separate(whole.clone(), Some("1-2".into()))).unwrap().text);
         assert_eq!(std::fs::read_dir(dir.join("b combined pages")).unwrap().count(), 3);
-        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not split b combined.pdf".into());
+        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not split b combined.pdf\nIt has no such pages".into());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

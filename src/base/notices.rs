@@ -50,6 +50,11 @@ impl Problem {
     pub fn new(text: impl Into<String>, button: Button) -> Self {
         Self { text: text.into(), button: Some(button) }
     }
+
+    /// `what` failed because of this: the error is what the user goes by.
+    pub fn failed(self, what: impl fmt::Display) -> Self {
+        Self { text: format!("{what}\n{}", self.text.replace('\n', ": ")), ..self }
+    }
 }
 
 impl From<String> for Problem {

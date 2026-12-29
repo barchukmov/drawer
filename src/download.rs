@@ -112,14 +112,17 @@ fn line(s: &str) -> Option<Line> {
 }
 
 /// What to say of a failure, from what yt-dlp wrote: "ERROR: [youtube] <id>: <why>".
-fn failed(errors: &str) -> &'static str {
+fn failed(errors: &str) -> String {
     let e = errors.lines().rev().find_map(|l| l.trim().strip_prefix("ERROR: ")).unwrap_or_default();
     if e.contains("Unsupported URL") {
-        "Nothing to download on this page"
+        "Nothing to download on this page".into()
     } else if e.contains("--cookies") {
-        "Could not download: sign-in required"
+        "Could not download\nSign-in required".into()
+    } else if e.is_empty() {
+        "Could not download".into()
     } else {
-        "Could not download"
+        let e = if e.starts_with('[') { e.split_once(": ").map_or(e, |x| x.1) } else { e };
+        format!("Could not download\n{}", e.trim())
     }
 }
 
@@ -133,7 +136,7 @@ pub fn best_audio(link: &str, task: &Task) -> Result<Finished, Problem> {
 
 fn download(what: What, link: &str, task: &Task) -> Result<Finished, Problem> {
     let folder = match crate::settings::get().download_folder() {
-        Some(chosen) if !chosen.is_dir() => return Err(Problem::new("Download folder not found", Button::Settings(crate::base::messages::Page::Downloads))),
+        Some(chosen) if !chosen.is_dir() => return Err(Problem::new(format!("Download folder not found\n{}", chosen.display()), Button::Settings(crate::base::messages::Page::Downloads))),
         Some(chosen) => chosen,
         None => elevate::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads).ok_or("Windows has no Downloads folder.")?,
     };
@@ -297,9 +300,9 @@ mod tests {
         }
         assert_eq!(line("M|True|a|b.mp4"), Some(Line::File { path: "a|b.mp4".into(), downloaded: true }));
         assert_eq!(line("[youtube] Extracting"), None);
-        assert_eq!(failed("WARNING: old\nERROR: [youtube] abc: Video unavailable\n"), "Could not download");
+        assert_eq!(failed("WARNING: old\nERROR: [youtube] abc: Video unavailable\n"), "Could not download\nVideo unavailable");
         assert_eq!(failed("ERROR: Unsupported URL: https://a.b/c"), "Nothing to download on this page");
-        assert_eq!(failed("ERROR: [x] abc: Log in. Use --cookies"), "Could not download: sign-in required");
+        assert_eq!(failed("ERROR: [x] abc: Log in. Use --cookies"), "Could not download\nSign-in required");
     }
 
     const MODE: &str = "DRAWER_TEST_DOWNLOAD";
@@ -372,7 +375,7 @@ mod tests {
         let run = |mode| fetch(What::Video, fixture(&dir, mode), Command::new("unused"), &Task::alone());
         assert_eq!(run("success").unwrap(), dir.join("existing.mp4"));
         assert!(run("missing").is_err());
-        assert_eq!(run("error").unwrap_err().text, "Could not download");
+        assert_eq!(run("error").unwrap_err().text, "Could not download\nVideo unavailable");
         assert_eq!(fs::read(dir.join("existing.mp4")).unwrap(), b"mine");
         fs::remove_dir_all(dir).unwrap();
     }

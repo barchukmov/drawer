@@ -474,9 +474,9 @@ fn hand_out(hwnd: HWND, h: Heard, to: To) -> (Problem, Kind) {
         note
     } else if went.button.is_some() {
         // One button only: the note's own becomes words.
-        Problem { text: format!("{}. {}", went.text, note.to_string().replace('\n', ", ")), ..went }
+        Problem { text: format!("{}\n{}", went.text, note.to_string().replace('\n', ": ")), ..went }
     } else {
-        Problem { text: format!("{}. {}", went.text, note.text.replace('\n', ", ")), ..note }
+        Problem { text: format!("{}\n{}", went.text, note.text.replace('\n', ": ")), ..note }
     };
     (said, Kind::Error)
 }
@@ -568,12 +568,13 @@ impl From<mic::Failure> for Problem {
     fn from(failure: mic::Failure) -> Self {
         match failure {
             mic::Failure::NoDevice => Problem::new("No microphone", Button::Windows("ms-settings:sound")),
-            mic::Failure::Driver(_) => Problem::new("Could not use the microphone", MICROPHONE),
+            mic::Failure::Driver(code) => Problem::new(format!("Could not use the microphone (error {code})"), MICROPHONE),
         }
     }
 }
 
 const UNHEARD: &str = "Nothing heard";
+const NOT_CLEANED: &str = "Not cleaned up";
 
 /// Why a recording isn't worth transcribing. The engine would make words up.
 fn unheard(samples: &[i16]) -> Option<Problem> {
@@ -599,7 +600,7 @@ fn new(mic: Mic, target: Target, app: String, since: Baseline) -> Result<Heard, 
     let refined = transcribe(|f| save(id, f), || hear(&samples, &cfg), cleaner(&cfg), |stage| post(Event::Step(stage.says())));
     let Refined { text, failed, saved } = refined.map_err(|e| error(not_transcribed(e, id.is_some())))?;
     let note = match (failed, end) {
-        (Some(e), _) => Some(Problem { text: "Not cleaned up".into(), ..e }),
+        (Some(e), _) => Some(e.failed(NOT_CLEANED)),
         (None, mic::End::Gone) => Some("Microphone disconnected".into()),
         (None, mic::End::TooLong) => Some(too_long(cfg.dictation_minutes)),
         (None, mic::End::Stopped) => None,
@@ -613,7 +614,8 @@ fn not_transcribed(e: Problem, kept: bool) -> Problem {
     if e.text == UNHEARD {
         return e;
     }
-    Problem { text: "Could not transcribe".into(), button: e.button.or(kept.then_some(Button::Dictations)) }
+    let e = e.failed("Could not transcribe");
+    Problem { button: e.button.or(kept.then_some(Button::Dictations)), ..e }
 }
 
 fn too_long(minutes: u32) -> Problem {
@@ -658,7 +660,7 @@ fn transcribe(save: impl Fn(Edit) -> bool, hear: impl FnOnce() -> Result<String,
     match hear() {
         Ok(raw) => Ok(refine(save, raw, step, say)),
         Err(e) => {
-            let why = redact::text(&not_transcribed(e.clone(), false).to_string());
+            let why = redact::text(&not_transcribed(e.clone(), false).to_string().replace('\n', ": "));
             save(Box::new(move |x| x.state = State::Failed(why)));
             Err(e)
         }
@@ -690,7 +692,7 @@ fn refine(save: impl Fn(Edit) -> bool, raw: String, step: Option<&TextStep>, say
             Refined { text, failed: None, saved }
         }
         Err(e) => {
-            let why = redact::text(&Problem { text: "Not cleaned up".into(), ..e.clone() }.to_string());
+            let why = redact::text(&e.clone().failed(NOT_CLEANED).to_string().replace('\n', ": "));
             save(Box::new(move |x| {
                 x.state = State::Failed(why);
             }));
@@ -745,7 +747,7 @@ mod tests {
 
     use crate::clip;
     use crate::core::held;
-    use crate::core::steps::tests::{cleans_to, cut_off};
+    use crate::core::steps::tests::{cleans_to, cut_off, CUT_OFF};
     use crate::platform::fake::{self, EDITOR, OTHER, TRAY};
 
     pub(super) const THERE: Target = Target { window: 20, key: 0 }; // EDITOR
@@ -784,7 +786,7 @@ mod tests {
         let list = Noted::new(entry("", "", State::Working));
         let r = transcribe(|f| list.save(f), || Ok(heard.into()), step, |_| {}).unwrap();
         assert!(r.saved);
-        let note = r.failed.map(|e| Problem { text: "Not cleaned up".into(), ..e });
+        let note = r.failed.map(|e| e.failed(NOT_CLEANED));
         (list, paste(TRAY, Heard { text: r.text, saved: r.saved, target: THERE, since, note }))
     }
 
@@ -803,8 +805,8 @@ mod tests {
     #[test]
     fn a_dictation_that_cannot_be_cleaned_goes_out_raw() {
         let (list, (notice, kind)) = dictate("um hi", Some(&cut_off()), Baseline::now());
-        assert_eq!(list.all(), [noted("um hi", "", State::Working), noted("um hi", "", State::Failed("Not cleaned up".into()))]);
-        assert_eq!((notice.text, kind), ("Not cleaned up".into(), Kind::Error));
+        assert_eq!(list.all(), [noted("um hi", "", State::Working), noted("um hi", "", State::Failed(format!("Not cleaned up: {CUT_OFF}")))]);
+        assert_eq!((notice.text, kind), (format!("Not cleaned up\n{CUT_OFF}"), Kind::Error));
         assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("um hi".into())], Some("um hi")));
     }
 
@@ -818,7 +820,7 @@ mod tests {
         // is to say.
         fake::set_front(OTHER);
         let (_, (notice, kind)) = dictate("um hi", Some(&cut_off()), since);
-        assert_eq!((notice.text, kind), ("Not copied. Not cleaned up".into(), Kind::Error));
+        assert_eq!((notice.text, kind), (format!("Not copied\nNot cleaned up: {CUT_OFF}"), Kind::Error));
         assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("newer")));
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
         assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Dictation"));
@@ -828,10 +830,10 @@ mod tests {
     #[test]
     fn a_note_goes_with_a_copy_and_keeps_its_button() {
         fake::set_front(OTHER);
-        let note = Problem::new("Not cleaned up", Button::Settings(crate::base::messages::Page::Refinement));
+        let note = Problem::new("Not cleaned up\nNo key", Button::Settings(crate::base::messages::Page::Refinement));
         let heard = || Heard { text: "um hi".into(), saved: true, target: THERE, since: Baseline::now(), note: Some(note.clone()) };
         let (notice, _) = paste(TRAY, heard());
-        assert_eq!((notice.text.as_str(), notice.button), ("Copied, not pasted. Not cleaned up", note.button.clone()));
+        assert_eq!((notice.text.as_str(), notice.button), ("Copied, not pasted\nNot cleaned up: No key", note.button.clone()));
         fake::set_front(EDITOR);
         assert_eq!(paste(TRAY, heard()).0, note);
     }
@@ -975,7 +977,7 @@ mod tests {
 
             let list = start();
             transcribe(|f| list.save(f), || Ok("new raw".into()), Some(&cut_off()), |_| {}).unwrap();
-            assert_eq!(list.all(), [noted(raw, text, State::Working), noted(raw, text, State::Failed("Not cleaned up".into()))]);
+            assert_eq!(list.all(), [noted(raw, text, State::Working), noted(raw, text, State::Failed(format!("Not cleaned up: {CUT_OFF}")))]);
 
             let list = start();
             transcribe(|f| list.save(f), || Ok("new raw".into()), Some(&cleans_to("New.")), |_| {}).unwrap();

@@ -137,7 +137,7 @@ pub fn save(png: &[u8], folder: Option<PathBuf>) -> Result<PathBuf, String> {
         None => {
             let usual = known_folder(&FOLDERID_Screenshots).or_else(|| Some(known_folder(&FOLDERID_Pictures)?.join("Screenshots")));
             let usual = usual.ok_or("Windows has no folder for screenshots.")?;
-            std::fs::create_dir_all(&usual).map_err(|e| format!("It couldn't be saved as a file: {e}"))?;
+            std::fs::create_dir_all(&usual).map_err(|e| e.to_string())?;
             usual
         }
     };
@@ -154,12 +154,12 @@ pub fn save(png: &[u8], folder: Option<PathBuf>) -> Result<PathBuf, String> {
                     Err(e) => {
                         drop(file);
                         let _ = std::fs::remove_file(&path); // half of it is no picture
-                        Err(format!("It couldn't be saved as a file: {e}"))
+                        Err(e.to_string())
                     }
                 };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
-            Err(e) => return Err(format!("It couldn't be saved as a file: {e}")),
+            Err(e) => return Err(e.to_string()),
         }
     }
 }
