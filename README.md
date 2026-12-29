@@ -67,7 +67,7 @@ Explorer, a web page or any other app. It's a copy or a link: the original stays
 link or an internet shortcut.
 
 Paste a YouTube link into search and it offers **Download video**: the best quality there is, as an
-MP4 in Downloads (H.264 where YouTube has it at that size, which is up to 1080p). It needs
+MP4 in Downloads, or the folder in **Settings → Downloads** (H.264 where YouTube has it at that size, which is up to 1080p). It needs
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org/) installed. What a pasted
 text offers is a list in `src/patterns.rs`: each entry says which texts it's for and what to do.
 
@@ -76,7 +76,7 @@ or right-click → Settings…), which is also where you quit Drawer (**Settings
 and [gpui-kit](https://gpui-kit.com/), with a title bar modeled on [Zed](https://zed.dev/)'s; changes save as you make them. Click a shortcut
 and press the new keys (Backspace turns it off). If an older AutoHotkey script still holds one of these
 keys, quit it first or pick another shortcut. While Drawer is working the tray icon
-turns orange; results and errors show as notifications. Opening something never waits for
+turns orange; results and errors show as messages in the bottom right corner (**Settings → Drawer** has the corner, and how long they stay). Opening something never waits for
 that: programs start in the background, several at once if you like, and one that takes
 long to appear doesn't take the focus from a window you've gone to meanwhile.
 
@@ -94,7 +94,7 @@ too, if there's no result to open). It's the same in the picker in Settings and 
 [Convert files](#convert-files).
 
 **Settings → Search** has separate controls for search history. **Clear recent searches**
-erases Up-arrow recall from `drawer-searches.txt`. **Show ranking…** lists what you
+erases Up-arrow recall from `drawer-searches.txt`, which keeps the last 100 unless you change that (0 keeps none). **Show ranking…** lists what you
 picked and how often, to reset one or all of it: that erases the learned query and item counts from
 `drawer-history.tsv`. Both files live beside the executable.
 Use both controls to clear both records.
@@ -159,14 +159,19 @@ Cleanup runs locally by default, with no internet and no cost:
   unzip it anywhere, and point Settings → *llama-server.exe* at it (or put it in a
   `llama\` folder next to `drawer.exe`). If FluidVoice's model isn't there and none is chosen, Drawer uses the
   first `.gguf` in a `models\` folder next to `drawer.exe`. Drawer starts the server hidden on first
-  use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits.
+  use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits;
+  the port and the minutes are in Settings.
 - **Cloud** — Gemini (`gemini-2.5-flash`) or Claude (`claude-haiku-5-5`) with an API
   key from [Google AI Studio](https://aistudio.google.com/apikey) or the
   [Anthropic Console](https://console.anthropic.com/).
 
 *Cleanup engine* **auto** uses the local model, except text containing Hebrew goes to the
-cloud when a cloud key is set (the small local model barely edits Hebrew). **local
-model only** / **cloud only** force one.
+cloud when a cloud key is set (the small local model barely edits Hebrew); a switch turns that off. **local
+model only** / **cloud only** force one. With a key for both services, Gemini is used unless you choose Claude.
+
+What the models are told is in **Settings → Text refinement**: one prompt for the local model, one for the cloud.
+Change either, or restore Drawer's own. The text is added after it. A long prompt for the local model leaves less
+room for the text.
 
 **Licensing:** Drawer does not include any model or llama.cpp binary. FluidVoice's
 model is licensed for personal, non-commercial use, so it's only used from your own
@@ -197,7 +202,7 @@ you kept. Typing searches in the one that's chosen.
 If you changed a shortcut it stays as you made it.
 
 **Settings → History** turns off remembering what you copy, sets how many copies (500) and dictations (200)
-to keep, and clears it, all but what you kept. If part of it can't be read the window says so, and goes on
+to keep, which programs' copies are never kept, and how much disk space images may take, and clears it, all but what you kept. If part of it can't be read the window says so, and goes on
 with the rest. It stays on this PC, **unencrypted**, in `clipboard\` and `dictation\` next to `drawer.exe`.
 
 ### What you copied
@@ -206,7 +211,7 @@ Drawer keeps what you copy: text (with its formatting), links, colours, files an
 cleaned up (see *Text cleanup*) and leaves the entry as it is; if it goes to a cloud service, the window says so first. It never
 pastes: that's Ctrl+V, where you want it.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
-borrows the clipboard for. Images take up to 1 GB in all.
+borrows the clipboard for, nor text over 16 MB or images over 67 megapixels. Images take up to 1 GB in all, unless you set another limit.
 
 ### What you dictated
 
@@ -222,7 +227,8 @@ turns it into text. The recording is turned into text on this PC, cleaned up lik
 clipboard. In the History it's there once, as a dictation; only if that couldn't be saved is it there as a copy. If you've gone to another window
 by the time it's ready, it's only copied; and if you copied something else after you stopped talking, that stays on the
 clipboard. If the clean-up fails you get the text as it was heard.
-A dictation can be up to 10 minutes long.
+A dictation can be up to 10 minutes long; **Settings → Dictation** changes that (up to an hour), how long a press counts
+as holding (half a second), and whether the text is pasted or only copied.
 
 **What it needs:** [FluidVoice](https://github.com/altic-dev/FluidVoice) installed, with its
 *fluid-speech-mini* model downloaded in it. Drawer uses FluidVoice's speech engine
@@ -241,6 +247,8 @@ dictated text*, or choose *Local model only*, to keep that here too.
 
 ## Opening programs, zip and unzip
 
+Terminal opens in the folder of the File Explorer window in front, or on the desktop; with another window in front, in
+your user folder or the one you choose in **Settings → Open program here**, which also says what Zed opens and has your Zoom room's address.
 Terminal needs [Windows Terminal](https://aka.ms/terminal); the archive shortcut needs
 [7-Zip](https://www.7-zip.org/).
 
@@ -277,6 +285,7 @@ then lists the recordings again, without their texts and all marked as kept, so 
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
 Esc, a right click, or pressing another Drawer shortcut cancels (and runs that one). Drawer reads the
 pixels from its own capture, so the clipboard is only touched to hand you the text.
+A screenshot is copied; **Settings → OCR** can have it saved as a file too.
 
 ## Build
 

@@ -1,18 +1,21 @@
 //! The pages of Drawer's tools, one each.
 
-use super::fields::{button_row, look_again, looked, number_field, program_field, secret_field, text_field};
-use super::{cfg, update};
+use super::fields::{
+    button_row, choice_field, folder_field, look_again, looked, note, number_between, number_field, program_field, prompt_field, says, secret_field, switch_field, text_field,
+};
+use super::rows::{chips, tool};
+use super::{cfg, picker, update};
 use crate::base::messages::{to_tray, ToTray};
 use crate::icons::icon;
 use crate::programs;
-use crate::settings::{Engine, Secret};
+use crate::settings::{Cloud, Corner, Engine, MessageTime, Secret, LOWEST_PORT};
 use gpui_kit::component::{
     button::Button,
     h_flex,
     notification::Notification,
     switch::Switch,
     setting::{SettingField, SettingGroup, SettingItem, SettingPage},
-    Disableable as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -65,12 +68,49 @@ pub fn history(cx: &App) -> SettingPage {
         number_field("Dictations to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32),
         clear.keywords(["Clear history", "clipboard", "dictations", "recordings"]),
     ]);
-    SettingPage::new("History").icon(icon("clipboard-list")).groups([entries, super::texts::group(cx)])
+    let limits = SettingGroup::new().title("What isn't kept").items([
+        note("What a program marks as private, as password managers do. Text over 16 MB, formatting over 4 MB, and images over 67 megapixels."),
+        never_kept(),
+        number_between("Disk space for images (MB)", 50., 1_000_000., |s| s.clip_image_mb as u64, |s, v| s.clip_image_mb = v as u32),
+        note("When the images take more than that, the oldest are deleted, but not the ones you keep."),
+    ]);
+    SettingPage::new("History").icon(icon("clipboard-list")).groups([entries, limits, super::texts::group(cx)])
+}
+
+/// The programs whose copies aren't kept.
+fn never_kept() -> SettingItem {
+    const TITLE: &str = "Never keep copies from";
+    SettingItem::render(|_, _, cx| {
+        let programs = cfg(cx).clip_skip.clone();
+        let add = tool("skip-add", "ban", "Never keep what a program copies").on_click(|_, window, cx| {
+            picker::pick_program(window, cx, |exe, _, cx| {
+                update(cx, move |s| {
+                    if !s.skips_copies_of(&exe) {
+                        s.clip_skip.push(exe.clone());
+                    }
+                });
+            });
+        });
+        let none = programs.is_empty().then(|| div().text_xs().text_color(cx.theme().muted_foreground).child("No programs"));
+        let names = chips(programs, "Keep its copies again", |exe, _, cx| {
+            let exe = exe.to_string();
+            update(cx, move |s| s.clip_skip.retain(|e| *e != exe));
+        }, cx);
+        h_flex().w_full().gap_1().items_center().child(v_flex().flex_1().min_w_0().gap_1().child(div().text_sm().child(TITLE)).children(none).children(names)).child(add)
+    })
+    .id("never-kept")
+    .keywords([TITLE, "program", "exclude", "private"])
 }
 
 pub fn dictation() -> SettingPage {
     SettingPage::new("Dictation").icon(icon("mic")).groups([
         SettingGroup::new().item(SettingItem::new("Clean up dictated text", SettingField::switch(|cx| cfg(cx).dictation_clean, |v, cx| update(cx, move |s| s.dictation_clean = v)))),
+        SettingGroup::new().title("Recording").items([
+            note("Tap the shortcut to start and again to stop, or hold it while you talk. The text stays on the clipboard too."),
+            number_between("Counts as held after (ms)", 200., 3000., |s| s.dictation_hold_ms as u64, |s, v| s.dictation_hold_ms = v as u32),
+            number_between("Longest recording (minutes)", 1., 60., |s| s.dictation_minutes as u64, |s, v| s.dictation_minutes = v as u32),
+            switch_field("Paste the text (off = only copy it)", |s| s.dictation_paste, |s, v| s.dictation_paste = v),
+        ]),
         SettingGroup::new().title("Speech engine").items([
             program_field(&programs::SPEECH_ENGINE),
             program_field(&programs::SPEECH_MODEL),
@@ -79,7 +119,7 @@ pub fn dictation() -> SettingPage {
 }
 
 pub fn language() -> SettingPage {
-    SettingPage::new("Reverse language").icon(icon("languages")).groups([SettingGroup::new().title("Timing").items([
+    SettingPage::new("Reverse language").icon(icon("languages")).group(layouts()).groups([SettingGroup::new().title("Timing").items([
         number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),
         number_field("Wait for app before paste, max (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
         number_field("Wait after paste if read early (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
@@ -89,6 +129,13 @@ pub fn language() -> SettingPage {
         })
         .keywords(["Calibrate timings"]),
     ])])
+}
+
+fn layouts() -> SettingGroup {
+    SettingGroup::new().title("Keyboard layouts").items([
+        note("Text typed on the wrong keyboard is retyped on the other one: English and Hebrew, whichever way it needs. Windows then switches to that keyboard."),
+        says("English and Hebrew", crate::features::layout::says_pair),
+    ])
 }
 
 pub fn cleanup() -> SettingPage {
@@ -101,17 +148,30 @@ pub fn cleanup() -> SettingPage {
                 |cx| cfg(cx).engine.name().into(),
                 |v: SharedString, cx| update(cx, move |s| s.engine = Engine::ALL.into_iter().find(|e| e.name() == v.as_ref()).unwrap_or(Engine::Auto)),
             ),
-        )]),
+        )])
+        .items([
+            note(
+                "Auto uses the local model, but sends a text with Hebrew in it to the cloud if there's an API key below: the local model is weak at Hebrew. \
+                 With Local model only, nothing leaves this PC. With Cloud only, every text is sent.",
+            ),
+            switch_field("With Auto, send Hebrew to the cloud", |s| s.hebrew_cloud, |s, v| s.hebrew_cloud = v),
+        ]),
         SettingGroup::new().title("Local model").items([
             program_field(&programs::LLAMA_SERVER),
             program_field(&programs::CLEANUP_MODEL),
             number_field("Unload after (minutes, 0 = never)", 1440., |s| s.fluid_idle_min as u64, |s, v| s.fluid_idle_min = v as u32),
+            note("The speech engine for dictation is unloaded after the same time."),
+            number_between("Local model port", LOWEST_PORT as f64, 65535., |s| s.fluid_port as u64, |s, v| s.fluid_port = v as u16),
+            prompt_field("Prompt for the local model", crate::cleanup::FLUID_PROMPT, |s| s.local_prompt.clone(), |s, v| s.local_prompt = v),
         ]),
         SettingGroup::new().title("Cloud").items([
             secret_field("Gemini API key", |s| &s.gemini_key, |s, v| s.gemini_key = Secret(v)),
             text_field("Gemini model", "", |s| s.gemini_model.clone(), |s, v| s.gemini_model = v),
             secret_field("Anthropic API key", |s| &s.anthropic_key, |s, v| s.anthropic_key = Secret(v)),
             text_field("Claude model", "", |s| s.anthropic_model.clone(), |s, v| s.anthropic_model = v),
+            choice_field("With both keys, use", &[(Cloud::Gemini, "Gemini"), (Cloud::Claude, "Claude")], |s| s.cloud_first, |s, v| s.cloud_first = v),
+            prompt_field("Prompt for the cloud", crate::cleanup::CLEANUP_PROMPT, |s| s.cloud_prompt.clone(), |s, v| s.cloud_prompt = v),
+            note("The text to clean up is added after the prompt."),
         ]),
     ])
 }
@@ -129,6 +189,11 @@ pub fn ocr() -> SettingPage {
             })
         })),
     ])])
+    .group(SettingGroup::new().title("Screenshot").items([
+        note("A screenshot is copied, and goes into the History."),
+        switch_field("Also save screenshots as files", |s| s.screenshot_save, |s, v| s.screenshot_save = v),
+        folder_field("Folder for screenshots", "Pictures\\Screenshots", |s| s.screenshot_folder.clone(), |s, v| s.screenshot_folder = v),
+    ]))
 }
 
 /// Runs the elevated setup (or removal) off the UI thread: it waits on the
@@ -173,9 +238,20 @@ fn confirm_admin_setup(window: &mut Window, cx: &mut App) {
     });
 }
 
+/// What the shortcuts for other programs go by: the window in front.
+fn what_opens() -> SettingGroup {
+    SettingGroup::new().title("What opens").items([
+        note("\"Here\" is the folder open in the File Explorer window in front, or the desktop if that's in front."),
+        note("Terminal opens in that folder. With any other window in front, it opens in the folder below."),
+        note("Zed opens the files and folders selected there, or the folder itself if none are. With any other window in front, Zed just opens."),
+        note("Zip and unzip works on what's selected there. With nothing selected, it only says so."),
+        folder_field("Terminal's folder otherwise", "Your user folder", |s| s.terminal_folder.clone(), |s, v| s.terminal_folder = v),
+    ])
+}
+
 pub fn open_here() -> SettingPage {
     use crate::elevate::Status;
-    SettingPage::new("Open program here").icon(icon("square-terminal")).groups([SettingGroup::new().items([
+    SettingPage::new("Open program here").icon(icon("square-terminal")).group(what_opens()).groups([SettingGroup::new().items([
         program_field(&programs::ZED),
         // Its buttons say whether it's set up.
         SettingItem::new(
@@ -192,10 +268,29 @@ pub fn open_here() -> SettingPage {
         )
         .keywords(["UAC", "elevated", "Zed", "Terminal"]),
     ])])
+    .group(SettingGroup::new().title("Zoom room").items([
+        text_field("Zoom room address", "https://…", |s| s.zoom_room.clone(), |s, v| s.zoom_room = v),
+        note("The link to your meeting on zoom.us, or an address that redirects to it. It opens in the Zoom app, or in the browser if it can't."),
+    ]))
 }
 
 pub fn zip() -> SettingPage {
     SettingPage::new("Zip and unzip").icon(icon("file-archive")).groups([SettingGroup::new().item(program_field(&programs::SEVEN_ZIP))])
+        .group(SettingGroup::new().title("What it does").items([
+            note("It works on what's selected in File Explorer, or on the desktop."),
+            note("Each folder is packed into a .zip of its name, next to it."),
+            note("Each file is taken for an archive, and unpacked into a folder of its name, next to it. 7-Zip shows what it's doing, and asks before it replaces anything."),
+        ]))
+}
+
+pub fn downloads() -> SettingPage {
+    SettingPage::new("Downloads").icon(icon("download")).groups([
+        SettingGroup::new().items([
+            note("Paste a link into Search to download what's on the page. Video is the best quality there is, with its sound. Audio is the best sound there is, without the picture."),
+            folder_field("Download folder", "Windows' Downloads folder", |s| s.download_dir.clone(), |s, v| s.download_dir = v),
+        ]),
+        SettingGroup::new().title("Programs").items([program_field(&programs::YT_DLP), program_field(&programs::FFMPEG)]),
+    ])
 }
 
 /// Every program Drawer uses, also those on their tool's page.
@@ -230,6 +325,19 @@ pub fn drawer() -> SettingPage {
         }),
     );
     SettingPage::new("Drawer").icon(icon("settings")).groups([SettingGroup::new().item(start.keywords(["startup", "sign in", "autostart", "boot"])).item(quit.keywords(["Quit Drawer", "exit"]))])
+        .group(SettingGroup::new().title("Messages").items([
+            choice_field("How long messages stay", &[(MessageTime::Short, "Short"), (MessageTime::Normal, "Normal"), (MessageTime::Long, "Long")], |s| s.message_time, |s, v| s.message_time = v),
+            choice_field(
+                "Where messages show",
+                &[(Corner::BottomRight, "Bottom right"), (Corner::BottomLeft, "Bottom left"), (Corner::TopRight, "Top right"), (Corner::TopLeft, "Top left")],
+                |s| s.message_corner,
+                |s, v| s.message_corner = v,
+            ),
+        ]))
+        .group(SettingGroup::new().title("Updates").items([
+            says("Updates come from", || crate::update::source().map_or("Nowhere: this copy doesn't update itself".into(), |p| p.display().to_string())),
+            note("When the file there changes, Drawer replaces itself with it and restarts."),
+        ]))
 }
 
 #[cfg(test)]

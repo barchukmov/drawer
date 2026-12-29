@@ -4,9 +4,9 @@
 //! the tray is told to reload it, so it applies immediately. While a shortcut
 //! box is recording, the tray's shortcuts are paused so the keys reach us.
 //!
-//! One page per tool (`tools`), plus `shortcuts` and `search`. Every text in
-//! the window is a title, or the label or value of a control: nothing here
-//! explains. A control that needs explaining needs a better label.
+//! One page per tool (`tools`), plus `shortcuts` and `search`. A
+//! control says what it does in its label. What Drawer does by itself, with no
+//! control for it, is said in a short note (`fields::note`).
 
 mod fields;
 mod picker;
@@ -208,7 +208,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         shortcuts::frame_starts(cx);
         // In the order of `Page`.
-        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::programs(), tools::drawer()];
+        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::downloads(), tools::programs(), tools::drawer()];
         v_flex()
             .size_full()
             .bg(cx.theme().background)
