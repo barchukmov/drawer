@@ -183,7 +183,7 @@ impl Filter {
         match mode {
             Mode::History => self != Filter::Dictations,
             Mode::Dictations => self == Filter::Dictations,
-            Mode::Search | Mode::Convert => false,
+            Mode::Search => false,
         }
     }
 

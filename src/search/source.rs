@@ -2,7 +2,7 @@
 //! open what it found; everything else has a default that suits one that does no
 //! more than that.
 
-use super::item::{Item, Kinds, Query};
+use super::item::{Item, Query};
 use crate::base::notices::Problem;
 use crate::core::commands::{Act, Offer};
 use crate::core::registry::Registry;
@@ -120,14 +120,6 @@ pub trait Source: Send + Sync {
     /// are what a search waits for.
     fn quick(&self) -> bool {
         true
-    }
-
-    /// The files of these kinds that match the query, newest first, for a window
-    /// that lists files: with an empty query, those the user may be looking for.
-    /// Their [`preview`](Source::preview) says where they are. On a worker thread,
-    /// as `search`. None: it has no files to list.
-    fn browse(&self, _query: &Query, _files: &Kinds, _cancel: &AtomicBool) -> Option<Answer> {
-        None
     }
 
     // ----------------------------------------------- what its items can do ----

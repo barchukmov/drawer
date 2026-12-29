@@ -174,10 +174,6 @@ impl<Id: Clone + Eq + Hash> Cursor<Id> {
         self.choose(at.saturating_add_signed(by).min(self.rows.len() - 1))
     }
 
-    pub fn first(&mut self) -> bool {
-        self.choose(0)
-    }
-
     /// The user clicked this row or one of its buttons. If it's gone since it
     /// was drawn, nothing changes.
     pub fn select(&mut self, id: &Id) -> bool {
@@ -350,7 +346,7 @@ mod tests {
         assert_eq!(at(&|c| c.page(-1, 7)), 12);
         assert_eq!(at(&|c| c.page(-2, 7)), 0);
         assert_eq!(at(&|c| c.page(9, 7)), 19);
-        assert_eq!(at(&|c| c.first()), 0);
+        assert_eq!(at(&|c| c.page(-9, 7)), 0);
         assert_eq!(at(&|c| c.page(1, 0)), 1); // a view too small for a row
         assert_eq!(at(&|c| c.page(isize::MAX, usize::MAX)), 19);
         assert_eq!(at(&|c| c.page(isize::MIN, usize::MAX)), 0);
@@ -360,7 +356,7 @@ mod tests {
     fn an_empty_list_has_nothing_selected() {
         for policy in [Policy::Stay, Policy::Follow] {
             let mut c = list(policy, &[]);
-            assert!(!c.move_by(1) && !c.move_by(-1) && !c.page(1, 7) && !c.first() && !c.select(&"a") && !c.hover(Some(&"a")));
+            assert!(!c.move_by(1) && !c.move_by(-1) && !c.page(1, 7) && !c.select(&"a") && !c.hover(Some(&"a")));
             assert_eq!((c.selected(), c.index(), c.hovered(), c.moved()), (None, None, None, false));
             c.refresh([]);
             c.reorder([]);

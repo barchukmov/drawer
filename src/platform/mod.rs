@@ -8,6 +8,8 @@ pub mod images;
 pub mod png;
 pub mod process;
 pub mod shell;
+#[cfg(test)]
+pub mod shot;
 pub mod wait;
 pub mod window;
 

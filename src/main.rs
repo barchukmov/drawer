@@ -11,6 +11,7 @@ mod collections;
 #[cfg(test)]
 mod command_tests;
 mod convert;
+mod convert_ui;
 mod converting;
 mod core;
 mod dictation;
@@ -93,7 +94,7 @@ fn main() {
 
     let has = |flag: &str| args.iter().any(|a| a == flag);
     if has("--spotlight") {
-        spotlight::run(spotlight::control::Mode::ALL.into_iter().find(|m| has(m.flag())));
+        spotlight::run(spotlight::control::Mode::ALL.into_iter().find(|m| has(m.flag())), has(spotlight::control::CONVERT));
         return;
     }
     if has("--quit") {

@@ -12,7 +12,7 @@ use crate::core::content::size_text;
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
 use crate::programs::EVERYTHING;
-use crate::search::item::{Evidence, Icon, Item, Kinds, Query};
+use crate::search::item::{Evidence, Icon, Item, Query};
 use crate::search::source::{elevates, only_opens, opens, Activation, Answer as Found, Preview, Source, Unanswered};
 use crate::spotlight::links::{self, Read};
 use std::cell::RefCell;
@@ -590,17 +590,6 @@ fn turn(cancel: &AtomicBool) -> Option<std::sync::MutexGuard<'static, ()>> {
     }
 }
 
-/// How Everything is asked for files of these kinds.
-fn files_like(kinds: &Kinds, text: &str) -> String {
-    let mut s = format!("ext:{} !\"\\$Recycle.Bin\\\" !\"\\AppData\\\"", kinds.extensions().join(";"));
-    match text.trim() {
-        // What programs keep for themselves isn't what one looks for.
-        "" => s += " !\"\\Program Files\" !\"\\ProgramData\\\" !\"C:\\Windows\\\" !\"\\node_modules\\\" !\"\\.\"",
-        text => s += &format!(" <{text}>"),
-    }
-    s
-}
-
 /// The items in a reply, and how many matched in all.
 fn read(bytes: &[u8]) -> Result<(Vec<Item>, u32), String> {
     let (raws, total) = parse(&bytes).ok_or("Everything's reply couldn't be read.")?;
@@ -707,15 +696,6 @@ impl Source for Everything<'_> {
 
     fn quick(&self) -> bool {
         false
-    }
-
-    fn browse(&self, query: &Query, kinds: &Kinds, cancel: &AtomicBool) -> Option<Found> {
-        let _turn = turn(cancel)?;
-        let answer = ask(&files_like(kinds, &query.text), 0, SORT_DATE_MODIFIED_DESCENDING, query.candidates as u32);
-        Some(answer.map_err(Unanswered::from).and_then(|answer| match answer {
-            Asked::Reply(bytes) => Ok(read(&bytes)?.0),
-            Asked::NotRunning => Err(not_running(&self.exe)),
-        }))
     }
 
     fn activate(&self, item: &Item, how: Activation) -> LaunchOutcome {
@@ -865,13 +845,6 @@ mod tests {
         // What another source made isn't a file.
         let other = crate::search::fake::item(NAME, "x");
         assert!(all.offers(&other, "").unwrap().is_empty() && all.files(&other).is_empty() && all.preview(&other).is_none());
-    }
-
-    #[test]
-    fn files_are_listed_by_their_kinds() {
-        assert!(files_like(&Kinds::new(["pdf"]), "").starts_with("ext:pdf !"));
-        let all = files_like(&Kinds::new(["png", "jpg"]), " cat | dog ");
-        assert!(all.starts_with("ext:png;jpg !") && all.ends_with(" <cat | dog>") && !all.contains("Program Files"));
     }
 
     /// The address is read when it's asked for.

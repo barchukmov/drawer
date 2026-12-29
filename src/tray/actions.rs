@@ -30,7 +30,7 @@ fn run(what: Do) -> Run {
         Do::SevenZip => launch(jobs::seven_zip),
         Do::Zed => launch(jobs::zed),
         Do::ZoomRoom => launch(jobs::zoom_room),
-        Do::Convert => job(|_| show(Mode::Convert)),
+        Do::Convert => job(|_| Ok(spotlight::convert()?)),
         Do::SearchBar => job(jobs::search_bar),
         Do::History => job(|_| show(Mode::History)),
         Do::Settings => job(jobs::open_settings),

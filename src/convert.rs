@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read as _};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,7 +22,7 @@ pub enum Kind {
     Sound,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
     H264,
     H265,
@@ -35,12 +35,14 @@ pub enum Format {
     Jpg,
     Png,
     WebP,
+    /// The streams as they are, in a file like the source.
+    Cut,
 }
 
 use Format::*;
 
 impl Format {
-    pub const ALL: [Format; 11] = [H264, H265, WebM, ProRes, Gif, Mp3, M4a, Wav, Jpg, Png, WebP];
+    pub const ALL: [Format; 12] = [H264, H265, WebM, ProRes, Gif, Mp3, M4a, Wav, Jpg, Png, WebP, Cut];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -55,6 +57,7 @@ impl Format {
             Jpg => "jpg",
             Png => "png",
             WebP => "webp",
+            Cut => "cut",
         }
     }
 
@@ -75,6 +78,7 @@ impl Format {
             Jpg => "JPG",
             Png => "PNG",
             WebP => "WebP",
+            Cut => "Same as the original",
         }
     }
 
@@ -88,7 +92,7 @@ impl Format {
 
     pub fn makes(self) -> Kind {
         match self {
-            H264 | H265 | WebM | ProRes | Gif => Kind::Video,
+            H264 | H265 | WebM | ProRes | Gif | Cut => Kind::Video,
             Mp3 | M4a | Wav => Kind::Sound,
             Jpg | Png | WebP => Kind::Image,
         }
@@ -105,7 +109,20 @@ impl Format {
 
     /// Whether it takes a goal; the others are as big as they are.
     pub fn lossy(self) -> bool {
-        !matches!(self, ProRes | Gif | Wav | Png)
+        !matches!(self, ProRes | Gif | Wav | Png | Cut)
+    }
+
+    /// The encoder's own numbers for [`Goal::Level`], and the one to begin with.
+    pub fn levels(self) -> Option<(RangeInclusive<u32>, u32)> {
+        Some(match self {
+            H264 => (0..=51, 18),
+            H265 => (0..=51, 20),
+            WebM => (0..=63, 24),
+            ProRes => (0..=5, 3),
+            Jpg => (1..=100, 92),
+            WebP => (1..=100, 80),
+            _ => return None,
+        })
     }
 }
 
@@ -114,6 +131,8 @@ pub enum Goal {
     High,
     Medium,
     Small,
+    /// The encoder's own number ([`Format::levels`]).
+    Level(u32),
     /// The file's size at most.
     Bytes(u64),
     /// kbit/s: a video's with its sound, or a sound's. Not for images.
@@ -144,6 +163,8 @@ pub struct Job {
     pub fps: Option<f64>,
     /// Of a video.
     pub sound: Sound,
+    /// kbit/s of a video's sound.
+    pub audio_rate: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -167,6 +188,7 @@ impl Job {
                 Goal::High => json!("high"),
                 Goal::Medium => json!("medium"),
                 Goal::Small => json!("small"),
+                Goal::Level(n) => json!({ "level": n }),
                 Goal::Bytes(n) => json!({ "bytes": n }),
                 Goal::Rate(k) => json!({ "rate": k }),
             },
@@ -183,13 +205,14 @@ impl Job {
                 Sound::Remove => json!("remove"),
                 Sound::From(file) => json!({ "from": file.to_string_lossy() }),
             },
+            "audio_rate": self.audio_rate,
         })
     }
 
     /// None if anything is missing, unknown or out of range.
     pub fn from_json(j: &Value) -> Option<Job> {
         let keys = j.as_object()?;
-        if keys.len() != 8 {
+        if keys.len() != 9 {
             return None;
         }
         let one = |v: &Value, key: &str| v.as_object().filter(|o| o.len() == 1)?.get(key).cloned();
@@ -202,6 +225,7 @@ impl Job {
             Some("medium") => Goal::Medium,
             Some("small") => Goal::Small,
             Some(_) => return None,
+            None if goal.get("level").is_some() => Goal::Level(one(goal, "level")?.as_u64().filter(|n| *n <= 100 && format.levels().is_none_or(|l| l.0.contains(&(*n as u32))))? as u32),
             None => match (one(goal, "bytes"), one(goal, "rate")) {
                 (Some(n), _) => Goal::Bytes(n.as_u64().filter(|n| *n > 0)?),
                 (_, Some(k)) if format.makes() != Kind::Image => Goal::Rate(k.as_u64().filter(|k| (1..=1_000_000).contains(k))? as u32),
@@ -241,7 +265,11 @@ impl Job {
             Some(_) => return None,
             None => Sound::From(path(&one(sound, "from")?)?),
         };
-        Some(Job { file: path(keys.get("file")?)?, format, goal, size, crop, trim, fps, sound })
+        let audio_rate = match keys.get("audio_rate")? {
+            Value::Null => None,
+            v => v.as_u64().filter(|k| (1..=10_000).contains(k)).map(|k| Some(k as u32))?,
+        };
+        Some(Job { file: path(keys.get("file")?)?, format, goal, size, crop, trim, fps, sound, audio_rate })
     }
 }
 
@@ -253,6 +281,45 @@ fn inside(c: &[f32; 4]) -> bool {
 
 fn forward(t: &(f64, f64)) -> bool {
     t.0 >= 0. && t.1 > t.0 && t.1.is_finite()
+}
+
+/// What the encoder is told besides the settings.
+pub fn facts(format: Format) -> &'static str {
+    match format {
+        H264 => "libx264, preset medium, yuv420p, AAC",
+        H265 => "libx265, preset medium, hvc1, yuv420p or yuv420p10le, AAC",
+        WebM => "libvpx-vp9, deadline good, yuv420p, Opus",
+        ProRes => "prores_ks, yuv422p10le, PCM",
+        Gif => "256 colors, sierra2_4a dither",
+        Mp3 => "libmp3lame, ID3v2.3",
+        M4a => "aac, faststart",
+        Wav => "pcm_s16le or pcm_s24le",
+        Jpg => "mjpeg, yuvj420p",
+        Png => "png, compression level 9",
+        WebP => "libwebp, compression level 4",
+        Cut => "-c copy",
+    }
+}
+
+/// The pixels of what's made of a picture of `width` by `height`.
+pub fn out_size(size: Size, crop: Option<[f32; 4]>, width: u32, height: u32, format: Format) -> (u32, u32) {
+    if format == Cut {
+        return (width, height);
+    }
+    let even = format.makes() != Kind::Image && format != Gif;
+    let whole = |v: f64| if even { 2 * ((v / 2.).round() as u32).max(1) } else { (v.round() as u32).max(1) };
+    let side = |all: u32, part: f32| whole(all as f64 * part as f64).min(if even { all / 2 * 2 } else { all }).max(1);
+    let [_, _, w, h] = crop.unwrap_or([0., 0., 1., 1.]);
+    let (w, h) = (side(width, w), side(height, h));
+    let by = |part: f64| (whole(w as f64 * part), whole(h as f64 * part));
+    match size {
+        Size::Short(n) => by((n as f64 / w.min(h) as f64).min(1.)),
+        Size::Same | Size::Exact(0, 0) if format == Gif => by((640. / w as f64).min(1.)),
+        Size::Same | Size::Exact(0, 0) => (w, h),
+        Size::Exact(0, y) => (whole(w as f64 * y as f64 / h as f64), whole(y as f64)),
+        Size::Exact(x, 0) => (whole(x as f64), whole(h as f64 * x as f64 / w as f64)),
+        Size::Exact(x, y) => (whole(x as f64), whole(y as f64)),
+    }
 }
 
 const TOO_SMALL: &str = "It can't be made that small";
@@ -1297,7 +1364,7 @@ mod tests {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     fn job(file: &Path, format: Format, goal: Goal) -> Job {
-        Job { file: file.into(), format, goal, size: Size::Same, crop: None, trim: None, fps: None, sound: Sound::Keep }
+        Job { file: file.into(), format, goal, size: Size::Same, crop: None, trim: None, fps: None, sound: Sound::Keep, audio_rate: None }
     }
 
     #[test]
@@ -1435,7 +1502,7 @@ mod tests {
 
     fn picture(hdr: bool, side: u32, length: f64) -> Info {
         let video = Video { width: side, height: side, fps: 30., codec: "H.264".into(), id: "h264".into(), hdr, deep: false, alpha: false, rgb: false };
-        Info { length, video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false }
+        Info { length, video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false, rates: Default::default() }
     }
 
     /// The names of a conversion's own files say where its folder is.
@@ -1695,7 +1762,7 @@ mod tests {
         let photo = d.make("photo.png", "-f lavfi -i testsrc2=s=322x242,format=rgb24,crop=321:241,noise=alls=10 -frames:v 1");
         let d = &d;
         std::thread::scope(|s| {
-            for f in Format::ALL {
+            for f in Format::ALL.into_iter().filter(|f| *f != Cut) {
                 let source = if f.makes() == Kind::Image { &photo } else { &clip };
                 s.spawn(move || {
                     let sizes = [Goal::High, Goal::Medium, Goal::Small].map(|g| {

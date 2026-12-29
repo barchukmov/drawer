@@ -19,6 +19,9 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+/// The flag that starts it showing the convert window.
+pub const CONVERT: &str = "--show-convert";
+
 impl Mode {
     /// The command-line flag that starts the process showing this mode.
     pub fn flag(self) -> &'static str {
@@ -26,7 +29,6 @@ impl Mode {
             Mode::Search => "--show",
             Mode::History => "--show-history",
             Mode::Dictations => "--show-dictations",
-            Mode::Convert => "--show-convert",
         }
     }
 }
@@ -57,8 +59,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     unsafe { received(lp) }.is_some_and(pass_on) as LRESULT
 }
 
-/// Whether GPUI will get it.
-fn pass_on(request: ToWindow) -> bool {
+/// Whether GPUI will get it. Also for what this process asks itself.
+pub fn pass_on(request: ToWindow) -> bool {
     ASKED.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|tx| tx.unbounded_send(request).is_ok())
 }
 
@@ -72,7 +74,7 @@ mod tests {
         assert!(!pass_on(ToWindow::Changed(List::Clipboard))); // nobody listens yet
         let (tx, mut rx) = unbounded();
         *ASKED.lock().unwrap() = Some(tx);
-        for m in [ToWindow::Toggle(Mode::Convert), ToWindow::Settings(Some(Page::Zip)), ToWindow::Changed(List::Dictations)] {
+        for m in [ToWindow::Toggle(Mode::History), ToWindow::Settings(Some(Page::Zip)), ToWindow::Changed(List::Dictations)] {
             assert!(pass_on(m.clone()));
             assert_eq!(rx.try_recv().ok(), Some(m));
         }

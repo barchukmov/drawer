@@ -32,7 +32,7 @@ fn icon_name(path: &Path, is_dir: bool) -> &'static str {
 }
 
 /// The picture of an image file, or else the icon of its type.
-pub(super) fn sign(path: &Path, is_dir: bool, modified: Option<SystemTime>, cx: &App) -> AnyElement {
+pub(crate) fn sign(path: &Path, is_dir: bool, modified: Option<SystemTime>, cx: &App) -> AnyElement {
     let name = icon_name(path, is_dir);
     let picture = if name == "file-image" { crate::icons::thumbnail(path, modified, cx) } else { None };
     match picture {

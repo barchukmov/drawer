@@ -85,7 +85,8 @@ impl Caption {
     }
 }
 
-pub fn title_bar(window: &Window, cx: &App) -> impl IntoElement {
+/// `of`: which of Drawer's windows.
+pub fn title_bar(of: &'static str, window: &Window, cx: &App) -> impl IntoElement {
     let fg = if window.is_window_active() { cx.theme().foreground } else { cx.theme().muted_foreground };
     h_flex()
         .id("title-bar")
@@ -106,7 +107,7 @@ pub fn title_bar(window: &Window, cx: &App) -> impl IntoElement {
                 .items_center()
                 .child(img(logo(window)).size(LOGO))
                 .child(div().text_xs().font_semibold().child("Drawer"))
-                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Settings")),
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(of)),
         )
         .child(
             h_flex()

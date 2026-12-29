@@ -1,10 +1,9 @@
 //! What a window with a search in it does the same as the others: it begins one
 //! (`search::session`), hears what's found, and helps a source that couldn't
-//! answer. The search bar, the item picker of Settings and Convert are those.
+//! answer. The search bar and the item picker of Settings are those.
 
 use crate::base::notices::Problem;
 use crate::core::commands::{Act, After, Offer};
-use crate::search::item::Kinds;
 use crate::search::session::{Asked, Session, Step};
 use crate::spotlight::{keys, sources};
 use futures::StreamExt as _;
@@ -29,13 +28,6 @@ pub trait Searcher: Sized + 'static {
         let (step, asked) = self.session().search(text);
         self.step(step, window, cx);
         Some(hear(asked?, window, cx))
-    }
-
-    /// The same for files of some kinds ([`Session::browse`]).
-    #[must_use]
-    fn browse(&mut self, text: String, kinds: Kinds, typing: bool, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-        let asked = self.session().browse(text, kinds, typing);
-        hear(asked, window, cx)
     }
 
     /// Does what would help the source that couldn't answer (start its program,

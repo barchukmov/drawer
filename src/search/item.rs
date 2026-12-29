@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::fmt;
 use std::ops::{Deref, Range};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -12,26 +12,6 @@ pub struct Query {
     /// How many a source may return: its best. More than are shown, as some may
     /// not be wanted (`engine::merge`), and the ranker may think otherwise.
     pub candidates: usize,
-}
-
-/// Kinds of files, by their extensions in lower case: what a window lists that's
-/// for some files only (`Session::browse`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Kinds(Arc<[&'static str]>);
-
-impl Kinds {
-    pub fn new(extensions: impl IntoIterator<Item = &'static str>) -> Kinds {
-        Kinds(extensions.into_iter().collect())
-    }
-
-    pub fn extensions(&self) -> &[&'static str] {
-        &self.0
-    }
-
-    /// By its name alone.
-    pub fn has(&self, file: &Path) -> bool {
-        file.extension().is_some_and(|e| self.0.iter().any(|k| e.eq_ignore_ascii_case(k)))
-    }
 }
 
 /// The name of a source, which needn't be built in. Cheap to clone. Only the

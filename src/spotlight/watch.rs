@@ -18,9 +18,6 @@ use std::time::Duration;
 
 /// The most a frame is drawn at, in logical pixels: the panel's inside.
 const AREA: (f32, f32) = (405., 330.);
-/// The picture's place when a part can be chosen: fixed, so that where the
-/// mouse is on the picture is plain arithmetic.
-pub const EDIT_AREA: (f32, f32) = (382., 200.);
 /// How near the mouse takes hold of an edge.
 const REACH: f32 = 9.;
 /// The smallest part of a picture, and of a sound in seconds.
@@ -144,6 +141,11 @@ pub struct Watch {
     at: f64,
     /// Whether a part can be chosen.
     edits: Option<HashMap<PathBuf, Edit>>,
+    /// Whether that's a part of the picture too, not only of the time.
+    crops: bool,
+    /// The picture's place: said by the window, so that where the mouse is on the
+    /// picture is plain arithmetic.
+    area: (f32, f32),
     hold: Option<Hold>,
     /// Where the line and the picture are in the window.
     line: Rc<Cell<Bounds<Pixels>>>,
@@ -166,6 +168,8 @@ impl Watch {
             frame: None,
             at: 0.,
             edits: edits.then(HashMap::new),
+            crops: true,
+            area: AREA,
             hold: None,
             line: Rc::default(),
             picture: Rc::default(),
@@ -238,11 +242,19 @@ impl Watch {
         self.edits.as_ref().and_then(|e| e.get(file)).cloned().unwrap_or_default()
     }
 
-    pub fn forget_edits(&mut self, cx: &mut Context<Self>) {
+    /// The file is done with, or comes anew.
+    pub fn forget_edit(&mut self, file: &PathBuf) {
         if let Some(e) = &mut self.edits {
-            e.clear();
+            e.remove(file);
         }
-        cx.notify();
+    }
+
+    /// How large the picture can be, and whether a part of it can be chosen.
+    pub fn set_place(&mut self, area: (f32, f32), crops: bool, cx: &mut Context<Self>) {
+        if (self.area, self.crops) != (area, crops) {
+            (self.area, self.crops) = (area, crops);
+            cx.notify();
+        }
     }
 
     fn change(&mut self, f: impl FnOnce(&mut Edit)) {
@@ -275,7 +287,7 @@ impl Watch {
     }
 
     /// The picture's own size, or one of its proportions.
-    fn size(&self) -> Option<(f32, f32)> {
+    pub fn size(&self) -> Option<(f32, f32)> {
         if let Some(v) = self.info().and_then(|i| i.video.as_ref()) {
             return Some((v.width as f32, v.height as f32));
         }
@@ -324,7 +336,7 @@ impl Watch {
         let (tx, mut rx) = mpsc::channel::<()>(1);
         let put = news.clone();
         self.at = from;
-        self.player = Some(Player::play(ffmpeg, file, source, from, ((AREA.0 * k) as u32, (AREA.1 * k) as u32), move |e| {
+        self.player = Some(Player::play(ffmpeg, file, source, from, ((self.area.0 * k) as u32, (self.area.1 * k) as u32), move |e| {
             let mut n = put.lock().unwrap_or_else(|p| p.into_inner());
             match e {
                 Event::Frame { width, height, bgra } => n.frame = Some((width, height, bgra)),
@@ -514,7 +526,7 @@ impl Watch {
 
     /// The picture with the frame on it.
     fn framed(&self, picture: Arc<RenderImage>, size: (f32, f32), crop: Option<[f32; 4]>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let k = (EDIT_AREA.0 / size.0).min(EDIT_AREA.1 / size.1).min(1.);
+        let k = (self.area.0 / size.0).min(self.area.1 / size.1).min(1.);
         let place = self.picture.clone();
         let shade = |l: f32, t: f32, w: f32, h: f32| div().absolute().left(relative(l)).top(relative(t)).w(relative(w)).h(relative(h)).bg(black().opacity(0.6));
         let primary = cx.theme().primary;
@@ -562,14 +574,16 @@ impl Render for Watch {
             e if media::is_video(e) => "file-video-camera",
             _ => "file-image",
         };
+        let ready = matches!(self.info, Some(Ok(_)));
         let edit = self.edit();
-        let cropping = edit.crop.filter(|_| edit.form != Form::Whole);
+        let cropping = edit.crop.filter(|_| self.crops && edit.form != Form::Whole);
         let picture = match (self.frame.clone().or_else(|| self.still.clone()), self.size()) {
             (Some(p), Some(size)) if self.edits.is_some() => self.framed(p, size, cropping, cx).into_any_element(),
             (Some(p), _) => img(p).max_w_full().max_h_full().object_fit(ObjectFit::ScaleDown).into_any_element(),
+            // The button to play is there then.
+            _ if ready && !playing => div().into_any_element(),
             _ => icon(sign).size(px(48.)).text_color(muted).into_any_element(),
         };
-        let ready = matches!(self.info, Some(Ok(_)));
         let button = div().size(px(48.)).rounded_full().bg(black().opacity(0.6)).flex().items_center().justify_center().child(icon("play").size(px(22.)).text_color(white()));
         // Over a frame being chosen, the mouse is for the frame.
         let clicks = ready && cropping.is_none();

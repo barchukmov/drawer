@@ -86,7 +86,7 @@ static ROWS: [Row<Target>; 11] = [
         icon: "refresh-cw",
         key: None,
         late: true,
-        offer: |t| t.file.as_ref().is_some_and(|f| !f.is_dir && super::convert::takes(&f.path)).then(Can::host),
+        offer: |t| t.file.as_ref().is_some_and(|f| !f.is_dir && crate::convert_ui::takes(&f.path)).then(Can::host),
     },
     Row {
         id: COPY_URL,
