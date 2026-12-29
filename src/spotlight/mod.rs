@@ -448,14 +448,33 @@ thread_local! {
     static APPEARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// One outline: Windows cuts the window's corners, and draws its border and its
+/// shadow around that. GPUI makes pop-ups as windows with a hidden title bar,
+/// whose own frame, a pixel outside of what's drawn, has other corners than a
+/// frame drawn inside it. `border`: 0x00BBGGRR.
+pub fn one_outline(h: HWND, border: u32) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    unsafe {
+        let style = GetWindowLongW(h, GWL_STYLE) as u32;
+        if style & WS_CAPTION != 0 {
+            SetWindowLongW(h, GWL_STYLE, (style & !WS_CAPTION | WS_POPUP) as i32);
+            SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        for (what, value) in [(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32), (DWMWA_BORDER_COLOR, border)] {
+            DwmSetWindowAttribute(h, what as u32, &value as *const u32 as *const _, 4); // Windows 10 has neither
+        }
+    }
+}
+
 /// Shows the window as `show`, and makes sure it has the focus. Windows can
 /// refuse that; then the window doesn't stay.
-pub async fn appear(size: (f32, f32), ex: gpui_kit::BackgroundExecutor) {
+pub async fn appear(size: (f32, f32), border: u32, ex: gpui_kit::BackgroundExecutor) {
     let h = find();
     if h.is_null() {
         return;
     }
     APPEARING.set(true);
+    one_outline(h, border);
     show(h, size);
     for _ in 0..15 {
         if unsafe { GetForegroundWindow() == h || IsWindowVisible(h) == 0 } {

@@ -174,23 +174,12 @@ pub fn ffprobe() -> Result<PathBuf, Problem> {
 /// Everything's path, also when it isn't there: a shortcut to it is saved
 /// by path. It may look through many folders.
 pub fn everything_path(s: &Settings) -> PathBuf {
-    chosen_everything(s).unwrap_or_else(find_everything)
+    chosen_everything(s).or_else(EVERYTHING.auto).unwrap_or_else(default_everything)
 }
 
 /// The path that's set for it. Looks at nothing but the settings.
 pub fn chosen_everything(s: &Settings) -> Option<PathBuf> {
     EVERYTHING.chosen(s)
-}
-
-/// Where it is when no path is set, or would be.
-pub fn find_everything() -> PathBuf {
-    (EVERYTHING.auto)().unwrap_or_else(default_everything)
-}
-
-/// A saved path, or nothing when it's only where the program is by default:
-/// Drawer used to save those as if they had been chosen.
-pub fn saved_path(v: &str, default: &Path) -> String {
-    if Path::new(v).as_os_str().eq_ignore_ascii_case(default) { String::new() } else { v.into() }
 }
 
 pub fn default_everything() -> PathBuf {

@@ -110,8 +110,7 @@ clipboard. The tag button adds nicknames, other names to find it by. A saved ite
 shortcut or a pin, like anything the search finds. `Ctrl+E` copies its text
 cleaned up (see *Text cleanup*); the saved one stays as it is.
 They're kept in `clipboard\saved\`, unencrypted, so keep that folder private if one holds a key. Files
-are only pointed to, where they are. Older versions had the texts in `drawer.ini`: they're moved when
-Drawer starts, and `drawer-backup\` has the files as they were, so keep that private too.
+are only pointed to, where they are.
 
 ## Convert files
 
@@ -256,8 +255,7 @@ pastes the result, and then restores your clipboard. Text cleanup leaves its res
 paste; the timings in Settings control how long Drawer waits. **Calibrate timings…**
 in Settings measures them for the app you're using.
 
-Settings are saved to `drawer.ini` next to the exe (an existing `langswap.ini` is read
-the first time). Drawer writes diagnostics to `drawer.log`. Older versions logged
+Settings are saved to `drawer.ini` next to the exe. Drawer writes diagnostics to `drawer.log`. Older versions logged
 selected text during layout and Caps Lock conversions. Quit Drawer and delete the old
 `drawer.log` beside the executable to remove those records.
 

@@ -102,9 +102,6 @@ pub fn check(hwnd: HWND) {
     if SEEN.replace(Some(s)) != Some(s) {
         return;
     }
-    // Not while the saved items are being moved: the new build would find that
-    // half done. Nor does it begin before this is over.
-    let Some(_still) = crate::base::gate::here().ok().and_then(|dir| crate::base::gate::still(&dir)) else { return };
     crate::log!("update: new build found");
     let done = swap(&src, &cur).and_then(|old| {
         spawn_unelevated(&cur, &["--background", AFTER_UPDATE]).inspect_err(|_| {
@@ -127,6 +124,15 @@ pub fn check(hwnd: HWND) {
             }
         }
     }
+}
+
+/// Starts this Drawer again, and closes this copy (`hwnd`, the main window),
+/// which the new one waits for.
+pub fn restart(hwnd: HWND) -> Result<(), String> {
+    spawn_unelevated(&exe().ok_or("its own file can't be found")?, &["--background"])?;
+    crate::log!("restarting, as asked");
+    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    Ok(())
 }
 
 /// Our exe aside, the new one in its place. Returns where ours went.

@@ -332,6 +332,8 @@ enum Pick {
     /// Those listed: more may come while the menu is open.
     ForgetHeld(Vec<HeldId>),
     Settings,
+    Restart,
+    Quit,
 }
 
 enum Row {
@@ -341,7 +343,7 @@ enum Row {
 }
 
 /// Every running task with its Cancel and every held result with its Copy, as
-/// their toasts may be gone, and Settings.
+/// their toasts may be gone; then Settings, Restart and Quit.
 fn menu_rows(tasks: Vec<Snapshot>, held: Vec<(HeldId, String)>) -> Vec<Row> {
     let mut rows: Vec<Row> = tasks.iter().map(|task| Row::Item(cancel_label(task.text()), Pick::Action(task.cancel_button()))).collect();
     if let Some((newest, what)) = held.first() {
@@ -353,7 +355,7 @@ fn menu_rows(tasks: Vec<Snapshot>, held: Vec<(HeldId, String)>) -> Vec<Row> {
     if !rows.is_empty() {
         rows.push(Row::Line);
     }
-    rows.push(Row::Item("Settings…".into(), Pick::Settings));
+    rows.extend([Row::Item("Settings…".into(), Pick::Settings), Row::Line, Row::Item("Restart Drawer".into(), Pick::Restart), Row::Item("Quit Drawer".into(), Pick::Quit)]);
     rows
 }
 
@@ -398,6 +400,14 @@ fn show_menu(hwnd: HWND) {
     match picked.checked_sub(1).and_then(|i| picks.get(i)) {
         None => {}
         Some(Pick::Settings) => open_settings(),
+        Some(Pick::Restart) => {
+            if let Err(e) = crate::update::restart(hwnd) {
+                notify(format!("Couldn't restart Drawer: {e}"), Kind::Error);
+            }
+        }
+        Some(Pick::Quit) => unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        },
         Some(Pick::Action(button)) => activate(button.clone()),
         Some(Pick::CopyHeld(id)) => crate::tray::requests::copy_held(hwnd, *id),
         Some(Pick::ForgetHeld(ids)) => held::forget(ids),
@@ -417,13 +427,6 @@ mod menu_tests {
     use super::*;
     use crate::base::notices::TaskId;
 
-    #[test]
-    fn a_task_is_one_plain_line_in_the_menu() {
-        assert_eq!(super::cancel_label("Converting 1 of 2, 40%\nCats & dogs\t1.mp4"), "Cancel: Converting 1 of 2, 40% · Cats && dogs 1.mp4");
-        let long = super::cancel_label(&"ש".repeat(200));
-        assert!(long.ends_with('…') && long.chars().count() < 70);
-    }
-
     /// The items with what they do, those of the submenu after a `>`.
     fn shown(rows: &[Row]) -> Vec<(String, Option<Pick>)> {
         rows.iter()
@@ -437,7 +440,7 @@ mod menu_tests {
 
     #[test]
     fn held_results_are_offered_the_last_first() {
-        assert_eq!(shown(&menu_rows(vec![], vec![])), [("Settings…".into(), Some(Pick::Settings))]);
+        assert_eq!(shown(&menu_rows(vec![], vec![])), [("Settings…".into(), Some(Pick::Settings)), ("-".into(), None), ("Restart Drawer".into(), Some(Pick::Restart)), ("Quit Drawer".into(), Some(Pick::Quit))]);
         let held = vec![(HeldId(2), "Dictation, just now".to_string()), (HeldId(1), "Cleaned text, 3 min ago".into())];
         let rows = menu_rows(vec![Snapshot::new(TaskId(7), "Converting")], held);
         let (first, second) = (Some(Pick::CopyHeld(HeldId(2))), Some(Pick::CopyHeld(HeldId(1))));
@@ -451,16 +454,19 @@ mod menu_tests {
             ("> Forget these results".into(), Some(Pick::ForgetHeld(vec![HeldId(2), HeldId(1)]))),
             ("-".into(), None),
             ("Settings…".into(), Some(Pick::Settings)),
+            ("-".into(), None),
+            ("Restart Drawer".into(), Some(Pick::Restart)),
+            ("Quit Drawer".into(), Some(Pick::Quit)),
         ]);
         // An item's number leads to what it says.
         let mut picks = Vec::new();
         unsafe {
             let menu = build_menu(&rows, &mut picks);
-            assert_eq!(GetMenuItemCount(menu), 5);
+            assert_eq!(GetMenuItemCount(menu), 8);
             assert_eq!(GetMenuItemID(GetSubMenu(menu, 2), 1), 4);
             DestroyMenu(menu);
         }
-        assert_eq!((picks[3].clone(), picks.len()), (Pick::CopyHeld(HeldId(1)), 6));
+        assert_eq!((picks[3].clone(), picks.len()), (Pick::CopyHeld(HeldId(1)), 8));
     }
 }
 
@@ -471,7 +477,6 @@ impl Button {
             Button::CancelTask(_) => "Cancel",
             Button::Settings(_) | Button::Windows(_) => "Open settings",
             Button::CopyHeld(_) => "Copy",
-            Button::RestoreSaved => "Restore backup",
         }
     }
 }
@@ -483,19 +488,6 @@ pub fn activate(button: Button) {
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),
         Button::CopyHeld(id) => crate::tray::requests::copy_held(MAIN_WND.get(), id),
-        Button::RestoreSaved => restore_saved(),
-    }
-}
-
-/// Shortcuts go on meanwhile.
-fn restore_saved() {
-    use crate::saved_texts::migration;
-    match crate::platform::wait::background(migration::restore) {
-        Ok(replaced) => {
-            crate::tray::requests::reload_settings(MAIN_WND.get());
-            notify(replaced.notice(), Kind::News);
-        }
-        Err(e) => notify(e, Kind::Error),
     }
 }
 

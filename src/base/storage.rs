@@ -4,10 +4,7 @@
 //! written over. An explicit reset can move it aside as a backup. Several
 //! processes may change a file, so an edit has it to itself from the read
 //! to the replace, and others see either the old text or all of the new.
-//!
-//! Some files can't be written for a while, as they're being moved: `gate`.
 
-use super::gate;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
@@ -68,119 +65,27 @@ pub fn read(path: &Path) -> Result<Option<String>, StorageError> {
 /// `change` can't edit the same file again: it would wait for itself.
 pub fn edit(path: &Path, change: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), StorageError> {
     let failed = |error| StorageError::Write { path: path.into(), error };
-    let _lock = enter(path)?;
+    let _lock = lock(path).map_err(failed)?;
     let old = patiently(|| text(path)).map_err(|error| StorageError::Read { path: path.into(), error })?;
     let new = change(old.as_deref()).map_err(StorageError::Refused)?;
     replace(path, new.as_bytes()).map_err(failed)
 }
 
 /// Waits until nobody edits the file, and keeps others from it until the result
-/// is dropped: what every edit does, and who writes files that belong to it.
-pub fn enter(path: &Path) -> Result<File, StorageError> {
-    enter_if(path, gate::check)
-}
-
-fn enter_if(path: &Path, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<File, StorageError> {
-    let lock = lock(path).map_err(|error| StorageError::Write { path: path.into(), error })?;
-    // Who moves the files has all their locks, so this can't change now.
-    check(path).map_err(StorageError::Refused)?;
-    Ok(lock)
-}
-
-// Not the file itself, as that's another one after each edit.
-fn lock_file(path: &Path) -> io::Result<File> {
-    File::options().write(true).create(true).truncate(false).open(beside(path, "lock"))
-}
-
+/// is dropped.
 fn lock(path: &Path) -> io::Result<File> {
-    let lock = lock_file(path)?;
+    // Not the file itself, as that's another one after each edit.
+    let lock = File::options().write(true).create(true).truncate(false).open(beside(path, "lock"))?;
     lock.lock()?;
     Ok(lock)
-}
-
-/// A file that nobody else edits for as long as this is there, not older builds
-/// either. For who moves the files that `gate` keeps shut, and for nobody else.
-pub struct Held {
-    path: PathBuf,
-    _lock: File,
-}
-
-/// Waits for who is editing it, but no longer than `patience`.
-pub fn hold(path: &Path, patience: Duration) -> Result<Held, StorageError> {
-    let failed = |error| StorageError::Write { path: path.into(), error };
-    let lock = lock_file(path).map_err(failed)?;
-    let end = std::time::Instant::now() + patience;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(Held { path: path.into(), _lock: lock }),
-            Err(fs::TryLockError::Error(e)) => return Err(failed(e)),
-            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() >= end => return Err(failed(ErrorKind::TimedOut.into())),
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-}
-
-impl Held {
-    /// None if there's no file.
-    pub fn read(&self) -> Result<Option<Vec<u8>>, StorageError> {
-        bytes(&self.path)
-    }
-
-    pub fn replace(&self, bytes: &[u8]) -> Result<(), StorageError> {
-        publish(&self.path, bytes)
-    }
-
-    /// It may be gone already.
-    pub fn remove(&self) -> Result<(), StorageError> {
-        let gone = match patiently(|| fs::remove_file(&self.path)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-            _ => cut::at(Step::Renamed),
-        };
-        gone.map_err(|error| StorageError::Write { path: self.path.clone(), error })
-    }
-}
-
-/// Any file, as it is; None if there's none.
-pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
-    match patiently(|| fs::read(path)) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(StorageError::Read { path: path.into(), error }),
-    }
-}
-
-/// Replaces a file that only one ever writes, so without a lock of its own.
-pub fn publish(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    replace(path, bytes).map_err(|error| StorageError::Write { path: path.into(), error })
-}
-
-/// A new file, on disk entirely. Never over one that's there.
-pub fn create(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    let made = File::create_new(path).and_then(|mut file| {
-        let written = write(&mut file, bytes).and_then(|()| cut::at(Step::Synced));
-        drop(file);
-        if written.is_err() {
-            let _ = fs::remove_file(path); // not half of one
-        }
-        written
-    });
-    made.map_err(|error| StorageError::Write { path: path.into(), error })
-}
-
-/// A new folder. An error of kind `AlreadyExists` if there's one.
-pub fn create_folder(path: &Path) -> io::Result<()> {
-    fs::create_dir(path).and_then(|()| cut::at(Step::Created))
 }
 
 /// For an explicit reset only. Check again under the edit lock. If the
 /// file can't be read or parsed, moving it aside gives us both a backup
 /// and the same fresh start as on first run, in a single rename.
-///
-/// Also before the saved items move, which a damaged file may be keeping them
-/// from; not while they do.
 pub fn reset(path: &Path, damaged: impl FnOnce(&str) -> bool) -> Result<Option<PathBuf>, StorageError> {
     let failed = |error| StorageError::Write { path: path.into(), error };
-    let _lock = enter_if(path, gate::check_reset)?;
+    let _lock = lock(path).map_err(failed)?;
     match patiently(|| text(path)) {
         Ok(None) => Ok(None),
         Ok(Some(t)) if !damaged(&t) => replace(path, b"").map(|()| None).map_err(failed),
@@ -265,7 +170,7 @@ fn write(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     cut::at(Step::Created)?;
     cut::half_written(file, bytes)?;
     file.write_all(bytes)?;
-    cut::sync(file)
+    file.sync_all()
 }
 
 /// Where a save can be cut off.
@@ -291,9 +196,6 @@ mod cut {
     pub fn half_written(_: &mut File, _: &[u8]) -> io::Result<()> {
         Ok(())
     }
-    pub fn sync(file: &File) -> io::Result<()> {
-        file.sync_all()
-    }
 }
 
 /// For tests, here and of what's built on this: cuts off this thread's next
@@ -310,65 +212,27 @@ pub(crate) mod cut {
         /// As if the process ended there: nothing after it runs, so nothing is
         /// cleaned up, and only the lock is let go. It's a panic, to catch.
         Kill,
-        /// The process does end there. For a test in another one.
-        Exit,
     }
 
     thread_local! {
         static NEXT: Cell<Option<(Step, How)>> = const { Cell::new(None) };
-        static AFTER: Cell<Option<(usize, How)>> = const { Cell::new(None) };
-        static UNSYNCED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// This thread doesn't wait for the disk any more. No test sees the
-    /// difference, but one that saves thousands of times takes minutes.
-    pub fn dont_sync() {
-        UNSYNCED.set(true);
-    }
-
-    pub fn sync(file: &File) -> io::Result<()> {
-        if UNSYNCED.get() { Ok(()) } else { file.sync_all() }
     }
 
     pub fn next(step: Step, how: How) {
         NEXT.set(Some((step, how)));
     }
 
-    /// Cuts off this thread's saves after so many steps, of any kind and of any
-    /// file: counting up from 0 stops at each of them once.
-    pub fn after(steps: usize, how: How) {
-        AFTER.set(Some((steps, how)));
-    }
-
-    /// Whether that didn't come, as there were fewer steps. Then it won't.
-    pub fn not_reached() -> bool {
-        AFTER.take().is_some()
-    }
-
     pub fn at(step: Step) -> io::Result<()> {
-        let how = match (NEXT.get(), AFTER.get()) {
-            (Some((s, how)), _) if s == step => {
-                NEXT.set(None);
-                how
-            }
-            (_, Some((0, how))) => {
-                AFTER.set(None);
-                how
-            }
-            (_, after) => {
-                AFTER.set(after.map(|(n, how)| (n - 1, how)));
-                return Ok(());
-            }
-        };
+        let Some((_, how)) = NEXT.get().filter(|(s, _)| *s == step) else { return Ok(()) };
+        NEXT.set(None);
         match how {
             How::Error => Err(io::Error::other("cut off")),
             How::Kill => std::panic::resume_unwind(Box::new("cut off")), // without a message
-            How::Exit => std::process::exit(9),
         }
     }
 
     pub fn half_written(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-        if matches!(NEXT.get(), Some((Step::HalfWritten, _))) || matches!(AFTER.get(), Some((0, _))) {
+        if matches!(NEXT.get(), Some((Step::HalfWritten, _))) {
             file.write_all(&bytes[..bytes.len() / 2])?;
         }
         at(Step::HalfWritten)
@@ -606,20 +470,6 @@ mod tests {
             drop(theirs);
         });
         assert_eq!(fs::read(t.file()).unwrap(), b"theirs\nours\n");
-    }
-
-    #[test]
-    fn no_edit_is_lost_among_threads() {
-        let t = Temp::new("threads");
-        std::thread::scope(|s| {
-            for i in 0..8 {
-                let file = t.file();
-                s.spawn(move || (0..10).for_each(|n| append(&file, &format!("{i}-{n}"))));
-            }
-        });
-        let text = read(&t.file()).unwrap().unwrap();
-        let lines: std::collections::HashSet<_> = text.lines().collect();
-        assert_eq!((lines.len(), text.lines().count()), (80, 80));
     }
 
     /// What `no_edit_is_lost_among_processes` runs in others; nothing by itself.

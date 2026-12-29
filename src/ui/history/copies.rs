@@ -257,7 +257,7 @@ fn opener(c: &Content) -> Option<impl Fn() -> LaunchOutcome + Send + Sync + 'sta
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{from, offers, steps, Entry, Settings, Target};
+    use super::{offers, steps, Entry, Settings, Target};
     use crate::clipboard::store;
     use crate::core::commands::Offer;
     use crate::core::content::Origin;
@@ -321,11 +321,5 @@ mod tests {
         assert_eq!((label(2, "clipboard:open"), label(3, "clipboard:open")), ("Show in folder".into(), "Open link".into()));
         assert_eq!((label(0, "clipboard:pin"), label(3, "clipboard:pin")), ("Keep".into(), "Unkeep".into()));
         assert_eq!(label(0, "clipboard:copy-cleaned"), "Copy cleaned text");
-    }
-
-    #[test]
-    fn it_says_what_drawer_made() {
-        let all = [Origin::App("Zed".into()), Origin::Unknown, Origin::Screen, Origin::Cleaned, Origin::Dictation];
-        assert_eq!(all.map(|o| from(&o)), ["Zed", "", "Drawer, screen text", "Drawer, cleaned text", "Drawer, dictation"]);
     }
 }

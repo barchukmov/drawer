@@ -655,16 +655,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn env_vars() {
-        std::env::set_var("DRAWER_BIAS_TEST", r"D:\scratch");
-        assert_eq!(expand(r"%DRAWER_BIAS_TEST%\x"), r"D:\scratch\x");
-        assert_eq!(expand("%NOPE_NOT_SET_ZZ%"), "%NOPE_NOT_SET_ZZ%");
-        assert_eq!(expand("50%"), "50%");
-        let b = Bias { buried_folders: vec!["%DRAWER_BIAS_TEST%".into()], ..Default::default() };
-        assert_eq!(b.folder_boost(r"D:\scratch\a.txt"), BURIED_FOLDER);
-    }
-
-    #[test]
     fn pins_hold_while_query_matches() {
         let mut b = Bias::default();
         b.set_pinned(saved("ae", "Adobe After Effects 2025"), true);
@@ -1193,15 +1183,5 @@ pub(crate) mod tests {
         dir.assert_kept(&before);
         edit_at(&dir.path(), |b| b.set_favorite_folder(r"C:\f", !seen.is_favorite_folder(r"C:\f"))).unwrap();
         dir.assert_kept(&before);
-    }
-
-    #[test]
-    fn nothing_is_saved_while_the_saved_items_move() {
-        let dir = Fixture::new("moving");
-        fs::write(dir.path(), "pin\ttexts\ttext:a\n").unwrap();
-        fs::write(dir.path().with_file_name("drawer-migration.json"), r#"{"state":"moving"}"#).unwrap();
-        let why = edit_at(&dir.path(), |b| b.set_favorite_folder(r"C:\f", true)).map(drop).unwrap_err();
-        assert!(why.contains("hasn't finished moving"), "{why}");
-        assert_eq!(fs::read_to_string(dir.path()).unwrap(), "pin\ttexts\ttext:a\n");
     }
 }

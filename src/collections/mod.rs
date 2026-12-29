@@ -26,8 +26,7 @@
 //! 2. **Only a missing list is an empty one,** and only until one was seen. One
 //!    that's gone since isn't written again from memory, which may be old.
 //!    (Both. As in the clipboard, one that was there but damaged or in use
-//!    counts as seen.) With [`Policy::BEGINS`] off, a missing one is never
-//!    empty. (Saved items: what they were before may still be elsewhere.)
+//!    counts as seen.)
 //! 3. **Every change starts from the list as it is on disk,** read with the list
 //!    locked against other threads and processes, and is saved entirely or not
 //!    at all. If not, memory is what's on disk again. (Both.)
@@ -59,7 +58,7 @@
 //! couldn't be read back is refused rather than saved.
 //!
 //! Left to a feature's policy: finding duplicates and the hash for it, the
-//! images' share of the disk, importing, what's recovered after a crash
+//! images' share of the disk, what's recovered after a crash
 //! (adopting recordings, `Working` to `Failed`), and their wording.
 //!
 //! Nothing here logs what's in an entry, nor its id: only counts and outcomes.

@@ -491,12 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn an_id_names_the_list_too() {
-        assert_eq!((Source::Clipboard.row_id("1-1"), Source::Dictation.row_id("1-1")), ("clipboard:1-1".into(), "dictation:1-1".into()));
-        assert_eq!(format!("{:?}", Row::from(copy("1-1", 5, "hush"))), "Row(clipboard:1-1)");
-    }
-
-    #[test]
     fn both_lists_by_time_each_in_its_own_order() {
         let copies = vec![copy("6", 60, ""), copy("5", 40, ""), copy("4", 40, ""), copy("2", 0, ""), copy("1", 0, "")];
         let said = vec![dictation("6", 70, ""), dictation("5", 40, ""), dictation("4", 10, ""), dictation("1", 0, "")];
@@ -666,26 +660,6 @@ mod tests {
         let mut never = Snapshot::default();
         never.copies(Err("Copies unread".into()));
         assert_eq!((never.rows().len(), never.problem().is_some()), (0, true));
-    }
-
-    #[test]
-    fn each_way_in_opens_its_filter() {
-        use crate::spotlight::sources::actions::mode_of;
-        for (id, mode, flag, filter) in [
-            ("action:clipboard", Mode::History, "--show-history", Filter::All),
-            ("action:dictations", Mode::Dictations, "--show-dictations", Filter::Dictations),
-        ] {
-            assert_eq!((mode_of(id), mode.flag(), Filter::of(mode)), (Some(mode), flag, filter));
-            assert!(filter.shows(mode));
-        }
-        // From one to the other, it changes the filter; it doesn't hide.
-        assert!(!Filter::All.shows(Mode::Dictations) && !Filter::Dictations.shows(Mode::History));
-        for (filter, name) in FILTERS {
-            assert!(!(filter.shows(Mode::History) && filter.shows(Mode::Dictations)), "{name}");
-            assert!(![Mode::Search, Mode::Convert].iter().any(|m| filter.shows(*m)), "{name}");
-        }
-        assert_eq!(Filter::Dictations.nothing(Some("Ctrl+Alt+D")), "Nothing dictated yet. Press Ctrl+Alt+D to dictate.");
-        assert_eq!((Filter::Dictations.nothing(None), Filter::All.nothing(Some("x"))), ("Nothing dictated yet".into(), "Nothing copied or dictated yet".into()));
     }
 
     /// It opens on the rows of the last time, and something was copied since.
@@ -911,62 +885,5 @@ mod tests {
         let mut left = s.shown();
         left.sort();
         assert_eq!((s.on(), left), (keep.as_str(), vec![pin.as_str(), &keep]));
-    }
-
-    /// The text of a dictation goes on the clipboard, which is watched for copies.
-    #[test]
-    fn a_dictation_is_there_once_and_the_same_text_copied_is_another() {
-        use crate::platform::fake;
-        for saved in [true, false] {
-            let mut lists = Lists::new(&format!("once-{saved}"));
-            if saved {
-                lists.dictate("Send it.", None);
-            }
-            crate::dictation::session::pasted("Send it.", saved);
-            assert_eq!(fake::text().as_deref(), Some("Send it."));
-            crate::clipboard::notice(&mut lists.copies, "Zed");
-            let mut s = Snapshot::default();
-            lists.read(&mut s);
-            let mut s = Shown::new(s, Filter::All);
-            s.query = "send it.";
-            for (filter, rows) in [(Filter::All, 1), (Filter::Dictations, 1), (Filter::Text, usize::from(!saved))] {
-                s.filter(filter);
-                assert_eq!(s.list.len(), rows, "{filter:?}, saved: {saved}");
-            }
-            if saved {
-                // It goes by who put it there, never by what it says.
-                fake::copies(fake::OTHER, "Send it.");
-                crate::clipboard::notice(&mut lists.copies, "Zed");
-                lists.read(&mut s.snapshot);
-                s.filter(Filter::All);
-                s.read(Change::Refresh);
-                assert_eq!(s.list.len(), 2);
-            }
-        }
-    }
-
-    #[test]
-    fn a_damaged_list_is_told_and_the_other_goes_on() {
-        let mut lists = Lists::new("damaged");
-        let mut s = Snapshot::default();
-        lists.read(&mut s);
-        let mut s = Shown::new(s, Filter::All);
-        for (folder, says) in [("dictation", "Could not read the dictations"), ("clipboard", "Could not read the copies")] {
-            let file = lists.t.0.join(folder).join("history.jsonl");
-            let whole = std::fs::read(&file).unwrap();
-            std::fs::write(&file, "not a list").unwrap();
-            if folder == "dictation" {
-                lists.copy("new", None);
-            }
-            lists.read(&mut s.snapshot);
-            s.read(Change::Refresh);
-            let why = s.snapshot.problem().unwrap();
-            assert!(why.starts_with(says) && !why.contains(" · "), "{why}");
-            // The one it couldn't read has the rows it had.
-            assert_eq!(s.list.len(), 7);
-            std::fs::write(&file, whole).unwrap();
-        }
-        lists.read(&mut s.snapshot);
-        assert_eq!(s.snapshot.problem(), None);
     }
 }

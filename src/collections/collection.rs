@@ -31,9 +31,6 @@ pub trait Policy: Sized + Send + 'static {
     /// Every file an entry can have is `<id>.` and one of these.
     const FILES: &'static [&'static str] = &[];
     const REMOVAL: Removal = Removal::AfterSave;
-    /// Whether a missing list is an empty one until one was seen. If not, it's
-    /// always one that's gone: someone else makes the first.
-    const BEGINS: bool = true;
     /// Whether `recover` has something to do.
     const RECOVERS: bool = false;
 
@@ -224,8 +221,7 @@ impl<P: Policy> Collection<P> {
         let mut written = saved.is_ok();
         match saved {
             Ok(()) => wanted = None,
-            Err(StorageError::Refused(why)) if why.is_empty() => {} // `refused` says why
-            Err(StorageError::Refused(why)) => refused = Some(why.into()), // nobody may write it now
+            Err(StorageError::Refused(_)) => {} // `refused` says why
             Err(e) => {
                 refresh |= matches!(e, StorageError::Read { .. });
                 refused = Some(self.unread(e));
@@ -301,7 +297,7 @@ impl<P: Policy> Collection<P> {
                 self.seen = true;
                 Rows::parse(text, &self.dir).map_err(Refusal::Damaged)
             }
-            None if self.seen || !P::BEGINS => Err(Refusal::Lost),
+            None if self.seen => Err(Refusal::Lost),
             None => Ok(Rows::default()),
         }
     }

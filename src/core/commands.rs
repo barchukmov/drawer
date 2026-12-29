@@ -36,7 +36,7 @@ use windows_sys::Win32::Foundation::HWND;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     /// All of it, as the files have it: `action:zed`, `clipboard:copy`. Never
-    /// changes; if it has to, see `registry::RENAMED`.
+    /// changes.
     pub id: String,
     pub title: String,
     pub subtitle: String,

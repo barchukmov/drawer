@@ -52,7 +52,6 @@ fn raw_fallback(error: Problem, raw: Outcome) -> Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base::messages::Page;
     use crate::clip;
     use crate::core::held;
     use crate::core::steps::tests::{cleans_to, cut_off, CUT_OFF};
@@ -111,17 +110,5 @@ mod tests {
         assert_eq!(copy_read(TRAY, || Err("HTTP 500".into()), None, Baseline::now(), Record::History, &|_| {}), Err("HTTP 500".into()));
         assert_eq!(read("", None, Baseline::now()).unwrap(), ("No text found in image".into(), Kind::Hint));
         assert_eq!(fake::on_clipboard(), had);
-    }
-
-    #[test]
-    fn the_raw_text_s_fate_keeps_the_error_s_guidance() {
-        let e = || Problem::new("No key.", Button::Settings(Page::Refinement));
-        let copied = raw_fallback(e(), Outcome::Copied(Why::CopyRequested));
-        assert_eq!((copied.button, copied.text.as_str()), (e().button, "No key. The raw text was copied."));
-        let failed = raw_fallback(e(), Outcome::Failed("x".into()));
-        assert_eq!((failed.button, failed.text.as_str()), (e().button, "No key. Failed to copy the raw text."));
-        let id = crate::base::notices::HeldId(7);
-        let held = raw_fallback(e(), Outcome::Held(id, Why::NewerCopy));
-        assert_eq!((held.button, held.text.as_str()), (Some(Button::CopyHeld(id)), "No key. See Settings → Text refinement. The raw text is ready to copy."));
     }
 }

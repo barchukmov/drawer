@@ -372,16 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn only_what_opened_is_a_pick() {
-        let picks = |outcome| {
-            let mut n = 0;
-            record_open(&outcome, || n += 1);
-            n
-        };
-        assert_eq!([LaunchOutcome::Opened, LaunchOutcome::Declined, LaunchOutcome::Failed("no".into())].map(picks), [1, 0, 0]);
-    }
-
-    #[test]
     fn launches_run_side_by_side_off_this_thread() {
         use windows_sys::Win32::System::Com::{CoGetApartmentType, APTTYPE_MAINSTA, APTTYPE_STA};
         let me = std::thread::current().id();

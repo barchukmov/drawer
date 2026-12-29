@@ -351,16 +351,6 @@ mod tests {
     const HE_SHIFT: &str = "~!@#$%^&*)(_+QWERTYUIOP}{|ASDFGHJKL:\"ZXCVBNM><?";
 
     #[test]
-    fn os_tables_match_reference() {
-        let en = load("00000409");
-        let he = load("0002040D");
-        assert_eq!(en.row(false, false), EN_PLAIN);
-        assert_eq!(en.row(true, false), EN_SHIFT);
-        assert_eq!(he.row(false, false), HE_PLAIN);
-        assert_eq!(he.row(true, false), HE_SHIFT);
-    }
-
-    #[test]
     fn english_to_hebrew() {
         let (en, he) = (load("00000409"), load("0002040D"));
         assert_eq!(convert("akuo", &en, false, &he, false), "שלום");

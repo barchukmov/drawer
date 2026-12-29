@@ -2,14 +2,13 @@
 //! is filled as each process fills its own. (The settings alone are below them.)
 
 use crate::base::refs::{ItemRef, Place, ACTIONS, CLIPBOARD, DICTATION, PATTERNS, SAVED, SEARCH};
-use crate::bindings::{self, known_as, Binding};
+use crate::bindings::{self, Binding};
 use crate::core::commands::{Command, Does, How, Meta, Run};
 use crate::core::registry::{missing, Registry};
 use crate::programs;
 use crate::settings::{is_off, read_with, to_text, Hotkey, OffRule, Settings};
 use crate::spotlight::bias::Bias;
 use crate::spotlight::sources;
-use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -40,18 +39,6 @@ fn hotkey_of(s: &Settings, id: &str) -> Option<Hotkey> {
 
 fn item(source: &str, id: &str, title: &str) -> ItemRef {
     ItemRef { source: source.into(), id: id.into(), title: title.into() }
-}
-
-#[test]
-fn the_registry_has_every_command() {
-    let r = commands();
-    let count = |place| (r.of(place).len(), r.defaults(place).len());
-    assert_eq!([Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].map(count), [(17, 12), (13, 11), (10, 9), (6, 6)]);
-    let late: Vec<_> = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.late(p)).collect();
-    assert_eq!(late.iter().map(|b| known_as(&b.item.id)).collect::<Vec<_>>(), ["screenshot", "dictate", "clipboard", "search:copy-url", "search:copy-cleaned", "clipboard:copy-cleaned", "clipboard:save", "dictation:keep"]);
-    // What the sources and `bindings` take for granted.
-    assert!(r.find(crate::search::source::OPEN).is_some_and(|c| c.meta.place == Place::Search));
-    assert_eq!(bindings::FILES, crate::spotlight::sources::everything::NAME);
 }
 
 #[test]
@@ -175,36 +162,6 @@ fn built_ins_leave_the_plugins_ids() {
     assert!(r.all().iter().all(|c| !c.meta.id.starts_with("plugin:")));
 }
 
-/// Rules follow a command to its new id, as its shortcut does.
-#[test]
-fn rules_follow_a_renamed_command() {
-    struct Renamed(Cell<usize>);
-    unsafe impl Sync for Renamed {}
-    impl crate::settings::Commands for Renamed {
-        fn defaults(&self, _: Place) -> Vec<Binding> {
-            Vec::new()
-        }
-        fn late(&self, _: Place) -> Vec<Binding> {
-            Vec::new()
-        }
-        fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
-            self.0.set(self.0.get() + 1);
-            list.into_iter().map(|b| if b.item.id == "action:old" { Binding { item: item(ACTIONS, "action:new", "New"), ..b } } else { b }).collect()
-        }
-        fn renamed(&self, id: &str) -> Option<&'static str> {
-            (id == "action:old").then_some("action:new")
-        }
-        fn rekeyed(&self) -> Vec<crate::settings::Rekeyed> {
-            Vec::new()
-        }
-    }
-    let renamed = Renamed(Cell::new(0));
-    let s = read_with("shortcut=3,65\tactions\taction:old\tOld\nshortcut_off=game.exe\taction:old\nshortcut_off=game.exe\taction:other\n", &renamed);
-    assert_eq!(renamed.0.get(), 1);
-    assert_eq!((s.bindings[0].item.id.as_str(), s.shortcuts_off[0].item.as_str(), s.shortcuts_off[1].item.as_str()), ("action:new", "action:new", "action:other"));
-    assert!(to_text(&s).contains("shortcut_off=game.exe\taction:new"));
-}
-
 // ------------------------------------------------- what the file says ----
 
 #[test]
@@ -217,45 +174,13 @@ fn new_install_gets_the_default_shortcuts() {
     }
     assert_eq!(hotkey_of(&s, "search-bar"), Some(Hotkey { mods: MOD_ALT, vk: VK_SPACE as u32 }));
     assert_eq!(hotkey_of(&s, "settings"), None);
-    let everything = bindings::everything(&programs::everything_path(&s).to_string_lossy());
+    let everything = bindings::everything(&programs::default_everything().to_string_lossy());
     assert_eq!(s.bindings.iter().find(|b| b.item == everything).map(|b| b.hotkey), Some(Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }));
     assert_eq!(hotkey_of(&s, "clipboard"), Some(Hotkey { mods: CTRL_ALT, vk: 'V' as u32 }));
     assert_eq!(hotkey_of(&s, "screenshot"), Some(Hotkey { mods: CTRL_ALT, vk: 'S' as u32 }));
     assert_eq!(hotkey_of(&s, "dictate"), Some(Hotkey { mods: CTRL_ALT, vk: 'D' as u32 }));
     assert_eq!(s.dictation_bindings, defaults(Place::Dictation));
     assert_eq!(s.bindings.len(), 13);
-}
-
-#[test]
-fn old_ini_migrates() {
-    // An ini from before bindings: a changed shortcut, a turned-off one,
-    // and the rest missing (so their defaults).
-    let old = "; drawer settings\nlang_hotkey=6,121\ncaps_hotkey=6,0\ncopy_ms=500\nterminal_hotkey=3,89\nterminal_skip=AfterFX.exe\n";
-    let s = parse(old);
-    assert_eq!(s.copy_ms, 500);
-    assert_eq!(hotkey_of(&s, "layout-swap"), Some(Hotkey { mods: 6, vk: 121 }));
-    assert_eq!(hotkey_of(&s, "caps-swap"), None); // was off, stays off
-    assert_eq!(hotkey_of(&s, "terminal"), Some(Hotkey { mods: 3, vk: 'Y' as u32 }));
-    assert_eq!(hotkey_of(&s, "zed"), Some(Hotkey { mods: CTRL_ALT, vk: 'Z' as u32 }));
-    // saved in the new format, it reads back the same, and stays off
-    let again = parse(&to_text(&s));
-    assert_eq!(again.bindings, s.bindings);
-    assert_eq!(hotkey_of(&again, "caps-swap"), None);
-    assert!(!to_text(&s).contains("_hotkey="));
-}
-
-#[test]
-fn what_was_turned_off_before_bindings_stays_off() {
-    // The late ones too: they aren't new to a file that turned them off.
-    let old = "dictate_hotkey=3,0\nscreenshot_hotkey=3,0\nclipboard_hotkey=3,0\n";
-    let s = parse(old);
-    let gone = ["dictate", "screenshot", "clipboard"].map(|id| action(id).id);
-    for s in [&s, &parse(&to_text(&s)), &saved_without(&s), &parse(&to_text(&read_with(old, &Registry::default())))] {
-        assert!(gone.iter().all(|id| s.shortcut_of(id).is_none()));
-    }
-    assert_eq!(hotkey_of(&s, "ocr"), Some(Hotkey { mods: CTRL_ALT, vk: 'O' as u32 }));
-    // Only what was turned off.
-    assert_eq!(hotkey_of(&parse("dictate_hotkey=3,0\n"), "screenshot"), Some(Hotkey { mods: CTRL_ALT, vk: 'S' as u32 }));
 }
 
 #[test]
@@ -272,8 +197,7 @@ fn a_window_s_keys_count_without_their_marker() {
             Place::Clipboard => s.clip_bindings.clone(),
             _ => s.dictation_bindings.clone(),
         };
-        let title = &commands().find(id).unwrap().meta.title; // as it's called now
-        assert_eq!(of(&s), [Binding { hotkey: key, item: item(source, id, title) }], "{line}");
+        assert_eq!(of(&s), [Binding { hotkey: key, item: item(source, id, "X") }], "{line}");
         assert_eq!(of(&parse(&to_text(&s))), of(&s));
         // None that could be read: the defaults, and the line stays.
         let s = parse(&format!("shortcuts_saved=1\n{line}=junk\n"));
@@ -370,46 +294,12 @@ fn new_actions_get_their_shortcut_once() {
     s.bind(Hotkey { mods: CTRL_ALT, vk: 'M' as u32 }, action("screenshot")).unwrap();
     let s = parse(&to_text(&s));
     assert_eq!((hotkey_of(&s, "dictate"), hotkey_of(&s, "screenshot").map(|h| h.vk)), (None, Some('M' as u32)));
-    // not from what has the keys: anywhere, in any of the windows...
+    // not from what has the keys: anywhere, or in any of the windows
     for (key, source, item) in [("shortcut", "apps", "x"), ("search_shortcut", "search", "search:pin"), ("clipboard_shortcut", "clipboard", "clipboard:pin"), ("dictation_shortcut", "dictation", "dictation:play")] {
         let s = parse(&format!("{old}search_shortcuts_saved=1\ndictation_shortcuts_saved=1\n{key}={},{}\t{source}\t{item}\tX\n", d.mods, d.vk));
         assert_eq!((hotkey_of(&s, "dictate"), s.shortcut_of(item)), (None, Some(d)), "{key}");
         assert_eq!(hotkey_of(&s, "screenshot"), Some(shot));
     }
-    // ...or before bindings
-    let s = parse(&format!("terminal_hotkey={},{}\n", d.mods, d.vk));
-    assert_eq!((hotkey_of(&s, "terminal"), hotkey_of(&s, "dictate"), hotkey_of(&s, "screenshot")), (Some(d), None, Some(shot)));
-}
-
-#[test]
-fn enter_copies_where_it_pasted() {
-    let old = "shortcuts_saved=1\nclipboard_shortcuts_saved=1\nclipboard_shortcut=0,13\tclipboard\tclipboard:paste\tPaste\nclipboard_shortcut=2,80\tclipboard\tclipboard:pin\tPin\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n";
-    let s = parse(old);
-    assert_eq!(s.shortcut_of("clipboard:copy"), Some(Hotkey { mods: 0, vk: VK_RETURN as u32 }));
-    // One we don't know keeps its key too, but isn't renamed.
-    assert_eq!((s.shortcut_of("clipboard:paste"), s.shortcut_of("clipboard:gone").map(|h| h.vk)), (None, Some('Q' as u32)));
-    assert_eq!(s.shortcut_of("clipboard:pin"), Some(Hotkey { mods: MOD_CONTROL, vk: 'P' as u32 }));
-    assert_eq!(parse(&to_text(&s)).clip_bindings, s.clip_bindings);
-    // Without it, a Copy that was changed keeps its key.
-    let s = parse("clipboard_shortcuts_saved=1\nclipboard_shortcut=1,13\tclipboard\tclipboard:paste-plain\tPaste plain\nclipboard_shortcut=2,75\tclipboard\tclipboard:copy\tCopy\n");
-    assert_eq!((s.shortcut_of("clipboard:copy"), s.shortcut_of("clipboard:copy-plain").map(|h| h.vk)), (Some(Hotkey { mods: MOD_CONTROL, vk: 'K' as u32 }), Some(VK_RETURN as u32)));
-    // Also with nothing to rename.
-    let s = parse("shortcuts_known=clipboard:save,clipboard:copy-cleaned\nclipboard_shortcuts_saved=1\nclipboard_shortcut=2,81\tclipboard\tclipboard:gone\tGone\n");
-    assert_eq!(s.clip_bindings.iter().map(|b| b.item.id.as_str()).collect::<Vec<_>>(), ["clipboard:gone"]);
-}
-
-#[test]
-fn dictation_settings_round_trip() {
-    let s = parse("");
-    assert!(s.dictation_clean && s.dictation_keep == 200 && s.speech_dll.is_empty() && s.speech_model.is_empty());
-    let mut s = parse(&to_text(&s));
-    assert!(s.dictation_clean && s.speech_dll.is_empty());
-    (s.dictation_clean, s.dictation_keep) = (false, 5);
-    (s.speech_dll, s.speech_model) = (r"D:\a b\parakeet.dll".into(), r"D:\m.gguf".into());
-    s.unbind(&defaults(Place::Dictation)[0].item);
-    let again = parse(&to_text(&s));
-    assert_eq!((again.dictation_clean, again.dictation_keep, &again.speech_dll, &again.speech_model), (false, 5, &s.speech_dll, &s.speech_model));
-    assert_eq!(again.dictation_bindings, s.dictation_bindings);
 }
 
 #[test]

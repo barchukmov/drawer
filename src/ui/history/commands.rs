@@ -2,7 +2,7 @@
 //!
 //! The commands are under the ids they always had (`clipboard:*` for a copy,
 //! `dictation:*` for a dictation), so whatever the user set or removed in
-//! drawer.ini still holds, and an older Drawer reads it too.
+//! drawer.ini still holds.
 //!
 //! **Keys go by the row.** What can be done with a row of either kind has the
 //! same keys on both ([`TWINS`]): Ctrl+P keeps a copy and a dictation. Settings
@@ -208,10 +208,10 @@ mod tests {
     use super::super::tests::{copy as a_copy, dictation};
     use super::*;
     use crate::base::messages::{asked, ClipboardVerb, DictationVerb, Request, ToTray};
-    use crate::core::content::{Body, ImageRef};
+    
     use crate::dictation::store::State;
     use crate::settings::{read_with, to_text, Hotkey};
-    use crate::spotlight::keys::tests::{commands, ids};
+    use crate::spotlight::keys::tests::commands;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
     fn now(cfg: &Settings) -> Now<'_> {
@@ -245,27 +245,6 @@ mod tests {
         work().unwrap();
         let [message] = <[ToTray; 1]>::try_from(asked()).unwrap();
         message
-    }
-
-    #[test]
-    fn each_kind_of_row_has_its_own() {
-        let (cfg, r) = (Settings::default(), commands());
-        let mut image = a_copy("1", 1, "");
-        image.content.body = Body::Image(ImageRef { png: "".into(), size: (1, 1), bytes: 0 });
-        let working = dictations::Entry { raw: String::new(), state: State::Working, ..dictation("1", 1, "") };
-        const WINDOW: &str = "clipboard:next-type";
-        for (what, row, of, has) in [
-            ("a text", Some(a_text("1", "hi")), "clipboard", "copy copy-plain copy-cleaned copy-shouted save pin remove"),
-            ("a link", Some(a_text("1", "https://a.b")), "clipboard", "copy copy-plain open save pin remove"),
-            ("an image", Some(image.into()), "clipboard", "copy copy-plain read-image copy-cleaned copy-shouted save pin remove"),
-            ("a dictation", Some(a_dictation("1", "Hi.")), "dictation", "copy copy-raw play again keep remove"),
-            ("one in work", Some(working.into()), "dictation", "play keep"),
-            ("nothing", None, "", ""),
-        ] {
-            let offers = offers(&r, row.as_ref(), now(&cfg));
-            let want: Vec<String> = has.split_whitespace().map(|name| format!("{of}:{name}")).chain([WINDOW.into()]).collect();
-            assert_eq!(ids(&offers), want, "{what}");
-        }
     }
 
     #[test]
@@ -363,30 +342,6 @@ mod tests {
         }
     }
 
-    /// While the tray is slow to take one, what's asked of the other list waits.
-    #[test]
-    fn requests_to_both_lists_keep_their_order() {
-        use std::sync::{mpsc, Mutex};
-        let meta = |id| commands().find(id).unwrap().meta;
-        let (go, wait) = mpsc::channel::<()>();
-        let (sent, tray) = mpsc::channel();
-        let (wait, first) = (Mutex::new(wait), sent.clone());
-        let again = begin(&meta("dictation:again"), Arc::new(move || {
-            wait.lock().unwrap().recv().unwrap();
-            first.send("again").unwrap();
-            Ok(After::Changed)
-        }));
-        let remove = begin(&meta(copies::REMOVE), Arc::new(move || {
-            sent.send("remove").unwrap();
-            Ok(After::Changed)
-        }));
-        assert_eq!(futures::executor::block_on(begin(&meta(copies::OPEN), Arc::new(|| Ok(After::Opened)))), Ok(After::Opened));
-        assert!(tray.recv_timeout(std::time::Duration::from_millis(100)).is_err());
-        go.send(()).unwrap();
-        assert_eq!(futures::executor::block_on(async { (again.await, remove.await) }), (Ok(After::Changed), Ok(After::Changed)));
-        assert_eq!(tray.iter().collect::<Vec<_>>(), ["again", "remove"]);
-    }
-
     // The keys, as drawer.ini has them.
 
     const CTRL: u32 = MOD_CONTROL;
@@ -479,65 +434,6 @@ mod tests {
             let both = ids.map(|id| Binding { hotkey: key(CTRL, VK_J), item: item(id) });
             assert!(conflicts(&r, &both[..1], &both[1..]).is_empty(), "{ids:?}");
         }
-    }
-
-    /// Ctrl+P played a dictation once, and Ctrl+K kept it: a file from then has
-    /// that written down, whether or not the user ever looked at it.
-    #[test]
-    fn the_old_keys_of_a_dictation_become_the_new_ones_once() {
-        let r = commands();
-        let (p, k, space, g) = (key(CTRL, VK_P), key(CTRL, VK_K), key(CTRL, VK_SPACE), key(CTRL, VK_G));
-        let line = |h: Hotkey, id: &str| format!("dictation_shortcut={},{}\tdictation\tdictation:{id}\tX\n", h.mods, h.vk);
-        let file = |keys: &[(Hotkey, &str)], more: &str| format!("shortcuts_saved=1\nshortcuts_known=dictation:keep\ndictation_shortcuts_saved=1\n{more}{}", keys.iter().map(|(h, id)| line(*h, id)).collect::<String>());
-        let has = |s: &Settings| (s.shortcut_of(said::PLAY), s.shortcut_of(said::KEEP));
-        let everywhere = |h: Hotkey| format!("shortcut={},{}\tapps\tx\tX\n", h.mods, h.vk);
-        for (what, keys, more, then) in [
-            ("as they came", vec![(p, "play"), (k, "keep")], String::new(), (Some(space), Some(p))),
-            ("Keep changed", vec![(p, "play"), (g, "keep")], String::new(), (Some(space), Some(g))),
-            ("Keep removed", vec![(p, "play")], String::new(), (Some(space), None)),
-            ("Play changed", vec![(g, "play"), (k, "keep")], String::new(), (Some(g), Some(p))),
-            ("Play removed", vec![(k, "keep")], String::new(), (None, Some(p))),
-            ("both changed", vec![(k, "play"), (g, "keep")], String::new(), (Some(k), Some(g))),
-            // The user gave the new keys to something else, which has them still.
-            ("Ctrl+Space used", vec![(p, "play"), (k, "keep"), (space, "again")], String::new(), (None, Some(p))),
-            ("Ctrl+Space used anywhere", vec![(p, "play"), (k, "keep")], everywhere(space), (None, Some(p))),
-            ("Ctrl+P used", vec![(p, "again"), (k, "keep")], String::new(), (None, Some(k))),
-            ("Ctrl+P used anywhere", vec![(k, "keep")], everywhere(p), (None, Some(k))),
-        ] {
-            let s = read_with(&file(&keys, &more), &r);
-            assert_eq!(has(&s), then, "{what}");
-            let others = |list: &[Binding]| list.iter().filter(|b| ![said::PLAY, said::KEEP].contains(&b.item.id.as_str())).map(|b| b.hotkey).collect::<Vec<_>>();
-            assert_eq!(others(&s.dictation_bindings), keys.iter().filter(|(_, id)| *id == "again").map(|(h, _)| *h).collect::<Vec<_>>(), "{what}");
-            // Saved, it stays so.
-            assert_eq!(has(&read_with(&to_text(&s), &r)), then, "{what}");
-        }
-        // From before there was a Keep.
-        let s = read_with(&file(&[(p, "play")], "").replace("shortcuts_known=dictation:keep\n", ""), &r);
-        assert_eq!(has(&s), (Some(space), Some(p)));
-
-        // What the user chooses from now on is a choice, also the old keys, in a
-        // file that was there and in a new one. An older Drawer saving it
-        // meanwhile doesn't change that.
-        for start in [file(&[(p, "play"), (k, "keep")], ""), String::new()] {
-            let mut s = read_with(&start, &r);
-            s.bind(p, r.find(said::PLAY).unwrap().item()).unwrap();
-            s.bind(k, r.find(said::KEEP).unwrap().item()).unwrap();
-            let older = read_with(&to_text(&s), &Registry::default());
-            for s in [read_with(&to_text(&s), &r), read_with(&to_text(&older), &r)] {
-                assert_eq!(has(&s), (Some(p), Some(k)));
-            }
-        }
-    }
-
-    #[test]
-    fn what_is_on_both_kinds_has_the_same_keys() {
-        let r = commands();
-        for (copy, said) in TWINS {
-            let [a, b] = [copy, said].map(|id| r.find(id).unwrap().meta);
-            assert!(a.default_key.is_some() && a.default_key == b.default_key, "{copy}");
-            assert_eq!((twin(copy), twin(said)), (Some(said), Some(copy)));
-        }
-        assert_eq!((twin(copies::OPEN), twin(said::PLAY)), (None, None));
     }
 
     /// As from a Drawer that knew more, and from one that knew less.

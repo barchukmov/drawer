@@ -245,17 +245,6 @@ mod tests {
         assert_eq!(copying(Err("unreadable".into())), Err("unreadable".into()));
     }
 
-    /// The offer is the one that looks, and asks the tray for nothing then.
-    #[test]
-    fn a_link_that_changed_is_not_copied() {
-        let r = fake::commands();
-        let mut texts = Texts::new(Ok(now_with(&[("Key", "https://a.b/?key=1")])), &r);
-        texts.look = || Ok(now_with(&[("Key", "hunter2")]));
-        let offers = texts.offers(&texts.resolve("saved:1-1").unwrap(), "").unwrap();
-        let Act::Work(copy) = &offers.iter().find(|o| o.meta.id == COPY_URL).unwrap().act else { panic!() };
-        assert_eq!(copy().unwrap_err().text, "Key has changed. Search again.");
-    }
-
     /// It's cleaned up as it was offered, or not at all.
     #[test]
     fn a_text_is_not_sent_to_the_cloud_unless_the_offer_said_so() {

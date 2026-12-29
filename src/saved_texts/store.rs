@@ -12,18 +12,15 @@
 //! written over, so other content is another entry, and the files of the one
 //! before go once the list without it is saved.
 //!
-//! Any process may change the list. Until the items have been moved here from
-//! drawer.ini there's no list, and that's never an empty one: [`Store::open`]
-//! refuses then. Whoever moves them makes it, also if there are none.
+//! Any process may change the list. The first item that's saved begins it.
 
 use super::SOURCE;
 use crate::clipboard::store::{self as clips, Copied, Copies, Entry};
-use crate::collections::{self, is_id, loose_id, Change, Collection, Names, Policy, Record, Refusal, Tx};
-use crate::core::content::{read_optional, Body, Content, Origin};
+use crate::collections::{self, is_id, Change, Collection, Names, Policy, Record, Refusal, Tx};
+use crate::core::content::{Body, Content, Origin};
 use crate::core::refs::ItemRef;
 use crate::settings::Secret;
 use serde_json::{json, Map, Value};
-use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 /// What an item is called by what points at it: `saved:<id>`.
@@ -34,11 +31,6 @@ const REF: &str = "saved:";
 pub struct SavedId(String);
 
 impl SavedId {
-    /// A new one, for the items in `dir`. In a change, [`Tx::new_id`].
-    pub fn new(dir: &Path) -> SavedId {
-        SavedId(loose_id::<Saved>(dir))
-    }
-
     /// One that was saved somewhere. None if it can't be one.
     pub fn parse(id: &str) -> Option<SavedId> {
         is_id(id).then(|| SavedId(id.into()))
@@ -85,17 +77,6 @@ impl std::fmt::Debug for Kept {
     }
 }
 
-/// Why a kept entry can't be copied.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Broken {
-    /// The file with all of it isn't there, or has nothing in it.
-    Missing,
-    /// One of its files is there, but can't be read.
-    Unreadable,
-    /// The file with all of it can be read, but was cut off or changed.
-    Damaged,
-}
-
 impl Kept {
     pub fn to_json(&self) -> Value {
         let mut row = self.0.to_json();
@@ -117,32 +98,6 @@ impl Kept {
         (known_now == *known).then_some(Kept(kept.0, unknown))
     }
 
-    /// Whether it has only fields that this build knows.
-    pub(super) fn is_known(&self) -> bool {
-        self.1.is_empty()
-    }
-
-    /// Whether its files in `dir` are there and can be read, and the one with
-    /// all of it is whole. Those of an image that only show it smaller, and a
-    /// text's formatting, needn't be there. Where files that it only points to
-    /// are is nobody's business here. Unpacks an image, so it takes a moment.
-    pub fn check(&self, dir: &Path) -> Result<(), Broken> {
-        let needs = clips::needs(&self.0.content.body);
-        for &what in Copies::FILES {
-            let file = clips::file(dir, &self.0.id, what);
-            if needs == Some(what) {
-                match read_optional(&file).map_err(|_| Broken::Unreadable)? {
-                    None => return Err(Broken::Missing),
-                    Some(bytes) if bytes.is_empty() => return Err(Broken::Missing),
-                    Some(bytes) if !clips::is_whole(&self.0.content.body, &bytes) => return Err(Broken::Damaged),
-                    Some(_) => {}
-                }
-            } else if std::fs::File::open(file).and_then(|mut f| f.read(&mut [0])).is_err_and(|e| e.kind() != ErrorKind::NotFound) {
-                return Err(Broken::Unreadable);
-            }
-        }
-        Ok(())
-    }
 }
 
 /// `copy`, if it isn't a text to edit: an image, files, or a long text.
@@ -178,7 +133,7 @@ pub(super) fn made(mut e: Entry) -> (Secret, Option<Kept>) {
     (text, formatted.then(|| e.into()))
 }
 
-pub(super) fn same(a: &str, b: &str) -> bool {
+fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
@@ -285,11 +240,6 @@ impl Policy for Saved {
     const NAMES: Names = Names { one: "saved item", all: "the saved items" };
     const LIST: &'static str = "items.jsonl";
     const FILES: &'static [&'static str] = Copies::FILES;
-    const BEGINS: bool = false;
-
-    fn says(why: &Refusal) -> String {
-        about(why)
-    }
 
     fn stays(&self, _: &SavedItem) -> bool {
         true
@@ -409,30 +359,14 @@ pub fn dir() -> PathBuf {
     clips::dir().join("saved")
 }
 
-/// The items as saved, to show or copy them. None if there's no list, which
-/// doesn't mean that there are no items: they may still be in drawer.ini.
+/// The items as saved, to show or copy them. None if there's no list.
 pub fn read(dir: &Path) -> Result<Option<Vec<SavedItem>>, Refusal> {
     collections::read::<Saved>(dir)
 }
 
-/// A list with these, for who makes the first one. None if it couldn't be read
-/// back.
-pub fn to_text(items: Vec<SavedItem>, dir: &Path) -> Option<String> {
-    collections::to_text::<Saved>(items, dir)
-}
-
-/// The first with that name, whatever its case: the one that `text:<name>` was.
+/// The first with that name, whatever its case.
 pub fn find<'a>(items: &'a [SavedItem], name: &str) -> Option<&'a SavedItem> {
     named(items, name, |t| &t.name)
-}
-
-/// For the user.
-pub fn about(why: &Refusal) -> String {
-    match why {
-        // Drawer doesn't begin a new one, whatever is restarted.
-        Refusal::Lost => "The list of your saved items is gone (items.jsonl in Drawer's clipboard\\saved folder), so nothing was changed. Put it back to have them again.".into(),
-        why => why.about(&Saved::NAMES),
-    }
 }
 
 #[cfg(test)]
@@ -442,7 +376,7 @@ pub(crate) mod tests {
     use crate::base::storage::Step;
     use crate::clipboard::picture::Picture;
     use crate::clipboard::store::tests::{entry, picture_of};
-    use crate::collections::Outcome;
+    use crate::collections::{loose_id, to_text, Outcome};
     use std::fs::{self, File};
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -469,10 +403,10 @@ pub(crate) mod tests {
         dir.join(Saved::LIST)
     }
 
-    /// With an empty list, as after the move.
+    /// With an empty list.
     pub fn temp(name: &str) -> (Temp, Store) {
         let t = folder(name);
-        fs::write(list(&t.0), to_text(Vec::new(), &t.0).unwrap()).unwrap();
+        fs::write(list(&t.0), to_text::<Saved>(Vec::new(), &t.0).unwrap()).unwrap();
         let s = open(&t.0).unwrap();
         (t, s)
     }
@@ -529,7 +463,10 @@ pub(crate) mod tests {
     fn whole_list(s: &Store) {
         assert_eq!(read(s.dir()).unwrap().unwrap(), s.entries());
         for t in s.entries() {
-            assert_eq!(t.copy.as_ref().map_or(Ok(()), |c| c.check(s.dir())), Ok(()));
+            let body = &t.content().body;
+            if let Some(what) = clips::needs(body) {
+                assert!(clips::is_whole(body, &fs::read(clips::file(s.dir(), t.stem().unwrap(), what)).unwrap()));
+            }
         }
     }
 
@@ -657,25 +594,6 @@ pub(crate) mod tests {
         all
     }
 
-    #[test]
-    fn a_damaged_file_is_not_a_kept_one() {
-        let (t, mut s) = temp("check");
-        for (what, new) in [("txt", long("ש")), ("png", image())] {
-            let id = save(&mut s, what, What::Copied(new)).unwrap();
-            let kept = s.get(id.as_str()).unwrap().copy.clone().unwrap();
-            let file = clips::file(&t.0, &kept.0.id, what);
-            let good = fs::read(&file).unwrap();
-            for bad in damaged(what, &good) {
-                fs::write(&file, &bad).unwrap();
-                assert_eq!(kept.check(&t.0), Err(Broken::Damaged), "{what}, {} bytes", bad.len());
-            }
-            fs::write(&file, "").unwrap();
-            assert_eq!(kept.check(&t.0), Err(Broken::Missing));
-            fs::write(&file, good).unwrap();
-            assert_eq!(kept.check(&t.0), Ok(()));
-        }
-    }
-
     /// What was good stays, with its files.
     #[test]
     fn a_damaged_copy_never_takes_the_place_of_an_item() {
@@ -775,7 +693,7 @@ pub(crate) mod tests {
         save(&mut s, "Hush", text("a")).unwrap();
         let b = save(&mut s, "mail", text("b")).unwrap();
         for why in [save(&mut s, "hush", text("c")).unwrap_err(), s.rename(&b, "HUSH").outcome.whole().unwrap_err()] {
-            assert_eq!(about(&why), "A saved item already has that name.");
+            assert_eq!(Saved::says(&why), "A saved item already has that name.");
         }
     }
 
@@ -783,8 +701,8 @@ pub(crate) mod tests {
     #[test]
     fn two_with_one_name_are_two() {
         let t = folder("twice");
-        let twice = ["one", "two", "three"].map(|text| SavedItem { id: SavedId::new(&t.0), text: Secret(text.into()), ..item("", None) });
-        fs::write(list(&t.0), to_text(twice.to_vec(), &t.0).unwrap()).unwrap();
+        let twice = ["one", "two", "three"].map(|text| SavedItem { id: SavedId(loose_id::<Saved>(&t.0)), text: Secret(text.into()), ..item("", None) });
+        fs::write(list(&t.0), to_text::<Saved>(twice.to_vec(), &t.0).unwrap()).unwrap();
         let mut s = open(&t.0).unwrap();
         assert_eq!(s.entries(), twice);
         let [one, two, three] = twice.map(|t| t.id);
@@ -803,8 +721,8 @@ pub(crate) mod tests {
         let (t, mut s) = temp("shared");
         save(&mut s, "a", What::Copied(image())).unwrap();
         let a = s.entries()[0].clone();
-        let b = SavedItem { id: SavedId::new(&t.0), name: "b".into(), ..a.clone() };
-        fs::write(list(&t.0), to_text(vec![a.clone(), b.clone()], &t.0).unwrap()).unwrap();
+        let b = SavedItem { id: SavedId(loose_id::<Saved>(&t.0)), name: "b".into(), ..a.clone() };
+        fs::write(list(&t.0), to_text::<Saved>(vec![a.clone(), b.clone()], &t.0).unwrap()).unwrap();
         s.replace(&a.id, text("x")).outcome.whole().unwrap();
         whole_list(&s);
         assert_eq!(files(&t.0).len(), 4);
@@ -959,16 +877,16 @@ pub(crate) mod tests {
         whole_list(&s);
     }
 
-    /// Before the move, the items are elsewhere; after it, somebody took it.
     #[test]
-    fn a_missing_list_is_not_begun() {
+    fn the_first_one_saved_begins_the_list_but_not_after_one_was_seen() {
         let t = folder("missing");
         clips::write_to(image(), t.0.clone()).unwrap();
         let before = files(&t.0);
-        let why = open(&t.0).err().unwrap();
-        assert!(matches!(why, Refusal::Lost) && about(&why).contains("items.jsonl") && !about(&why).contains("restart"));
-        assert_eq!(read(&t.0).unwrap(), None);
-        assert!(files(&t.0) == before);
+        let mut s = open(&t.0).unwrap();
+        assert!(read(&t.0).unwrap().is_none() && files(&t.0) == before);
+        save(&mut s, "first", text("a")).unwrap();
+        whole_list(&s);
+        assert!(before.iter().all(|f| files(&t.0).contains(f)));
 
         let (t, mut s) = full("missing-later");
         fs::remove_file(list(&t.0)).unwrap();
@@ -1003,21 +921,5 @@ pub(crate) mod tests {
         s.replace(&id, What::Copied(paths())).outcome.whole().unwrap();
         let now = &rows(&t.0)[1];
         assert!(now["copy"].get("origin").is_none() && now["folder"] == newer[1]["folder"]);
-    }
-
-    #[test]
-    fn two_windows_lose_nothing() {
-        let (t, mut a) = full("two");
-        let mut b = open(&t.0).unwrap();
-        let new = save(&mut a, "from a", What::Copied(image())).unwrap();
-        save(&mut b, "from b", What::Copied(formatted("b"))).unwrap();
-        assert!(matches!(save(&mut b, "FROM A", text("x")), Err(Refusal::Rule(_))));
-        a.rename(&new, "a").outcome.whole().unwrap();
-        assert_eq!(names(&a), ["sign", "image", "long", "a", "from b"]);
-        b.remove(new.as_str()).outcome.whole().unwrap();
-        assert!(matches!(a.replace(&new, What::Copied(image())).outcome, Outcome::Refused(Refusal::Missing)));
-        assert_eq!(a.entries(), b.entries());
-        whole_list(&a);
-        assert_eq!(files(&t.0).len(), 1 + 2 + 3 + 1 + 2);
     }
 }

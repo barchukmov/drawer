@@ -2,8 +2,8 @@
 //! and beside it the files of entries that need them (images, formatted or
 //! long text). `crate::collections` reads and saves it; here is what an entry
 //! is, and what's the clipboard's own: a copy that's there already moves up,
-//! the images' share of the disk, and what's brought from elsewhere. Only the
-//! tray writes here; the window reads the list and asks the tray for changes.
+//! and the images' share of the disk. Only the tray writes here; the window
+//! reads the list and asks the tray for changes.
 
 use super::hash::{self, Hash};
 pub use super::picture::Copied;
@@ -12,7 +12,6 @@ use crate::collections::{self, is_id, About, Change, Collection, Handles, Names,
 use crate::core::content::{read_optional, Body, Content, ImageRef, Origin, Text};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -280,28 +279,6 @@ impl Store {
         })
     }
 
-    /// Copies from elsewhere, newest first, after ours as older ones; what
-    /// we have already is left out. When they were copied isn't known.
-    /// Returns how many came in.
-    ///
-    /// `make_room` hears how many there'd be, without the pinned, and sees to
-    /// it that the next copy doesn't push them out. If it can't, none come in.
-    pub fn import(&mut self, items: Vec<Copied>, app: &str, make_room: impl FnOnce(usize) -> Result<(), String>) -> Change<usize> {
-        self.edit(move |tx| {
-            let before = tx.entries().len();
-            let mut hashes: HashSet<_> = tx.entries().iter().map(|e| e.hash).collect();
-            for new in items {
-                let hash = new.hash();
-                if hashes.insert(hash) {
-                    let e = make(tx, new, app.into(), 0, hash)?;
-                    tx.insert_last(e)?;
-                }
-            }
-            make_room(tx.entries().iter().filter(|e| !e.pinned).count())?;
-            Ok(tx.entries().len() - before)
-        })
-    }
-
     /// Used again: to the front, if it's still there.
     pub fn touch(&mut self, id: &str) -> Change<()> {
         self.edit(|tx| {
@@ -485,8 +462,18 @@ pub(crate) mod tests {
         s.copied(new, app.into(), Some(keep)).outcome.whole()
     }
 
-    fn import(s: &mut Store, items: Vec<Copied>) -> Result<usize, Refusal> {
-        s.import(items, "CopyQ", |_| Ok(())).outcome.whole()
+    /// So many texts, in one go.
+    pub fn add_many(s: &mut Store, n: usize) {
+        let all = |tx: &mut Tx<Copies>| {
+            for i in 0..n {
+                let new = text(&i.to_string());
+                let hash = new.hash();
+                let e = make(tx, new, "X".into(), 1, hash)?;
+                tx.insert_last(e)?;
+            }
+            Ok(())
+        };
+        s.edit(all).outcome.whole().unwrap();
     }
 
     fn edit(s: &mut Store, what: Edit, id: &str) -> Result<(), Refusal> {
@@ -769,33 +756,6 @@ pub(crate) mod tests {
         let id = id(&s, 0);
         assert!(s.entries().len() == 1 && !html.exists());
         assert_eq!((fs::read(file(&t.0, &id, "html")).unwrap(), fs::read(file(&t.0, &id, "rtf")).unwrap()), (b"<b>".to_vec(), b"{rtf}".to_vec()));
-    }
-
-    #[test]
-    fn imported_go_after_ours_without_what_we_have() {
-        let (t, mut s) = temp("import");
-        for new in ["ours", "both", "pin"] {
-            add(&mut s, text(new), "X", 10).unwrap();
-        }
-        let pin = id(&s, 0);
-        edit(&mut s, Edit::Pin, &pin).unwrap();
-        let items = || vec![text("new"), text("both"), image(3), text("old"), text("new")];
-        // Without room for them the next copy would push them out: none, then.
-        let before = files(&t.0);
-        let refused = s.import(items(), "CopyQ", |_| Err("The limit couldn't be raised.".into()));
-        assert!(matches!(refused.outcome, Outcome::Refused(Refusal::Rule(_))));
-        assert_eq!(files(&t.0), before);
-
-        let mut room = 0;
-        let came = s.import(items(), "CopyQ", |count| Ok(room = count));
-        assert!(matches!(came.outcome, Outcome::Committed(3)) && came.refresh);
-        assert_eq!((texts(&s), room), (vec!["pin", "both", "ours", "new", "", "old"], 5));
-        assert_eq!((s.entries()[3].when(), s.entries()[3].content.origin.name(), s.entries()[1].when().is_some()), (None, "CopyQ", true));
-        assert_eq!(read(&t.0).unwrap(), s.entries());
-        // All of them are there: with that limit, the next copy only takes the oldest.
-        add(&mut s, text("next"), "X", room).unwrap();
-        assert_eq!(texts(&s), ["next", "pin", "both", "ours", "new", ""]);
-        assert_eq!(import(&mut s, vec![text("ours"), image(3)]).unwrap(), 0);
     }
 
     #[test]

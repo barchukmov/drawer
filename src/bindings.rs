@@ -2,22 +2,20 @@
 //! a file or a folder. A binding is a key combination and the item it opens.
 //!
 //! They live in drawer.ini, one line each:
-//! `shortcut=<modifiers>,<vk>\t<source>\t<item id>\t<title>`. Before
-//! bindings, each job had its own `<job>_hotkey=` key; `migrate` turns those
-//! (or their defaults) into bindings to the matching actions once.
+//! `shortcut=<modifiers>,<vk>\t<source>\t<item id>\t<title>`.
 //!
 //! What a binding points at may not be there: a command that's gone, or not
 //! registered yet. It's kept all the same (`core::registry`).
 
-use crate::base::refs::{ItemRef, ACTIONS};
+use crate::base::refs::ItemRef;
 use crate::settings::{is_off, Hotkey, OffRule};
-use std::collections::HashMap;
+use std::path::Path;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// The drawer.ini key of a binding line.
 pub const KEY: &str = "shortcut";
-/// Written once bindings are saved: from then on the old `*_hotkey` keys
-/// (and their defaults) are ignored, so a removed shortcut stays removed.
+/// Written once bindings are saved: from then on the defaults are ignored, so a
+/// removed shortcut stays removed.
 pub const SAVED_KEY: &str = "shortcuts_saved";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,57 +51,14 @@ pub fn known_as(id: &str) -> &str {
     id.strip_prefix("action:").unwrap_or(id)
 }
 
-/// The keys from before bindings, and the actions they were for. Files still
-/// have them, so none goes, also if its action does.
-const LEGACY: [(&str, &str); 12] = [
-    ("lang_hotkey", "action:layout-swap"),
-    ("caps_hotkey", "action:caps-swap"),
-    ("clean_hotkey", "action:clean-selection"),
-    ("ocr_hotkey", "action:ocr"),
-    ("ocr_clean_hotkey", "action:ocr-clean"),
-    ("screenshot_hotkey", "action:screenshot"),
-    ("dictate_hotkey", "action:dictate"),
-    ("terminal_hotkey", "action:terminal"),
-    ("zip_hotkey", "action:7zip"),
-    ("zed_hotkey", "action:zed"),
-    ("spotlight_hotkey", "action:search-bar"),
-    ("clipboard_hotkey", "action:clipboard"),
-];
-/// Opening Everything had one of them too.
-const EVERYTHING_KEY: &str = "everything_hotkey";
-
-/// Whether it's one of the keys from before bindings, which `migrate` knows.
-pub fn is_legacy_key(key: &str) -> bool {
-    key == EVERYTHING_KEY || LEGACY.iter().any(|(k, _)| *k == key)
+/// What there is until the user's own are saved: the commands' (`defaults`), and
+/// one for the Everything program.
+pub fn first(mut defaults: Vec<Binding>, everything_exe: &Path) -> Vec<Binding> {
+    let hotkey = Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 };
+    defaults.push(Binding { hotkey, item: everything(&everything_exe.to_string_lossy()) });
+    defaults
 }
 
-/// The actions whose old key was set to nothing.
-pub fn turned_off(legacy: &HashMap<String, String>) -> impl Iterator<Item = &'static str> + use<'_> {
-    LEGACY.into_iter().filter(|(key, _)| legacy.get(*key).and_then(|v| parse_hotkey(v)).is_some_and(|h| h.vk == 0)).map(|(_, id)| id)
-}
-
-/// The bindings an ini from before bindings meant: each action's old key, or
-/// its default (in `defaults`) when the key is missing. A key set to vk 0 was
-/// turned off and stays off. `legacy` maps ini keys to their values.
-pub fn migrate(legacy: &HashMap<String, String>, defaults: Vec<Binding>, everything_exe: &str) -> Vec<Binding> {
-    let old = |key: &str| legacy.get(key).and_then(|v| parse_hotkey(v));
-    let mut list = defaults;
-    for (key, id) in LEGACY {
-        let Some(hotkey) = old(key) else { continue };
-        match list.iter_mut().find(|b| b.item.id == id) {
-            Some(b) => b.hotkey = hotkey,
-            None => list.push(Binding { hotkey, item: ItemRef { source: ACTIONS.into(), id: id.into(), title: known_as(id).into() } }),
-        }
-    }
-    let find_files = old(EVERYTHING_KEY).unwrap_or(Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 });
-    list.push(Binding { hotkey: find_files, item: everything(everything_exe) });
-    list.retain(|b| b.hotkey.vk != 0);
-    list
-}
-
-/// Opening Everything was an action once; it's a program like any other. Until
-/// its path is known, settings just read have this in its place.
-pub const OLD_EVERYTHING: &str = "action:everything";
 /// The source of files and programs (`spotlight::sources::everything::NAME`).
 pub const FILES: &str = "everything";
 
@@ -296,16 +251,6 @@ mod tests {
         assert_eq!(parse("3,0\tapps\tx\tX"), None); // off isn't a binding
         assert_eq!(parse("3,81\tapps"), None);
         assert_eq!(parse("junk"), None);
-    }
-
-    #[test]
-    fn an_old_key_outlives_its_action() {
-        let k = |c: char| Hotkey { mods: CTRL_ALT, vk: c as u32 };
-        let ocr = || Binding { hotkey: k('O'), item: ItemRef { source: ACTIONS.into(), id: "action:ocr".into(), title: "OCR".into() } };
-        let old: HashMap<String, String> = [("ocr_hotkey", "3,81"), ("zed_hotkey", "3,90"), ("zip_hotkey", "3,0"), ("everything_hotkey", "3,0")].map(|(k, v)| (k.into(), v.into())).into();
-        let got: Vec<_> = migrate(&old, vec![ocr()], "e.exe").into_iter().map(|b| (b.item.id, b.item.title, b.hotkey)).collect();
-        assert_eq!(got, [("action:ocr".into(), "OCR".into(), k('Q')), ("action:zed".into(), "zed".to_string(), k('Z'))]);
-        assert_eq!(migrate(&HashMap::new(), vec![ocr()], "e.exe"), [ocr(), Binding { hotkey: k('F'), item: everything("e.exe") }]);
     }
 
     #[test]

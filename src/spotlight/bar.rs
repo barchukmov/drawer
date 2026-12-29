@@ -44,7 +44,7 @@ const ROW_GROUP: &str = "result-row";
 /// The window's height with `rows` results (or "No results") under the query
 /// box, and the bottom line if it has something to say.
 pub(crate) fn height(rows: usize, footer: bool) -> f32 {
-    let mut h = HEADER_H + 2.; // the frame's border
+    let mut h = HEADER_H;
     if rows > 0 {
         h += 1. + rows.min(MAX_ROWS) as f32 * ROW_H + LIST_PAD * 2.;
     }

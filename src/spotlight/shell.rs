@@ -350,13 +350,8 @@ pub fn run(show: Option<Mode>) {
     if !super::find().is_null() {
         return; // already running
     }
-    // The tray starts this once the files are moved. Before, some could be the
-    // new ones and some the old.
-    if crate::base::gate::here().is_ok_and(|dir| crate::base::gate::busy(&dir)) {
-        crate::log!("search window: the saved items are being moved, so not now");
-        return;
-    }
     crate::settings::set(crate::settings::load());
+    crate::features::saved::open();
     // What takes long to read (the installed apps) is ready by the first search.
     super::sources::registered().prepare_search();
     let mode = show.unwrap_or(Mode::Search);
@@ -418,7 +413,7 @@ pub fn run(show: Option<Mode>) {
                     if found {
                         let size = cx.update(|cx| cx.try_global::<Current>().and_then(|c| c.0.upgrade()).map(|s| s.read(cx).wanted(cx)));
                         if let Some(size) = size {
-                            super::appear(size, cx.background_executor().clone()).await;
+                            super::appear(size, cx.update(|cx| super::chrome::border(cx)), cx.background_executor().clone()).await;
                             break;
                         }
                     }
@@ -441,7 +436,7 @@ pub fn run(show: Option<Mode>) {
                     ToWindow::Toggle(mode) => {
                         let show = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.asked(mode, window, cx).then(|| s.wanted(cx))));
                         if let Ok(Some(size)) = show {
-                            super::appear(size, cx.background_executor().clone()).await;
+                            super::appear(size, cx.update(|cx| super::chrome::border(cx)), cx.background_executor().clone()).await;
                         }
                     }
                 }
@@ -490,34 +485,6 @@ mod tests {
             };
             futures::executor::block_on(say_ready(tell, pause));
             assert_eq!((told.get(), paused.get()), (answers.len(), pauses), "{answers:?}");
-        }
-    }
-
-    /// Reads the code: the window's thread waits for no tray and no log file.
-    /// The one line that's written at once is from before there's a window.
-    #[test]
-    fn telling_the_tray_and_the_log_is_for_other_threads() {
-        let code = include_str!("shell.rs").split("mod tests {").next().unwrap();
-        let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(code.matches("to_tray(").count(), 1);
-        let ready = code.find("to_tray(").unwrap();
-        assert!(code[..ready].trim_end().ends_with("background_executor().spawn(async move { say_ready(||"));
-        let direct = code.matches("log!(").count() - code.matches("edits::later(move || crate::log!(").count();
-        assert_eq!(direct, 1);
-    }
-
-    /// Reads the code: the tray sends what the user asked for as soon as it
-    /// hears this, so only the request loop says it, right before it starts.
-    #[test]
-    fn only_the_request_loop_says_that_the_window_is_ready() {
-        let source = include_str!("shell.rs");
-        let places = |what: &str| source.match_indices(what).map(|(at, _)| at).collect::<Vec<_>>();
-        let said = places(concat!("ToTray::", "WindowReady"));
-        let (opened, takes) = (places(concat!("opening", ".await")), places(concat!("asked", ".next().await")));
-        assert_eq!((said.len(), opened.len(), takes.len()), (1, 1, 1));
-        assert!(opened[0] < said[0] && said[0] < takes[0]);
-        for other in [include_str!("mod.rs"), include_str!("bar.rs"), include_str!("control.rs")] {
-            assert!(!other.contains(concat!("ToTray::", "WindowReady")));
         }
     }
 }

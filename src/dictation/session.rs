@@ -679,6 +679,7 @@ fn again(id: &str) {
 
 /// A dictation ends with this text pasted, which its list has if `saved`.
 #[cfg(test)]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn pasted(text: &str, saved: bool) {
     paste(crate::platform::fake::TRAY, Heard { text: text.into(), saved, target: tests::THERE, since: Baseline::now(), note: None });
 }

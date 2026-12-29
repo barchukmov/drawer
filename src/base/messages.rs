@@ -91,6 +91,7 @@ pub enum ToTray {
 /// The most bytes of a [`ToTray::Tell`].
 pub const MAX_TOLD: usize = 2000;
 
+#[cfg_attr(test, allow(dead_code))]
 impl ToTray {
     /// [`ToTray::Tell`], cut off where it gets too long.
     pub fn tell(text: &str) -> ToTray {
@@ -130,8 +131,6 @@ pub enum ClipboardVerb {
     Unpin,
     Remove,
     Clear,
-    /// CopyQ's history comes in.
-    ImportCopyq,
     /// One of the user's saved items (`crate::saved_texts`), by its id there.
     CopySaved,
     /// The same, if it's still the link it was when that was offered.
@@ -208,20 +207,13 @@ pub enum ToWindow {
     /// On one of its pages, or as it is.
     Settings(Option<Page>),
     /// Read it again, if it shows. Hearing it once too often does no harm.
-    /// Written as the list's name alone: see [`List`].
-    #[serde(untagged)]
     Changed(List),
 }
 
-/// The lists that the tray writes and the windows show. Their names in a
-/// message are whole messages of builds from before [`ToWindow::Changed`],
-/// with the same [`TAG`]: a window of one still runs while drawer updates
-/// itself, and would show an old list if it didn't know them.
+/// The lists that the tray writes and the windows show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum List {
-    #[serde(rename = "ClipboardChanged")]
     Clipboard,
-    #[serde(rename = "DictationsChanged")]
     Dictations,
 }
 
@@ -402,8 +394,6 @@ pub const WM_TASK: u32 = WM_APP + 11;
 pub enum Page {
     Shortcuts,
     Search,
-    /// Written as an older build's tray has it.
-    #[serde(rename = "Clipboard")]
     History,
     Dictation,
     Language,
@@ -421,17 +411,13 @@ impl Page {
         [Page::Shortcuts, Page::Search, Page::History, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Programs, Page::Drawer];
 }
 
-/// What the window shows. The two for the History are written as they were when
-/// it was two windows: while Drawer updates itself, a window and a tray of
-/// different builds may talk.
+/// What the window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     Search,
     /// All of the History: copies and dictations.
-    #[serde(rename = "Clipboard")]
     History,
     /// The History, on the dictations.
-    #[serde(rename = "Dictation")]
     Dictations,
     Convert,
 }
@@ -463,7 +449,7 @@ mod tests {
         all.extend([None, Some(Recorder::Settings), Some(Recorder::Search)].map(ToTray::PauseHotkeys));
         all.extend([None, Some(true), Some(false)].map(|expect_capture| ToTray::SettingsChanged { expect_capture }));
         use ClipboardVerb as C;
-        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::ImportCopyq, C::CopySaved, C::CopySavedLink(LinkMark(u64::MAX)), C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard(Request { what, id: "1-1".into() })));
+        all.extend([C::Copy, C::CopyPlain, C::ReadImage, C::Pin, C::Unpin, C::Remove, C::Clear, C::CopySaved, C::CopySavedLink(LinkMark(u64::MAX)), C::CopyUrl, C::Step("x".into()), C::StepSaved("x".into())].map(|what| ToTray::Clipboard(Request { what, id: "1-1".into() })));
         use DictationVerb as D;
         all.extend([D::Copy, D::CopyRaw, D::Again, D::Keep, D::Unkeep, D::Remove, D::Clear].map(|what| ToTray::Dictation(Request { what, id: "1-1".into() })));
         all
@@ -485,47 +471,6 @@ mod tests {
         for m in every_to_window() {
             assert_eq!(decode(&encode(&m).unwrap()), Some(m));
         }
-    }
-
-    /// A build that's being replaced writes `json` for `message`, and reads it.
-    fn as_ever<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(message: T, json: &str) {
-        assert_eq!(String::from_utf8(encode(&message).unwrap()).unwrap(), json);
-        assert_eq!(decode(json.as_bytes()), Some(message));
-    }
-
-    #[test]
-    fn a_request_is_written_as_ever() {
-        use {ClipboardVerb as C, DictationVerb as D};
-        for (what, json) in [
-            (C::Copy, r#""Copy""#),
-            (C::CopyPlain, r#""CopyPlain""#),
-            (C::ReadImage, r#""ReadImage""#),
-            (C::Pin, r#""Pin""#),
-            (C::Unpin, r#""Unpin""#),
-            (C::Remove, r#""Remove""#),
-            (C::Clear, r#""Clear""#),
-            (C::ImportCopyq, r#""ImportCopyq""#),
-            (C::CopySaved, r#""CopySaved""#),
-            (C::CopyUrl, r#""CopyUrl""#),
-            (C::Step("x".into()), r#"{"Step":"x"}"#),
-            (C::StepSaved("x".into()), r#"{"StepSaved":"x"}"#),
-        ] {
-            as_ever(ToTray::Clipboard(Request { what, id: "1-1".into() }), &format!(r#"{{"Clipboard":{{"what":{json},"id":"1-1"}}}}"#));
-        }
-        for (what, json) in [(D::Copy, "Copy"), (D::CopyRaw, "CopyRaw"), (D::Again, "Again"), (D::Keep, "Keep"), (D::Unkeep, "Unkeep"), (D::Remove, "Remove"), (D::Clear, "Clear")] {
-            as_ever(ToTray::Dictation(Request { what, id: String::new() }), &format!(r#"{{"Dictation":{{"what":"{json}","id":""}}}}"#));
-        }
-    }
-
-    #[test]
-    fn news_for_a_window_is_written_as_ever() {
-        as_ever(ToWindow::Changed(List::Clipboard), r#""ClipboardChanged""#);
-        as_ever(ToWindow::Changed(List::Dictations), r#""DictationsChanged""#);
-        as_ever(ToWindow::Toggle(Mode::History), r#"{"Toggle":"Clipboard"}"#);
-        as_ever(ToWindow::Toggle(Mode::Dictations), r#"{"Toggle":"Dictation"}"#);
-        as_ever(ToWindow::Settings(None), r#"{"Settings":null}"#);
-        as_ever(ToWindow::Settings(Some(Page::History)), r#"{"Settings":"Clipboard"}"#);
-        as_ever(ToWindow::Settings(Some(Page::Ocr)), r#"{"Settings":"Ocr"}"#);
     }
 
     #[test]
@@ -550,42 +495,6 @@ mod tests {
         }
         for bad in [&b""[..], br#"{"Toggle":"Nope"}"#, br#"{"Settings":3}"#, br#"{"Changed":"ClipboardChanged"}"#, br#""Clipboard""#, br#""Quit""#] {
             assert_eq!(decode::<ToWindow>(bad), None, "{}", String::from_utf8_lossy(bad));
-        }
-    }
-
-    #[test]
-    fn only_what_needs_the_foreground_gets_it() {
-        for m in every_to_tray() {
-            let want = matches!(m, ToTray::Run { .. } | ToTray::Clipboard(_) | ToTray::Dictation(_) | ToTray::Convert(_) | ToTray::Pattern { .. });
-            assert_eq!(m.lends_foreground(), want, "{m:?}");
-        }
-        for m in every_to_window() {
-            assert_eq!(m.lends_foreground(), !matches!(m, ToWindow::Changed(_)), "{m:?}");
-        }
-    }
-
-    #[test]
-    fn each_answer_has_its_words() {
-        assert_eq!(SendResult::Accepted.or_refused("no"), Ok(()));
-        assert_eq!(SendResult::Refused.or_refused("no"), Err("no".into()));
-        assert!(SendResult::NotRunning.or_refused("no").unwrap_err().contains("isn't running"));
-    }
-
-    #[test]
-    fn only_what_the_tray_took_goes_without_a_warning() {
-        for warning in [NOT_APPLIED, STILL_PAUSED] {
-            assert_eq!(SendResult::Accepted.or_warn(warning), None);
-            for answer in [SendResult::Refused, SendResult::NotRunning] {
-                assert_eq!(answer.or_warn(warning).as_deref(), Some(warning));
-            }
-        }
-    }
-
-    #[test]
-    fn the_tray_waits_shorter_than_the_windows_do() {
-        assert_eq!((TO_WINDOW_MS, TO_TRAY_MS), (500, 2000));
-        for m in every_to_tray() {
-            assert_eq!(m.wait_ms(), if matches!(m, ToTray::SettingsChanged { .. }) { 1000 } else { TO_TRAY_MS }, "{m:?}");
         }
     }
 

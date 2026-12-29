@@ -5,7 +5,6 @@ use super::{exclusive, hotkeys, requests};
 use crate::base::messages::{self, ToTray, WM_CLIPBOARD_ASKED, WM_DICTATION, WM_LAUNCH_FAILED, WM_TASK};
 use crate::core::{held, registry};
 use crate::platform::wide;
-use crate::saved_texts::migration;
 use crate::{cleanup, clip, clipboard, dictation, log, settings, spotlight, tasks, toast, ui, update};
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -32,8 +31,6 @@ pub struct Start {
     pub background: bool,
     /// By the build that this one replaces.
     pub updated: bool,
-    /// What became of the saved items' move to their own list.
-    pub moved: migration::Outcome,
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -104,7 +101,7 @@ fn on_timer(hwnd: HWND, id: usize) -> bool {
             // Restarting would lose what's being said, or cut off a job: this
             // timer runs inside one while it waits (a screen capture, say).
             // So would a result nobody has copied yet.
-            if !exclusive::busy() && !dictation::session::busy() && !clipboard::importing() && !tasks::busy() && !held::any() {
+            if !exclusive::busy() && !dictation::session::busy() && !tasks::busy() && !held::any() {
                 update::check(hwnd);
             }
         }
@@ -141,9 +138,6 @@ pub fn run(start: Start) {
         // At sign-in; started by hand, Settings opens instead.
         toast::show("Drawer Available", toast::Kind::News);
     }
-    if let Some((text, kind)) = start.moved.notice() {
-        ui::notify(text, kind);
-    }
     if start.open_settings {
         ui::open_settings();
     }
@@ -156,9 +150,6 @@ pub fn run(start: Start) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    }
-    if !clipboard::finish_imports() {
-        log!("an import was cut off");
     }
     ui::remove_tray(hwnd); // a job that ended meanwhile may have put it back
     unsafe { DestroyWindow(hwnd) };

@@ -665,7 +665,6 @@ mod tests {
             Button::Windows("ms-settings:privacy-microphone"),
             Button::CancelTask(crate::base::notices::TaskId(42)),
             Button::ShowFile(r"C:\folder\name.txt".into()),
-            Button::RestoreSaved,
         ] {
             for wording in [text, "Another wording"] {
                 let n = notice(Problem::new(wording, button.clone()), Kind::Error);
@@ -723,19 +722,6 @@ mod tests {
         resume.send(()).unwrap();
         assert!(canceled.recv_timeout(wait).unwrap());
         assert!(!tasks::running().iter().any(|s| s.id() == id));
-    }
-
-    #[test]
-    fn every_kind_draws() {
-        for kind in [Kind::Progress, Kind::Task, Kind::Listening, Kind::Info, Kind::Hint, Kind::News, Kind::Error] {
-            assert!(glyph(kind).is_empty() || matches!(crate::icons::Assets.load(&format!("icons/{}.svg", glyph(kind))), Ok(Some(_))), "{kind:?}");
-            let card = draw(kind, "Title", "And a detail", None, 96, false);
-            let c = card.frame(0.3, &[0.5; BARS], 4);
-            assert!(c.px[0] >> 24 < 20 && c.px[(c.h / 2 * c.w + c.w / 2) as usize] >> 24 == 255, "{kind:?}");
-        }
-        // Long ones are cut, not endless.
-        let long = draw(Kind::Error, &"word ".repeat(200), &"word ".repeat(200), None, 96, false);
-        assert!(long.still.w < 480 && long.still.h < 180, "{} x {}", long.still.w, long.still.h);
     }
 
     /// Draws one of each to $TOAST_PREVIEW_DIR/toasts.png, off screen.

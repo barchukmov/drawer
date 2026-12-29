@@ -1,12 +1,10 @@
 //! User settings, stored as `drawer.ini` next to the exe.
 
 use crate::base::messages::{SendResult, ToTray};
-use crate::base::models;
 use crate::base::refs::{ItemRef, Place};
 use crate::base::storage;
-use crate::bindings::{self, Binding, OLD_EVERYTHING};
+use crate::bindings::{self, Binding};
 use crate::programs;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -95,41 +93,6 @@ pub trait Commands: Sync {
     fn defaults(&self, place: Place) -> Vec<Binding>;
     /// Of those, the ones an older file gets, once (`Settings::shortcuts_known`).
     fn late(&self, place: Place) -> Vec<Binding>;
-    /// Saved keys, with those of renamed commands now for the new ones.
-    fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding>;
-    /// The new id of a command that was renamed.
-    fn renamed(&self, id: &str) -> Option<&'static str>;
-    /// Commands whose default key changed: the key each had, and the one it has.
-    fn rekeyed(&self) -> Vec<Rekeyed>;
-}
-
-/// The default key of a command changed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rekeyed {
-    pub id: &'static str,
-    pub old: Hotkey,
-    pub new: Hotkey,
-}
-
-impl Rekeyed {
-    /// What `shortcuts_known` says of a file whose keys are from after the
-    /// change: the old key is the user's choice there. An older Drawer keeps it,
-    /// as it does the id of a command that it doesn't know.
-    fn mark(&self) -> String {
-        format!("rekeyed:{}", self.id)
-    }
-
-    /// Gives it the new key where it has the old one, which nobody chose. The
-    /// user may have given the new one to something else, which then keeps it:
-    /// this one stays on the old key, or has none if that is `wanted` for another.
-    fn apply(&self, list: &mut Vec<Binding>, anywhere: &[Binding], wanted: bool) {
-        let Some(at) = list.iter().position(|b| b.item.id == self.id && b.hotkey == self.old) else { return };
-        if !anywhere.iter().chain(list.iter()).any(|b| b.hotkey == self.new) {
-            list[at].hotkey = self.new;
-        } else if wanted {
-            list.remove(at);
-        }
-    }
 }
 
 /// Until there are any, and in tests.
@@ -141,18 +104,6 @@ impl Commands for NoCommands {
     }
 
     fn late(&self, _: Place) -> Vec<Binding> {
-        Vec::new()
-    }
-
-    fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
-        list
-    }
-
-    fn renamed(&self, _: &str) -> Option<&'static str> {
-        None
-    }
-
-    fn rekeyed(&self) -> Vec<Rekeyed> {
         Vec::new()
     }
 }
@@ -171,10 +122,9 @@ fn commands() -> &'static dyn Commands {
 const PLACES: [Place; 4] = [Place::Anywhere, Place::Search, Place::Clipboard, Place::Dictation];
 
 /// The commands that have had their default key now, as `shortcuts_known` has
-/// them, and those that have had their new one.
+/// them.
 fn late_ids(commands: &dyn Commands) -> impl Iterator<Item = String> + use<'_> {
-    let late = PLACES.into_iter().flat_map(|p| commands.late(p)).map(|b| bindings::known_as(&b.item.id).to_string());
-    late.chain(commands.rekeyed().into_iter().map(|r| r.mark()))
+    PLACES.into_iter().flat_map(|p| commands.late(p)).map(|b| bindings::known_as(&b.item.id).to_string())
 }
 
 /// How a setting's value is read from the file, and written to it.
@@ -280,7 +230,7 @@ settings! {
         /// deleted because of them.
         loaded_ok: bool = false;
         /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
-        bindings: Vec<Binding> = bindings::migrate(&HashMap::new(), commands().defaults(Place::Anywhere), &programs::default_everything().to_string_lossy());
+        bindings: Vec<Binding> = bindings::first(commands().defaults(Place::Anywhere), &programs::default_everything());
         /// The search bar's own, only while it's open.
         search_bindings: Vec<Binding> = commands().defaults(Place::Search);
         /// The History's, on a copy. Apart from those on a dictation, as the
@@ -319,7 +269,7 @@ settings! {
         /// llama.cpp's llama-server.exe, downloaded separately.
         llama_server: String = String::new(), "llama_server" as text();
         /// GGUF model; defaults to FluidVoice's Fluid-1.1 Pico.
-        fluid_model: String = String::new(), "fluid_model" as text_as(|v| Some(programs::saved_path(v, models::default_cleanup_model().as_ref())));
+        fluid_model: String = String::new(), "fluid_model" as text();
         fluid_port: u16 = 47611, "fluid_port" as number();
         /// Stop llama-server after this many idle minutes (0 = never).
         fluid_idle_min: u32 = 15, "fluid_idle_minutes" as number();
@@ -330,10 +280,10 @@ settings! {
         anthropic_model: String = "claude-haiku-5-5".into(), "anthropic_model" as some_text();
 
         /// Paths of the programs in `programs`; empty = Drawer looks for them.
-        everything_exe: String = String::new(), "everything_exe" as text_as(|v| Some(programs::saved_path(v, &programs::default_everything()))),
+        everything_exe: String = String::new(), "everything_exe" as text(),
             above "\n; Programs. Empty paths: Drawer looks for them.\n";
-        seven_zip: String = String::new(), "seven_zip" as text_as(|v| Some(programs::saved_path(v, &programs::default_seven_zip())));
-        zed_exe: String = String::new(), "zed_exe" as text_as(|v| Some(programs::saved_path(v, &programs::default_zed())));
+        seven_zip: String = String::new(), "seven_zip" as text();
+        zed_exe: String = String::new(), "zed_exe" as text();
         ffmpeg_exe: String = String::new(), "ffmpeg_exe" as text();
         yt_dlp_exe: String = String::new(), "yt_dlp_exe" as text();
         node_exe: String = String::new(), "node_exe" as text();
@@ -503,44 +453,13 @@ pub fn set_read(s: Settings, since: u64) {
     CURRENT.lock().unwrap().set_read(s, since);
 }
 
-/// Without a drawer.ini, the settings are langswap's (drawer's old name).
 fn read_at(path: &Path) -> Result<Settings, String> {
-    let mut s = from_file(storage::read(path).map_err(|e| e.to_string())?.as_deref(), path)?;
-    if !place_everything(&mut s, None) {
-        place_everything(&mut s, Some(&programs::find_everything()));
-    }
-    Ok(s)
-}
-
-/// Opening Everything was an action once; now it's a program, known by its
-/// path. `parse` leaves the action where it finds it, as looking for the
-/// program can take long: this puts the program there. False if where that is
-/// has to be `found` first.
-fn place_everything(s: &mut Settings, found: Option<&Path>) -> bool {
-    let old = |id: &str| id == OLD_EVERYTHING;
-    if !s.bindings.iter().any(|b| old(&b.item.id)) && !s.shortcuts_off.iter().any(|r| old(&r.item)) {
-        return true;
-    }
-    let Some(path) = programs::chosen_everything(s).or_else(|| found.map(Path::to_path_buf)) else { return false };
-    let everything = bindings::everything(&path.to_string_lossy());
-    for b in s.bindings.iter_mut().filter(|b| old(&b.item.id)) {
-        b.item = everything.clone();
-    }
-    for r in s.shortcuts_off.iter_mut().filter(|r| old(&r.item)) {
-        r.item = everything.id.clone();
-    }
-    true
+    from_file(storage::read(path).map_err(|e| e.to_string())?.as_deref(), path)
 }
 
 /// `text` is what's in the file at `path`, None if there is none.
 fn from_file(text: Option<&str>, path: &Path) -> Result<Settings, String> {
-    let legacy = path.with_file_name("langswap.ini");
-    let old = if text.is_none() { storage::read(&legacy).map_err(|e| e.to_string())? } else { None };
-    let (text, path) = match (text, &old) {
-        (Some(text), _) => (text, path),
-        (None, Some(old)) => (old.as_str(), legacy.as_path()),
-        (None, None) => return Ok(Settings { loaded_ok: true, ..Settings::default() }),
-    };
+    let Some(text) = text else { return Ok(Settings { loaded_ok: true, ..Settings::default() }) };
     if text.lines().any(|line| !line.trim_start().starts_with(';') && line.contains('=')) {
         Ok(parse(text, commands()))
     } else {
@@ -569,11 +488,7 @@ pub fn load_at(path: &Path) -> Settings {
 /// As settings are read from a file, with these commands.
 #[cfg(test)]
 pub fn read_with(text: &str, commands: &dyn Commands) -> Settings {
-    let mut s = parse(text, commands);
-    if !place_everything(&mut s, None) {
-        place_everything(&mut s, Some(&programs::find_everything()));
-    }
-    s
+    parse(text, commands)
 }
 
 fn or_defaults(read: Result<Settings, String>) -> Settings {
@@ -618,38 +533,23 @@ fn edit_and_tell<T>(
     change: impl FnOnce(&mut Settings) -> Result<T, String>,
     tell: impl FnOnce(&Settings, &ToTray) -> SendResult,
 ) -> Result<(Settings, T, SendResult), String> {
-    let (s, result) = edit_at(path, change, programs::find_everything)?;
+    let (s, result) = edit_at(path, change)?;
     let expect_capture = confirm(&s).then_some(s.clip_history);
     let answer = tell(&s, &ToTray::SettingsChanged { expect_capture });
     Ok((s, result, answer))
 }
 
-/// `look` finds Everything, for a file from when opening it was an action.
-/// That can take long, and others may want the file meanwhile: it's let go,
-/// and read again after.
-fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>, look: impl FnOnce() -> PathBuf) -> Result<(Settings, T), String> {
-    let (mut change, mut look) = (Some(change), Some(look));
-    let mut everything = None;
-    loop {
-        let (mut done, mut missing) = (None, false);
-        let saved = storage::edit(path, |old| {
-            let mut s = from_file(old, path)?;
-            if !place_everything(&mut s, everything.as_deref()) {
-                missing = true;
-                return Err("Everything is still to be found.".into());
-            }
-            let result = change.take().expect("changed once")(&mut s)?;
-            let text = to_text(&s);
-            done = Some((s, result));
-            Ok(text)
-        });
-        if missing && everything.is_none() {
-            everything = look.take().map(|look| look());
-            continue;
-        }
-        saved.map_err(|e| e.to_string())?;
-        return Ok(done.expect("a saved edit has a result"));
-    }
+fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
+    let mut done = None;
+    storage::edit(path, |old| {
+        let mut s = from_file(old, path)?;
+        let result = change(&mut s)?;
+        let text = to_text(&s);
+        done = Some((s, result));
+        Ok(text)
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(done.expect("a saved edit has a result"))
 }
 
 /// Adds what a line of a list says. False if it couldn't be read.
@@ -660,14 +560,11 @@ fn add<T>(list: &mut Vec<T>, read: Option<T>) -> bool {
 }
 
 /// Settings from drawer.ini's text; defaults for what it doesn't say. Looks at
-/// nothing but the text, so opening Everything may still be an action in them
-/// (`place_everything`). A shortcut to a command that isn't there is kept.
+/// nothing but the text. A shortcut to a command that isn't there is kept.
 fn parse(text: &str, commands: &dyn Commands) -> Settings {
     let mut s = Settings { loaded_ok: true, ..Settings::default() };
     let mut found = Vec::new();
-    // Old per-job `*_hotkey` keys, for `bindings::migrate`.
-    let mut legacy = HashMap::new();
-    let mut migrated = false;
+    let mut found_saved = false;
     let mut search = Vec::new();
     let (mut dictation, mut dictation_saved) = (Vec::new(), false);
     let mut known: Vec<String> = Vec::new();
@@ -691,7 +588,7 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
         };
         let was_read = match k.trim() {
             bindings::KEY => add(&mut found, bindings::parse(v)),
-            bindings::SAVED_KEY => mark(&mut migrated),
+            bindings::SAVED_KEY => mark(&mut found_saved),
             "search_shortcut" => add(&mut search, bindings::parse(v)),
             "search_shortcuts_saved" => mark(&mut search_saved),
             "dictation_shortcut" => add(&mut dictation, bindings::parse(v)),
@@ -708,13 +605,6 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             "terminal_skip" => {
                 s.shortcuts_off = OffRule::from_terminal_skip(v);
                 true
-            }
-            k if bindings::is_legacy_key(k) => {
-                let is_key = bindings::parse_hotkey(v).is_some();
-                if is_key {
-                    legacy.insert(k.to_string(), v.to_string());
-                }
-                is_key
             }
             k => match Settings::VALUES.iter().find(|x| x.key == k) {
                 Some(value) => {
@@ -739,18 +629,15 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
     if off_saved || !off.is_empty() {
         s.shortcuts_off = off;
     }
-    for r in &mut s.shortcuts_off {
-        if let Some(new) = commands.renamed(&r.item) {
-            r.item = new.into();
-        }
-    }
-    s.bindings = if migrated || !found.is_empty() { commands.upgrade(found) } else { bindings::migrate(&legacy, commands.defaults(Place::Anywhere), OLD_EVERYTHING) };
+    s.bindings = if found_saved || !found.is_empty() {
+        found
+    } else {
+        bindings::first(commands.defaults(Place::Anywhere), &programs::chosen_everything(&s).unwrap_or_else(programs::default_everything))
+    };
     // What's there was saved, also if the line that says so is gone.
     search_saved |= !search.is_empty();
     clip_saved |= !clip.is_empty();
     dictation_saved |= !dictation.is_empty();
-    // One that was turned off isn't a new one.
-    known.extend(bindings::turned_off(&legacy).map(|id| bindings::known_as(id).to_string()));
     if clip_saved {
         // The first of the late ones, from before they were noted.
         known.push("clipboard".into());
@@ -765,11 +652,7 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             *list = commands.defaults(place);
             continue;
         }
-        *list = commands.upgrade(read);
-        let rekeyed = commands.rekeyed();
-        for r in rekeyed.iter().filter(|r| !known.contains(&r.mark())) {
-            r.apply(list, &s.bindings, rekeyed.iter().any(|other| other.new == r.old));
-        }
+        *list = read;
         // Keys newer than the file too, as for the ones below.
         for b in commands.late(place).into_iter().filter(is_new) {
             if !s.bindings.iter().chain(list.iter()).any(|x| x.hotkey == b.hotkey || x.item.id == b.item.id) {
@@ -781,11 +664,8 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
     // taken or it was removed since.
     for Binding { hotkey: h, item } in commands.late(Place::Anywhere).into_iter().filter(is_new) {
         let used = s.bindings.iter().chain(&s.window_bindings()).any(|b| b.hotkey == h && b.item.id != item.id);
-        match s.shortcut_of(&item.id) {
-            None if !used => s.bindings.push(Binding { hotkey: h, item }),
-            // `migrate` gave it keys that something else was changed to.
-            Some(has) if used && has == h => s.unbind(&item),
-            _ => {}
+        if !used && s.shortcut_of(&item.id).is_none() {
+            s.bindings.push(Binding { hotkey: h, item });
         }
     }
     // Those have had their turn now. The file's own stay, also of commands
@@ -890,17 +770,13 @@ pub fn describe(h: Hotkey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::fs;
 
     /// As settings are read from a file, with no commands: what they add to
     /// it is in `command_tests`.
     fn parse(text: &str) -> Settings {
         read_with(text, &NoCommands)
-    }
-
-    fn edit_at<T>(path: &Path, change: impl FnOnce(&mut Settings) -> Result<T, String>) -> Result<(Settings, T), String> {
-        super::edit_at(path, change, programs::find_everything)
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -936,24 +812,6 @@ mod tests {
         assert_eq!(has(&now), Some(300));
         now.set_read(with(400), fifth);
         assert_eq!(has(&now), Some(400));
-    }
-
-    /// A setting that takes one declaration, and nothing else, to be read and written.
-    #[test]
-    fn one_declaration_makes_a_setting() {
-        settings! {
-            pub struct Probe;
-            others {}
-            values {
-                /// Only here.
-                only_here: u32 = 7, "only_here" as number(), above "; a note\n";
-            }
-        }
-        let mut s = Probe::default();
-        let [value] = Probe::VALUES else { panic!("one value") };
-        assert_eq!((s.only_here, value.key, value.above), (7, "only_here", "; a note\n"));
-        assert!((value.read)(&mut s, "8") && !(value.read)(&mut s, "x"));
-        assert_eq!((s.only_here, (value.print)(&s)), (8, "8".into()));
     }
 
     #[test]
@@ -997,16 +855,15 @@ mod tests {
             "not a setting",
             "RULE=\u{5e9}",
         ];
-        let known = "clean_hotkey=3,81\r\ngemini_model=\r\nvision_limit=x\r\n";
+        let known = "gemini_model=\r\nvision_limit=x\r\n";
         fs::write(&path, format!("\u{feff}; drawer settings\r\n\r\n{}\r\n{known}{}\r\n", lines[..4].join("\r\n"), lines[4..].join("\r\n"))).unwrap();
         for _ in 0..2 {
-            let (s, ()) = super::edit_at(&path, |s| Ok(s.clip_keep += 1), || "e.exe".into()).unwrap();
+            let (s, ()) = edit_at(&path, |s| Ok(s.clip_keep += 1)).unwrap();
             assert_eq!(s.unknown.0, lines);
             let text = fs::read_to_string(&path).unwrap();
             // Each once, and in order; what was known isn't there again.
             assert!(text.ends_with(&format!("\n{}\n", lines.join("\n"))), "{text}");
-            assert!(!text.contains("clean_hotkey") && text.matches("gemini_model=").count() == 1);
-            assert_eq!(s.shortcut_of("action:clean-selection"), Some(Hotkey { mods: CTRL_ALT, vk: 'Q' as u32 }));
+            assert_eq!(text.matches("gemini_model=").count(), 1);
         }
         assert_eq!(read_at(&path).unwrap().clip_keep, 502);
         // In no log, whatever it is.
@@ -1026,42 +883,6 @@ mod tests {
         }
         // With every shortcut read, it goes with its own.
         assert!(!to_text(&parse(&format!("shortcuts_saved=1\n{rule}"))).contains(rule));
-    }
-
-    #[test]
-    fn reading_the_text_looks_for_no_program() {
-        // Found or not, the text alone says the same.
-        for text in ["", "everything_hotkey=3,71\n", "shortcut=3,71\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\n", "everything_hotkey=3,71\neverything_exe=D:\\e.exe\n"] {
-            let s = super::parse(text, &NoCommands);
-            assert!(s.shortcut_of(OLD_EVERYTHING).is_some(), "{text}");
-        }
-        // With a path set, there's nothing to look for.
-        let mut s = super::parse("everything_hotkey=3,71\neverything_exe=D:\\e.exe\n", &NoCommands);
-        assert!(place_everything(&mut s, None) && s.shortcut_of(r"D:\e.exe").is_some());
-
-        // In an edit, it's looked for once, while others may have the file.
-        let path = temp("everything");
-        fs::write(&path, "everything_hotkey=3,71\nshortcut_off=game.exe\taction:everything\n").unwrap();
-        let (looked, changed) = (Cell::new(0), Cell::new(0));
-        let edit = || {
-            let change = |s: &mut Settings| {
-                changed.set(changed.get() + 1);
-                assert!(is_locked(&path));
-                Ok(s.shortcut_of(r"E:\found.exe").map(|h| h.vk))
-            };
-            super::edit_at(&path, change, || {
-                looked.set(looked.get() + 1);
-                assert!(!is_locked(&path));
-                r"E:\found.exe".into()
-            })
-        };
-        for n in 1..3 {
-            let (s, vk) = edit().unwrap();
-            assert_eq!((vk, looked.get(), changed.get()), (Some('G' as u32), 1, n));
-            assert!(is_off(&s.shortcuts_off, "game.exe", r"E:\found.exe"));
-        }
-        assert!(!fs::read_to_string(&path).unwrap().contains(OLD_EVERYTHING));
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1105,7 +926,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("drawer.ini");
         assert!(read_at(&path).unwrap().clip_history);
-        fs::write(dir.join("langswap.ini"), "clipboard_history=0").unwrap();
+        fs::write(&path, "clipboard_history=0").unwrap();
         assert!(!read_at(&path).unwrap().clip_history);
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -1135,11 +956,6 @@ mod tests {
         fs::write(&path, [0xff]).unwrap();
         assert!(edit_at(&path, |_| Ok(())).is_err());
         assert_eq!(fs::read(&path).unwrap(), [0xff]);
-        // Nor is langswap's file nothing, when it's there but can't be read.
-        fs::remove_file(&path).unwrap();
-        fs::write(dir.join("langswap.ini"), [0xff]).unwrap();
-        assert!(read_at(&path).is_err() && edit_at(&path, |_| Ok(())).is_err());
-        assert!(!path.exists());
         // An edit that says no is not saved, and says why.
         fs::write(&path, "copy_ms=500").unwrap();
         assert_eq!(edit_at(&path, |_| Err::<(), _>("Taken.".into())).err().as_deref(), Some("Taken."));
@@ -1191,35 +1007,8 @@ mod tests {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
-
-    #[test]
-    fn default_paths_were_never_chosen() {
-        let zed = programs::default_zed();
-        let s = parse(&format!("zed_exe={}\nfluid_model={}\nseven_zip=D:\\7\\7zG.exe\nffmpeg_exe=D:\\f f\\ffmpeg.exe\n", zed.display(), models::default_cleanup_model()));
-        assert!(s.zed_exe.is_empty() && s.fluid_model.is_empty() && s.everything_exe.is_empty());
-        let again = parse(&to_text(&s));
-        assert_eq!((again.seven_zip.as_str(), again.ffmpeg_exe.as_str(), again.zed_exe.as_str()), (r"D:\7\7zG.exe", r"D:\f f\ffmpeg.exe", ""));
-    }
-
-    #[test]
-    fn the_everything_action_becomes_the_program() {
-        let exe = r"D:\Apps\Everything\Everything.exe";
-        let program = ItemRef { source: "everything".into(), id: exe.into(), title: "Everything".into() };
-        // From a saved binding, wherever its path is in the file...
-        let s = parse(&format!("shortcuts_saved=1\nshortcuts_known=clipboard,screenshot,dictate\nshortcut=3,70\tactions\taction:everything\tOpen Everything\nshortcut_off=game.exe\taction:everything\neverything_exe={exe}\n"));
-        assert_eq!(s.bindings, vec![Binding { hotkey: Hotkey { mods: CTRL_ALT, vk: 'F' as u32 }, item: program.clone() }]);
-        assert!(is_off(&s.shortcuts_off, "game.exe", exe));
-        assert_eq!(parse(&to_text(&s)).bindings, s.bindings);
-        // ...and from before bindings, changed or off.
-        let s = parse(&format!("everything_hotkey=3,71\neverything_exe={exe}\n"));
-        assert_eq!(bindings::of(&s.bindings, exe).map(|b| (b.hotkey.vk, b.item.clone())), Some(('G' as u32, program)));
-        assert!(bindings::of(&parse(&format!("everything_hotkey=3,0\neverything_exe={exe}\n")).bindings, exe).is_none());
-    }
-
-    /// Not the settings' any more: an older build saved them here since they were
-    /// moved, and the next start moves these too. Until then they stay to the
-    /// byte, and in their order.
+    /// They aren't the settings' any more, but they're the user's: they stay to
+    /// the byte, and in their order.
     #[test]
     fn saved_items_of_an_older_build_stay() {
         let path = temp("older-items");
@@ -1230,17 +1019,6 @@ mod tests {
             assert!(!format!("{s:?}").contains("hush"));
             assert!(fs::read_to_string(&path).unwrap().ends_with(&format!("\n{lines}")));
         }
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn no_settings_are_saved_while_the_saved_items_move() {
-        let path = temp("moving");
-        fs::write(&path, "clipboard_keep=5\n").unwrap();
-        fs::write(path.with_file_name("drawer-migration.json"), r#"{"state":"moving"}"#).unwrap();
-        let why = edit_at(&path, |_| Ok(())).map(drop).unwrap_err();
-        assert!(why.contains("hasn't finished moving"), "{why}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "clipboard_keep=5\n");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

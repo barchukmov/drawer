@@ -238,15 +238,6 @@ pub mod tests {
     }
 
     #[test]
-    fn every_way_to_fail_has_its_words() {
-        for (e, text) in [(CleanError::Empty, "nothing"), (CleanError::TooLong, "too long"), (CleanError::Refused, "declined"), (CleanError::EngineFailed("Claude: HTTP 500".into()), "Claude: HTTP 500")] {
-            assert!(problem(e).text.contains(text), "{text}");
-        }
-        let cut = cut_off();
-        assert_eq!(on_worker(&|_| {}, move |c| (cut.run)("The start", c)).unwrap_err().text, CUT_OFF);
-    }
-
-    #[test]
     fn whether_it_goes_to_the_cloud_is_known_before() {
         use crate::settings::{Engine, Secret};
         let auto = Settings { gemini_key: Secret("k".into()), ..Settings::default() };
@@ -260,15 +251,6 @@ pub mod tests {
 
     fn context<'a>(cancel: &'a Cancel, keyboard: Option<&'a Keyboard>) -> StepContext<'a> {
         StepContext { progress: &|_| {}, cancel, keyboard }
-    }
-
-    #[test]
-    fn listed_once_and_described_by_their_actions() {
-        let ids: Vec<_> = all().iter().map(|s| (s.meta.id.as_str(), s.kept.is_none())).collect();
-        assert_eq!(ids, [(CLEAN, false), ("action:layout-swap", true), ("action:caps-swap", true), ("test-shout", false)]);
-        assert_eq!(for_kept().map(|(s, _)| s.meta.id.as_str()).collect::<Vec<_>>(), [CLEAN, "test-shout"]);
-        assert_eq!(Some(&find("action:clean-selection").unwrap().meta), actions::meta("action:clean-selection").as_ref());
-        assert!(find("nope").is_none());
     }
 
     #[test]

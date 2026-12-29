@@ -158,6 +158,8 @@ pub fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
             return;
         }
     };
+    // By its id: what else is opened may name a file.
+    log!("shortcut {id} pressed ({})", command.as_ref().map_or("an item", |c| c.meta.id.as_str()));
     let how = command.as_ref().map_or(How::Launch, |c| c.how); // anything else is opened
     let mut target = fg;
     if let Some(before) = exclusive::waiting_for_user() {

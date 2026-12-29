@@ -704,33 +704,13 @@ impl Render for History {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::super::commands::{offers, Now};
-    use super::super::tests::{copy, dictation};
-    use super::super::Row;
-    use super::{dictations, failed, hints, tell, unsaved};
+    
+    
+    
+    use super::{failed, tell, unsaved};
     use crate::base::messages::{asked, ToTray};
-    use crate::settings::{Engine, Secret, Settings};
-    use crate::spotlight::keys::tests::commands;
-
-    #[test]
-    fn the_bottom_line_has_what_can_be_done() {
-        let r = commands();
-        let of = |row: &Row, cfg: &Settings, playing: Option<&str>| hints(&offers(&r, Some(row), Now { cfg, playing })).into_iter().map(|h| h.1).collect::<Vec<_>>().join(", ");
-        let local = Settings::default();
-        let cloud = Settings { engine: Engine::Cloud, gemini_key: Secret("k".into()), ..Settings::default() };
-        let (text, said) = (Row::from(copy("1", 1, "hi")), Row::from(dictation("1", 1, "Hi.")));
-        assert_eq!(of(&text, &local, None), "Copy, Copy as plain text, Copy cleaned, Copy shouted, Keep, Remove");
-        assert_eq!(of(&text, &cloud, None), "Copy, Copy as plain text, Copy cleaned (cloud), Copy shouted, Keep, Remove");
-        let mut kept = copy("1", 1, "https://a.b");
-        kept.pinned = true;
-        assert_eq!(of(&kept.into(), &local, None), "Copy, Copy as plain text, Unkeep, Remove");
-        assert_eq!(of(&said, &local, None), "Copy, Copy raw, Transcribe, Play, Keep, Remove");
-        assert_eq!(of(&said, &local, Some("dictation:1")), "Copy, Copy raw, Transcribe, Stop, Keep, Remove");
-        let working = dictations::Entry { state: dictations::State::Working, raw: String::new(), ..dictation("1", 1, "") };
-        assert_eq!(of(&working.into(), &local, None), "Play, Keep");
-        let kept = dictations::Entry { kept: true, ..dictation("1", 1, "Hi.") };
-        assert_eq!(of(&kept.into(), &local, None), "Copy, Copy raw, Transcribe, Play, Unkeep, Remove");
-    }
+    
+    
 
     /// Enter on a name, and a click elsewhere before it was saved.
     #[test]

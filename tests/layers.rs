@@ -53,10 +53,10 @@ const LAYERS: &[(Layer, &str)] = &[
     // A new source needs no line here.
     (Search, "search::** spotlight::sources::** spotlight::bias spotlight::documents spotlight::fuzzy"),
     (Search, "spotlight::history spotlight::links spotlight::names spotlight::recent"),
-    (Collections, "collections::** saved_texts saved_texts::legacy saved_texts::migration::** saved_texts::store"),
+    (Collections, "collections::** saved_texts saved_texts::store"),
     (Collections, "clipboard::store clipboard::hash dictation::store dictation::wav"),
     (Features, "features::** calibrate cleanup convert converting media ocr patterns pdf snip tools update youtube zoom"),
-    (Features, "clipboard clipboard::copyq clipboard::imports dictation dictation::engine dictation::session"),
+    (Features, "clipboard dictation dictation::engine dictation::session"),
     // The lists of text steps and of sources: they name the features' own.
     (Features, "core::steps spotlight::sources spotlight::sources::patterns"),
     // `command_tests` tests the commands with the files that name them.

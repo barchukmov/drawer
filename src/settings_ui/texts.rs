@@ -4,7 +4,6 @@
 
 use super::rows::{chips, row, tool};
 use super::search::{lists, name_input, problem_row, remove_nick, Typing};
-use crate::base::gate;
 use crate::clipboard::{capture, store::Copied};
 use crate::core::content::{Body, Content};
 use crate::features::saved::{self, Asked, Listed, Row, Stands};
@@ -42,7 +41,7 @@ struct Shown {
     turn: u64,
     /// Why they can't be read. What's in `now` is from before.
     unread: Option<String>,
-    /// Whether that's all of them: they were read, and are moved.
+    /// Whether that's all of them: false until they're read.
     known: bool,
     /// Why a change wasn't made. With the row, if it's one that has to be made
     /// again there: that stays until it is. What's typed and not saved is in
@@ -74,7 +73,7 @@ pub(super) fn problems(cx: &App) -> Vec<String> {
     s.unread.iter().cloned().chain(s.unmade.iter().map(|(_, e)| format!("Change not saved. {e}"))).chain(saved::unsaved()).collect()
 }
 
-/// The items to show, which may be of an older build while they can't be moved.
+/// The items to show.
 pub(super) fn now(cx: &App) -> &Now {
     &shown(cx).now
 }
@@ -86,20 +85,19 @@ pub(super) fn known(cx: &App) -> Option<&Now> {
     (s.known && s.unread.is_none()).then_some(&s.now)
 }
 
-/// Reads them again: another start of Drawer may have moved them by now. Then
-/// what couldn't be saved may work too.
+/// Reads them again. What couldn't be saved may work by now, too.
 pub(super) fn load(cx: &mut App) {
     again(cx);
-    let look = cx.background_spawn(async { (saved::look(), gate::closed().is_none()) });
+    let look = cx.background_spawn(async { saved::look() });
     cx.spawn(async move |cx| {
-        let ((now, turn), known) = look.await;
+        let (now, turn) = look.await;
         cx.update(|cx| {
             if !cx.has_global::<Shown>() || shown(cx).turn > turn {
                 return; // closed, or changed since
             }
             let s = cx.global_mut::<Shown>();
             match now {
-                Ok(now) => (s.now, s.turn, s.unread, s.known) = (now, turn, None, known),
+                Ok(now) => (s.now, s.turn, s.unread, s.known) = (now, turn, None, true),
                 Err(e) => s.unread = Some(e),
             }
             super::retitle(cx);
@@ -125,7 +123,7 @@ fn heard(key: Option<u64>, listed: Option<Listed>, problem: Option<String>, cx: 
         s.unmade.retain(|(of, _)| of.is_some() && *of != key);
         s.unmade.extend(problem.map(|e| (key, e)));
         if let Some(new) = listed.filter(|l| l.turn > s.turn) {
-            (s.now, s.turn, s.unread, s.known) = (Now::listed(new.items), new.turn, None, true);
+            (s.now, s.turn, s.unread, s.known) = (Now { items: new.items }, new.turn, None, true);
         }
         super::retitle(cx);
     }
