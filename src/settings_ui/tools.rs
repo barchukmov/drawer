@@ -21,6 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// What `looked` looks at.
+const LEARNED: &str = "Learned for each app";
 const ADMIN: &str = "admin";
 const STARTUP: &str = "startup";
 
@@ -120,9 +121,22 @@ pub fn dictation() -> SettingPage {
 
 pub fn language() -> SettingPage {
     SettingPage::new("Keyboard layout").icon(icon("languages")).group(layouts()).groups([SettingGroup::new().title("Copy and paste timing").items([
+        note("What it begins with. Fixing a text in the wrong language shortens these for each app while the text lands, and lengthens them once it doesn't."),
         number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),
         number_field("Longest wait before pasting (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
         number_field("Wait after pasting (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
+        SettingItem::render(|_, _, cx| {
+            let text = looked(LEARNED, crate::core::timing::says, cx).unwrap_or_default();
+            v_flex().w_full().gap_1().child(div().text_sm().child(LEARNED)).child(div().w_full().text_sm().text_color(cx.theme().muted_foreground).child(text))
+        })
+        .keywords([LEARNED]),
+        SettingItem::render(|_, _, _| {
+            button_row(Button::new("forget-timings").outline().label("Forget what was learned").on_click(|_, _, cx| {
+                crate::core::timing::forget();
+                look_again(LEARNED, cx);
+            }))
+        })
+        .keywords(["Forget what was learned"]),
         // The tray runs it against the app that gets focus next.
         SettingItem::render(|_, _, _| {
             button_row(Button::new("calibrate").outline().label("Calibrate timings…").on_click(|_, window, _| ask_and_close(&ToTray::Calibrate { interactive: true }, window)))

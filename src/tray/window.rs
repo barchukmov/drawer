@@ -1,9 +1,9 @@
 //! The tray's window: hidden, it owns the clipboard, gets the shortcuts and the
 //! requests, and anchors the tray icon. It only passes on what it's told.
 
-use super::{exclusive, hotkeys, requests};
-use crate::base::messages::{self, ToTray, WM_CLIPBOARD_ASKED, WM_DICTATION, WM_LAUNCH_FAILED, WM_TASK};
-use crate::core::{held, registry};
+use super::{hotkeys, requests};
+use crate::base::messages::{self, ToTray, WM_CLIPBOARD_ASKED, WM_DICTATION, WM_LAUNCH_FAILED, WM_TASK, WM_TURN, WM_WORK};
+use crate::core::{desk, held, registry, work};
 use crate::platform::wide;
 use crate::{cleanup, clip, clipboard, dictation, log, settings, spotlight, tasks, toast, ui, update};
 use std::cell::Cell;
@@ -42,10 +42,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COPYDATA if QUITTING.get() => return (messages::received(lp) == Some(ToTray::Quit)) as LRESULT,
         _ if QUITTING.get() => return DefWindowProcW(hwnd, msg, wp, lp),
         WM_HOTKEY if dictation::session::is_escape(wp as i32) => {
-            if exclusive::waiting_for_user().is_some() {
-                exclusive::cancel_wait(); // the snip is up, and is what it's meant for
+            if desk::waiting_for_user().is_some() {
+                desk::cancel_wait(); // the snip is up, and is what it's meant for
             } else {
-                dictation::session::on_escape(hwnd, exclusive::busy());
+                dictation::session::on_escape(hwnd, desk::busy());
             }
         }
         WM_HOTKEY => hotkeys::on_hotkey(hwnd, wp as i32, lp),
@@ -54,6 +54,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLIPBOARD_ASKED => requests::on_clipboard(hwnd),
         WM_DICTATION => requests::on_dictation(hwnd),
         requests::WM_HELD => requests::on_held(hwnd),
+        WM_TURN => requests::on_turn_over(hwnd),
+        WM_WORK => requests::on_work(hwnd),
         WM_TASK => requests::on_task_news(hwnd),
         WM_LAUNCH_FAILED => requests::on_launch_failed(hwnd),
         WM_TIMER if on_timer(hwnd, wp) => {}
@@ -73,8 +75,8 @@ fn quit(hwnd: HWND) {
     }
     messages::mark_quitting(hwnd);
     clipboard::stop();
-    if exclusive::waiting_for_user().is_some() {
-        exclusive::cancel_wait();
+    if desk::waiting_for_user().is_some() {
+        desk::cancel_wait();
     }
     hotkeys::quit(hwnd);
     dictation::session::quit(hwnd);
@@ -93,7 +95,7 @@ fn on_timer(hwnd: HWND, id: usize) -> bool {
             requests::on_held(hwnd);
         }
         hotkeys::TIMER_RECORDING => hotkeys::on_recording_timer(hwnd),
-        dictation::session::TIMER_HOLD | dictation::session::TIMER_STATUS => dictation::session::on_timer(hwnd, id, exclusive::busy()),
+        dictation::session::TIMER_HOLD | dictation::session::TIMER_STATUS => dictation::session::on_timer(hwnd, id, desk::busy()),
         TIMER_UPDATE => {
             if tasks::has_news() {
                 requests::on_task_news(hwnd); // its message got lost
@@ -101,7 +103,7 @@ fn on_timer(hwnd: HWND, id: usize) -> bool {
             // Restarting would lose what's being said, or cut off a job: this
             // timer runs inside one while it waits (a screen capture, say).
             // So would a result nobody has copied yet.
-            if !exclusive::busy() && !dictation::session::busy() && !tasks::busy() && !held::any() {
+            if !desk::busy() && !work::busy() && !dictation::session::busy() && !tasks::busy() && !held::any() {
                 update::check(hwnd);
             }
         }

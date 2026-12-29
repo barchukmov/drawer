@@ -120,7 +120,7 @@ impl Job {
 
     fn spawn_with(&self, command: &mut Command, canceled: &dyn Fn() -> bool, spawned: impl FnOnce(&Child), resume: impl FnOnce(HANDLE) -> i32) -> Result<Child, HelperError> {
         check_cancel(canceled)?;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let pending = Pending(Some(command.spawn()?));
         let child = pending.0.as_ref().unwrap();
         spawned(child);

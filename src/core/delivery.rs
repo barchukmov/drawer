@@ -11,7 +11,7 @@
 //! | Only to copy | Copied | Held |
 //!
 //! On the tray's thread, in a job that has the clipboard and the keyboard to
-//! itself (`exclusive` in main).
+//! itself (`core::desk`).
 
 use super::content::{Body, Content, Origin};
 use super::formats::Formats;
@@ -28,7 +28,7 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
 
 /// Max wait for Ctrl+V to read our text; only reached if the paste never happens.
-const PASTE_TIMEOUT_MS: u64 = if cfg!(test) { 30 } else { 1000 };
+const PASTE_TIMEOUT_MS: u64 = if cfg!(test) { 30 } else { 2500 };
 /// Max wait for the user to let go of the keys.
 const RELEASE_MS: u64 = if cfg!(test) { 10 } else { 3000 };
 
@@ -111,7 +111,7 @@ pub enum Why {
 }
 
 impl Why {
-    fn says(self) -> &'static str {
+    pub fn says(self) -> &'static str {
         match self {
             Why::CopyRequested => "",
             Why::FocusMoved => "You switched to another window",
@@ -171,7 +171,8 @@ pub fn deliver(hwnd: HWND, r: Request) -> Outcome {
     deliver_with(hwnd, r, &settings::get())
 }
 
-fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
+/// [`deliver`] with the waits of these settings.
+pub fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
     let formats = match formats(&r.content) {
         Ok(f) => f,
         Err(e) => return Outcome::Failed(e.into()),

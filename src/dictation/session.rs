@@ -17,7 +17,7 @@ use crate::collections::{self, Policy as _, Refusal};
 use crate::core::commands::Ctx;
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, Target, To, Why};
-use crate::core::steps;
+use crate::core::{steps, work};
 use crate::core::text::{Cancel, Change, Stage, StepContext, TextStep};
 use crate::platform::window::process_name;
 use crate::settings::{self, Settings};
@@ -312,12 +312,13 @@ pub fn on_timer(hwnd: HWND, id: usize, busy: bool) {
     }
 }
 
-/// What there is to say while recording or working.
+/// What there is to say while recording or working, here or on something else
+/// (`core::work`).
 fn status() -> Option<String> {
     if LIVE.with_borrow(Option::is_some) {
         return Some("Listening…".into());
     }
-    (IN_WORK.get() > 0).then(|| STEP.get().to_string())
+    (IN_WORK.get() > 0).then(|| STEP.get()).or(work::says()).map(String::from)
 }
 
 fn show_status() {
@@ -386,12 +387,22 @@ pub fn on_events(hwnd: HWND, busy: bool) -> bool {
     !held && OUT.with_borrow(|o| !o.is_empty())
 }
 
-/// Another job is done with the clipboard, the keyboard and the toast.
-pub fn job_ended(hwnd: HWND) {
+/// A turn at the clipboard and the keyboard is over: a text that waited for it
+/// goes out, and what's still going on shows again.
+pub fn turn_over(hwnd: HWND) {
     if OUT.with_borrow(|o| !o.is_empty()) {
         wake(hwnd);
     }
-    interrupted(hwnd, false);
+    settle(hwnd, false);
+}
+
+/// Some work is further on, or done.
+pub fn work_news(hwnd: HWND, busy: bool, done: bool) {
+    if done {
+        settle(hwnd, busy);
+    } else if !busy && LIVE.with_borrow(Option::is_none) {
+        show_status();
+    }
 }
 
 /// Something that isn't about dictating was told: that we're listening, or
@@ -417,7 +428,7 @@ pub(crate) fn pretend_to_listen() {
     show_status();
 }
 
-/// Pastes and copies what's ready. An exclusive job (`tray::exclusive`).
+/// Pastes and copies what's ready. In a turn of its own (`core::desk`).
 pub fn deliver(hwnd: HWND) {
     while let Some(out) = OUT.with_borrow_mut(VecDeque::pop_front) {
         let said = match out {

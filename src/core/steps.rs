@@ -17,10 +17,8 @@ use crate::base::redact;
 use crate::cleanup;
 use crate::features::layout;
 use crate::log;
-use crate::platform::wait::pump_until;
 use crate::settings::Hotkey;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, VK_E};
@@ -91,28 +89,10 @@ pub fn register(to: &Registry, list: &str) {
     }
 }
 
-/// Runs `f`, which does a step, on a worker, and waits while servicing
-/// messages. What it says of its progress goes to `say`, here.
-pub fn on_worker<T: Send + 'static>(say: &dyn Fn(Stage), f: impl FnOnce(&StepContext<'_>) -> Result<T, Problem> + Send + 'static) -> Result<T, Problem> {
-    let (stage, stages) = channel();
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let progress = |s| {
-            let _ = stage.send(s);
-        };
-        let _ = tx.send(f(&StepContext { progress: &progress, cancel: &Cancel::default(), keyboard: None }));
-    });
-    let mut result = None;
-    pump_until(u64::MAX / 4, || {
-        let done = rx.try_recv();
-        stages.try_iter().for_each(say);
-        match done {
-            Err(TryRecvError::Empty) => return false,
-            done => result = done.ok(),
-        }
-        true
-    });
-    result.unwrap_or_else(|| Err("It stopped unexpectedly".into()))
+/// Does a step, on a worker of `core::work` or another that tells `say` how far
+/// it is.
+pub fn run_on<T>(say: &dyn Fn(Stage), f: impl FnOnce(&StepContext<'_>) -> Result<T, Problem>) -> Result<T, Problem> {
+    f(&StepContext { progress: say, cancel: &Cancel::default(), keyboard: None })
 }
 
 /// A step that has an action of its own, which describes it.
@@ -229,13 +209,11 @@ pub mod tests {
     pub const CUT_OFF: &str = "The text is too long to clean up";
 
     #[test]
-    fn progress_is_told_on_the_thread_that_waits() {
+    fn progress_is_told() {
         let said = std::cell::RefCell::new(Vec::new());
         let step = cleans_to("Hi.");
-        let r = on_worker(&|s| said.borrow_mut().push(s), move |c| (step.run)("hi", c));
+        let r = run_on(&|s| said.borrow_mut().push(s), |c| (step.run)("hi", c));
         assert_eq!((r, said.take()), (Ok(Change::Changed("Hi.".into())), vec![Stage::CleaningLocal]));
-        let died = on_worker(&|_| {}, |_| -> Result<(), Problem> { std::panic::resume_unwind(Box::new(())) });
-        assert!(died.is_err());
     }
 
     #[test]

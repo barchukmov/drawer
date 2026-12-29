@@ -1,22 +1,25 @@
-//! The hotkey jobs besides the layout swap: text steps on the selection, the
-//! snip and opening things. The first two run on the UI thread; their slow network
-//! and model work goes to a worker thread while messages keep flowing, and
-//! what comes of it to the user through `core::delivery`. Opening something waits for other programs (Explorer, a UAC
-//! prompt, a new window), so it gets a thread of its own ([`launch`]).
+//! What the shortcuts do besides the layout swap: text steps on the selection,
+//! the snip and opening things. Only copying and pasting take a turn at the
+//! clipboard and the keyboard (`core::desk`); a model or a service works beside
+//! all else (`core::work`). Opening something waits for other programs
+//! (Explorer, a UAC prompt, a new window), so it gets a thread of its own
+//! ([`launch`]).
 
 use crate::base::messages::WM_LAUNCH_FAILED;
 use crate::base::notices::{Button, Problem};
 use crate::platform::shell::LaunchOutcome;
 use crate::core::commands::{Ctx, Global, How, Run};
 use crate::core::content::{Content, Origin};
-use crate::core::delivery::{self, deliver, Baseline, Outcome, Record, Request, To};
-use crate::core::text::{Change, Stage, TextStep};
-use crate::core::{selection, steps};
+use crate::core::delivery::{self, deliver, Baseline, Outcome, Record, Request, To, Why};
+use crate::core::text::{Change, Stage, TextStep, Words};
+use crate::core::work;
+pub use crate::core::work::failed;
+use crate::core::{desk, selection, steps};
+use crate::platform::window::in_front;
 use crate::settings;
-use crate::spotlight::{history, recent};
+use crate::spotlight::{self, history, recent};
 use crate::ui::{self, Kind};
 use crate::platform::wait::{background, pump_for};
-use crate::tray::exclusive;
 use crate::features::read_text;
 use crate::{clip, log, ocr, programs, tools};
 use std::sync::Mutex;
@@ -34,10 +37,30 @@ const CF_DIB: u32 = 8;
 /// tray icon belong to it.
 static FAILURES: Mutex<Vec<Problem>> = Mutex::new(Vec::new());
 
-/// Runs a global command; a failure becomes a toast. `picked`: the search a
-/// launch was picked from in the bar, counted once it has opened.
-pub fn run(command: Global, ctx: &Ctx, picked: Option<String>) {
-    let Global { meta, how, run } = command;
+/// Runs a global command, at once or in its turn. `from_search`: picked in the
+/// bar, so its window goes back in front first. `picked`: see
+/// `actions::Asked`.
+pub fn run_command(c: Global, ctx: &Ctx, from_search: bool, picked: Option<String>) {
+    if !matches!(c.how, How::Exclusive | How::Selection) {
+        return run(c, ctx, picked);
+    }
+    let ctx = *ctx;
+    desk::take_soon(ctx.hwnd, &c.meta.id.clone(), move || {
+        if from_search && !restore_target(ctx.target) && c.how == How::Selection {
+            return ui::notify("Could not return to the original window. Selection left unchanged.", Kind::Error);
+        }
+        run(c, &ctx, picked);
+    });
+}
+
+fn restore_target(target: HWND) -> bool {
+    spotlight::give_focus_back(target) && in_front(target)
+}
+
+/// A failure becomes a toast. `picked`: the search a launch was picked from in
+/// the bar, counted once it has opened.
+pub(crate) fn run(command: Global, ctx: &Ctx, picked: Option<String>) {
+    let Global { meta, run, .. } = command;
     let job = match run {
         Run::Job(job) => job,
         Run::Launch(open) => {
@@ -53,11 +76,7 @@ pub fn run(command: Global, ctx: &Ctx, picked: Option<String>) {
         }
     };
     let t = Instant::now();
-    let result = job(ctx);
-    if matches!(how, How::Exclusive | How::Selection) {
-        ui::set_busy(None); // else the busy icon is another job's
-    }
-    if let Err(e) = result {
+    if let Err(e) = job(ctx) {
         ui::notify(failed(&meta.id, t, e), Kind::Error);
     }
 }
@@ -74,13 +93,6 @@ pub fn record_open(outcome: &LaunchOutcome, record: impl FnOnce()) {
 pub fn record_pick(query: &str, id: &str) {
     history::record(query, id);
     recent::remember(query);
-}
-
-/// An action's or a launch's error, fit to show. It may name a file, a link or
-/// a saved item, so the log gets only what failed and after how long.
-pub fn failed(what: &str, since: Instant, e: Problem) -> Problem {
-    log!("{what} failed after {} ms", since.elapsed().as_millis());
-    Problem { text: crate::base::redact::text(&e.text), ..e }
 }
 
 /// Opens something on its own thread, so shortcuts and the search bar keep
@@ -153,9 +165,26 @@ pub fn show_failures() -> bool {
 
 // The actions' entry points (see `actions`).
 
+/// Copies the selection, and pastes over it what the clean-up makes of it. That
+/// takes long: this returns once it has begun.
 pub fn clean(c: &Ctx) -> Result<(), Problem> {
-    let (notice, kind) = on_selection(c, steps::clean_up(), &show)?;
-    ui::notify(notice, kind);
+    let (c, step, since, started) = (*c, steps::clean_up(), Baseline::now(), Instant::now());
+    // Twice over the same selection, it would be there twice.
+    let what = format!("{} {}", step.meta.id, c.target as usize);
+    if work::runs(&what) {
+        ui::notify("Still cleaning up\nThe last text in this window isn't done yet", Kind::Hint);
+        return Ok(());
+    }
+    let Some(text) = selected(&c)? else {
+        ui::notify("Nothing is selected", Kind::Hint);
+        return Ok(());
+    };
+    let of = text.clone();
+    work::start(c.hwnd, what, Stage::CleaningLocal.says(), move |say| steps::run_on(say, |x| (step.run)(&of, x)), move |done| {
+        desk::take(c.hwnd, &step.meta.id, move || {
+            work::tell(&step.meta.id, started, done.and_then(|change| replace_selected(&c, &text, change, step.words, since)));
+        });
+    });
     Ok(())
 }
 
@@ -164,7 +193,7 @@ pub fn snip_text(c: &Ctx) -> Result<(), Problem> {
 }
 
 pub fn snip_text_clean(c: &Ctx) -> Result<(), Problem> {
-    snip_ocr(c.hwnd, Some(steps::clean_up()))
+    snip_ocr(c.hwnd, Some(steps::clean_up().clone()))
 }
 
 /// A rectangle or a window of the screen, as a picture on the clipboard.
@@ -218,45 +247,48 @@ pub fn open_settings(_: &Ctx) -> Result<(), Problem> {
     crate::spotlight::settings(None).map_err(Into::into)
 }
 
-/// How far a step is.
-fn show(stage: Stage) {
-    ui::progress(stage.says());
+/// None: there's no text selected.
+fn selected(c: &Ctx) -> Result<Option<String>, Problem> {
+    selection::wait_for_target(c)?;
+    Ok(selection::copy(c)?.filter(|(t, line)| !line && !t.trim().is_empty()).map(|(t, _)| t))
 }
 
-/// Copies the selection, does the step to it, and pastes the result over it.
-/// Returns what to say.
-fn on_selection(c: &Ctx, step: &TextStep, say: &dyn Fn(Stage)) -> Result<(Problem, Kind), Problem> {
-    let since = Baseline::now();
-    selection::wait_for_target(c)?;
-    let Some((text, _)) = selection::copy(c)?.filter(|(t, line)| !line && !t.trim().is_empty()) else {
-        return Ok(("Nothing is selected".into(), Kind::Hint));
-    };
-    let (run, words) = (step.run.clone(), step.words);
-    let new = match steps::on_worker(say, move |x| run(&text, x))? {
+/// Pastes what a step made of the selected `text` over it, and leaves it on the
+/// clipboard. The user went on meanwhile: if something else is selected by now,
+/// that stays, and the result is only copied. Returns what to say.
+fn replace_selected(c: &Ctx, text: &str, change: Change, words: Words, since: Baseline) -> work::Told {
+    let new = match change {
         Change::Unchanged => return Ok((format!("{}\nNothing was changed", words.unchanged).into(), Kind::Info)),
         Change::Changed(new) => new,
     };
-    let outcome = deliver(c.hwnd, Request { what: words.result, content: Content::plain(new, Origin::Cleaned), to: To::Replace(c.into()), since, history: Record::History });
-    let copied = outcome == Outcome::Pasted { on_clipboard: true };
-    Ok(outcome.notice(format!("{}{}", words.done, if copied { "\nCopied to clipboard" } else { "" })))
+    let moved_on = in_front(c.target) && !matches!(selected(c), Ok(Some(now)) if now == text);
+    let to = if moved_on { To::Copy } else { To::Replace(c.into()) };
+    let outcome = deliver(c.hwnd, Request { what: words.result, content: Content::plain(new, Origin::Cleaned), to, since, history: Record::History });
+    let more = match outcome {
+        Outcome::Copied(Why::CopyRequested) => return Ok((format!("{}\nCopied, not pasted: the selection changed", words.done).into(), Kind::Hint)),
+        Outcome::Pasted { on_clipboard: true } => "\nCopied to clipboard",
+        _ => "",
+    };
+    Ok(outcome.notice(format!("{}{more}", words.done)))
 }
 
 /// drawer's snip overlay. None = cancelled, or replaced by another shortcut.
 /// `busy` is what the tray icon says meanwhile.
 fn snip(busy: &str) -> Result<Option<crate::snip::Snip>, String> {
     ui::set_busy(Some(busy));
-    let (r, cancelled) = exclusive::wait_for_user(|cancelled| crate::snip::select(cancelled));
+    let (r, cancelled) = desk::wait_for_user(|cancelled| crate::snip::select(cancelled));
     if cancelled {
         log!("snip cancelled by another shortcut");
     }
     r
 }
 
-fn snip_ocr(hwnd: HWND, clean: Option<&TextStep>) -> Result<(), Problem> {
+fn snip_ocr(hwnd: HWND, clean: Option<TextStep>) -> Result<(), Problem> {
     let since = Baseline::now();
     ocr::require_key(&settings::get())?;
     let Some(shot) = snip("Select an area…")? else { return Ok(()) };
-    read_text::ocr_png(hwnd, shot.png()?, clean, since, Record::History)
+    read_text::ocr_png(hwnd, shot.png()?, clean, since, Record::History);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -277,9 +309,18 @@ mod tests {
     }
 
     /// The step on this selection.
-    fn select(text: &'static str, step: &TextStep) -> Result<(Problem, Kind), Problem> {
+    fn select(text: &'static str, step: &TextStep) -> work::Told {
         fake::answer_copy(move || fake::copies(EDITOR, text));
-        on_selection(&CTX, step, &|_| {})
+        cleaned(step, || {})
+    }
+
+    /// `meanwhile` is what happens while it's worked on.
+    fn cleaned(step: &TextStep, meanwhile: impl FnOnce()) -> work::Told {
+        let since = Baseline::now();
+        let Some(text) = selected(&CTX)? else { return Ok(("Nothing is selected".into(), Kind::Hint)) };
+        meanwhile();
+        let change = steps::run_on(&|_| {}, |x| (step.run)(&text, x))?;
+        replace_selected(&CTX, &text, change, step.words, since)
     }
 
     fn pastes() -> usize {
@@ -321,18 +362,8 @@ mod tests {
     #[test]
     fn a_copy_made_during_the_clean_up_stays() {
         mine();
-        let step = steps::find("test-shout").unwrap();
         fake::answer_copy(|| fake::copies(EDITOR, "one"));
-        let copied = std::cell::Cell::new(false);
-        let slow = TextStep { run: std::sync::Arc::new(|_, x| {
-            (x.progress)(Stage::CleaningLocal);
-            Ok(Change::Changed("ONE".into()))
-        }), ..step.clone() };
-        let (notice, _) = on_selection(&CTX, &slow, &|_| {
-            copied.set(true);
-            fake::copies(OTHER, "newer");
-        }).unwrap();
-        assert!(copied.get());
+        let (notice, _) = cleaned(steps::find("test-shout").unwrap(), || fake::copies(OTHER, "newer")).unwrap();
         assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("ONE".into())], Some("newer")));
         assert_eq!(notice.text, "Shouted"); // and not that it's copied
     }
@@ -370,17 +401,22 @@ mod tests {
         assert!(!log.contains("Secret plans"));
     }
 
-    /// The same for a job, whose error may name a program's path.
+    /// They didn't have to wait for it: what they selected since isn't replaced.
     #[test]
-    fn a_failed_job_s_text_is_not_logged() {
-        crate::log::init();
-        let what = format!("test job {}", std::process::id());
-        let error = format!(r"Cleanup model not found: C:\Hidden folder {}\a.gguf.", std::process::id());
-        assert_eq!(failed(&what, Instant::now(), error.clone().into()).text, error);
-        let log = std::env::current_exe().unwrap().with_file_name("drawer.log");
-        let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
-        assert!(log.contains(&format!("{what} failed after ")));
-        assert!(!log.contains("Hidden folder"));
+    fn another_selection_by_then_is_left_alone() {
+        mine();
+        fake::answer_copy(|| fake::copies(EDITOR, "one"));
+        let went_on = || fake::answer_copy(|| fake::copies(EDITOR, "something else"));
+        let (notice, _) = cleaned(steps::find("test-shout").unwrap(), went_on).unwrap();
+        assert_eq!(notice.text, "Shouted\nCopied, not pasted: the selection changed");
+        assert_eq!((pastes(), fake::text().as_deref()), (0, Some("ONE")));
+    }
+
+    #[test]
+    fn a_selection_s_window_has_to_come_back() {
+        let nowhere: HWND = std::ptr::null_mut();
+        assert!(!restore_target(nowhere));
+        assert!(delivery::paste_only(nowhere, nowhere, "marker", 0, &settings::Settings::default()).is_err());
     }
 
     #[test]
