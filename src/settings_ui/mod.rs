@@ -214,7 +214,7 @@ impl Render for SettingsView {
             .bg(cx.theme().background)
             .child(title_bar::title_bar(window, cx))
             .children(cx.global::<Current>().warning.clone().into_iter().chain(texts::problems(cx)).map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
-            .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(240.)).pages(pages)))
+            .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(210.)).sidebar_size_range(px(210.)..px(360.)).pages(pages)))
             // Last, so it paints once every row has been drawn.
             .child(shortcuts::watch_recording())
     }
