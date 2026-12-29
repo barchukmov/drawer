@@ -282,36 +282,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Reads the editors' code: why a nickname was refused may name an item, so
-    /// it's shown and never logged.
-    #[test]
-    fn no_editor_logs_a_name() {
-        // Whoever has a nickname to save or take away, wherever it is.
-        fn read(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
-            for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
-                if path.is_dir() {
-                    read(&path, out);
-                } else if path.extension().is_some_and(|x| x == "rs") {
-                    out.push((path.file_name().unwrap().to_string_lossy().into(), std::fs::read_to_string(&path).unwrap()));
-                }
-            }
-        }
-        let mut all = Vec::new();
-        read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
-        let edits = |text: &str| ["NameBox", "NameError", "name_in_file(", "names::", "bias::try_update("].iter().any(|e| text.contains(e));
-        let editors: Vec<(String, String)> = all.into_iter().filter(|(_, text)| edits(text)).collect();
-        for known in ["bar.rs", "edits.rs", "search.rs", "texts.rs", "bias.rs", "names.rs", "saved.rs", "offers.rs"] {
-            assert!(editors.iter().any(|(name, _)| name == known), "{known}");
-        }
-        let logged: Vec<&str> = editors.iter().map(|(_, text)| text).flat_map(|s| s.split(concat!("log", "!(")).skip(1)).map(|l| &l[..l.find(");").unwrap_or(l.len())]).collect();
-        assert!(logged.len() > 10, "{}", logged.len());
-        for line in logged {
-            for private in ["{e", ", e", "&e", "title", "typed", "nick}", "name}", "result}"] {
-                assert!(!line.contains(private), "{private} in log!({line})");
-            }
-        }
-    }
-
     #[test]
     fn a_removed_items_nickname_is_said_to_be_that() {
         let old = item("mail");

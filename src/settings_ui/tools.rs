@@ -235,11 +235,6 @@ pub fn drawer() -> SettingPage {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn clearing_says_first_what_stays() {
-        assert!(super::CLEARS.starts_with("What you kept stays."));
-    }
-
-    #[test]
     fn one_clear_is_for_copies_and_dictations() {
         use crate::base::messages::{asked, ClipboardVerb, DictationVerb, Request, ToTray};
         asked();

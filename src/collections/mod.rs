@@ -64,7 +64,7 @@
 //!
 //! Nothing here logs what's in an entry, nor its id: only counts and outcomes.
 
-#![allow(dead_code)] // some of it only the tests use, here and in tests/audit.rs
+#![allow(dead_code)] // some of it only the tests use, here and in the stores
 
 mod change;
 mod collection;

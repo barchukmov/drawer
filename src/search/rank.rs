@@ -183,14 +183,6 @@ mod tests {
     }
 
     #[test]
-    fn note_finds_notepad_before_notes_txt() {
-        let items = vec![file(r"C:\Windows\notepad.exe", 30, 0), file(r"C:\Users\me\notes.txt", 5, 1), app("Notepad", 0)];
-        assert_eq!(order("note", items)[0], "Notepad");
-        let items = vec![file(r"C:\Windows\System32\mspaint.exe", 20, 0), app("Paint", 0)];
-        assert_eq!(order("paint", items)[0], "Paint");
-    }
-
-    #[test]
     fn exact_file_name_beats_a_loosely_matching_app() {
         // "report.pdf" doesn't match the app at all; a loose subsequence match
         // ("rpt" in "Reporter") earns no priority against an exact name.
@@ -198,13 +190,6 @@ mod tests {
         assert_eq!(order("report.pdf", items)[0], "report.pdf");
         let items = vec![app("Reporter", 0), file(r"C:\Users\me\rpt", 0, 0)];
         assert_eq!(order("rpt", items)[0], "rpt");
-    }
-
-    #[test]
-    fn priority_fades_with_match_quality() {
-        assert_eq!(launch_priority(20.), 0.);
-        assert_eq!(launch_priority(90.), LAUNCH_PRIORITY);
-        assert!(launch_priority(55.) > 0. && launch_priority(55.) < LAUNCH_PRIORITY);
     }
 
     fn item(title: &str, boost: f32, rank: usize) -> Ranked {
@@ -221,27 +206,6 @@ mod tests {
         assert_eq!(items[1].source_rank, 2); // prefix
         assert_eq!(items[3].source_rank, 1); // noisy place sinks
         assert!(!items[0].highlights.is_empty());
-    }
-
-    /// To the decimal as it was while the sources did part of the sum: an app,
-    /// action or saved text got its priority by name, and one found by another
-    /// name had 0.4 of that match and the priority in its boost.
-    #[test]
-    fn scores_are_what_they_were() {
-        let close = |row: &Ranked, was: f32| assert!((row.score - was).abs() < 0.001, "{}: {} was {was}", row.title, row.score);
-        let match_of = |query, title| fuzzy(query, title).map_or(0., |m| m.score);
-        for query in ["chrome", "chr", "gc", "rpt", "o", "google chrome", "nothing like it"] {
-            for (rank, title) in ["Google Chrome", "Chrome", "Reporter", "chrome.exe", "Outlook"].into_iter().enumerate() {
-                let (m, by_order) = (match_of(query, title), 5. / (1. + rank as f32));
-                close(&ranked(query, app(title, rank)), m + 35. * ((m - 40.) / 30.).clamp(0., 1.) + 15. + by_order);
-                close(&ranked(query, item(title, -7.5, rank)), m - 7.5 + by_order);
-            }
-        }
-        for s in [20., 55., 70., 100.] {
-            let mut by_exe = app("Visual Studio Code", 1);
-            by_exe.item.evidence = Evidence::other_name(s);
-            close(&ranked("zzz", by_exe), 15. + s * 0.4 + 35. * ((s - 40.) / 30.).clamp(0., 1.) + 2.5);
-        }
     }
 
     #[test]

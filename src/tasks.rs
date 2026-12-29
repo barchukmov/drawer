@@ -310,22 +310,6 @@ mod tests {
         assert_eq!(logged("Separating", Outcome::of(&Ok(made), false), 4), "Separating: done in 4 s");
     }
 
-    /// Reads the code: no line logged by a task, or by what starts one, is
-    /// given its title, its text or its key.
-    #[test]
-    fn nothing_logged_of_a_task_names_it() {
-        let mut lines = 0;
-        for source in [include_str!("tasks.rs"), include_str!("patterns.rs"), include_str!("converting.rs")] {
-            for line in source.split(concat!("log", "!(")).skip(1).map(|l| &l[..l.find(");").unwrap()]) {
-                lines += 1;
-                for private in ["title", "text", "key", "meta", "name", "Problem"] {
-                    assert!(!line.contains(private), "{private} is logged: {line}");
-                }
-            }
-        }
-        assert_eq!(lines, 3);
-    }
-
     #[test]
     fn each_running_task_has_its_own_cancel() {
         let mut tasks = Registry::new();

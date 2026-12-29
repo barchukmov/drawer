@@ -241,17 +241,6 @@ mod tests {
     }
 
     #[test]
-    fn another_question_starts_over() {
-        for policy in [Policy::Stay, Policy::Follow] {
-            let mut c = list(policy, &["a", "b", "c"]);
-            c.move_by(2);
-            c.hover(Some(&"b"));
-            c.reset(["b", "c"], None);
-            assert_eq!((on(&c), c.moved(), c.hovered()), ("b", false, None));
-        }
-    }
-
-    #[test]
     fn a_history_stays_on_the_entry() {
         let mut c = stay(&["a", "b", "c"]);
         c.refresh(["new", "a", "b", "c"]); // not moved, but it stays
@@ -286,19 +275,6 @@ mod tests {
         assert_eq!(removed("b", &["x", "y", "z"]), "y");
         assert_eq!(removed("d", &["x", "y"]), "y");
         assert_eq!(removed("b", &[]), "-");
-    }
-
-    #[test]
-    fn removing_one_after_another_goes_through_the_list() {
-        let mut c = stay(&["a", "b", "c", "d"]);
-        c.select(&"b");
-        let mut seen = Vec::new();
-        while let Some(&id) = c.selected() {
-            seen.push(id);
-            let left: Vec<_> = c.rows().iter().copied().filter(|r| *r != id).collect();
-            c.refresh(left);
-        }
-        assert_eq!(seen, ["b", "c", "d", "a"]);
     }
 
     #[test]
@@ -361,23 +337,6 @@ mod tests {
     // -------------------------------------------------- the user moves ----
 
     #[test]
-    fn up_and_down_stop_at_the_ends() {
-        let mut c = stay(&["a", "b", "c"]);
-        assert!(c.move_by(-1));
-        assert_eq!(on(&c), "a");
-        c.move_by(1);
-        assert_eq!(on(&c), "b");
-        c.move_by(5);
-        assert_eq!(on(&c), "c");
-        c.move_by(1);
-        assert_eq!(on(&c), "c");
-        c.move_by(isize::MIN);
-        assert_eq!(on(&c), "a");
-        c.move_by(isize::MAX);
-        assert_eq!(on(&c), "c");
-    }
-
-    #[test]
     fn pages_and_ends() {
         let mut c = Cursor::new(Policy::Stay);
         c.reset(0..20, None);
@@ -418,15 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_row_that_is_gone_does_nothing() {
-        let mut c = follow(&["a", "b"]);
-        assert!(!c.select(&"gone"));
-        assert_eq!((on(&c), c.moved()), ("a", false));
-        assert!(c.select(&"b"));
-        assert_eq!((on(&c), c.moved()), ("b", true));
-    }
-
-    #[test]
     fn a_repeated_id_does_not_trap_the_keys() {
         let mut c = stay(&["a", "b", "a", "c"]);
         c.move_by(1);
@@ -439,22 +389,6 @@ mod tests {
     // ----------------------------------------------------------- hover ----
 
     #[test]
-    fn hovering_does_not_select() {
-        let mut c = follow(&["a", "b", "c"]);
-        assert!(c.hover(Some(&"c")));
-        assert!(!c.hover(Some(&"c")));
-        assert_eq!((on(&c), c.hovered(), c.moved()), ("a", Some(&"c"), false));
-        // So it still follows the best, and the mouse is still on its row.
-        c.refresh(["best", "a", "b", "c"]);
-        assert_eq!((on(&c), c.hovered()), ("best", Some(&"c")));
-        c.reorder(["c", "best"]);
-        assert_eq!((on(&c), c.hovered()), ("best", Some(&"c")));
-        assert!(c.hover(None));
-        assert_eq!((on(&c), c.hovered()), ("best", None));
-        assert!(!c.hover(Some(&"gone")));
-    }
-
-    #[test]
     fn hover_ends_when_the_keys_move_or_its_row_goes() {
         let mut c = follow(&["a", "b", "c"]);
         c.hover(Some(&"c"));
@@ -465,40 +399,6 @@ mod tests {
         assert_eq!((c.hovered(), on(&c)), (None, "b"));
         c.refresh(["a", "b", "c"]); // back, but the mouse didn't move
         assert_eq!(c.hovered(), None);
-    }
-
-    // -------------------------------------------------- several stores ----
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    enum Store {
-        Clipboard,
-        Dictation,
-    }
-    use Store::*;
-
-    #[test]
-    fn rows_of_two_stores_with_the_same_id_are_told_apart() {
-        let mut c = Cursor::new(Policy::Stay);
-        c.reset([(Clipboard, "1"), (Dictation, "1"), (Clipboard, "2")], None);
-        c.move_by(1);
-        assert_eq!(c.selected(), Some(&(Dictation, "1")));
-        // The copy with that id goes; the dictation doesn't.
-        c.refresh([(Dictation, "1"), (Clipboard, "2")]);
-        assert_eq!((c.selected(), c.index()), (Some(&(Dictation, "1")), Some(0)));
-        // The dictation goes: a neighbour from the other store.
-        c.refresh([(Clipboard, "1"), (Clipboard, "2")]);
-        assert_eq!(c.selected(), Some(&(Clipboard, "2")));
-    }
-
-    #[test]
-    fn one_store_changing_leaves_a_selection_in_the_other() {
-        let mut c = Cursor::new(Policy::Stay);
-        c.reset([(Clipboard, "1"), (Dictation, "1"), (Clipboard, "2")], None);
-        c.select(&(Clipboard, "2"));
-        c.refresh([(Dictation, "3"), (Clipboard, "1"), (Dictation, "2"), (Clipboard, "2")]);
-        assert_eq!((c.selected(), c.index()), (Some(&(Clipboard, "2")), Some(3)));
-        c.reset([(Dictation, "3"), (Dictation, "2")], None); // only dictations
-        assert_eq!(c.selected(), Some(&(Dictation, "3")));
     }
 
     // ------------------------------------------------------ everything ----

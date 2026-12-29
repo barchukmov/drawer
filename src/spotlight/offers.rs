@@ -217,12 +217,16 @@ mod tests {
     use crate::features::saved::search::Texts;
     use crate::platform::shell::LaunchOutcome;
     use crate::spotlight::keys::tests::{commands, ids, keys_agree};
-    use crate::search::source::{Activation, Source as _};
+    use crate::search::engine::{self, Outcome};
+    use crate::search::fake::{self, Clock};
+    use crate::search::item::Query;
+    use crate::search::rank::Relevance;
+    use crate::search::source::{Activation, Answer, Source};
     use crate::spotlight::sources::actions::Actions;
     use crate::spotlight::sources::apps::{sample as app, Apps};
     use crate::spotlight::sources::everything::{sample as file, Everything};
-    use crate::spotlight::sources::open_only;
     use crate::spotlight::sources::patterns::Patterns;
+    use std::sync::atomic::AtomicBool;
 
     /// The source of files, which fails the test if an offer reads one.
     fn files(commands: &'static Registry) -> Everything<'static> {
@@ -285,29 +289,41 @@ mod tests {
         }
     }
 
-    /// Of a source that says no more than how to open (`sources::open_only`).
-    #[test]
-    fn enter_asks_the_owner_and_the_outcome_is_heard() {
-        let r = commands();
-        for (outcome, then) in [(LaunchOutcome::Opened, Ok(After::Opened)), (LaunchOutcome::Declined, Ok(After::Stay)), (LaunchOutcome::Failed("no water".into()), Err("no water"))] {
-            let sources = open_only::some(outcome);
-            let it = open_only::searched(&sources).items.remove(0).item;
-            let offers = offers(&r, &sources, &target(it), "");
-            keys_agree(&r, Place::Search, &offers);
-            let Act::Work(open) = &offers.iter().find(|o| o.meta.id == OPEN).unwrap().act else { panic!() };
-            assert_eq!(open().map_err(|p| p.text), then.map_err(String::from));
+    /// A source with a name, a search and a way to open what it finds, as a
+    /// plugin's may be.
+    struct OpenOnly(LaunchOutcome);
+
+    impl Source for OpenOnly {
+        fn name(&self) -> &str {
+            "plugin"
+        }
+
+        fn search(&self, _: &Query, _: &AtomicBool) -> Answer {
+            Ok(vec![fake::item("plugin", "water the plants")])
+        }
+
+        fn activate(&self, _: &Item, _: Activation) -> LaunchOutcome {
+            self.0.clone()
         }
     }
 
     #[test]
-    fn nothing_is_made_up_for_a_source_that_only_opens() {
-        let (r, sources) = (commands(), open_only::some(LaunchOutcome::Opened));
-        let it = open_only::searched(&sources).items.remove(0).item;
-        assert!(!sources.is_lasting(&it)); // so it's refused a shortcut, and isn't in the picker
-        assert!(sources.files(&it).is_empty() && sources.preview(&it).is_none());
-        assert_eq!(ids(&offers(&r, &sources, &target(it.clone()), "")), [OPEN, PIN, NICKNAME, SHORTCUT, PUSH_DOWN]);
-        // Without it, only what the bar does.
-        assert_eq!(ids(&offers(&r, &Sources::default(), &target(it), "")), [PIN, NICKNAME, SHORTCUT, PUSH_DOWN]);
+    fn a_source_that_only_opens_is_enough() {
+        let r = commands();
+        for (outcome, then) in [(LaunchOutcome::Opened, Ok(After::Opened)), (LaunchOutcome::Declined, Ok(After::Stay)), (LaunchOutcome::Failed("no water".into()), Err("no water"))] {
+            let sources = Sources::new([Arc::new(OpenOnly(outcome)) as Arc<dyn Source>]);
+            let (mut found, clock) = (Outcome::empty(), Clock::default());
+            let search = engine::Search::new(sources.clone(), "water".into(), 9, Arc::default(), clock.clone());
+            clock.follow(search, |_, _, answers| found = engine::merge("water", answers.iter().flatten(), &sources, &Relevance, 9, |_| true));
+            let it = found.items.remove(0).item;
+            assert!(!sources.is_lasting(&it)); // so it's refused a shortcut, and isn't in the picker
+            assert!(sources.files(&it).is_empty() && sources.preview(&it).is_none());
+            let offers = offers(&r, &sources, &target(it), "");
+            assert_eq!(ids(&offers), [OPEN, PIN, NICKNAME, SHORTCUT, PUSH_DOWN]);
+            keys_agree(&r, Place::Search, &offers);
+            let Act::Work(open) = &offers[0].act else { panic!() };
+            assert_eq!(open().map_err(|p| p.text), then.map_err(String::from));
+        }
     }
 
     #[test]

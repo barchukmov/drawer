@@ -3,8 +3,6 @@
 pub mod actions;
 pub mod apps;
 pub mod everything;
-#[cfg(test)]
-pub mod open_only;
 pub mod patterns;
 pub mod pinned;
 
@@ -22,8 +20,6 @@ fn register(r: &Registry) {
     r.register(|_| Arc::new(actions::Actions(commands())));
     r.register(|_| Arc::new(apps::Apps(commands())));
     r.register(|s| Arc::new(everything::Everything::new(&crate::programs::everything_path(s).to_string_lossy(), commands())));
-    #[cfg(test)]
-    r.register(|_| Arc::new(open_only::OpenOnly::default()));
     r.before_shortcuts(apps::NAME, apps::prewarm_for_shortcuts);
     r.before_search(apps::prewarm);
 }
@@ -68,7 +64,7 @@ mod tests {
         register(&r);
         let all = r.open(&Settings::default());
         let names: Vec<&str> = all.all().iter().map(|s| s.name()).collect();
-        assert_eq!(names, ["patterns", "texts", "actions", "apps", "everything", "plugin-1"]);
+        assert_eq!(names, ["patterns", "texts", "actions", "apps", "everything"]);
         assert_eq!(with_pinned(all.clone()).all()[0].name(), "pinned");
     }
 }

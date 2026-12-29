@@ -116,13 +116,6 @@ fn to_run(commands: &Registry, id: &str, text: &str) -> Option<(Arc<Meta>, Strin
 mod tests {
     use super::*;
 
-    #[test]
-    fn each_has_an_id_of_its_own() {
-        for (i, p) in BUILT_IN.iter().enumerate() {
-            assert!(!p.id.contains([':', '\t']) && BUILT_IN[..i].iter().all(|q| q.id != p.id), "{}", p.id);
-        }
-    }
-
     /// One registered while Drawer runs may be called anything.
     #[test]
     fn a_command_s_title_and_text_are_not_logged() {

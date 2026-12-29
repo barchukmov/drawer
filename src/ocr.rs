@@ -143,31 +143,12 @@ pub fn vision(png: &[u8], cfg: &Settings) -> Result<String, Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::png::{hbitmap_to_png, tests::sample_bitmap};
-
-    #[test]
-    fn missing_key_opens_ocr_settings() {
-        assert_eq!(vision(&[], &Settings::default()).unwrap_err().button, Some(Button::Settings(Page::Ocr)));
-    }
 
     #[test]
     fn base64_matches_rfc4648() {
         for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
             assert_eq!(base64(i.as_bytes()), o);
         }
-    }
-
-    /// Hits the real API with a dummy key: expects Google's "API key not valid".
-    #[test]
-    #[ignore]
-    fn vision_rejects_dummy_key() {
-        let png = hbitmap_to_png(sample_bitmap()).unwrap();
-        let mut s = Settings::default();
-        s.vision_key = crate::settings::Secret("AIzaSyDUMMY-not-a-real-key-000000000000".into());
-        s.vision_limit = u32::MAX;
-        let err = vision(&png, &s).unwrap_err();
-        println!("{err}");
-        assert!(err.text.contains("API key not valid"), "{err}");
     }
 
     #[test]

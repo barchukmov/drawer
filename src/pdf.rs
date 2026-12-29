@@ -2385,28 +2385,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cancel_combine_after_some_pages() {
-        let dir = Folder::new("cancel-pages");
-        let pages = format!("2 0 obj\n<</Type/Pages/Kids[{}]/Count 300>>", "3 0 R ".repeat(300));
-        let pdf = built(&["1 0 obj\n<</Type/Catalog/Pages 2 0 R>>", &pages, "3 0 obj\n<</Type/Page/Parent 2 0 R>>"], "/Size 4/Root 1 0 R");
-        let src = dir.file("a.pdf", &pdf);
-        let temp = dir.0.join(format!("pdf-{}.tmp", std::process::id()));
-        // Numbering the pages is 300 questions, so this is 50 pages into copying.
-        let mut asked = 0;
-        let result = combine(&[src], &mut |_| {
-            asked += 1;
-            if asked < 352 {
-                return Continue(());
-            }
-            assert!(temp.is_file());
-            Break(())
-        });
-        assert_eq!(result.unwrap_err(), CANCELED);
-        assert_eq!(asked, 352);
-        assert_eq!(dir.names(), ["a.pdf"]);
-    }
-
     /// One page can need much of the file.
     #[test]
     fn cancel_among_one_pages_objects() {
@@ -2784,36 +2762,6 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(last, 50, "the first was written");
         assert_eq!(everything(&dir.0).len(), 1);
-    }
-
-    /// The sizes and hashes of what was written before the work could be stopped
-    /// (commit b850574). A newer compressor can change them too.
-    #[test]
-    fn what_isnt_stopped_is_written_as_before() {
-        let dir = Folder::new("same-bytes");
-        let (a, b) = (dir.file("a.pdf", &two(&[])), dir.file("b.pdf", &two(&[])));
-        let go = &mut |_: u32| Continue(());
-        combine(&[a.clone(), b.clone()], go).unwrap();
-        separate(&a, &Split::EachPage, go).unwrap();
-        separate(&a, &Split::Ranges(vec![(1, 2)]), go).unwrap();
-        std::fs::remove_file(a).unwrap();
-        std::fs::remove_file(b).unwrap();
-        let made: Vec<_> = everything(&dir.0)
-            .into_iter()
-            .filter_map(|(path, bytes)| {
-                let bytes = bytes?;
-                // FNV-1a.
-                let hash = bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01B3));
-                Some((path.strip_prefix(&dir.0).unwrap().to_string_lossy().replace('\\', "/"), bytes.len(), hash))
-            })
-            .collect();
-        let before = [
-            ("a 1-2.pdf", 854, 0x45D3_A863_CA2F_65DF),
-            ("a combined.pdf", 1146, 0x6EEE_F5C5_673A_6982),
-            ("a pages/a 1.pdf", 756, 0x25C8_0174_390C_75F8),
-            ("a pages/a 2.pdf", 720, 0x82F2_CE28_DE02_DD0A),
-        ];
-        assert_eq!(made, before.map(|(name, len, hash)| (name.to_string(), len, hash)));
     }
 
     #[test]

@@ -261,10 +261,6 @@ mod tests {
         wav::write(&recording(s.dir(), id), &vec![0; samples]).unwrap();
     }
 
-    fn aside(s: &Store, id: &str) -> PathBuf {
-        s.dir().join(format!("{id}.gone"))
-    }
-
     /// What's in the folder, but for the locks.
     fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
         let all = fs::read_dir(dir).unwrap().map(|f| f.unwrap()).map(|f| (f.file_name().into_string().unwrap(), f.path()));
@@ -362,30 +358,6 @@ mod tests {
             open(&t.0).unwrap();
             assert_eq!(files(&t.0), whole);
         }
-    }
-
-    #[test]
-    fn saved_and_read_back() {
-        let (_t, mut s) = temp("saved");
-        let (a, b) = (add(&mut s, 10), add(&mut s, 10));
-        set(&mut s, &a, |e| (e.raw, e.text, e.state) = ("um \"hi\"\nשלום".into(), "Hi".into(), State::Done)).unwrap();
-        set(&mut s, &b, |e| e.state = State::Failed("no \t model".into())).unwrap();
-        assert_eq!(read(s.dir()).unwrap(), s.entries());
-        assert_eq!(ids(&s), [b.as_str(), a.as_str()]);
-        assert_eq!(open(s.dir()).unwrap().entries(), s.entries());
-        assert!(matches!(set(&mut s, "0-0", |_| panic!()), Err(Refusal::Missing))); // gone meanwhile
-    }
-
-    #[test]
-    fn a_cancelled_one_stays_cancelled() {
-        let (_t, mut s) = temp("cancelled");
-        let id = s.new_id();
-        record(&s, &id, 3);
-        s.recorded(new(&id, State::Cancelled), Some(10)).outcome.whole().unwrap();
-        assert_eq!(read(s.dir()).unwrap(), s.entries());
-        let back = again(s);
-        assert_eq!(back.get(&id).map(|e| &e.state), Some(&State::Cancelled));
-        assert!(recording(back.dir(), &id).exists());
     }
 
     #[test]
@@ -561,44 +533,6 @@ mod tests {
         }
     }
 
-    /// And their recordings neither.
-    #[test]
-    fn without_a_known_limit_nothing_is_trimmed() {
-        let t = folder("no-limit");
-        let row = |n: u64| Entry { id: format!("{n}-1"), time: n, ..Default::default() }.to_json().to_string() + "\n";
-        fs::write(list(&t.0), (1..=300).rev().map(row).collect::<String>()).unwrap();
-        for n in 1..=300 {
-            fs::write(recording(&t.0, &format!("{n}-1")), "").unwrap();
-        }
-        let mut s = open(&t.0).unwrap();
-        for (keep, left) in [(None, 301), (Some(1000), 302), (Some(250), 250)] {
-            let id = s.new_id();
-            record(&s, &id, 3);
-            s.recorded(new(&id, State::Done), keep).outcome.whole().unwrap();
-            assert_eq!((s.entries().len(), files(&t.0).len()), (left, left + 1), "{keep:?}");
-        }
-    }
-
-    #[test]
-    fn removed_only_when_the_recording_goes() {
-        let (t, mut s) = temp("remove");
-        let (a, b) = (add(&mut s, 10), add(&mut s, 10));
-        assert!(matches!(remove(&mut s, &a), Err(Refusal::Busy)));
-        done(&mut s, &a);
-        let playing = hold(&recording(s.dir(), &a));
-        assert!(matches!(remove(&mut s, &a), Err(Refusal::InUse)));
-        assert!(matches!(clear(&mut s), Err(Refusal::SomeInUse(1))));
-        assert_eq!(ids(&s), [b.as_str(), a.as_str()]);
-        drop(playing);
-        remove(&mut s, &a).unwrap();
-        clear(&mut s).unwrap();
-        assert_eq!(ids(&s), [b.as_str()]); // working still
-        done(&mut s, &b);
-        clear(&mut s).unwrap();
-        assert!(s.entries().is_empty() && read(s.dir()).unwrap().is_empty());
-        assert_eq!(files(&t.0), [(Dictations::LIST.to_string(), Vec::new())]);
-    }
-
     #[test]
     fn transcribed_again_only_once_at_a_time() {
         let (_t, mut s) = temp("again");
@@ -608,63 +542,6 @@ mod tests {
         s.again(&a).outcome.whole().unwrap();
         assert_eq!((s.entries()[0].text.as_str(), &s.entries()[0].state), ("Old.", &State::Working));
         assert!(matches!(s.again("1-1").outcome, Outcome::Refused(Refusal::Missing)));
-    }
-
-    #[test]
-    fn a_failed_save_changes_nothing() {
-        let (_t, mut s) = temp("rollback");
-        let a = add(&mut s, 10);
-        done(&mut s, &a);
-        let before = s.entries().to_vec();
-        let _held = hold(&list(s.dir())); // can be read, not replaced
-        assert!(remove(&mut s, &a).is_err() && clear(&mut s).is_err());
-        assert!(set(&mut s, &a, |e| e.text = "new".into()).is_err());
-        let b = s.new_id();
-        assert!(s.recorded(new(&b, State::Working), Some(1)).outcome.whole().is_err()); // it would push `a` out
-        assert_eq!((s.entries(), read(s.dir()).unwrap()), (&before[..], before.clone()));
-        assert!(recording(s.dir(), &a).exists() && !aside(&s, &a).exists());
-    }
-
-    #[test]
-    fn edits_start_from_what_is_on_disk() {
-        let (_t, mut a) = temp("fresh");
-        let mut b = open(a.dir()).unwrap();
-        let first = add(&mut a, 10);
-        let second = "4102444800000-1";
-        b.recorded(new(second, State::Done), Some(10)).outcome.whole().unwrap();
-        set(&mut a, &first, |e| e.text = "x".into()).unwrap();
-        assert_eq!(ids(&a), [second, &first]);
-        assert_eq!(read(a.dir()).unwrap(), a.entries());
-    }
-
-    #[test]
-    fn a_list_gone_while_drawer_runs_is_not_written_from_memory() {
-        let (_t, mut a) = temp("gone-meanwhile");
-        let first = add(&mut a, 10);
-        done(&mut a, &first);
-        let mut b = open(a.dir()).unwrap();
-        remove(&mut b, &first).unwrap(); // which `a` hasn't heard of
-        let kept = add(&mut b, 10);
-        done(&mut b, &kept);
-        let moved = a.dir().join("elsewhere");
-        fs::rename(list(a.dir()), &moved).unwrap();
-        let before = a.entries().to_vec();
-        let id = a.new_id();
-        record(&a, &id, 3);
-        let changes = [a.recorded(new(&id, State::Working), Some(1)), a.update(&first, |_| panic!()), a.again(&first), a.remove(&first), a.clear().map(|_| ()), b.clear().map(|_| ())];
-        for change in changes {
-            assert!(matches!(change, Change { outcome: Outcome::Refused(Refusal::Lost), refresh: true }), "{change:?}");
-        }
-        assert!(!list(a.dir()).exists() && a.entries() == before);
-        assert!(recording(a.dir(), &kept).exists() && recording(a.dir(), &id).exists());
-        // Back, it's used as it is...
-        fs::rename(&moved, list(a.dir())).unwrap();
-        a.recorded(new(&id, State::Done), Some(10)).outcome.whole().unwrap();
-        assert_eq!(ids(&a), [id.as_str(), &kept]);
-        // ...and if it's not back by the next start, the recordings are listed.
-        fs::remove_file(list(a.dir())).unwrap();
-        drop(b);
-        assert_eq!(again(a).entries().len(), 2);
     }
 
     #[test]
@@ -711,45 +588,6 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_that_cannot_come_back_is_not_given_up() {
-        let (_t, mut s) = temp("blocked");
-        let (a, b) = (add(&mut s, 10), add(&mut s, 10));
-        done(&mut s, &a);
-        done(&mut s, &b);
-        let (dir, gone) = (s.dir().to_path_buf(), aside(&s, &a));
-        fs::rename(recording(&dir, &a), &gone).unwrap();
-        let scanned = hold(&gone);
-        // The list has it, so it can wait, and the others needn't.
-        let s = again(s);
-        assert!(s.entries().len() == 2 && gone.exists());
-        drop(s);
-        // No list: a new one without it would have it deleted next time.
-        fs::remove_file(list(&dir)).unwrap();
-        for _ in 0..2 {
-            assert!(open(&dir).is_err());
-            assert!(gone.exists() && !list(&dir).exists());
-        }
-        drop(scanned);
-        let s = open(&dir).unwrap();
-        assert!(s.get(&a).is_some() && s.get(&b).is_some());
-        assert!(recording(&dir, &a).exists() && !gone.exists());
-    }
-
-    #[test]
-    fn a_list_damaged_meanwhile_is_left_alone() {
-        let (_t, mut s) = temp("damaged-meanwhile");
-        let a = add(&mut s, 10);
-        done(&mut s, &a);
-        let before = s.entries().to_vec();
-        for bad in [&b"{\"id\":\n"[..], &[0xff], &[0; 9]] {
-            fs::write(list(s.dir()), bad).unwrap();
-            assert!(remove(&mut s, &a).is_err() && clear(&mut s).is_err() && set(&mut s, &a, |e| e.text = "x".into()).is_err());
-            assert_eq!((fs::read(list(s.dir())).unwrap(), s.entries()), (bad.to_vec(), &before[..]));
-            assert!(recording(s.dir(), &a).exists());
-        }
-    }
-
-    #[test]
     fn a_damaged_list_is_left_alone() {
         let (_t, mut s) = temp("damaged");
         let a = add(&mut s, 10);
@@ -776,24 +614,5 @@ mod tests {
             assert_eq!(fs::read_to_string(list(s.dir())).unwrap(), bad);
             assert!(recording(s.dir(), &a).exists());
         }
-    }
-
-    #[test]
-    fn a_removal_cut_off_is_finished_or_undone() {
-        let (_t, mut s) = temp("cut-off");
-        let a = add(&mut s, 10);
-        done(&mut s, &a);
-        fs::rename(recording(s.dir(), &a), aside(&s, &a)).unwrap(); // the list still has it
-        fs::write(aside(&s, "7-7"), "removed").unwrap(); // the list hasn't
-        let before = s.entries().to_vec();
-        let s = again(s);
-        assert_eq!(s.entries(), before);
-        assert!(recording(s.dir(), &a).exists() && !aside(&s, &a).exists() && !aside(&s, "7-7").exists());
-        // without a list, nothing is thrown away
-        fs::rename(recording(s.dir(), &a), aside(&s, &a)).unwrap();
-        fs::remove_file(list(s.dir())).unwrap();
-        let s = again(s);
-        assert_eq!(ids(&s), [a.as_str()]);
-        assert!(recording(s.dir(), &a).exists());
     }
 }

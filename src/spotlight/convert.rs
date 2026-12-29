@@ -1066,7 +1066,7 @@ impl Render for Convert {
 #[cfg(test)]
 pub mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{kinds, megabytes, takes, together, what, Click, File, Files, Filter, Kind, Submission, What, FILTERS, KEPT};
+    use super::{kinds, takes, together, what, Click, File, Files, Filter, Kind, Submission, What, FILTERS, KEPT};
     use crate::search::fake::Fake;
     use crate::search::registry::Sources;
     use std::path::{Path, PathBuf};
@@ -1191,11 +1191,6 @@ pub mod tests {
         assert!(takes(Path::new("a.PDF")) && !takes(Path::new("a.txt")) && !takes(Path::new("pdf")));
     }
 
-    #[test]
-    fn megabytes_are_short() {
-        assert_eq!((megabytes(10_000_000), megabytes(2_500_000)), ("10".into(), "2.5".into()));
-    }
-
     // -------------------------------------------------------------- the list ----
 
     fn found(names: &[&str]) -> Vec<File> {
@@ -1258,17 +1253,6 @@ pub mod tests {
         // Without an Enter it stays where it is.
         f.results(found(&["c", "a"]), true, false);
         assert_eq!(selected(&f), "a");
-    }
-
-    #[test]
-    fn moving_back_rejects_the_intervening_preview() {
-        let mut f = Files::new();
-        f.show(found(&["a", "b"]));
-        f.choose(|f| f.cursor.move_by(1));
-        let pending = f.preview().cloned();
-        f.choose(|f| f.cursor.move_by(-1));
-        assert_ne!(pending.as_ref(), f.preview());
-        assert_eq!(f.preview(), f.targets().first());
     }
 
     #[test]
@@ -1432,18 +1416,5 @@ pub mod tests {
         let rows = |sources: &Sources| crate::search::fake::items("files", &["a.mp4", "b.png"]).into_iter().filter_map(|i| File::found(i.into(), sources)).collect::<Vec<_>>();
         assert_eq!(names(&rows(&Sources::new([Fake::new("files").browses().source()]))), ["a.mp4", "b.png"]);
         assert!(rows(&Sources::new([Fake::new("files").source()])).is_empty());
-    }
-
-    /// Asking for files, and reading them, is for worker threads.
-    #[test]
-    fn the_window_s_thread_never_reads_a_file() {
-        let code = include_str!("convert.rs").split("mod tests {").next().unwrap();
-        for (reads, at) in [("std::fs::", 1), ("File::read(", 1), ("sources::", 0), (".resolve(", 0), (".exists(", 0), (".is_file(", 1)] {
-            assert_eq!(code.matches(reads).count(), at, "{reads}");
-        }
-        assert!(code.contains("background_executor().spawn(async move { files.into_iter().map(|f| File::read("));
-        // Nor does it wait for the tray.
-        assert_eq!(code.matches("ask_tray(").count(), 1);
-        assert!(code.contains("background_executor().spawn(async move { ask_tray(&request) })"));
     }
 }

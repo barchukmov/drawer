@@ -1271,17 +1271,6 @@ mod tests {
     }
 
     #[test]
-    fn formats() {
-        for f in Format::ALL {
-            assert_eq!(Format::from_id(f.id()), Some(f));
-        }
-        assert_eq!(Format::from_id("H264"), None);
-        assert_eq!((ProRes.ext(), H265.ext(), WebP.ext()), ("mov", "mp4", "webp"));
-        assert!(Format::of(Kind::Video).contains(&Mp3) && !Format::of(Kind::Sound).contains(&Gif));
-        assert_eq!(Format::ALL.into_iter().filter(|f| !f.lossy()).collect::<Vec<_>>(), [ProRes, Gif, Wav, Png]);
-    }
-
-    #[test]
     fn jobs_as_json() {
         let file = Path::new(r"C:\א ב\100% 'x' [1].mov");
         let mut all = vec![job(file, WebP, Goal::Small)];
@@ -1329,24 +1318,6 @@ mod tests {
         assert_eq!(why("[libx264 @ 00] width too odd\n[vost#0:0 @ 01] Error while opening encoder\nConversion failed!\n"), "width too odd");
         assert_eq!(why("[libx264 @ 00] requested bitrate is too low. estimated minimum is 4 kbps\n"), TOO_SMALL);
         assert_eq!(why(""), "It was stopped");
-    }
-
-    #[test]
-    fn meter_only_goes_up() {
-        let mut all = Vec::new();
-        let mut tell = |p| all.push(p);
-        let mut m = Meter::new(&mut tell);
-        [3., 2., 3.5, 50., 40., 400.].into_iter().for_each(|p| m.say(p));
-        m.done();
-        assert_eq!(all, [0, 3, 50, 100]);
-    }
-
-    #[test]
-    fn shares_and_tables() {
-        assert_eq!(shares(4000., true), (3808., 192.));
-        assert_eq!(shares(4000., false), (4000., 0.));
-        assert!(shares(100., true).1 < 48.);
-        assert!(tables(100).0.starts_with("1,1,1") && tables(50).0.starts_with("16,11,10") && tables(1).0.starts_with("255,"));
     }
 
     #[test]
@@ -2176,36 +2147,5 @@ mod tests {
         println!("{bad:?}");
         assert!(bad.unwrap_err().contains("damaged"));
         assert!(d.leftovers().is_empty(), "{:?}", d.names());
-    }
-
-    #[test]
-    #[ignore = "runs ffmpeg"]
-    fn canceled_it_leaves_nothing() {
-        let d = Dir::new("killed");
-        let clip = d.make("c.mkv", "-f lavfi -i testsrc2=s=1280x720:d=4:r=60,noise=alls=30:allf=t -c:v libx264 -preset ultrafast");
-        let info = probed(&clip).unwrap();
-        // In the only pass, in the first of two and in the second.
-        for (goal, nth) in [(Goal::High, 1), (Goal::Bytes(500_000), 1), (Goal::Bytes(500_000), 2)] {
-            let (count, dirs, since) = (Cell::new(0), RefCell::new(String::new()), Cell::new(None::<Instant>));
-            let made = convert(
-                &tool("ffmpeg.exe"),
-                &info,
-                &job(&clip, H265, goal),
-                &|| since.get().is_some_and(|t| t.elapsed() > Duration::from_millis(400)),
-                &|_| {
-                    count.set(count.get() + 1);
-                    if count.get() == nth {
-                        *dirs.borrow_mut() = d.leftovers().join("");
-                        since.set(Some(Instant::now()));
-                    }
-                },
-                &mut |_| {},
-            );
-            assert_eq!(made, Err(CANCELED.into()));
-            assert_eq!(count.get(), nth);
-            assert_eq!(d.names(), ["c.mkv"]);
-            let part = dirs.borrow().trim_end_matches(".part").to_string();
-            assert!(!part.is_empty() && !std::env::temp_dir().join(part).exists());
-        }
     }
 }

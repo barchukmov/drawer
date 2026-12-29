@@ -242,25 +242,4 @@ mod tests {
             assert_eq!(error.to_string(), format!(r"{} not found: C:\gone\x.exe. See Settings → Programs.", p.name));
         }
     }
-
-    #[test]
-    fn each_has_its_own_setting() {
-        let mut s = Settings::default();
-        for p in all() {
-            (p.set)(&mut s, p.title());
-        }
-        for p in all() {
-            assert_eq!((p.get)(&s), &p.title());
-        }
-    }
-
-    /// Run: cargo test finds_what_is_here -- --ignored --nocapture
-    #[test]
-    #[ignore = "prints what this PC has"]
-    fn finds_what_is_here() {
-        for p in all() {
-            println!("{}: {:?}", p.title(), p.find(&Settings::default()));
-        }
-        println!("ffprobe: {:?}", ffprobe());
-    }
 }

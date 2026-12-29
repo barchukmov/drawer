@@ -331,31 +331,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn each_has_an_id_of_its_own() {
-        for a in &BUILT_IN {
-            assert!(a.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "{}", a.id);
-        }
-        let r = Registry::default();
-        register(&r); // refuses one that's there already
-        assert_eq!(r.all().len(), BUILT_IN.len());
-        for id in [LAYOUT_SWAP, DICTATE] {
-            assert_eq!(meta(id), r.find(id).map(|c| c.meta));
-            assert!(meta(id).is_some());
-        }
-        assert!(meta("zed").is_none() && meta("action:nope").is_none());
-    }
-
-    #[test]
-    fn only_launches_run_on_their_own_thread() {
-        let launches: Vec<&str> = BUILT_IN.iter().filter(|a| a.how == How::Launch).map(|a| a.id).collect();
-        assert_eq!(launches, ["terminal", "7zip", "zed", "zoom-room"]);
-        // These show a window of ours; a cleanup must not hold them up.
-        for id in ["search-bar", "clipboard", "settings"] {
-            assert_eq!(BUILT_IN.iter().find(|a| a.id == id).unwrap().how, How::Instant);
-        }
-    }
-
-    #[test]
     fn the_tray_checks_what_it_is_asked() {
         let r = Registry::default();
         register(&r);

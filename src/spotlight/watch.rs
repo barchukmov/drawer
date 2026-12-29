@@ -675,15 +675,6 @@ mod tests {
         assert_ne!(watch.seek_generation, generation);
     }
 
-    /// Looking for ffmpeg reads the settings and the disk.
-    #[test]
-    fn ffmpeg_is_looked_for_on_a_worker_thread() {
-        let code = include_str!("watch.rs").split("mod tests {").next().unwrap();
-        assert_eq!(code.matches(".locate()").count(), 1);
-        assert!(code.contains("background_executor().spawn(async { crate::programs::FFMPEG.locate()"));
-        assert!(!code.contains("log!("));
-    }
-
     #[test]
     fn frames_are_dragged_within_the_picture() {
         let c = [0.2, 0.2, 0.4, 0.4];

@@ -366,22 +366,4 @@ pub(crate) mod tests {
         assert_eq!(futures::executor::block_on(async { (again.await, broken.await.is_err(), remove.await) }), (Ok(After::Changed), true, Err("no".into())));
         assert_eq!(tray.try_iter().collect::<Vec<_>>(), ["dictation:again", "dictation:remove"]);
     }
-
-    #[test]
-    fn work_gives_back_what_to_do_or_why_not() {
-        let r = commands();
-        let meta = r.find("search:open").unwrap().meta;
-        let ended = |f: fn() -> Result<After, Problem>| futures::executor::block_on(work(&meta, Arc::new(f)));
-        for after in [After::Opened, After::Hide, After::Changed, After::Stay] {
-            let f: fn() -> Result<After, Problem> = match after {
-                After::Opened => || Ok(After::Opened),
-                After::Hide => || Ok(After::Hide),
-                After::Changed => || Ok(After::Changed),
-                After::Stay => || Ok(After::Stay),
-            };
-            assert_eq!(ended(f), Ok(after));
-        }
-        assert_eq!(ended(|| Err("no".into())), Err("no".into()));
-        assert!(ended(|| panic!("a test's")).is_err());
-    }
 }

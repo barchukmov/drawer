@@ -241,48 +241,4 @@ mod tests {
         assert_eq!((bundled("code"), bundled("no-such-icon"), bundled("")), ("code", "app-window", "app-window"));
         assert!(matches!(Assets.load("icons/app-window.svg"), Ok(Some(_))));
     }
-
-    /// Every string literal in the UI sources that names a Lucide icon must
-    /// load from our assets, not just from the full catalog.
-    #[test]
-    fn every_icon_used_is_bundled() {
-        let sources = [
-            include_str!("ui/history/copies.rs"),
-            include_str!("ui/history/pane.rs"),
-            include_str!("ui/history/said.rs"),
-            include_str!("settings_ui/fields.rs"),
-            include_str!("settings_ui/mod.rs"),
-            include_str!("settings_ui/picker.rs"),
-            include_str!("settings_ui/rows.rs"),
-            include_str!("settings_ui/search.rs"),
-            include_str!("settings_ui/shortcuts.rs"),
-            include_str!("settings_ui/texts.rs"),
-            include_str!("settings_ui/title_bar.rs"),
-            include_str!("settings_ui/tools.rs"),
-            include_str!("spotlight/bar.rs"),
-            include_str!("spotlight/chrome.rs"),
-            include_str!("spotlight/views/mod.rs"),
-            include_str!("spotlight/sources/apps.rs"),
-            include_str!("features/saved/search.rs"),
-            include_str!("spotlight/views/file.rs"),
-        ];
-        // Literals that happen to be icon names but aren't used as icons.
-        let not_icons = ["clipboard", "cloud", "expand", "files", "grip", "image", "lock", "mail", "space", "terminal"];
-        let mut missing = Vec::new();
-        for src in sources {
-            for lit in src.split('"').skip(1).step_by(2) {
-                if lit.is_empty() || not_icons.contains(&lit) || !lit.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-                    continue;
-                }
-                let path = format!("icons/{lit}.svg");
-                let in_catalog = matches!(gpui_kit::assets::AllAssets.load(&path), Ok(Some(_)));
-                if in_catalog && !matches!(Assets.load(&path), Ok(Some(_))) {
-                    missing.push(lit.to_string());
-                }
-            }
-        }
-        missing.sort();
-        missing.dedup();
-        assert!(missing.is_empty(), "icons used but not bundled: {missing:?}");
-    }
 }

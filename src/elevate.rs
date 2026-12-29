@@ -867,16 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn installed_terminal() {
-        // The package API finds the real one on a machine that has it.
-        let Some(apps) = known_folder(&FOLDERID_ProgramFiles).map(|p| p.join("WindowsApps")) else { return };
-        let found: Vec<_> = package_paths(TERMINAL_FAMILY).iter().filter_map(|p| terminal_in(&apps, p)).collect();
-        if !found.is_empty() {
-            assert!(found[0].is_file());
-        }
-    }
-
-    #[test]
     fn request_file() {
         let d = temp("req");
         let req = d.join("elevated-launch.json");

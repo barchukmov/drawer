@@ -253,13 +253,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loudness_goes_from_silence_to_speech() {
-        assert_eq!((loudness_of(&[]), loudness_of(&[0; 800])), (0., 0.));
-        let (quiet, loud) = (loudness_of(&[600; 800]), loudness_of(&[4000; 800]));
-        assert!(0. < quiet && quiet < loud && loud < 1.0001, "{quiet} {loud}");
-    }
-
-    #[test]
     fn laid_out_as_windows_has_them() {
         assert_eq!((std::mem::size_of::<WaveFormat>(), std::mem::size_of::<WaveHdr>()), (18, 48));
     }

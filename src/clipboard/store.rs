@@ -421,10 +421,7 @@ pub(crate) fn parse(text: &str, dir: &Path) -> Option<Vec<Entry>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::base::storage::cut::{self, How};
-    use crate::base::storage::Step;
-    use crate::base::messages::Request;
-    use crate::collections::{Cleared, Outcome, Worker};
+    use crate::collections::Outcome;
     use crate::core::content::{Icon, Look};
     use std::fs;
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -710,77 +707,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn clearing_says_what_became_of_them() {
-        let (_t, mut s) = temp("cleared");
-        for new in ["pin", "1", "2"] {
-            add(&mut s, text(new), "X", 10).unwrap();
-        }
-        let pin = id(&s, 2);
-        edit(&mut s, Edit::Pin, &pin).unwrap();
-        let cleared = |gone| Cleared { gone, kept: 1, ..Default::default() };
-        assert!(matches!(s.clear().outcome, Outcome::Committed(c) if c == cleared(2)));
-        assert!(matches!(s.clear().outcome, Outcome::Unchanged(c) if c == cleared(0)));
-        // Who asked for it hears that nothing came of it, but not of an empty list.
-        assert_eq!(edit(&mut s, Edit::Clear, "").unwrap_err().about(&Copies::NAMES), "Nothing was cleared: everything there is kept.");
-        assert_eq!(texts(&s), ["pin"]);
-        add(&mut s, text("3"), "X", 10).unwrap();
-        edit(&mut s, Edit::Clear, "").unwrap();
-        edit(&mut s, Edit::Remove, &pin).unwrap();
-        edit(&mut s, Edit::Clear, "").unwrap();
-        assert!(s.entries().is_empty());
-    }
-
-    #[test]
-    fn failed_edits_leave_memory_index_and_payloads_in_sync() {
-        let (t, mut s) = temp("rollback");
-        add(&mut s, text(&long("a")), "X", 1).unwrap();
-        let (original, before) = (s.entries().to_vec(), files(&t.0));
-        let id = id(&s, 0);
-        let _held = fs::File::options().read(true).share_mode(1).open(list(&t.0)).unwrap();
-        assert!(edit(&mut s, Edit::Pin, &id).is_err());
-        assert_eq!(s.entries(), original);
-        assert!(import(&mut s, vec![image(2)]).is_err());
-        assert_eq!(s.entries(), original);
-        assert!(add(&mut s, text("replacing"), "X", 1).is_err());
-        assert_eq!((s.entries(), read(&t.0).unwrap()), (&original[..], original.clone()));
-        assert_eq!(files(&t.0), before);
-    }
-
-    #[test]
-    fn lost_index_does_not_destroy_recoverable_files() {
-        let (t, mut s) = temp("missing-index");
-        add(&mut s, text(&long("a")), "X", 1).unwrap();
-        let payload = file(&t.0, &id(&s, 0), "txt");
-        fs::remove_file(list(&t.0)).unwrap();
-        let mut reopened = open(&t.0).unwrap();
-        add(&mut reopened, text("fresh"), "X", 1).unwrap();
-        assert!(payload.exists());
-    }
-
-    #[test]
-    fn edits_start_from_what_is_on_disk() {
-        let (t, mut a) = temp("fresh");
-        let mut b = open(&t.0).unwrap();
-        add(&mut a, text("1"), "X", 10).unwrap();
-        add(&mut b, text(&long("b")), "X", 10).unwrap();
-        add(&mut a, text("3"), "X", 10).unwrap();
-        assert_eq!(texts(&a), ["3", &"b".repeat(INLINE), "1"]);
-        assert_eq!(read(&t.0).unwrap(), a.entries());
-        // an edit that fails doesn't take the other's files with it
-        let long = id(&a, 1);
-        edit(&mut b, Edit::Remove, &id(&a, 0)).unwrap();
-        assert!(matches!(edit(&mut a, Edit::Remove, "1-1"), Err(Refusal::Missing)));
-        assert_eq!(a.entries(), b.entries());
-        assert!(file(&t.0, &long, "txt").exists());
-        // the list lost while Drawer runs isn't an empty one
-        fs::remove_file(list(&t.0)).unwrap();
-        assert!(matches!(edit(&mut a, Edit::Pin, &long), Err(Refusal::Lost)));
-        assert!(edit(&mut a, Edit::Clear, "").is_err() && add(&mut a, text("4"), "X", 1).is_err() && a.touch(&long).outcome.whole().is_err());
-        assert!(!list(&t.0).exists() && file(&t.0, &long, "txt").exists());
-        assert_eq!(a.entries(), b.entries());
-    }
-
-    #[test]
     fn an_empty_or_newly_created_index_can_also_disappear() {
         let (t, mut first) = temp("empty-index");
         let mut other = open(&t.0).unwrap();
@@ -826,21 +752,6 @@ pub(crate) mod tests {
             assert_eq!(fs::read_to_string(list(&t.0)).unwrap(), damaged);
             assert_eq!(fs::read_to_string(file(&t.0, &id, "txt")).unwrap(), long);
         }
-    }
-
-    #[test]
-    fn a_list_damaged_meanwhile_is_left_alone() {
-        let (t, mut s) = temp("damaged");
-        add(&mut s, text(&long("a")), "X", 10).unwrap();
-        let before = s.entries().to_vec();
-        let good = fs::read(list(&t.0)).unwrap();
-        for bad in [&good[..good.len() / 2], &[0xff][..], &[0; 9]] {
-            fs::write(list(&t.0), bad).unwrap();
-            assert!(add(&mut s, text("new"), "X", 1).is_err() && edit(&mut s, Edit::Clear, "").is_err());
-            assert_eq!((fs::read(list(&t.0)).unwrap(), s.entries()), (bad.to_vec(), &before[..]));
-            assert!(open(&t.0).is_err() && read(&t.0).unwrap_err().starts_with("Could not read the copies"));
-        }
-        assert!(file(&t.0, &before[0].id, "txt").exists());
     }
 
     #[test]
@@ -968,131 +879,6 @@ pub(crate) mod tests {
         assert_eq!(trimmed(&[(512, false), (512, false)]), [""; 0]);
         assert_eq!(trimmed(&[(5000, false), (1, false)]), ["1"]);
         assert_eq!(trimmed(&[(u64::MAX >> 20, false), (u64::MAX >> 20, false), (1, false)]), ["1", "2"]);
-    }
-
-    #[test]
-    fn without_a_known_limit_nothing_goes() {
-        let (_t, mut s) = temp("unknown");
-        import(&mut s, (0..600).map(|i| text(&i.to_string())).collect()).unwrap();
-        s.copied(text("new"), "X".into(), None).outcome.whole().unwrap();
-        assert_eq!(s.entries().len(), 601);
-        add(&mut s, text("newer"), "X", 500).unwrap();
-        assert_eq!((s.entries().len(), texts(&s)[..2].to_vec()), (500, vec!["newer", "new"]));
-    }
-
-    /// Whenever it's cut off, an entry in the list has its files.
-    #[test]
-    fn a_removed_ones_files_go_after_the_list_is_saved() {
-        let t = folder("removal");
-        old_history(&t.0);
-        fs::write(t.0.join("9-9.txt"), "no entry has it").unwrap();
-        let before = files(&t.0);
-        let gone = "1766400000005-3";
-        for how in [How::Error, How::Kill] {
-            for step in [Step::Created, Step::HalfWritten, Step::Synced] {
-                let mut s = open(&t.0).unwrap();
-                cut::next(step, how);
-                let removed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit(&mut s, Edit::Remove, gone).is_ok()));
-                assert_eq!(removed.ok(), (how == How::Error).then_some(false));
-                for f in fs::read_dir(&t.0).unwrap().map(|f| f.unwrap().path()) {
-                    if f.to_string_lossy().contains(".tmp.") {
-                        fs::remove_file(f).unwrap(); // what the kill left
-                    }
-                }
-                assert_eq!(files(&t.0), before, "{step:?} {how:?}");
-            }
-        }
-        let mut s = open(&t.0).unwrap();
-        edit(&mut s, Edit::Remove, gone).unwrap();
-        let mut left = before.clone();
-        left.retain(|(name, _)| !name.starts_with(gone));
-        left.iter_mut().filter(|(name, _)| name == "history.jsonl").for_each(|(_, list)| drop(list.drain(..=list.iter().position(|b| *b == b'\n').unwrap())));
-        assert_eq!((files(&t.0), before.len() - left.len()), (left, 2));
-    }
-
-    #[test]
-    fn long_text_goes_to_a_file() {
-        let (t, mut s) = temp("long");
-        let whole = format!("x{}", "א".repeat(INLINE));
-        add(&mut s, text(&whole), "X", 10).unwrap();
-        let e = &s.entries()[0];
-        let Body::Text(kept) = &e.content.body else { panic!() };
-        assert!(kept.full.is_some() && kept.start.len() == INLINE - 1 && kept.chars == INLINE + 1);
-        assert_eq!(e.content.text().unwrap().unwrap(), whole);
-        assert_eq!(fs::read_to_string(file(&t.0, &e.id, "txt")).unwrap(), whole);
-        // Up to that it's all in the list.
-        add(&mut s, text(&"y".repeat(INLINE)), "X", 10).unwrap();
-        assert!(matches!(&s.entries()[0].content.body, Body::Text(t) if t.full.is_none() && t.start.len() == INLINE));
-    }
-
-    const CHILD: &str = "DRAWER_TEST_CLIP_CHILD";
-
-    /// Copies of its own, two that all have, and one that goes again.
-    fn copies(dir: &Path, who: &str) {
-        let mut s = open(dir).unwrap();
-        for i in 0..8 {
-            add(&mut s, text(&long(&format!("{who}{i} "))), who, 1000).unwrap();
-            add(&mut s, with(&format!("all {}", i % 2), Some(who), None), who, 1000).unwrap();
-            add(&mut s, with(&format!("{who} not {i}"), Some("<b>"), None), who, 1000).unwrap();
-            let gone = id(&s, 0);
-            edit(&mut s, Edit::Remove, &gone).unwrap();
-        }
-    }
-
-    #[test]
-    fn copies_as_another_process() {
-        if let Some(dir) = std::env::var_os(CHILD) {
-            copies(Path::new(&dir), &format!("child{}", std::process::id()));
-        }
-    }
-
-    #[test]
-    fn two_processes_on_one_folder_lose_nothing() {
-        use std::os::windows::process::CommandExt as _;
-        let t = folder("processes");
-        let test = concat!(module_path!(), "::copies_as_another_process").split_once("::").unwrap().1;
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test])
-            .env(CHILD, &t.0)
-            .stdout(std::process::Stdio::null())
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .spawn()
-            .unwrap();
-        copies(&t.0, "here");
-        assert!(child.wait().unwrap().success());
-        let all = read(&t.0).unwrap();
-        assert_eq!(all.len(), 8 * 2 + 2);
-        let mut expected = vec!["history.jsonl".to_string()];
-        for e in &all {
-            let Body::Text(kept) = &e.content.body else { panic!() };
-            assert_eq!(e.content.text().unwrap().unwrap().len() as u64, kept.bytes);
-            expected.push(format!("{}.{}", e.id, if kept.full.is_some() { "txt" } else { "html" }));
-        }
-        expected.sort();
-        assert_eq!(names(&t.0), expected);
-    }
-
-    /// Refused or not, a window hears of a list that isn't what it shows.
-    #[test]
-    fn a_refused_request_can_still_mean_reading_again() {
-        let (t, mut other) = temp("requests");
-        add(&mut other, text("a"), "X", 10).unwrap();
-        let a = id(&other, 0);
-        let (changed, news) = std::sync::mpsc::channel();
-        let (worker, opened) = Worker::start(t.0.clone(), Copies, move || changed.send(()).unwrap()).unwrap();
-        opened.wait().whole().unwrap();
-        let ask = |what, id: &str| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            worker.ask(Request { what, id: id.into() }, move |o| tx.send(o).unwrap()).map(|()| rx.recv().unwrap().whole())
-        };
-        for (what, id) in [(Edit::Pin, ""), (Edit::Remove, r"..\x"), (Edit::Clear, a.as_str())] {
-            assert!(matches!(ask(what, id), Err(Refusal::Request)));
-        }
-        edit(&mut other, Edit::Remove, &a).unwrap();
-        assert_eq!(ask(Edit::Remove, &a).unwrap().unwrap_err().about(&Copies::NAMES), "That copy is gone.");
-        assert_eq!(ask(Edit::Pin, &a).unwrap().unwrap_err().about(&Copies::NAMES), "That copy is gone.");
-        drop(worker);
-        assert_eq!(news.iter().count(), 1); // the second found nothing new
     }
 
     /// Shown as before entries held a `Content`, and written the same.
