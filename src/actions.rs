@@ -24,6 +24,7 @@ const MAX_QUERY: usize = 1000;
 
 /// Those that other code names.
 pub const LAYOUT_SWAP: &str = "action:layout-swap";
+pub const CAPS_SWAP: &str = "action:caps-swap";
 pub const DICTATE: &str = "action:dictate";
 
 /// One of these, for what does it (`tray::actions`).

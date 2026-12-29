@@ -107,7 +107,8 @@ For an image or files, paste or drop them where the text goes. It's saved as you
 another empty row comes below it. In the History, `Ctrl+S` saves the selected copy, a text
 with its formatting (until you edit it). Then search for the name and press Enter: it's on the
 clipboard. The tag button adds nicknames, other names to find it by. A saved item can also have a
-shortcut or a pin, like anything the search finds.
+shortcut or a pin, like anything the search finds. `Ctrl+E` copies its text
+cleaned up (see *Text cleanup*); the saved one stays as it is.
 They're kept in `clipboard\saved\`, unencrypted, so keep that folder private if one holds a key. Files
 are only pointed to, where they are. Older versions had the texts in `drawer.ini`: they're moved when
 Drawer starts, and `drawer-backup\` has the files as they were, so keep that private too.
@@ -188,7 +189,7 @@ you kept. Typing searches in the one that's chosen.
 | `Ctrl+P` | Keeps it, or lets it go again: what's kept stays, whatever the limit and also when you clear the History |
 | `Ctrl+Space` | Plays a dictation's recording, or stops it |
 | `Ctrl+R` | Transcribes a dictation again |
-| `Ctrl+E` | Copies a text cleaned up |
+| `Ctrl+E` | Copies a text, or the text in an image, cleaned up |
 | `Ctrl+T` | Copies the text in an image |
 | `Ctrl+Enter` | Opens a copied link, or the folder of copied files |
 | `Ctrl+S` | Saves a copy under a name (see [Saved items](#saved-items)) |

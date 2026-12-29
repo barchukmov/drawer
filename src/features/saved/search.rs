@@ -3,15 +3,19 @@
 
 use crate::base::messages::LinkMark;
 use crate::base::notices::Problem;
+use crate::base::refs::SEARCH;
 use crate::clipboard::{ask, Do};
 use crate::core::commands::{Act, After, Offer};
 use crate::core::content::{self, Body};
 use crate::core::registry::Registry;
+use crate::core::steps;
+use crate::core::text::Kept;
 use crate::platform::shell::LaunchOutcome;
 use crate::saved_texts::{self as texts, Now, SavedId, SavedItem};
 use crate::search::item::{Evidence, Icon, Item, Query};
-use crate::search::source::{only_open, only_opens, Activation, Answer, Source, Weight};
+use crate::search::source::{offer, only_open, only_opens, Activation, Answer, Source, Weight};
 use crate::spotlight::fuzzy::fuzzy;
+use crate::settings::{self, Settings};
 use crate::spotlight::links;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -31,6 +35,8 @@ pub struct Texts<'a> {
     /// As they were when the search began, or why that isn't known.
     now: Result<Now, String>,
     commands: &'a Registry,
+    /// They say whether a text goes to a cloud service.
+    cfg: Settings,
     /// For what's copied later than that.
     look: Look,
 }
@@ -41,9 +47,12 @@ struct Held {
     /// nobody but the tray gets to see that.
     link: Option<LinkMark>,
     files: Vec<PathBuf>,
+    /// The text steps that can be done, by their action's id, and what each is
+    /// called on this.
+    steps: Vec<(&'static str, String)>,
 }
 
-fn item(t: &SavedItem) -> Item {
+fn item(t: &SavedItem, cfg: &Settings) -> Item {
     let (what, sign) = match t.whole() {
         None => (t.text.0.chars().take(SHOWN).map(|c| if c.is_whitespace() { ' ' } else { c }).collect(), "copy"),
         Some(e) => (e.content.title(), match e.content.body {
@@ -52,7 +61,9 @@ fn item(t: &SavedItem) -> Item {
             Body::Text(_) => "file-text",
         }),
     };
-    let held = Held { link: t.content().link().map(LinkMark::of), files: t.content().files() };
+    let content = t.content();
+    let steps = steps::for_kept().filter_map(|(s, k)| Some((s.meta.id.as_str(), k.label(&content, cfg)?))).collect();
+    let held = Held { link: content.link().map(LinkMark::of), files: content.files(), steps };
     let mut it = Item::new(texts::SOURCE, t.id.to_ref(), t.name.clone(), format!("Copy {what}"), 0, Arc::new(held));
     it.boost = BOOST;
     // What it looks like, until a nickname says otherwise.
@@ -70,7 +81,7 @@ impl<'a> Texts<'a> {
     }
 
     pub fn new(now: Result<Now, String>, commands: &'a Registry) -> Self {
-        Texts { now, commands, look: texts::now }
+        Texts { now, commands, cfg: settings::get(), look: texts::now }
     }
 
     fn find(&self, query: &str) -> Vec<Item> {
@@ -81,7 +92,7 @@ impl<'a> Texts<'a> {
             .filter(|t| t.is_set())
             .filter_map(|t| {
                 let m = fuzzy(query, &t.name).filter(|m| m.score >= MIN_MATCH)?;
-                let mut it = item(t);
+                let mut it = item(t, &self.cfg);
                 it.evidence = Evidence::marked(m.ranges);
                 Some((m.score, it))
             })
@@ -129,11 +140,24 @@ impl Source for Texts<'_> {
                 ask(what, &which)
             })
         });
+        let steps: Vec<Offer> = item.data::<Held>().map_or(Vec::new(), |h| {
+            let offered = steps::for_kept().filter_map(|(s, k)| {
+                let (step, label) = h.steps.iter().find(|(step, _)| *step == s.meta.id)?.clone();
+                let (id, look, shown) = (id.clone(), self.look, label.clone());
+                let work = move || {
+                    same_step(look()?.get(&id), k, &shown, &settings::get())?;
+                    ask(Do::StepSaved(step.into()), id.as_str())?;
+                    Ok(After::Hide)
+                };
+                Some(Offer { label: Some(label), ..offer(self.commands, &steps::command_id(SEARCH, k), Act::Work(Arc::new(work)))? })
+            });
+            offered.collect()
+        });
         let open = Act::Work(Arc::new(move || {
             ask(Do::CopySaved, id.as_str())?;
             Ok(After::Opened)
         }));
-        Some(only_open(self.commands, open).into_iter().chain(url).collect())
+        Some(only_open(self.commands, open).into_iter().chain(url).chain(steps).collect())
     }
 
     fn files(&self, item: &Item) -> Vec<PathBuf> {
@@ -141,13 +165,23 @@ impl Source for Texts<'_> {
     }
 
     fn resolve(&self, id: &str) -> Option<Item> {
-        self.now.as_ref().ok()?.of_ref(id).map(item)
+        self.now.as_ref().ok()?.of_ref(id).map(|t| item(t, &self.cfg))
     }
 
     /// A list that can't be read isn't one without it.
     fn missing(&self, _id: &str) -> Option<Problem> {
         self.now.as_ref().err().map(|e| e.as_str().into())
     }
+}
+
+/// Whether the item is still what the step was offered on: it may hold something
+/// else by now, or go to a cloud service, which the user wasn't told.
+fn same_step(now: Option<&SavedItem>, step: &Kept, shown: &str, cfg: &Settings) -> Result<(), String> {
+    let item = now.ok_or("That saved item is gone.")?;
+    if step.label(&item.content(), cfg).as_deref() != Some(shown) {
+        return Err(format!("{} has changed. Search again.", item.name));
+    }
+    Ok(())
 }
 
 /// What to ask the tray for, to copy the link that was offered: the row may be
@@ -220,6 +254,22 @@ mod tests {
         let offers = texts.offers(&texts.resolve("saved:1-1").unwrap(), "").unwrap();
         let Act::Work(copy) = &offers.iter().find(|o| o.meta.id == COPY_URL).unwrap().act else { panic!() };
         assert_eq!(copy().unwrap_err().text, "Key has changed. Search again.");
+    }
+
+    /// It's cleaned up as it was offered, or not at all.
+    #[test]
+    fn a_text_is_not_sent_to_the_cloud_unless_the_offer_said_so() {
+        use crate::settings::{Engine, Secret};
+        let (_, clean) = steps::for_kept().next().unwrap();
+        let (local, cloud) = (Settings::default(), Settings { engine: Engine::Cloud, gemini_key: Secret("k".into()), ..Settings::default() });
+        let now = now_with(&[("Key", "um one"), ("site", "https://a.b")]);
+        let (text, link) = (now.items.first(), now.items.get(1));
+        assert_eq!(same_step(text, clean, "Copy cleaned text", &local), Ok(()));
+        assert_eq!(same_step(text, clean, "Copy cleaned text, with a cloud service", &cloud), Ok(()));
+        let changed = Err("Key has changed. Search again.".to_string());
+        assert_eq!(same_step(text, clean, "Copy cleaned text", &cloud), changed);
+        assert!(same_step(link, clean, "Copy cleaned text", &local).is_err()); // it's a link by now
+        assert_eq!(same_step(None, clean, "Copy cleaned text", &local), Err("That saved item is gone.".into()));
     }
 
     /// Not the same as having none.

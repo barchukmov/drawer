@@ -2,7 +2,8 @@
 //! is `core::steps`.
 
 use super::commands::Meta;
-use super::content::{Content, Origin};
+use super::content::{Body, Content, Look, Origin};
+use crate::settings::{Hotkey, Settings};
 use crate::base::notices::Problem;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -80,9 +81,49 @@ pub struct Words {
 pub struct TextStep {
     pub meta: Arc<Meta>,
     pub words: Words,
-    /// Then it's only for a selection.
-    pub needs_keyboard: bool,
+    /// How it's offered on a text that's kept: a copy, a picture's text or a
+    /// saved item. None if it goes by the keyboard the text was typed on, so
+    /// that it's only for a selection.
+    pub kept: Option<Kept>,
     pub run: Arc<dyn Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync>,
+}
+
+/// A step as a command of the lists. One entry here is a command in each
+/// (`core::steps::register`).
+#[derive(Clone, Copy)]
+pub struct Kept {
+    /// What its ids end in, after the list's own name. Saved in drawer.ini:
+    /// don't change one.
+    pub name: &'static str,
+    pub title: &'static str,
+    /// `title` in a word or two, for the bottom line.
+    pub short: &'static str,
+    pub subtitle: &'static str,
+    pub keywords: &'static str,
+    pub icon: &'static str,
+    pub key: Option<Hotkey>,
+    /// Its title on a picture, whose text is read first.
+    pub on_image: &'static str,
+    /// Whether a text that starts so goes to a cloud service. `whole`: that's
+    /// all of it. None: it depends on the rest.
+    pub uses_cloud: fn(start: &str, whole: bool, &Settings) -> Option<bool>,
+}
+
+impl Kept {
+    /// What it's called on this, which says so before a text leaves the PC.
+    /// None where there's no text for it. Reads no file.
+    pub fn label(&self, content: &Content, cfg: &Settings) -> Option<String> {
+        let (title, cloud) = match &content.body {
+            Body::Text(t) if content.look() == Look::Plain && !t.start.trim().is_empty() => (self.title, (self.uses_cloud)(&t.start, t.full.is_none(), cfg)),
+            Body::Image(_) => (self.on_image, (self.uses_cloud)("", false, cfg)),
+            _ => return None,
+        };
+        Some(match cloud {
+            Some(true) => format!("{title}, with a cloud service"),
+            Some(false) => title.into(),
+            None => format!("{title}, maybe with a cloud service"),
+        })
+    }
 }
 
 impl TextStep {
@@ -90,7 +131,7 @@ impl TextStep {
     /// original one if there was nothing to change. `content` stays as it is.
     /// After an error there's nothing to copy.
     pub fn on(&self, content: &Content, context: &StepContext<'_>) -> Result<Content, Problem> {
-        if self.needs_keyboard && context.keyboard.is_none() {
+        if self.kept.is_none() && context.keyboard.is_none() {
             return Err(format!("{} works only on a selection", self.meta.title).into());
         }
         let text = content.text()?.ok_or("There's no text in it")?;

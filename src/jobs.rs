@@ -244,7 +244,7 @@ fn snip_ocr(hwnd: HWND, clean: Option<&TextStep>) -> Result<(), Problem> {
     let since = Baseline::now();
     ocr::require_key(&settings::get())?;
     let Some(shot) = snip("Select a region…")? else { return Ok(()) };
-    read_text::ocr_png(hwnd, shot.png()?, clean, since)
+    read_text::ocr_png(hwnd, shot.png()?, clean, since, Record::History)
 }
 
 #[cfg(test)]

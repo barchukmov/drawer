@@ -55,6 +55,11 @@ impl Can {
     pub fn called(self, label: impl Into<String>) -> Can {
         Can { label: Some(label.into()), ..self }
     }
+
+    /// As the command with this id. None if that isn't registered.
+    pub fn offer(self, commands: &Registry, id: &str) -> Option<Offer> {
+        Some(Offer { meta: commands.find(id)?.meta, label: self.label, act: self.act })
+    }
 }
 
 pub const fn key(mods: u32, vk: u16) -> Option<Hotkey> {
@@ -63,7 +68,7 @@ pub const fn key(mods: u32, vk: u16) -> Option<Hotkey> {
 
 /// As each process starts.
 pub fn register(to: &Registry) {
-    register_rows(to, &super::offers::ROWS);
+    super::offers::register(to);
     crate::ui::history::commands::register(to);
 }
 
@@ -85,10 +90,7 @@ pub fn register_rows<T>(to: &Registry, rows: &[Row<T>]) {
 /// What of a window's table can be done with `target`, in the table's order.
 pub fn offers<T>(commands: &Registry, rows: &[Row<T>], target: &T) -> Vec<Offer> {
     rows.iter()
-        .filter_map(|r| {
-            let Can { label, act } = (r.offer)(target)?;
-            Some(Offer { meta: commands.find(r.id)?.meta, label, act })
-        })
+        .filter_map(|r| (r.offer)(target)?.offer(commands, r.id))
         .collect()
 }
 
@@ -257,7 +259,7 @@ pub(crate) mod tests {
         let want = |list: &[(&str, &str)]| -> Vec<(String, String)> { list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
         let mut search = of(Place::Search);
         search.sort();
-        let mut old = want(&[("search:open", "Enter"), ("search:reveal", "Ctrl+Enter"), ("search:admin", "Ctrl+Shift+Enter"), ("search:pin", "Ctrl+P"), ("search:nickname", "Ctrl+N"), ("search:shortcut", "Ctrl+K"), ("search:push-down", "Ctrl+B"), ("search:favorite-folder", "Ctrl+F"), ("search:reset-rank", "Ctrl+R"), ("search:copy-url", "Ctrl+Shift+C")]);
+        let mut old = want(&[("search:open", "Enter"), ("search:reveal", "Ctrl+Enter"), ("search:admin", "Ctrl+Shift+Enter"), ("search:pin", "Ctrl+P"), ("search:nickname", "Ctrl+N"), ("search:shortcut", "Ctrl+K"), ("search:push-down", "Ctrl+B"), ("search:favorite-folder", "Ctrl+F"), ("search:reset-rank", "Ctrl+R"), ("search:copy-url", "Ctrl+Shift+C"), ("search:copy-cleaned", "Ctrl+E")]);
         old.sort();
         assert_eq!(search, old);
         let mut clipboard = of(Place::Clipboard);

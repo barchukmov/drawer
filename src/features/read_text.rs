@@ -10,26 +10,27 @@ use crate::platform::wait::background;
 use crate::{log, ocr, settings};
 use windows_sys::Win32::Foundation::HWND;
 
-/// Reads the text in an image, puts it on the clipboard and says so. `clean`:
-/// what's done to it before. `since`: when the user asked.
-pub fn ocr_png(hwnd: HWND, png: Vec<u8>, clean: Option<&TextStep>, since: Baseline) -> Result<(), Problem> {
+/// Reads the text in an image, puts it on the clipboard and says so. `step`:
+/// what's done to it before. `since`: when the user asked. `history`: what
+/// becomes of it in the History.
+pub fn ocr_png(hwnd: HWND, png: Vec<u8>, step: Option<&TextStep>, since: Baseline, history: Record) -> Result<(), Problem> {
     show::progress("Reading text…");
     let cfg = settings::get();
-    let (notice, kind) = copy_read(hwnd, move || ocr::vision(&png, &cfg), clean, since, &|stage| show::progress(stage.says()))?;
+    let (notice, kind) = copy_read(hwnd, move || ocr::vision(&png, &cfg), step, since, history, &|stage| show::progress(stage.says()))?;
     show::notify(notice, kind);
     Ok(())
 }
 
 /// [`ocr_png`], with what `read` recognises. Returns what to say.
-fn copy_read(hwnd: HWND, read: impl FnOnce() -> Result<String, Problem> + Send + 'static, clean: Option<&TextStep>, since: Baseline, say: &dyn Fn(Stage)) -> Result<(Problem, Kind), Problem> {
+fn copy_read(hwnd: HWND, read: impl FnOnce() -> Result<String, Problem> + Send + 'static, step: Option<&TextStep>, since: Baseline, history: Record, say: &dyn Fn(Stage)) -> Result<(Problem, Kind), Problem> {
     let raw = background(read)?;
     if raw.is_empty() {
         return Ok(("No text found in image".into(), Kind::Hint));
     }
     log!("OCR: {} chars", raw.chars().count());
-    let copy = |what, text, origin| deliver(hwnd, Request { what, content: Content::plain(text, origin), to: To::Copy, since, history: Record::History });
+    let copy = |what, text, origin| deliver(hwnd, Request { what, content: Content::plain(text, origin), to: To::Copy, since, history });
     let copy_raw = |raw| copy("Text from the screen", raw, Origin::Screen);
-    let Some(step) = clean else { return Ok(copy_raw(raw).notice("Text copied")) };
+    let Some(step) = step else { return Ok(copy_raw(raw).notice("Text copied")) };
     let (run, text) = (step.run.clone(), raw.clone());
     match steps::on_worker(say, move |x| run(&text, x)) {
         Ok(Change::Unchanged) => Ok(copy_raw(raw).notice(format!("Text copied\n{}", step.words.unchanged))),
@@ -70,7 +71,7 @@ mod tests {
 
     /// The recogniser reads this.
     fn read(text: &'static str, clean: Option<&TextStep>, since: Baseline) -> Result<(Problem, Kind), Problem> {
-        copy_read(TRAY, move || Ok(text.into()), clean, since, &|_| {})
+        copy_read(TRAY, move || Ok(text.into()), clean, since, Record::History, &|_| {})
     }
 
     #[test]
@@ -107,7 +108,7 @@ mod tests {
     #[test]
     fn an_image_that_cannot_be_read_leaves_the_clipboard() {
         let had = mine();
-        assert_eq!(copy_read(TRAY, || Err("HTTP 500".into()), None, Baseline::now(), &|_| {}), Err("HTTP 500".into()));
+        assert_eq!(copy_read(TRAY, || Err("HTTP 500".into()), None, Baseline::now(), Record::History, &|_| {}), Err("HTTP 500".into()));
         assert_eq!(read("", None, Baseline::now()).unwrap(), ("No text found in image".into(), Kind::Hint));
         assert_eq!(fake::on_clipboard(), had);
     }

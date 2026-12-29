@@ -12,11 +12,14 @@ use super::{copies, filtered, matching, opened, said, Entry, Filter, Opening, Pa
 use crate::actions;
 use crate::base::messages::{to_tray, Mode, SendResult, ToTray};
 use crate::base::notices::Problem;
+use crate::base::refs::CLIPBOARD;
 use crate::clipboard::store as clips;
 use crate::core::commands::{After, Meta, Offer};
 use crate::core::content::Body;
 use crate::core::refs::Place;
 use crate::core::registry;
+use crate::core::steps;
+use crate::core::text::Kept;
 use crate::dictation::store as dictations;
 use crate::features::saved;
 use crate::icons::{bundled, icon};
@@ -568,11 +571,9 @@ fn tell(toast: &ToTray) {
 }
 
 /// What the keys do on this row, for the bottom line: only what's offered.
-fn hints(offers: &[Offer]) -> Vec<(&'static str, &'static str)> {
-    let all = [
-        (copies::COPY, "Copy"),
-        (copies::COPY_PLAIN, "Copy as plain text"),
-        (copies::COPY_CLEANED, "Copy cleaned"),
+fn hints(offers: &[Offer]) -> Vec<(String, String)> {
+    let copy = [(copies::COPY, "Copy"), (copies::COPY_PLAIN, "Copy as plain text")];
+    let other = [
         (copies::PIN, "Keep"),
         (copies::REMOVE, "Remove"),
         (said::COPY, "Copy"),
@@ -582,18 +583,24 @@ fn hints(offers: &[Offer]) -> Vec<(&'static str, &'static str)> {
         (said::KEEP, "Keep"),
         (said::REMOVE, "Remove"),
     ];
+    let step = |(_, k): (_, &Kept)| {
+        let id = steps::command_id(CLIPBOARD, k);
+        // On a picture its label is another.
+        let rest = offers.iter().find(|o| o.meta.id == id)?.label().strip_prefix(k.title)?;
+        // It says so before a text leaves this PC.
+        Some((id, format!("{}{}", k.short, if rest.is_empty() { "" } else { " (cloud)" })))
+    };
     let hint = |(id, what): (&'static str, &'static str)| {
         let offer = offers.iter().find(|o| o.meta.id == id)?;
         let what = match (id, offer.label()) {
-            // Its label says so before a text leaves this PC.
-            (copies::COPY_CLEANED, label) if label != offer.meta.title => "Copy cleaned (cloud)",
             (copies::PIN | said::KEEP, "Unkeep") => "Unkeep",
             (said::PLAY, "Stop") => "Stop",
             _ => what,
         };
-        Some((id, what))
+        Some((id.to_string(), what.to_string()))
     };
-    all.into_iter().filter_map(hint).collect()
+    let keys = copy.into_iter().filter_map(hint).chain(steps::for_kept().filter_map(step));
+    keys.chain(other.into_iter().filter_map(hint)).collect()
 }
 
 impl Owner for History {
@@ -676,7 +683,7 @@ impl Render for History {
         let offers = self.list.current().map_or(Vec::new(), |row| self.offers(row));
         let hints: Vec<_> = match &self.naming {
             Some(_) => vec![h_flex().child("Enter saves · Esc cancels")],
-            None => hints(&offers).into_iter().filter_map(|(c, what)| key_hint(c, what, cx)).collect(),
+            None => hints(&offers).into_iter().filter_map(|(c, what)| key_hint(&c, what, cx)).collect(),
         };
         let preview = self.list.current().map(|row| self.preview(row, offers, cx).into_any_element());
         let filters = self.filters(cx);
@@ -712,8 +719,8 @@ mod tests {
         let local = Settings::default();
         let cloud = Settings { engine: Engine::Cloud, gemini_key: Secret("k".into()), ..Settings::default() };
         let (text, said) = (Row::from(copy("1", 1, "hi")), Row::from(dictation("1", 1, "Hi.")));
-        assert_eq!(of(&text, &local, None), "Copy, Copy as plain text, Copy cleaned, Keep, Remove");
-        assert_eq!(of(&text, &cloud, None), "Copy, Copy as plain text, Copy cleaned (cloud), Keep, Remove");
+        assert_eq!(of(&text, &local, None), "Copy, Copy as plain text, Copy cleaned, Copy shouted, Keep, Remove");
+        assert_eq!(of(&text, &cloud, None), "Copy, Copy as plain text, Copy cleaned (cloud), Copy shouted, Keep, Remove");
         let mut kept = copy("1", 1, "https://a.b");
         kept.pinned = true;
         assert_eq!(of(&kept.into(), &local, None), "Copy, Copy as plain text, Unkeep, Remove");

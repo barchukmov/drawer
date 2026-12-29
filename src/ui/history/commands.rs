@@ -53,7 +53,7 @@ pub fn twin(id: &str) -> Option<&'static str> {
 
 /// The commands of both kinds of rows, as each process starts.
 pub fn register(to: &Registry) {
-    keys::register_rows(to, &copies::ROWS);
+    copies::register(to);
     keys::register_rows(to, &said::ROWS);
 }
 
@@ -82,7 +82,7 @@ pub fn offers(commands: &Registry, row: Option<&Row>, now: Now) -> Vec<Offer> {
         None => {}
     }
     // Without a copy, that's only what is for the window.
-    all.extend(keys::offers(commands, &copies::ROWS, &copies::Target::new(copy, now.cfg)));
+    all.extend(copies::offers(commands, &copies::Target::new(copy, now.cfg)));
     all
 }
 
@@ -255,9 +255,9 @@ mod tests {
         let working = dictations::Entry { raw: String::new(), state: State::Working, ..dictation("1", 1, "") };
         const WINDOW: &str = "clipboard:next-type";
         for (what, row, of, has) in [
-            ("a text", Some(a_text("1", "hi")), "clipboard", "copy copy-plain copy-cleaned save pin remove"),
+            ("a text", Some(a_text("1", "hi")), "clipboard", "copy copy-plain copy-cleaned copy-shouted save pin remove"),
             ("a link", Some(a_text("1", "https://a.b")), "clipboard", "copy copy-plain open save pin remove"),
-            ("an image", Some(image.into()), "clipboard", "copy copy-plain read-image save pin remove"),
+            ("an image", Some(image.into()), "clipboard", "copy copy-plain read-image copy-cleaned copy-shouted save pin remove"),
             ("a dictation", Some(a_dictation("1", "Hi.")), "dictation", "copy copy-raw play again keep remove"),
             ("one in work", Some(working.into()), "dictation", "play keep"),
             ("nothing", None, "", ""),

@@ -10,7 +10,9 @@ use crate::base::notices::Problem;
 use crate::core::content::{Content, Origin};
 use crate::core::delivery::{self, Baseline, Outcome, Record, Request, To};
 use crate::core::selection;
-use crate::core::text::{Change, Keyboard};
+use crate::core::steps;
+use crate::core::text::{Cancel, Change, Keyboard, StepContext};
+use crate::actions;
 use crate::platform::wait::pump_for;
 use crate::platform::window::{pid_of, process_name};
 use crate::{keys, log};
@@ -171,6 +173,16 @@ pub enum Mode {
     Caps,
 }
 
+impl Mode {
+    /// The text step that does it.
+    fn step(self) -> &'static str {
+        match self {
+            Mode::Lang => actions::LAYOUT_SWAP,
+            Mode::Caps => actions::CAPS_SWAP,
+        }
+    }
+}
+
 /// The keyboard a text should have been typed on.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Destination {
@@ -302,12 +314,14 @@ fn retype_selection(c: &Ctx, k: &Keyboard, to: &Destination, mode: Mode, since: 
     let Some((text, _)) = got.filter(|(t, _)| !t.is_empty()) else {
         return Ok((false, None));
     };
-    let Change::Changed(new) = retype(&text, k, mode) else {
+    let step = steps::find(mode.step()).ok_or("There's no such command")?;
+    let context = StepContext { progress: &|_| {}, cancel: &Cancel::default(), keyboard: Some(k) };
+    let Change::Changed(new) = (step.run)(&text, &context)? else {
         selection::require_target(c.target)?;
         return Ok((true, None));
     };
     let outcome = delivery::deliver(c.hwnd, Request {
-        what: "Retyped text",
+        what: step.words.result,
         content: Content::plain(new, Origin::Unknown),
         to: To::Swap(c.into(), to.layout as u32 & 0xFFFF),
         since,

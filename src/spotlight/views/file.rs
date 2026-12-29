@@ -62,7 +62,7 @@ pub fn ago(t: SystemTime) -> String {
 }
 
 /// The keys for a command, if it has any.
-pub(crate) fn key_hint(id: &str, what: &'static str, cx: &App) -> Option<Div> {
+pub(crate) fn key_hint(id: &str, what: impl IntoElement, cx: &App) -> Option<Div> {
     let keys = keys::hint(id)?;
     let keys = div().px_1().rounded(px(4.)).bg(cx.theme().muted).text_color(cx.theme().foreground).child(keys);
     Some(h_flex().gap_1().child(keys).child(what))

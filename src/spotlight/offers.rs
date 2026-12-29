@@ -4,11 +4,13 @@
 
 use super::bias::Bias;
 use super::history;
-use super::keys::{key, offers as of_table, Can, Row};
+use super::keys::{key, offers as of_table, register_rows, Can, Row};
 use super::names::NameBox;
 use crate::core::commands::Offer;
+use crate::base::refs::SEARCH;
 use crate::core::refs::{ItemRef, Place};
 use crate::core::registry::Registry;
+use crate::core::steps;
 use crate::search::item::Item;
 use crate::search::registry::Sources;
 use crate::search::source::{Preview, ADMIN, COPY_URL, OPEN, REVEAL};
@@ -43,8 +45,9 @@ pub const FAVORITE: &str = "search:favorite-folder";
 pub const RESET: &str = "search:reset-rank";
 pub const CONVERT: &str = "search:convert";
 
-/// In the menu's order, and Settings'.
-pub static ROWS: [Row<Target>; 11] = [
+/// In the menu's order, and Settings'. The text steps, which saved items offer,
+/// come in at [`STEPS_AT`].
+static ROWS: [Row<Target>; 11] = [
     Row {
         id: OPEN,
         title: "Open",
@@ -159,6 +162,16 @@ pub static ROWS: [Row<Target>; 11] = [
         offer: |t| t.picked.then(|| Can::host().called("Reset its rank")),
     },
 ];
+
+/// After those that open or copy.
+const STEPS_AT: usize = 5;
+
+/// As each process starts.
+pub fn register(to: &Registry) {
+    register_rows(to, &ROWS[..STEPS_AT]);
+    steps::register(to, SEARCH);
+    register_rows(to, &ROWS[STEPS_AT..]);
+}
 
 /// All of it, by its source and by the bar, in the commands' order. `query`: the
 /// search it was found with. Without its source, only the bar's.
@@ -276,11 +289,12 @@ mod tests {
             ("a command", Actions(r).resolve("action:zed").unwrap(), vec!["open", "pin"]),
             ("a mode", Actions(r).resolve("action:clipboard").unwrap(), vec!["open", "pin"]),
             ("a link's command", link, vec!["open", "copy-url", "pin"]),
-            ("a saved text", texts.resolve("saved:1-1").unwrap(), vec!["open", "pin"]),
+            ("a saved text", texts.resolve("saved:1-1").unwrap(), vec!["open", "copy-cleaned", "copy-shouted", "pin"]),
             ("a saved link", texts.resolve("saved:2-1").unwrap(), vec!["open", "copy-url", "pin"]),
         ] {
             let mut want: Vec<_> = own.into_iter().chain(all).map(String::from).collect();
-            want.sort_by_key(|id| ROWS.iter().position(|r| r.id.strip_prefix("search:") == Some(id)));
+            let order: Vec<_> = r.of(Place::Search).iter().map(|c| c.meta.id.clone()).collect();
+            want.sort_by_key(|id| order.iter().position(|o| o.strip_prefix("search:") == Some(id)));
             assert_eq!(offered_for(r, item), want, "{what}");
         }
     }

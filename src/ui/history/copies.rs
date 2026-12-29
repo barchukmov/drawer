@@ -3,13 +3,15 @@
 
 use super::pane::History;
 use crate::clipboard::{ask, store::Entry, Do};
-use crate::core::commands::{after_launch, After};
+use crate::base::refs::CLIPBOARD;
+use crate::core::commands::{after_launch, After, Offer};
+use crate::core::registry::Registry;
 use crate::core::content::{file_name, Body, Content, Icon, Look, Origin};
 use crate::core::steps;
 use crate::icons::{icon, nick_icon};
 use crate::platform::shell::LaunchOutcome;
 use crate::settings::Settings;
-use crate::spotlight::keys::{key, Can, Row};
+use crate::spotlight::keys::{self, key, Can, Row};
 use crate::spotlight::views::{ago, size_text};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,14 +24,15 @@ const SHOWN_CHARS: usize = 6000;
 /// What the commands are for: the selected entry, if there is one.
 pub struct Target {
     entry: Option<Entry>,
-    /// See [`clean_up`].
-    clean: Option<&'static str>,
+    /// The text steps that can be done, by their action's id, and what each is
+    /// called on this.
+    steps: Vec<(&'static str, String)>,
 }
 
 impl Target {
     pub fn new(entry: Option<Entry>, cfg: &Settings) -> Target {
-        let clean = entry.as_ref().and_then(|e| clean_up(&e.content, cfg));
-        Target { entry, clean }
+        let steps = entry.iter().flat_map(|e| steps::for_kept().filter_map(|(s, k)| Some((s.meta.id.as_str(), k.label(&e.content, cfg)?)))).collect();
+        Target { entry, steps }
     }
 
     /// Asks the tray for something about the entry.
@@ -44,7 +47,6 @@ impl Target {
 
 pub const COPY: &str = "clipboard:copy";
 pub const COPY_PLAIN: &str = "clipboard:copy-plain";
-pub const COPY_CLEANED: &str = "clipboard:copy-cleaned";
 pub const OPEN: &str = "clipboard:open";
 pub const PIN: &str = "clipboard:pin";
 pub const REMOVE: &str = "clipboard:remove";
@@ -52,8 +54,8 @@ pub const SAVE: &str = "clipboard:save";
 pub const NEXT_TYPE: &str = "clipboard:next-type";
 
 /// Nothing is pasted: a copy, then out of the way. In the toolbar's order, and
-/// Settings'.
-pub static ROWS: [Row<Target>; 9] = [
+/// Settings'. The text steps come in at [`STEPS_AT`].
+static ROWS: [Row<Target>; 8] = [
     Row {
         id: COPY,
         title: "Copy",
@@ -83,20 +85,6 @@ pub static ROWS: [Row<Target>; 9] = [
         key: key(MOD_CONTROL, VK_T),
         late: false,
         offer: |t| matches!(t.entry.as_ref()?.content.body, Body::Image(_)).then(|| t.asks(Do::ReadImage, After::Hide)).flatten(),
-    },
-    Row {
-        id: COPY_CLEANED,
-        title: "Copy cleaned text",
-        subtitle: "Its mistakes corrected; the copy stays as it is",
-        keywords: "fix correct spelling clean ai",
-        icon: "sparkles",
-        key: key(MOD_CONTROL, VK_E),
-        late: true,
-        offer: |t| {
-            let how = t.clean?;
-            let label = if how.is_empty() { "Copy cleaned text".into() } else { format!("Copy cleaned text, {how}") };
-            Some(t.asks(Do::Step(steps::CLEAN.into()), After::Hide)?.called(label))
-        },
     },
     Row {
         id: OPEN,
@@ -156,6 +144,28 @@ pub static ROWS: [Row<Target>; 9] = [
         offer: |_| Some(Can::host()),
     },
 ];
+
+/// After those that copy.
+const STEPS_AT: usize = 3;
+
+/// As each process starts.
+pub fn register(to: &Registry) {
+    keys::register_rows(to, &ROWS[..STEPS_AT]);
+    steps::register(to, CLIPBOARD);
+    keys::register_rows(to, &ROWS[STEPS_AT..]);
+}
+
+/// What can be done with it.
+pub fn offers(commands: &Registry, target: &Target) -> Vec<Offer> {
+    let steps = steps::for_kept().filter_map(|(s, k)| {
+        let (_, label) = target.steps.iter().find(|(id, _)| *id == s.meta.id)?;
+        target.asks(Do::Step(s.meta.id.clone()), After::Hide)?.called(label).offer(commands, &steps::command_id(CLIPBOARD, k))
+    });
+    let mut all = keys::offers(commands, &ROWS[..STEPS_AT], target);
+    all.extend(steps);
+    all.extend(keys::offers(commands, &ROWS[STEPS_AT..], target));
+    all
+}
 
 /// Where it came from. What Drawer made itself says what that was.
 pub fn from(origin: &Origin) -> String {
@@ -244,29 +254,15 @@ fn opener(c: &Content) -> Option<impl Fn() -> LaunchOutcome + Send + Sync + 'sta
     })
 }
 
-/// Whether there's a text to clean up here, and the user has to know before
-/// that it goes to a cloud service: else that's empty.
-fn clean_up(c: &Content, cfg: &Settings) -> Option<&'static str> {
-    let Body::Text(t) = &c.body else { return None };
-    if c.look() != Look::Plain || t.start.trim().is_empty() {
-        return None;
-    }
-    Some(match steps::uses_cloud(&t.start, t.full.is_none(), cfg) {
-        Some(true) => "with a cloud service",
-        Some(false) => "",
-        None => "maybe with a cloud service",
-    })
-}
-
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{clean_up, from, Entry, Settings, Target, ROWS};
+    use super::{from, offers, steps, Entry, Settings, Target};
     use crate::clipboard::store;
     use crate::core::commands::Offer;
     use crate::core::content::Origin;
     use crate::core::refs::Place;
-    use crate::spotlight::keys::{self, tests::{commands, ids, keys_agree}};
+    use crate::spotlight::keys::tests::{commands, ids, keys_agree};
 
     fn entries() -> Vec<Entry> {
         let lines = [
@@ -283,23 +279,25 @@ mod tests {
         use crate::core::content::Content;
         use crate::settings::{Engine, Secret};
         let all = entries();
+        let clean_up = |c: &Content, cfg: &Settings| steps::for_kept().next().unwrap().1.label(c, cfg);
+        let is = |label: &str| Some(label.to_string());
         let local = Settings::default();
-        assert_eq!([0, 1, 2, 3].map(|i: usize| clean_up(&all[i].content, &local)), [Some(""), None, None, None]);
+        assert_eq!([0, 1, 2, 3].map(|i: usize| clean_up(&all[i].content, &local)), [is("Copy cleaned text"), is("Read and clean up"), None, None]);
         let text = |t: &str| Content::plain(t.into(), Origin::Unknown);
         assert_eq!([" \n", "#fa0"].map(|t| clean_up(&text(t), &local)), [None, None]);
         let auto = Settings { gemini_key: Secret("k".into()), ..Settings::default() };
-        assert_eq!([" hi", "שלום"].map(|t| clean_up(&text(t), &auto)), [Some(""), Some("with a cloud service")]);
-        assert_eq!(clean_up(&text("hi"), &Settings { engine: Engine::Cloud, ..auto.clone() }), Some("with a cloud service"));
+        assert_eq!([" hi", "שלום"].map(|t| clean_up(&text(t), &auto)), [is("Copy cleaned text"), is("Copy cleaned text, with a cloud service")]);
+        assert_eq!(clean_up(&text("hi"), &Settings { engine: Engine::Cloud, ..auto.clone() }), is("Copy cleaned text, with a cloud service"));
         // Only the start of a long one is known here.
         let mut long = text("hi");
         if let super::Body::Text(t) = &mut long.body {
             t.full = Some("x.txt".into());
         }
-        assert_eq!((clean_up(&long, &auto), clean_up(&long, &local)), (Some("maybe with a cloud service"), Some("")));
+        assert_eq!((clean_up(&long, &auto), clean_up(&long, &local)), (is("Copy cleaned text, maybe with a cloud service"), is("Copy cleaned text")));
     }
 
     fn offered(e: Option<&Entry>) -> Vec<Offer> {
-        keys::offers(&commands(), &ROWS, &Target::new(e.cloned(), &Settings::default()))
+        offers(&commands(), &Target::new(e.cloned(), &Settings::default()))
     }
 
     /// The files of these entries aren't there: an offer that reads one would
@@ -309,8 +307,8 @@ mod tests {
         let all = entries();
         let r = commands();
         for (what, e, has) in [
-            ("a text", Some(&all[0]), "copy copy-plain copy-cleaned save pin remove next-type"),
-            ("an image", Some(&all[1]), "copy copy-plain read-image save pin remove next-type"),
+            ("a text", Some(&all[0]), "copy copy-plain copy-cleaned copy-shouted save pin remove next-type"),
+            ("an image", Some(&all[1]), "copy copy-plain read-image copy-cleaned copy-shouted save pin remove next-type"),
             ("files", Some(&all[2]), "copy copy-plain open save pin remove next-type"),
             ("a link", Some(&all[3]), "copy copy-plain open save pin remove next-type"),
             ("nothing", None, "next-type"),

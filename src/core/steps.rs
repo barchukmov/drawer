@@ -1,11 +1,15 @@
-//! Everything Drawer can do to a text, listed once. Shortcuts, menus and the
-//! history ask this list ([`all`], [`find`], [`for_kept`]) instead of naming a
-//! step. Adding one is adding an entry to it.
+//! Everything Drawer can do to a text, listed once. The shortcuts run a step on
+//! the selection; the History and the saved items
+//! offer all that work on something kept ([`for_kept`], [`register`]) and name
+//! none. Adding one is adding an entry to the list.
 //!
 //! The list names the features behind the steps, so it stands with them and
 //! not with the rest of `core` (see `tests/layers.rs`).
 
-use super::text::{Cancel, Change, CleanConfig, CleanError, Keyboard, Stage, StepContext, TextStep, Words};
+use super::commands::{Command, Does, Meta};
+use super::refs::Place;
+use super::registry::Registry;
+use super::text::{Cancel, Change, CleanConfig, CleanError, Kept, Keyboard, Stage, StepContext, TextStep, Words};
 use crate::actions;
 use crate::base::messages::Page;
 use crate::base::notices::{Button, Problem};
@@ -14,10 +18,12 @@ use crate::cleanup;
 use crate::features::layout;
 use crate::log;
 use crate::platform::wait::pump_until;
+use crate::settings::Hotkey;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, VK_E};
 
 /// The step that cleans a text up, which some features do unasked: dictation,
 /// say.
@@ -25,13 +31,25 @@ pub const CLEAN: &str = "action:clean-selection";
 
 static STEPS: LazyLock<Vec<TextStep>> = LazyLock::new(|| {
     vec![
-        step(CLEAN, Words { result: "Cleaned text", done: "Cleaned up", unchanged: "Already clean" }, |text, c| clean(text, &crate::settings::get(), c.progress, c.cancel)),
-        keyboard_step("action:layout-swap", layout::swap),
-        keyboard_step("action:caps-swap", layout::flip_caps),
+        step(CLEAN, Some(COPY_CLEANED), Words { result: "Cleaned text", done: "Cleaned up", unchanged: "Already clean" }, |text, c| clean(text, &crate::settings::get(), c.progress, c.cancel)),
+        keyboard_step(actions::LAYOUT_SWAP, layout::swap),
+        keyboard_step(actions::CAPS_SWAP, layout::flip_caps),
         #[cfg(test)]
         tests::shout(),
     ]
 });
+
+const COPY_CLEANED: Kept = Kept {
+    name: "copy-cleaned",
+    title: "Copy cleaned text",
+    short: "Copy cleaned",
+    subtitle: "Its mistakes corrected; what it's from stays as it is",
+    keywords: "fix correct spelling clean ai",
+    icon: "sparkles",
+    key: Some(Hotkey { mods: MOD_CONTROL, vk: VK_E as u32 }),
+    on_image: "Read and clean up",
+    uses_cloud,
+};
 
 pub fn all() -> &'static [TextStep] {
     &STEPS
@@ -46,9 +64,31 @@ pub fn clean_up() -> &'static TextStep {
     find(CLEAN).expect("the clean-up step")
 }
 
-/// Those that can be offered on something kept: it has no keyboard.
-pub fn for_kept() -> impl Iterator<Item = &'static TextStep> {
-    all().iter().filter(|s| !s.needs_keyboard)
+/// Those that can be offered on something kept.
+pub fn for_kept() -> impl Iterator<Item = (&'static TextStep, &'static Kept)> {
+    all().iter().filter_map(|s| Some((s, s.kept.as_ref()?)))
+}
+
+/// The id of a step's command in a list, whose ids start with `list`.
+pub fn command_id(list: &str, kept: &Kept) -> String {
+    format!("{list}:{}", kept.name)
+}
+
+/// The commands of a list for the steps. The list offers them where they have
+/// a [`Kept::label`].
+pub fn register(to: &Registry, list: &str) {
+    for (_, k) in for_kept() {
+        let meta = Meta {
+            id: command_id(list, k),
+            title: k.title.into(),
+            subtitle: k.subtitle.into(),
+            keywords: k.keywords.into(),
+            icon: k.icon.into(),
+            default_key: k.key,
+            place: Place::of(list),
+        };
+        to.register(Command { meta: Arc::new(meta), late: true, does: Does::Offered }).unwrap_or_else(|e| log!("{e}"));
+    }
 }
 
 /// Runs `f`, which does a step, on a worker, and waits while servicing
@@ -76,14 +116,14 @@ pub fn on_worker<T: Send + 'static>(say: &dyn Fn(Stage), f: impl FnOnce(&StepCon
 }
 
 /// A step that has an action of its own, which describes it.
-fn step(action: &str, words: Words, run: impl Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync + 'static) -> TextStep {
-    TextStep { meta: actions::meta(action).expect("a text step's action"), words, needs_keyboard: false, run: Arc::new(run) }
+fn step(action: &str, kept: Option<Kept>, words: Words, run: impl Fn(&str, &StepContext<'_>) -> Result<Change, Problem> + Send + Sync + 'static) -> TextStep {
+    TextStep { meta: actions::meta(action).expect("a text step's action"), words, kept, run: Arc::new(run) }
 }
 
 fn keyboard_step(action: &str, run: fn(&str, &Keyboard) -> Change) -> TextStep {
     let run = move |text: &str, c: &StepContext<'_>| Ok(run(text, c.keyboard.ok_or("The keyboard layout isn't known")?));
     let words = Words { result: "Retyped text", done: "Retyped", unchanged: "Nothing to retype" };
-    TextStep { needs_keyboard: true, ..step(action, words, run) }
+    step(action, None, words, run)
 }
 
 // --------------------------------------------------------- clean-up ----
@@ -162,8 +202,9 @@ pub mod tests {
             new if new == text => Ok(Change::Unchanged),
             new => Ok(Change::Changed(new)),
         };
+        let kept = Kept { name: "copy-shouted", title: "Copy shouted", short: "Copy shouted", subtitle: "Louder", keywords: "loud", icon: "sparkles", key: None, on_image: "Read and shout", uses_cloud: |_, _, _| Some(false) };
         let words = Words { result: "Shouted text", done: "Shouted", unchanged: "Loud already" };
-        TextStep { meta: Arc::new(meta), words, needs_keyboard: false, run: Arc::new(run) }
+        TextStep { meta: Arc::new(meta), words, kept: Some(kept), run: Arc::new(run) }
     }
 
     /// The clean-up with a stand-in for llama-server, which answers with this
@@ -223,9 +264,9 @@ pub mod tests {
 
     #[test]
     fn listed_once_and_described_by_their_actions() {
-        let ids: Vec<_> = all().iter().map(|s| (s.meta.id.as_str(), s.needs_keyboard)).collect();
+        let ids: Vec<_> = all().iter().map(|s| (s.meta.id.as_str(), s.kept.is_none())).collect();
         assert_eq!(ids, [(CLEAN, false), ("action:layout-swap", true), ("action:caps-swap", true), ("test-shout", false)]);
-        assert_eq!(for_kept().map(|s| s.meta.id.as_str()).collect::<Vec<_>>(), [CLEAN, "test-shout"]);
+        assert_eq!(for_kept().map(|(s, _)| s.meta.id.as_str()).collect::<Vec<_>>(), [CLEAN, "test-shout"]);
         assert_eq!(Some(&find("action:clean-selection").unwrap().meta), actions::meta("action:clean-selection").as_ref());
         assert!(find("nope").is_none());
     }

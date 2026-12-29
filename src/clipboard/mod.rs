@@ -185,7 +185,7 @@ fn valid(Request { what, id }: &Request<Do>) -> bool {
 
 /// One that works on something kept.
 fn step_of(id: &str) -> Result<&'static TextStep, &'static str> {
-    steps::for_kept().find(|s| s.meta.id == id).ok_or("There's no such command")
+    steps::for_kept().map(|(s, _)| s).find(|s| s.meta.id == id).ok_or("There's no such command")
 }
 
 fn queue(tray: HWND, request: Waiting) -> bool {
@@ -224,9 +224,9 @@ pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting
         }
         Do::Step(step) => {
             let content = look(move |s| Ok(s.get(&id).ok_or("That copy is gone.")?.content.clone()))?;
-            Some(step_on(hwnd, step_of(&step)?, content, false, since, &say)?)
+            step_on(hwnd, step_of(&step)?, content, false, since, &say)?
         }
-        Do::StepSaved(step) => Some(step_on(hwnd, step_of(&step)?, saved(&id)?.content(), true, since, &say)?),
+        Do::StepSaved(step) => step_on(hwnd, step_of(&step)?, saved(&id)?.content(), true, since, &say)?,
     };
     if let Some((notice, kind)) = notice {
         show::notify(notice, kind);
@@ -253,7 +253,7 @@ fn copy(hwnd: HWND, what: Do, id: String, since: Baseline) -> Result<Option<(Pro
     })?;
     let formats = match formats {
         Output::Formats(formats) => formats,
-        Output::Ocr(png) => return read_text::ocr_png(hwnd, png, None, since).map(|()| None),
+        Output::Ocr(png) => return read_text::ocr_png(hwnd, png, None, since, Record::History).map(|()| None),
     };
     let notice = unless_copied(delivery::copy(hwnd, "Clipboard entry", formats, true, since, Record::Kept));
     if notice.is_none() {
@@ -295,9 +295,15 @@ fn copy_saved(hwnd: HWND, t: &SavedItem, since: Baseline) -> Result<(Problem, To
 }
 
 /// Copies what a step makes of something kept, which stays as it is. Nothing
-/// is copied if the step fails. `private`: the result is, too. Returns what
-/// to say.
-fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: Baseline, say: &dyn Fn(Stage)) -> Result<(Problem, Toast), Problem> {
+/// is copied if the step fails, but for a picture: then the text as it was read
+/// is. `private`: the result is, too. Returns what's left to say.
+fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: Baseline, say: &dyn Fn(Stage)) -> Result<Option<(Problem, Toast)>, Problem> {
+    if let Body::Image(i) = &content.body {
+        let png = i.png.clone();
+        let png = background(move || std::fs::read(png)).map_err(|e| format!("Could not read the image: {e}"))?;
+        let history = if private { Record::Private } else { Record::History };
+        return read_text::ocr_png(hwnd, png, Some(step), since, history).map(|()| None);
+    }
     let run = step.clone();
     let content = Content { origin: Origin::Unknown, ..content }; // tells a changed one
     let content = steps::on_worker(say, move |x| run.on(&content, x))?;
@@ -308,7 +314,7 @@ fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: 
         (false, false) => Record::Kept, // the history has it
     };
     let done = if changed { step.words.done } else { step.words.unchanged };
-    Ok(deliver(hwnd, delivery::Request { what: step.words.result, content, to: To::Copy, since, history }).notice(format!("Text copied\n{done}")))
+    Ok(Some(deliver(hwnd, delivery::Request { what: step.words.result, content, to: To::Copy, since, history }).notice(format!("Text copied\n{done}"))))
 }
 
 /// Brings CopyQ's history over. False if it won't be done.
@@ -552,7 +558,7 @@ mod tests {
             let done = step_on(TRAY, &step, content, false, Baseline::now(), &|_| {});
             match result {
                 Ok((copied, says)) => {
-                    assert_eq!(done, Ok((says.into(), Toast::Info)));
+                    assert_eq!(done, Ok(Some((says.into(), Toast::Info))));
                     assert!(fake::text() == Some(copied) && !is_private());
                     // Without the formatting, which is the other text's.
                     assert!(!fake::has(clip::register("HTML Format")));
@@ -572,7 +578,7 @@ mod tests {
     fn a_step_s_result_waits_for_its_button_after_a_newer_copy() {
         let since = Baseline::now();
         fake::copies(OTHER, "newer");
-        let (notice, _) = step_on(TRAY, step_of("test-shout").unwrap(), Content::plain("one".into(), Origin::Unknown), false, since, &|_| {}).unwrap();
+        let (notice, _) = step_on(TRAY, step_of("test-shout").unwrap(), Content::plain("one".into(), Origin::Unknown), false, since, &|_| {}).unwrap().unwrap();
         assert_eq!(fake::text().as_deref(), Some("newer"));
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
         assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Shouted text"));
