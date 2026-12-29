@@ -5,12 +5,12 @@
 A tiny Windows tray app that fixes text typed in the wrong keyboard layout.
 
 Typed `akuo` when you meant `שלום`? Select it and press the shortcut — Drawer
-retypes it on the other layout (Hebrew ⇄ English). A second shortcut flips text
+retypes it on your other keyboard layout, whichever languages you have in Windows. A second shortcut flips text
 typed with Caps Lock on by mistake.
 
 It also does OCR (select any part of the screen, get the text on the clipboard),
-cleans up messy text with a local or cloud LLM, and opens Terminal, Zed, 7-Zip or any
-program, file or folder with a shortcut.
+cleans up messy text with a local or cloud LLM, opens the folder you're in with any program
+you choose, and opens any program, file, folder or link with a shortcut.
 
 Drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
 Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/drawer/issues).
@@ -36,15 +36,14 @@ Start with Windows** turns starting at sign-in on or off.
 
 | Shortcut | Does |
 | --- | --- |
-| `Ctrl+Shift+F10` | Fix text typed in the wrong language: retype the selection in the other keyboard layout |
+| `Ctrl+Shift+F10` | Fix text typed in the wrong language: retype the selection in your other keyboard layout (with more than two, the one used last) |
 | `Ctrl+Shift+F11` | Fix text typed with Caps Lock on |
 | `Ctrl+Alt+C` | Clean up the selected text in place (fillers, typos, punctuation) |
 | `Ctrl+Alt+O` | Select an area of the screen → OCR → text on the clipboard |
 | `Ctrl+Alt+P` | Same, then clean the text up |
 | `Ctrl+Alt+S` | Take a screenshot: select an area, or Ctrl+click a window → picture on the clipboard |
 | `Ctrl+Alt+D` | [Dictate](#dictation): press, talk, press again (or hold it while you talk) → text pasted and copied |
-| `Ctrl+Alt+T` | Open the folder shown in Explorer in Windows Terminal (off in After Effects, which has its own `Ctrl+Alt+T`) |
-| `Ctrl+Alt+Z` | Open the files selected in Explorer, or its folder, in [Zed](https://zed.dev/) |
+| `Ctrl+Alt+T` | Open the folder shown in Explorer in Windows Terminal; [other programs and links](#open-with) can have a shortcut too |
 | `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
 | `Alt+Space` | Search bar: apps, files, folders and Drawer's actions |
@@ -143,7 +142,7 @@ how far it is, and cancels it.
 ## OCR (Google Cloud Vision)
 
 OCR uses Google Cloud Vision's `DOCUMENT_TEXT_DETECTION`, which reads typed and
-handwritten English and Hebrew well.
+handwritten text in many languages.
 
 1. In the [Google Cloud console](https://console.cloud.google.com/), create a project,
    enable the **Cloud Vision API**, and create an **API key** (APIs & Services →
@@ -154,7 +153,7 @@ handwritten English and Hebrew well.
 1,000 images. Google requires a billing account on the project even for the
 free tier. Drawer counts its own calls in `drawer-usage.ini` and stops at the
 monthly limit set in Settings (default 1,000) so you don't get billed by accident.
-*OCR languages* (default `en,iw`) are hints; leave it empty to let Vision detect.
+*Language codes* (such as `en,fr`) are hints; left empty, Vision detects the language.
 
 ## Text cleanup
 
@@ -176,8 +175,8 @@ Cleanup runs locally by default, with no internet and no cost:
   key from [Google AI Studio](https://aistudio.google.com/apikey) or the
   [Anthropic Console](https://console.anthropic.com/).
 
-*Model to use* **auto** uses the local model, except text containing Hebrew goes to the
-cloud when a cloud key is set (the small local model barely edits Hebrew); a switch turns that off. **local
+*Model to use* **auto** uses the local model, except text with words in another alphabet than Latin
+(Hebrew, Russian, Japanese) goes to the cloud when a cloud key is set, as the small local model barely edits those; a switch turns that off. **local
 model only** / **cloud only** force one. With a key for both services, Gemini is used unless you choose Claude.
 
 What the models are told is in **Settings → Text cleanup**: one prompt for the local model, one for the cloud.
@@ -256,22 +255,33 @@ so Hebrew speech comes out as nothing or as nonsense in another alphabet.
 set to the cloud, the *text* is sent to Gemini or Claude like any text you clean up. Turn off *Clean up
 dictated text*, or choose *Local model only*, to keep that here too.
 
-## Opening programs, zip or unzip
+## Open with
 
-Terminal opens in the folder of the File Explorer window in front, or on the desktop; with another window in front, in
-your user folder or the one you choose in **Settings → Open program here**. Zed opens the files and folders selected in
-File Explorer, or the folder itself if none are; with another window in front it opens on its own. Your Zoom room's address is there
-too: the link to your meeting on zoom.us, or an address that redirects to it.
+**Settings → Open with** is your own list of programs that open what File Explorer shows, and of links. **Add** offers the
+ones Drawer knows and finds on this PC (Windows Terminal, VS Code, Zed, Cursor, Sublime Text, Notepad++), any other
+**Program…**, a **Link** and a **Zoom meeting**. Each one is found in the search bar by its name, and can have a shortcut. A new
+install has only Terminal in it; you can remove that too.
 
-The archive shortcut packs each selected folder into a .zip of its name, next to it, and unpacks each selected file into a folder of
-its name. 7-Zip shows what it's doing, and asks before it replaces anything.
+- **Opens**: the files and folders selected in File Explorer, or its folder if none are; or always the folder. The desktop counts
+  as one.
+- **Arguments**: what the program is started with. `{path}` is where the files or the folder go, in quotes, as in
+  `-d {path}`. Without it, the program only starts in that folder.
+- **Default folder**: what it opens when another window is in front. Without one, a program that opens the folder gets your
+  user folder, and one that opens the selection starts on its own.
+- A **Link** opens as Windows opens it: `https://…`, or another app's, like `mailto:…`. A **Zoom meeting** opens in the Zoom app without
+  a browser: its address is on zoom.us, or redirects there.
 
-**Open Zed and Terminal as administrator without asking** installs a helper in Program Files and a scheduled task that open only a
-genuine Zed or Windows Terminal, without a UAC prompt. The trade-off: any program running as you can use them too, on a folder it
+**Open Zed and Terminal as administrator without a prompt** installs a helper in Program Files and a scheduled task that open only a
+genuine Zed or Windows Terminal, with the arguments they have at first, without a UAC prompt. It's for these two only, as the helper has to know a program
+to be sure that it's the real one. The trade-off: any program running as you can use them too, on a folder it
 picks, and a folder's settings can run tools. That's close to leaving both apps elevated for anything on this account.
 
-Terminal needs [Windows Terminal](https://aka.ms/terminal); the archive shortcut needs
-[7-Zip](https://www.7-zip.org/).
+## Zip or unzip
+
+The shortcut packs each selected folder into a .zip of its name, next to it, and unpacks each selected file into a folder of
+its name. 7-Zip shows what it's doing, and asks before it replaces anything. It needs [7-Zip](https://www.7-zip.org/).
+
+## Programs
 
 **Settings → Programs** lists every program and model file Drawer uses but doesn't bring, in one place
 (they're on their tools' pages too). An empty box shows the one Drawer found by itself; choose a

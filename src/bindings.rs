@@ -8,6 +8,7 @@
 //! registered yet. It's kept all the same (`core::registry`).
 
 use crate::base::refs::ItemRef;
+use crate::openers::{self, Opener};
 use crate::settings::{is_off, Hotkey, OffRule};
 use std::path::Path;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -51,9 +52,10 @@ pub fn known_as(id: &str) -> &str {
     id.strip_prefix("action:").unwrap_or(id)
 }
 
-/// What there is until the user's own are saved: the commands' (`defaults`), and
-/// one for the Everything program.
-pub fn first(mut defaults: Vec<Binding>, everything_exe: &Path) -> Vec<Binding> {
+/// What there is until the user's own are saved: the commands' (`defaults`),
+/// those of "Open with", and one for the Everything program.
+pub fn first(mut defaults: Vec<Binding>, openers: &[Opener], everything_exe: &Path) -> Vec<Binding> {
+    defaults.extend(openers::first_keys(openers));
     let hotkey = Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: 'F' as u32 };
     defaults.push(Binding { hotkey, item: everything(&everything_exe.to_string_lossy()) });
     defaults

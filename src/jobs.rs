@@ -5,7 +5,7 @@
 //! (Explorer, a UAC prompt, a new window), so it gets a thread of its own
 //! ([`launch`]).
 
-use crate::base::messages::WM_LAUNCH_FAILED;
+use crate::base::messages::{Page, WM_LAUNCH_FAILED};
 use crate::base::notices::{Button, Problem};
 use crate::platform::shell::LaunchOutcome;
 use crate::core::commands::{Ctx, Global, How, Run};
@@ -15,13 +15,14 @@ use crate::core::text::{Change, Stage, TextStep, Words};
 use crate::core::work;
 pub use crate::core::work::failed;
 use crate::core::{desk, selection, steps};
+use crate::openers::{self, Opener};
 use crate::platform::window::in_front;
 use crate::settings;
 use crate::spotlight::{self, history, recent};
 use crate::ui::{self, Kind};
 use crate::platform::wait::{background, pump_for};
 use crate::features::read_text;
-use crate::{clip, log, ocr, programs, tools};
+use crate::{clip, log, ocr, programs, tools, zoom};
 use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
@@ -221,13 +222,15 @@ pub fn screenshot(c: &Ctx) -> Result<(), Problem> {
     Ok(())
 }
 
-pub fn terminal(c: &Ctx) -> Result<LaunchOutcome, Problem> {
-    Ok(tools::open_terminal(c.target, settings::folder(&settings::get().terminal_folder), &pump_for))
-}
-
-pub fn zed(c: &Ctx) -> Result<LaunchOutcome, Problem> {
-    let exe = programs::ZED.find(&settings::get())?;
-    Ok(tools::open_zed(c.target, &exe.to_string_lossy(), &pump_for))
+pub fn open_with(c: &Ctx, o: &Opener) -> Result<LaunchOutcome, Problem> {
+    let see = |e: String| Problem::new(e, Button::Settings(Page::OpenWith));
+    match o.kind {
+        openers::Kind::Program => {
+            let exe = o.find().map_err(see)?;
+            Ok(tools::open_with(c.target, o, &exe, &pump_for))
+        }
+        openers::Kind::Link | openers::Kind::Zoom => zoom::open_link(o.target(), o.kind == openers::Kind::Zoom).map_err(|e| see(format!("{}: {e}", o.title()))),
+    }
 }
 
 pub fn seven_zip(c: &Ctx) -> Result<LaunchOutcome, Problem> {
@@ -235,10 +238,6 @@ pub fn seven_zip(c: &Ctx) -> Result<LaunchOutcome, Problem> {
     let n = tools::zip_or_extract(c.target, &exe.to_string_lossy())?;
     log!("7-Zip: {n} job(s) started");
     Ok(LaunchOutcome::Opened)
-}
-
-pub fn zoom_room(_: &Ctx) -> Result<LaunchOutcome, Problem> {
-    crate::zoom::open_room(&settings::get().zoom_room)
 }
 
 pub fn search_bar(_: &Ctx) -> Result<(), Problem> {

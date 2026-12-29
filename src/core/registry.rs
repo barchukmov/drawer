@@ -34,8 +34,9 @@ use std::sync::RwLock;
 /// Ids that start so are for plugins, whenever there are any.
 pub const RESERVED: &str = "plugin:";
 
+/// The commands, and which of them are a list that's changed as a whole.
 #[derive(Default)]
-pub struct Registry(RwLock<Vec<Command>>);
+pub struct Registry(RwLock<Vec<(Command, bool)>>);
 
 /// This process's. Empty in tests, which fill their own with
 /// `crate::register_commands`: what goes by commands is given a registry.
@@ -47,34 +48,20 @@ pub fn shared() -> &'static Registry {
 impl Registry {
     /// Refuses, with why, what the files or the lists couldn't hold.
     pub fn register(&self, command: Command) -> Result<(), String> {
-        let meta = &command.meta;
-        let refuse = |why: &str| Err(format!("command {:?}: {why}", meta.id));
-        if meta.id.starts_with(RESERVED) {
-            return refuse("the id is reserved for plugins");
-        }
-        // `shortcuts_known` has commas between the ids.
-        if meta.id.is_empty() || meta.id.trim() != meta.id || meta.id.contains(|c: char| c == ',' || c.is_control()) {
-            return refuse("not an id");
-        }
-        let fits = match command.does {
-            Does::Global { .. } => meta.place == Place::Anywhere,
-            Does::Text { .. } => meta.place == Place::Anywhere && meta.default_key.is_none(),
-            Does::Offered => meta.place != Place::Anywhere,
-        };
-        if !fits {
-            return refuse("its place or key doesn't fit its kind");
-        }
+        add(&mut self.0.write().unwrap_or_else(|p| p.into_inner()), command, false)
+    }
+
+    /// Those the user made (`openers`), in place of the ones there were. Gives what
+    /// was refused of them.
+    pub fn set_listed(&self, commands: Vec<Command>) -> Vec<String> {
         let mut all = self.0.write().unwrap_or_else(|p| p.into_inner());
-        if all.iter().any(|c| c.meta.id == meta.id) {
-            return refuse("registered already");
-        }
-        all.push(command);
-        Ok(())
+        all.retain(|(_, listed)| !listed);
+        commands.into_iter().filter_map(|c| add(&mut all, c, true).err()).collect()
     }
 
     /// In the order they were registered, which is the one Settings lists.
     pub fn all(&self) -> Vec<Command> {
-        self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.0.read().unwrap_or_else(|p| p.into_inner()).iter().map(|(c, _)| c.clone()).collect()
     }
 
     pub fn of(&self, place: Place) -> Vec<Command> {
@@ -89,7 +76,7 @@ impl Registry {
             Some(rest) => matches!(c.does, Does::Text { .. }) && rest.starts_with(':'),
             None => false,
         };
-        self.0.read().unwrap_or_else(|p| p.into_inner()).iter().find(|c| names(c)).cloned()
+        self.0.read().unwrap_or_else(|p| p.into_inner()).iter().map(|(c, _)| c).find(|c| names(c)).cloned()
     }
 
     /// Whether it's a command, and not here. Of anything else (an app, a file)
@@ -123,6 +110,31 @@ impl Registry {
     pub fn late(&self, place: Place) -> Vec<Binding> {
         bindings(self.of(place).into_iter().filter(|c| c.late).collect())
     }
+}
+
+fn add(all: &mut Vec<(Command, bool)>, command: Command, listed: bool) -> Result<(), String> {
+    let meta = &command.meta;
+    let refuse = |why: &str| Err(format!("command {:?}: {why}", meta.id));
+    if meta.id.starts_with(RESERVED) {
+        return refuse("the id is reserved for plugins");
+    }
+    // `shortcuts_known` has commas between the ids.
+    if meta.id.is_empty() || meta.id.trim() != meta.id || meta.id.contains(|c: char| c == ',' || c.is_control()) {
+        return refuse("not an id");
+    }
+    let fits = match command.does {
+        Does::Global { .. } => meta.place == Place::Anywhere,
+        Does::Text { .. } => meta.place == Place::Anywhere && meta.default_key.is_none(),
+        Does::Offered => meta.place != Place::Anywhere,
+    };
+    if !fits {
+        return refuse("its place or key doesn't fit its kind");
+    }
+    if all.iter().any(|(c, _)| c.meta.id == meta.id) {
+        return refuse("registered already");
+    }
+    all.push((command, listed));
+    Ok(())
 }
 
 /// What the settings file is read by.

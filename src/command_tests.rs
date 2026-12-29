@@ -169,7 +169,7 @@ fn new_install_gets_the_default_shortcuts() {
     let s = parse("");
     assert_eq!(hotkey_of(&s, "layout-swap"), Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F10 as u32 }));
     assert_eq!(hotkey_of(&s, "caps-swap"), Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: VK_F11 as u32 }));
-    for (id, key) in [("clean-selection", 'C'), ("ocr", 'O'), ("ocr-clean", 'P'), ("terminal", 'T'), ("7zip", 'X'), ("zed", 'Z')] {
+    for (id, key) in [("clean-selection", 'C'), ("ocr", 'O'), ("ocr-clean", 'P'), ("terminal", 'T'), ("7zip", 'X')] {
         assert_eq!(hotkey_of(&s, id), Some(Hotkey { mods: CTRL_ALT, vk: key as u32 }), "{id}");
     }
     assert_eq!(hotkey_of(&s, "search-bar"), Some(Hotkey { mods: MOD_ALT, vk: VK_SPACE as u32 }));
@@ -180,7 +180,10 @@ fn new_install_gets_the_default_shortcuts() {
     assert_eq!(hotkey_of(&s, "screenshot"), Some(Hotkey { mods: CTRL_ALT, vk: 'S' as u32 }));
     assert_eq!(hotkey_of(&s, "dictate"), Some(Hotkey { mods: CTRL_ALT, vk: 'D' as u32 }));
     assert_eq!(s.dictation_bindings, defaults(Place::Dictation));
-    assert_eq!(s.bindings.len(), 13);
+    assert_eq!(s.bindings.len(), 12);
+    // Nobody's own programs, links or rules.
+    assert_eq!(s.openers.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["action:terminal"]);
+    assert!(s.shortcuts_off.is_empty());
 }
 
 #[test]
@@ -304,11 +307,68 @@ fn new_actions_get_their_shortcut_once() {
     }
 }
 
+/// Terminal, Zed and the Zoom room were commands with settings of their own: they
+/// stay what they were, with their keys, now in "Open with".
+#[test]
+fn what_opened_before_still_does() {
+    let old = "terminal_folder=D:\\work\nzed_exe=\nzoom_room=https://meet.example.com\ncleanup_hebrew_to_cloud=0\nshortcuts_saved=1\n\
+        shortcut=3,84\tactions\taction:terminal\tOpen in Terminal\nshortcut=3,90\tactions\taction:zed\tOpen in Zed\nshortcuts_off_saved=1\nshortcut_off=AfterFX.exe\taction:terminal\n";
+    let s = parse(old);
+    let list: Vec<_> = s.openers.iter().map(|o| (o.id.as_str(), o.title(), o.target(), o.folder.as_str())).collect();
+    assert_eq!(list, [
+        ("action:terminal", "Open in Terminal".to_string(), "wt.exe", r"D:\work"),
+        ("action:zed", "Open in Zed".into(), "Zed.exe", ""),
+        ("action:zoom-room", "Open my Zoom room".into(), "https://meet.example.com", ""),
+    ]);
+    assert!(!s.non_latin_cloud);
+    let key = |vk: char| Some(Hotkey { mods: CTRL_ALT, vk: vk as u32 });
+    let text = to_text(&s);
+    for gone in ["terminal_folder", "zed_exe", "zoom_room", "hebrew"] {
+        assert!(!text.contains(gone), "{gone}");
+    }
+    // By a tray that hasn't registered them yet too.
+    for mut again in [parse(&text), saved_without(&s)] {
+        assert_eq!((again.openers.clone(), again.non_latin_cloud, again.shortcuts_off.len()), (s.openers.clone(), false, 1));
+        assert_eq!((again.shortcut_of("action:terminal"), again.shortcut_of("action:zed")), (key('T'), key('Z')));
+        // Its shortcut has the name it's given.
+        again.openers[1].name = "Edit".into();
+        let renamed = parse(&to_text(&again));
+        assert_eq!(renamed.bindings.iter().find(|b| b.item.id == "action:zed").unwrap().item.title, "Edit");
+        // Removed for good, and its shortcut with it.
+        for id in ["action:terminal", "action:zed", "action:zoom-room"] {
+            again.remove_opener(id);
+        }
+        let none = parse(&to_text(&again));
+        assert!(none.openers.is_empty() && none.shortcut_of("action:zed").is_none() && none.shortcuts_off.is_empty());
+    }
+    // One with the keys there were at first.
+    assert_eq!(parse("zed_exe=D:\\zed\\Zed.exe\n").shortcut_of("action:zed"), key('Z'));
+    // What can't be read stays in the file.
+    let odd = "open_with_saved=1\nopen_with=action:open-1\tX\tgame\ta\tselection\t\t\n";
+    assert!(parse(odd).openers.is_empty() && to_text(&parse(odd)).contains("open_with=action:open-1\tX\tgame"));
+}
+
+#[test]
+fn the_list_s_commands_follow_it() {
+    let r = commands();
+    let mut list = crate::openers::first();
+    let set = |list: &[crate::openers::Opener]| crate::tray::actions::openers(&r, list);
+    let n = r.all().len();
+    list.push(crate::openers::Opener::program("action:open-1".into(), r"C:\x\blender.exe"));
+    set(&list);
+    assert_eq!(r.find("action:open-1").unwrap().meta.title, "Open in Blender");
+    list.remove(0);
+    list[0].name = "Model it".into();
+    list.push(crate::openers::Opener { id: "action:ocr".into(), ..list[0].clone() }); // one of Drawer's own stays that
+    set(&list);
+    assert_eq!((r.all().len(), r.find("action:open-1").unwrap().meta.title.clone()), (n, "Model it".into()));
+    assert!(r.find("action:terminal").is_none() && r.find("action:ocr").unwrap().meta.title != "Model it");
+}
+
 #[test]
 fn off_rules_migrate_and_round_trip() {
     let rule = |exe: &str, item: &str| OffRule { exe: exe.into(), item: item.into() };
-    // new install, and the old terminal-only list
-    assert_eq!(parse("").shortcuts_off, vec![rule("AfterFX.exe", "action:terminal")]);
+    // the old terminal-only list
     let mut s = parse("terminal_skip=AfterFX.exe, Blender.exe\n");
     assert_eq!(s.shortcuts_off, vec![rule("AfterFX.exe", "action:terminal"), rule("Blender.exe", "action:terminal")]);
     s.shortcuts_off.push(rule("game.exe", "action:ocr"));

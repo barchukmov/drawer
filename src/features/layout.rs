@@ -31,9 +31,6 @@ pub type Hkl = HKL;
 /// For a program that didn't answer Ctrl+C at first.
 const PATIENCE_MS: u64 = if cfg!(test) { 20 } else { 1000 };
 
-pub const LANG_ENGLISH: u16 = 0x09;
-pub const LANG_HEBREW: u16 = 0x0D;
-
 /// Physical typing keys by scan code. Letter rows come first so that when two
 /// keys produce the same character (Hebrew+Caps: both ` and ; give ";"), the
 /// letter-block key wins.
@@ -76,6 +73,14 @@ impl Layout {
             }
         }
         Layout { out }
+    }
+
+    /// Whether Caps Lock types other letters rather than capitals, as on the
+    /// Hebrew layouts, where they're Latin.
+    fn caps_is_another_alphabet(&self) -> bool {
+        let letter = |s: &Option<String>| s.as_ref().filter(|s| s.chars().all(char::is_alphabetic)).map(|s| s.to_lowercase());
+        let keys: Vec<bool> = self.out[0].iter().zip(&self.out[ST_CAPS]).filter_map(|(plain, caps)| Some(letter(plain)? != letter(caps)?)).collect();
+        keys.iter().filter(|other| **other).count() * 2 > keys.len()
     }
 
     pub fn row(&self, shift: bool, caps: bool) -> String {
@@ -168,23 +173,34 @@ pub fn installed() -> Vec<Hkl> {
     }
 }
 
-/// What the layouts of Windows mean for [`Mode::Lang`], for the user.
-pub fn says_pair() -> String {
-    let has = |l| installed().iter().any(|&h| lang(h) == l);
-    let missing = match (has(LANG_ENGLISH), has(LANG_HEBREW)) {
-        (true, true) => return "Installed".into(),
-        (true, false) => "Hebrew",
-        (false, true) => "English",
-        (false, false) => "English and Hebrew",
-    };
-    format!("Add {missing} in Windows Settings → Language")
+/// The languages there are to swap between, for the user.
+pub fn says_installed() -> String {
+    let mut names: Vec<String> = Vec::new();
+    for h in installed() {
+        let name = language(h);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if installed().len() < 2 {
+        names.push("add another in Windows Settings → Language".into());
+    }
+    names.join(", ")
+}
+
+/// "Hebrew", in English like the rest of Drawer.
+fn language(hkl: Hkl) -> String {
+    use windows_sys::Win32::Globalization::{GetLocaleInfoW, LOCALE_SENGLISHLANGUAGENAME};
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetLocaleInfoW(hkl as usize as u32 & 0xFFFF, LOCALE_SENGLISHLANGUAGENAME, buf.as_mut_ptr(), buf.len() as i32) };
+    if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { format!("{:04X}", hkl as usize & 0xFFFF) }
 }
 
 // ----------------------------------------------- the wrong keyboard ----
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
-    /// Retype the text on the other language's layout, with Caps Lock off.
+    /// Retype the text on another language's layout, with Caps Lock off.
     Lang,
     /// Retype the text on the same layout with Caps Lock flipped.
     Caps,
@@ -207,18 +223,17 @@ pub struct Destination {
     pub caps: bool,
 }
 
-/// None for a layout that's neither English nor Hebrew, or if the other one
-/// isn't installed.
+/// None if there's no other layout to go to.
 pub fn destination(k: &Keyboard, mode: Mode) -> Option<Destination> {
-    let to = match (mode, lang(k.source as Hkl)) {
-        (Mode::Caps, _) => return Some(Destination { layout: k.source, caps: !k.caps }),
-        // Caps Lock on the Hebrew layout types English letters.
-        (Mode::Lang, _) if k.caps => LANG_HEBREW,
-        (Mode::Lang, LANG_ENGLISH) => LANG_HEBREW,
-        (Mode::Lang, LANG_HEBREW) => LANG_ENGLISH,
-        _ => return None,
-    };
-    let layout = *k.others.iter().find(|&&h| lang(h as Hkl) == to)?;
+    if mode == Mode::Caps {
+        return Some(Destination { layout: k.source, caps: !k.caps });
+    }
+    // Typed on this very layout, with Caps Lock on by mistake.
+    if k.caps && Layout::load(k.source as Hkl).caps_is_another_alphabet() {
+        return Some(Destination { layout: k.source, caps: false });
+    }
+    let others = || k.others.iter().filter(|&&h| h != k.source);
+    let layout = *others().find(|&&h| lang(h as Hkl) != lang(k.source as Hkl)).or_else(|| others().next())?;
     Some(Destination { layout, caps: false })
 }
 
@@ -241,8 +256,8 @@ fn retype(text: &str, k: &Keyboard, mode: Mode) -> Change {
 // ---------------------------------------------------- the shortcuts ----
 
 thread_local! {
-    /// The Hebrew and the English layout that were last used.
-    static LAST: Cell<[isize; 2]> = const { Cell::new([0; 2]) };
+    /// The layouts seen here, the one used last first.
+    static LAST: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn lang_swap(c: &Ctx) -> Result<(), Problem> {
@@ -256,17 +271,18 @@ pub fn caps_swap(c: &Ctx) -> Result<(), Problem> {
 /// Of a window's thread.
 fn keyboard_of(thread: u32) -> Keyboard {
     let source = unsafe { GetKeyboardLayout(thread) };
-    let mut last = LAST.get();
-    match lang(source) {
-        LANG_HEBREW => last[0] = source as isize,
-        LANG_ENGLISH => last[1] = source as isize,
-        _ => {}
-    }
-    LAST.set(last);
-    let all = installed().into_iter().map(|h| h as isize);
-    let (mut others, rest): (Vec<isize>, Vec<isize>) = all.partition(|h| last.contains(h));
-    others.extend(rest);
+    let all = installed().into_iter().map(|h| h as isize).collect();
+    let others = LAST.with_borrow_mut(|last| others(last, source as isize, all));
     Keyboard { source: source as isize, caps: caps_on(thread), others }
+}
+
+/// The other layouts of `all`, the ones used last first, now that `source` is used.
+fn others(last: &mut Vec<isize>, source: isize, mut all: Vec<isize>) -> Vec<isize> {
+    last.retain(|h| *h != source);
+    all.retain(|h| *h != source);
+    all.sort_by_key(|h| last.iter().position(|l| l == h).unwrap_or(usize::MAX));
+    last.insert(0, source);
+    all
 }
 
 fn caps_on(target_tid: u32) -> bool {
@@ -438,11 +454,15 @@ fn retype_selection(c: &Ctx, app: &str, k: &Keyboard, to: &Destination, mode: Mo
 mod tests {
     use super::*;
 
-    fn load(id: &str) -> Layout {
+    fn loaded(id: &str) -> Hkl {
         let w = crate::platform::wide(id);
         let hkl = unsafe { LoadKeyboardLayoutW(w.as_ptr(), KLF_NOTELLSHELL) };
         assert!(!hkl.is_null());
-        Layout::load(hkl)
+        hkl
+    }
+
+    fn load(id: &str) -> Layout {
+        Layout::load(loaded(id))
     }
 
     const EN_PLAIN: &str = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./";
@@ -515,16 +535,30 @@ mod tests {
         let to = |layout, caps| Some(Destination { layout, caps });
         assert_eq!(destination(&on(EN, false), Mode::Lang), to(HE, false));
         assert_eq!(destination(&on(HE, false), Mode::Lang), to(EN, false));
+        assert_eq!(destination(&on(GERMAN, false), Mode::Lang), to(HE, false));
         // With Caps Lock on, Latin letters came from either: Hebrew was meant.
-        assert_eq!(destination(&on(EN, true), Mode::Lang), to(HE, false));
-        assert_eq!(destination(&on(HE, true), Mode::Lang), to(HE, false));
-        assert_eq!(destination(&on(GERMAN, false), Mode::Lang), None);
+        let (en, he) = (loaded("00000409") as isize, loaded("0002040D") as isize);
+        let on_real = |source| Keyboard { source, caps: true, others: vec![en, he] };
+        assert_eq!(destination(&on_real(en), Mode::Lang), to(he, false));
+        assert_eq!(destination(&on_real(he), Mode::Lang), to(he, false));
         assert_eq!(destination(&Keyboard { others: vec![EN], ..on(EN, false) }, Mode::Lang), None);
         for (source, caps) in [(EN, true), (HE, false), (GERMAN, false)] {
             assert_eq!(destination(&on(source, caps), Mode::Caps), to(source, !caps));
         }
+        // One of the same language is better than none.
+        assert_eq!(destination(&Keyboard { others: vec![0x0809_0409, HE], ..on(EN, false) }, Mode::Lang), to(HE, false));
+        assert_eq!(destination(&Keyboard { others: vec![0x0809_0409], ..on(EN, false) }, Mode::Lang), to(0x0809_0409, false));
         // The one used last is offered first.
         assert_eq!(destination(&Keyboard { others: vec![0x0C0D, HE], ..on(EN, false) }, Mode::Lang), to(0x0C0D, false));
+    }
+
+    #[test]
+    fn it_goes_back_to_the_layout_used_before() {
+        let (mut last, all) = (Vec::new(), vec![1, 2, 3]);
+        assert_eq!(others(&mut last, 1, all.clone()), [2, 3]);
+        assert_eq!(others(&mut last, 3, all.clone()), [1, 2]);
+        assert_eq!(others(&mut last, 2, all.clone()), [3, 1]);
+        assert_eq!(others(&mut last, 2, all), [3, 1]);
     }
 
     /// Retypes what `selected` answers to each Ctrl+C, with Caps Lock flipped.

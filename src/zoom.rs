@@ -1,28 +1,38 @@
-//! Opens the user's own Zoom room in the Zoom app, without a browser.
+//! Opens a link, one to a Zoom meeting in the Zoom app without a browser.
 //!
 //! Zoom registers the `zoommtg:` link type, which starts the app straight
-//! into a meeting. The room is a setting: a link on zoom.us, or one that redirects
-//! there, so that changing the redirect is enough to change the room.
+//! into a meeting. The address is on zoom.us, or redirects there, so that
+//! changing the redirect is enough to change the meeting.
 
-use crate::base::{messages::Page, notices::{Button, Problem}};
 use crate::http;
 use crate::platform::shell::{self, LaunchOutcome};
 
-/// Blocks on the network: call it on a launch thread. When the app can't be
-/// used, the link opens in the browser instead.
-pub fn open_room(room: &str) -> Result<LaunchOutcome, Problem> {
-    let room = room.trim();
-    // It's opened as it is: only ever a web page.
-    if !room.starts_with("https://") {
-        return Err(Problem::new("Set your Zoom room's address. It starts with https://.", Button::Settings(Page::OpenHere)));
+/// `zoom`: in its app. That blocks on the network: call it on a launch thread.
+/// When the app can't be used, the link opens in the browser instead. The errors
+/// don't have the link in them.
+pub fn open_link(link: &str, zoom: bool) -> Result<LaunchOutcome, String> {
+    if link.is_empty() {
+        return Err("no address".into());
     }
-    Ok(or_browser(in_app(room), || shell::open(room)))
+    if !is_link(link) || (zoom && !link.starts_with("https://")) {
+        return Err(if zoom { "the address has to start with https://" } else { "not an address" }.into());
+    }
+    Ok(if zoom { or_browser(in_app(link), || shell::open(link)) } else { shell::open(link) })
+}
+
+/// It's opened as it is, so never a program or a file: `https://...`,
+/// `mailto:...`, `slack://...`. One letter would be a drive.
+fn is_link(link: &str) -> bool {
+    let of = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    link.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.len() > 1 && scheme.chars().all(of) && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && !rest.is_empty() && !["file", "shell"].iter().any(|s| scheme.eq_ignore_ascii_case(s))
+    })
 }
 
 /// The browser is for when the app can't, not for when the user said no.
 fn or_browser(app: Result<LaunchOutcome, String>, browser: impl FnOnce() -> LaunchOutcome) -> LaunchOutcome {
     app.unwrap_or_else(|e| {
-        crate::log!("Zoom room: {e}; opening it in the browser");
+        crate::log!("Zoom: {e}; opening it in the browser");
         browser()
     })
 }
@@ -102,11 +112,23 @@ mod tests {
         }
     }
 
-    /// Needs the network: `cargo test -- --ignored the_room`.
+    #[test]
+    fn only_an_address_is_opened() {
+        for link in ["https://a.b", "http://a.b/c?d", "mailto:me@example.com", "slack://open", "ms-settings:sound"] {
+            assert!(is_link(link), "{link}");
+        }
+        for other in ["", "a.b", r"C:\Windows\notepad.exe", "calc.exe", "file:///C:/x.exe", "shell:startup", ":x", "https:", "a b:c", r"\\server\x.exe"] {
+            assert!(!is_link(other), "{other}");
+        }
+        assert!(open_link("", true).is_err() && open_link("http://zoom.us/j/1", true).is_err());
+    }
+
+    /// Needs the network, and an address in ZOOM_ROOM: `cargo test -- --ignored the_room`.
     #[test]
     #[ignore]
     fn the_room_redirects_to_a_meeting() {
+        let room = std::env::var("ZOOM_ROOM").expect("an address that redirects to a meeting");
         assert!(installed());
-        assert!(app_link(&http::redirect(&crate::settings::Settings::default().zoom_room, (5_000, 5_000)).unwrap()).is_some());
+        assert!(app_link(&http::redirect(&room, (5_000, 5_000)).unwrap()).is_some());
     }
 }

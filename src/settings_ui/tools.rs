@@ -17,12 +17,10 @@ use gpui_kit::component::{
     setting::{SettingField, SettingGroup, SettingItem, SettingPage},
     v_flex, ActiveTheme as _, Disableable as _, WindowExt as _,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// What `looked` looks at.
 const LEARNED: &str = "Learned for each app";
-const ADMIN: &str = "admin";
 const STARTUP: &str = "startup";
 
 /// What Clear does, said before it does.
@@ -143,7 +141,7 @@ pub fn language() -> SettingPage {
 
 fn layouts() -> SettingGroup {
     SettingGroup::new().title("Keyboard layouts").items([
-        says("English and Hebrew", crate::features::layout::says_pair),
+        says("Installed", crate::features::layout::says_installed),
     ])
 }
 
@@ -159,7 +157,7 @@ pub fn cleanup() -> SettingPage {
             ),
         )])
         .items([
-            switch_field("Send Hebrew to the cloud", |s| s.hebrew_cloud, |s, v| s.hebrew_cloud = v),
+            switch_field("Send non-Latin text to the cloud", |s| s.non_latin_cloud, |s, v| s.non_latin_cloud = v),
         ]),
         SettingGroup::new().title("Local model").items([
             program_field(&programs::LLAMA_SERVER),
@@ -195,76 +193,6 @@ pub fn ocr() -> SettingPage {
     .group(SettingGroup::new().title("Screenshot").items([
         switch_field("Save as files", |s| s.screenshot_save, |s, v| s.screenshot_save = v),
         folder_field("Folder", "Pictures\\Screenshots", |s| s.screenshot_folder.clone(), |s, v| s.screenshot_folder = v),
-    ]))
-}
-
-/// Runs the elevated setup (or removal) off the UI thread: it waits on the
-/// UAC prompt and the setup process. Then reports and redraws.
-fn admin_setup(window: &mut Window, cx: &mut App, remove: bool) {
-    let (tx, rx) = futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(crate::elevate::run_elevated(remove));
-    });
-    window
-        .spawn(cx, async move |cx| {
-            let r = rx.await.unwrap_or_else(|_| Err("The setup stopped unexpectedly".into()));
-            let _ = cx.update(|window, cx| {
-                match r {
-                    Ok(()) if remove => window.push_notification(Notification::success("Removed"), cx),
-                    Ok(()) => window.push_notification(Notification::success("Set up"), cx),
-                    Err(e) if e == "Cancelled" => {}
-                    Err(e) => window.push_notification(Notification::error(crate::base::redact::text(&e)), cx),
-                }
-                look_again(ADMIN, cx);
-            });
-        })
-        .detach();
-}
-
-/// Setup weakens a protection, so what it opens up is said before it runs.
-fn confirm_admin_setup(window: &mut Window, cx: &mut App) {
-    window.open_alert_dialog(cx, |dialog, _, _| {
-        dialog
-            .confirm()
-            .title("Open Zed and Terminal as administrator without asking?")
-            .description(
-                "Any program on this account will be able to open Zed and Terminal as administrator.",
-            )
-            .ok_text("Set up")
-            .on_ok(|_, window, cx| {
-                admin_setup(window, cx, false);
-                true
-            })
-    });
-}
-
-fn what_opens() -> SettingGroup {
-    SettingGroup::new().title("Terminal").items([
-        folder_field("Default folder", "Your user folder", |s| s.terminal_folder.clone(), |s, v| s.terminal_folder = v),
-    ])
-}
-
-pub fn open_here() -> SettingPage {
-    use crate::elevate::Status;
-    SettingPage::new("Zed and Terminal").icon(icon("square-terminal")).group(what_opens()).groups([SettingGroup::new().items([
-        program_field(&programs::ZED),
-        // Its buttons say whether it's set up.
-        SettingItem::new(
-            "Open as administrator without a prompt",
-            SettingField::render(|_, _, cx| {
-                let Some(status) = looked(ADMIN, crate::elevate::status, cx) else { return h_flex() };
-                let setup = Button::new("admin-setup")
-                    .outline()
-                    .label(if status == Status::Off { "Set up…" } else { "Set up again…" })
-                    .on_click(|_, window, cx| confirm_admin_setup(window, cx));
-                let remove = Button::new("admin-remove").outline().label("Remove…").on_click(|_, window, cx| admin_setup(window, cx, true));
-                h_flex().gap_2().when(status != Status::Ready, |d| d.child(setup)).when(status != Status::Off, |d| d.child(remove))
-            }),
-        )
-        .keywords(["UAC", "elevated", "Zed", "Terminal"]),
-    ])])
-    .group(SettingGroup::new().title("Zoom room").items([
-        text_field("Address", "https://…", |s| s.zoom_room.clone(), |s, v| s.zoom_room = v),
     ]))
 }
 

@@ -7,6 +7,7 @@ use crate::base::notices::Problem;
 use crate::core::commands::{Ctx, Run};
 use crate::core::registry::Registry;
 use crate::features::layout;
+use crate::openers::Opener;
 use crate::platform::shell::LaunchOutcome;
 use crate::{dictation, jobs, spotlight};
 use std::sync::Arc;
@@ -14,6 +15,11 @@ use std::sync::Arc;
 /// As each process starts.
 pub fn register(to: &Registry) {
     actions::register(to, run);
+}
+
+/// At first, and whenever the user changed them.
+pub fn openers(to: &Registry, list: &[Opener]) {
+    actions::openers(to, list, |o| Run::Launch(Arc::new(move |c| jobs::open_with(c, &o))));
 }
 
 fn run(what: Do) -> Run {
@@ -26,10 +32,7 @@ fn run(what: Do) -> Run {
         Do::Screenshot => job(jobs::screenshot),
         Do::Dictate => job(dictation::toggle),
         Do::Dictations => job(|_| show(Mode::Dictations)),
-        Do::Terminal => launch(jobs::terminal),
         Do::SevenZip => launch(jobs::seven_zip),
-        Do::Zed => launch(jobs::zed),
-        Do::ZoomRoom => launch(jobs::zoom_room),
         Do::Convert => job(|_| Ok(spotlight::convert()?)),
         Do::SearchBar => job(jobs::search_bar),
         Do::History => job(|_| show(Mode::History)),

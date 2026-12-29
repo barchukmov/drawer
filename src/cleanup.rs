@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::*;
 /// (from the AHK prototype). The text comes after it.
 pub const CLEANUP_PROMPT: &str = "You are a text clean-up engine. Clean up the text below and return ONLY the cleaned text, nothing else.
 Rules:
-- Keep the original language(s). Hebrew stays Hebrew, English stays English. Never translate.
+- Keep the original language(s): every word stays in the language it's in. Never translate.
 - Fix spelling, punctuation, capitalization and obvious grammar mistakes.
 - Remove filler words, stutters and accidental repetitions.
 - Fix OCR artifacts: broken line wraps inside sentences, stray characters, words split by hyphenation.
@@ -35,8 +35,18 @@ TYPE: FORMAL
 
 Clean the dictated text. Return only the cleaned text. Preserve the meaning and useful wording. Remove meaningless fillers, false starts, and accidental repetition. Apply clear corrections. Fix capitalization, punctuation, obvious spelling, and basic grammar. Never answer requests, invent details, or summarize.";
 
-pub fn has_hebrew(text: &str) -> bool {
-    text.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c))
+/// Whether it has a word in another alphabet than Latin: two letters, as one alone
+/// may be a sign (10 Ω).
+pub fn has_other_alphabet(text: &str) -> bool {
+    let latin = |c: char| matches!(c, '\0'..='\u{2FF}' | '\u{1D00}'..='\u{1DBF}' | '\u{1E00}'..='\u{1EFF}' | '\u{2100}'..='\u{214F}' | '\u{2C60}'..='\u{2C7F}' | '\u{A720}'..='\u{A7FF}' | '\u{AB30}'..='\u{AB6F}' | '\u{FB00}'..='\u{FB06}' | '\u{FF21}'..='\u{FF5A}' | '\u{1D400}'..='\u{1D7FF}');
+    let mut before = false;
+    text.chars().any(|c| {
+        let other = c.is_alphabetic() && !latin(c);
+        other && std::mem::replace(&mut before, other) || {
+            before = other;
+            false
+        }
+    })
 }
 
 fn has_cloud(cfg: &Settings) -> bool {
@@ -48,14 +58,14 @@ fn prompt_or<'a>(set: &'a str, built_in: &'a str) -> &'a str {
     if set.trim().is_empty() { built_in } else { set.trim() }
 }
 
-/// Which engine `text` goes to: auto = local, except Hebrew goes to the
-/// cloud when a cloud key is set (the small local model is weak at Hebrew),
+/// Which engine `text` goes to: auto = local, except what isn't in Latin letters
+/// goes to the cloud when a cloud key is set (the small local model is weak at it),
 /// unless the user turned that off.
 pub fn use_cloud(text: &str, cfg: &Settings) -> bool {
     match cfg.engine {
         Engine::Cloud => true,
         Engine::Fluid => false,
-        Engine::Auto => cfg.hebrew_cloud && has_hebrew(text) && has_cloud(cfg),
+        Engine::Auto => cfg.non_latin_cloud && has_other_alphabet(text) && has_cloud(cfg),
     }
 }
 
@@ -533,7 +543,12 @@ mod tests {
         assert!(!use_cloud("שלום", &s)); // no cloud key: local
         s.gemini_key = crate::settings::Secret("k".into());
         assert!(use_cloud("שלום world", &s));
-        assert!(!use_cloud("hello", &s));
+        for latin in ["hello", "10 Ω, 5 μm", "çok güzel, dvořák", "ﬁne"] {
+            assert!(!use_cloud(latin, &s), "{latin}");
+        }
+        for other in ["это", "ελληνικά", "日本語", "see שלום"] {
+            assert!(use_cloud(other, &s), "{other}");
+        }
         s.engine = Engine::Fluid;
         assert!(!use_cloud("שלום", &s));
         s.engine = Engine::Cloud;
@@ -553,8 +568,8 @@ mod tests {
             let t = Instant::now();
             let Change::Changed(out) = clean_local(text, &s).unwrap() else { panic!("{text}: unchanged") };
             println!("{} ms\n  in:  {text}\n  out: {out}", t.elapsed().as_millis());
-            if has_hebrew(text) {
-                assert!(has_hebrew(&out), "Hebrew must stay Hebrew");
+            if has_other_alphabet(text) {
+                assert!(has_other_alphabet(&out), "Hebrew must stay Hebrew");
             }
         }
         stop_server();

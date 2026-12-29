@@ -311,12 +311,12 @@ mod tests {
         ));
 
         // With the search it was found with, or without.
-        assert!(accept(here, run("action:zed", Some("ed"))) && accept(here, run("action:zed", None)));
+        assert!(accept(here, run("action:7zip", Some("ed"))) && accept(here, run("action:7zip", None)));
         let picked = |a: &Asked| match a {
             Asked::Run(a, _) => (a.command.meta.id.clone(), a.picked.clone()),
             _ => panic!(),
         };
-        assert_eq!(ASKED.with_borrow(|q| q.iter().map(picked).collect::<Vec<_>>()), [("action:zed".into(), Some("ed".into())), ("action:zed".to_string(), None)]);
+        assert_eq!(ASKED.with_borrow(|q| q.iter().map(picked).collect::<Vec<_>>()), [("action:7zip".into(), Some("ed".into())), ("action:7zip".to_string(), None)]);
 
         // Only so many actions wait, but the shortcuts still come back.
         while ASKED.with_borrow(|q| q.len()) < MAX_WAITING {

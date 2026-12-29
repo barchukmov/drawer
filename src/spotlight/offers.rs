@@ -279,7 +279,7 @@ mod tests {
             ("a program's app", app(Some(r"C:\none\a.exe"), false), vec!["open", "reveal", "admin", "pin"]),
             ("a store app", app(None, true), vec!["open", "reveal", "pin"]),
             ("an app of no file", app(None, false), vec!["open", "pin"]),
-            ("a command", Actions(r).resolve("action:zed").unwrap(), vec!["open", "pin"]),
+            ("a command", Actions(r).resolve("action:7zip").unwrap(), vec!["open", "pin"]),
             ("a mode", Actions(r).resolve("action:clipboard").unwrap(), vec!["open", "pin"]),
             ("a link's command", link, vec!["open", "copy-url", "pin"]),
             ("a saved text", texts.resolve("saved:1-1").unwrap(), vec!["open", "copy-cleaned", "copy-shouted", "pin"]),

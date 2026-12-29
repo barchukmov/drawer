@@ -3,6 +3,8 @@
 //! them in Settings, where the Programs page shows them all. Needing another
 //! one is adding a [`Program`] here and to [`ALL`], and its place in `settings`.
 //!
+//! What the user has Drawer open is another list (`openers`).
+//!
 //! Each has a path in the settings. Empty means Drawer looks for it itself;
 //! a path that's set is used as it is, so a wrong one is an error, never
 //! quietly something else.
@@ -44,17 +46,6 @@ pub static SEVEN_ZIP: Program = Program {
     set: |s, v| s.seven_zip = v,
     auto: || first([default_seven_zip(), under("ProgramFiles(x86)", r"7-Zip\7zG.exe")]).or_else(|| find_tool("7zG.exe")),
     install: "In a terminal: winget install 7zip.7zip",
-};
-
-pub static ZED: Program = Program {
-    name: "Zed",
-    file: "Zed.exe",
-    ext: "exe",
-    get: |s| &s.zed_exe,
-    set: |s, v| s.zed_exe = v,
-    // Not on PATH: the zed.exe there is its command line tool.
-    auto: || first([default_zed(), under("ProgramFiles", r"Zed\Zed.exe")]),
-    install: "In a terminal: winget install ZedIndustries.Zed",
 };
 
 pub static FFMPEG: Program = Program {
@@ -129,7 +120,7 @@ pub static SPEECH_MODEL: Program = Program {
 
 /// As the Programs page lists them.
 pub static ALL: [(&str, &[&Program]); 2] = [
-    ("Programs", &[&EVERYTHING, &SEVEN_ZIP, &ZED, &FFMPEG, &YT_DLP, &NODE, &LLAMA_SERVER]),
+    ("Programs", &[&EVERYTHING, &SEVEN_ZIP, &FFMPEG, &YT_DLP, &NODE, &LLAMA_SERVER]),
     ("Engines and models", &[&CLEANUP_MODEL, &SPEECH_ENGINE, &SPEECH_MODEL]),
 ];
 
@@ -188,10 +179,6 @@ pub fn default_everything() -> PathBuf {
 
 pub fn default_seven_zip() -> PathBuf {
     under("ProgramFiles", r"7-Zip\7zG.exe")
-}
-
-pub fn default_zed() -> PathBuf {
-    under("LOCALAPPDATA", r"Programs\Zed\Zed.exe")
 }
 
 /// In the folder an environment variable names.

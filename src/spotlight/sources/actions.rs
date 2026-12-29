@@ -148,12 +148,10 @@ pub mod tests {
     #[test]
     fn finds_by_title_and_keyword() {
         assert_eq!(titles("terminal")[0], "Open in Terminal");
-        assert_eq!(titles("zed")[0], "Open in Zed");
         assert_eq!(titles("drawer set")[0], "Open Drawer settings");
         assert_eq!(titles("ocr").len(), 2); // by keyword, both OCR actions
-        assert_eq!(titles("zoom")[0], "Open my Zoom room");
         assert_eq!(titles("7zip")[0], "Zip or unzip");
-        assert!(titles("hebrew").contains(&"Fix text typed in the wrong language".to_string()));
+        assert!(titles("language").contains(&"Fix text typed in the wrong language".to_string()));
         assert!(titles("").is_empty());
         // loose letter soup finds nothing
         assert!(titles("xqzv").is_empty());
@@ -171,7 +169,7 @@ pub mod tests {
     #[test]
     fn a_command_registered_later_is_found_too() {
         let r = commands();
-        let mut late = r.find("action:zed").unwrap();
+        let mut late = r.find("action:7zip").unwrap();
         late.meta = Arc::new(Meta { id: "action:late".into(), title: "Water the plants".into(), icon: "no-such-icon".into(), ..(*late.meta).clone() });
         assert!(find(&r, "water").is_empty() && Actions(&r).resolve("action:late").is_none());
         r.register(late).unwrap();
@@ -183,7 +181,7 @@ pub mod tests {
     fn the_tray_counts_the_launches_it_does() {
         let r = commands();
         let of = |id: &str| after(r.find(&format!("action:{id}")).unwrap().global().unwrap().how);
-        assert_eq!(["terminal", "7zip", "zed", "zoom-room"].map(of), [After::Hide; 4]);
+        assert_eq!(["terminal", "7zip"].map(of), [After::Hide; 2]);
         assert_eq!(["layout-swap", "ocr", "dictate", "settings"].map(of), [After::Opened; 4]);
     }
 
@@ -192,7 +190,7 @@ pub mod tests {
     fn only_enter_runs_one() {
         let r = commands();
         let source = Actions(&r);
-        for (id, mode) in [("action:zed", None), ("action:ocr", None), ("action:clipboard", Some(Mode::History)), ("action:dictations", Some(Mode::Dictations)), ("action:convert", None)] {
+        for (id, mode) in [("action:7zip", None), ("action:ocr", None), ("action:clipboard", Some(Mode::History)), ("action:dictations", Some(Mode::Dictations)), ("action:convert", None)] {
             let it = source.resolve(id).unwrap();
             let offers = source.offers(&it, "q").unwrap();
             assert_eq!(offers.iter().map(|o| o.meta.id.as_str()).collect::<Vec<_>>(), [OPEN], "{id}");

@@ -144,8 +144,8 @@ pub fn clean(text: &str, cfg: &CleanConfig, progress: &dyn Fn(Stage), cancel: &C
 /// `whole`: that's all of it. None: it depends on the rest.
 pub fn uses_cloud(start: &str, whole: bool, cfg: &CleanConfig) -> Option<bool> {
     let cloud = cleanup::use_cloud(start, cfg);
-    // Hebrew further on may decide.
-    if whole || cloud == cleanup::use_cloud(&format!("{start}\u{5D0}"), cfg) { Some(cloud) } else { None }
+    // Another alphabet further on may decide.
+    if whole || cloud == cleanup::use_cloud(&format!("{start}\u{5D0}\u{5D0}"), cfg) { Some(cloud) } else { None }
 }
 
 fn problem(e: CleanError) -> Problem {
@@ -244,7 +244,6 @@ pub mod tests {
         assert_eq!(run("action:layout-swap", "AKUO", &on(he, true)), changed("שלום"));
         assert_eq!(run("action:layout-swap", "123", &on(en, false)), Change::Unchanged);
         assert_eq!(run("action:layout-swap", "akuo", &Keyboard { others: vec![en], ..on(en, false) }), Change::Unchanged);
-        assert_eq!(run("action:layout-swap", "akuo", &on(0x0407, false)), Change::Unchanged); // German
         assert_eq!(run("action:caps-swap", "hELLO", &on(en, true)), changed("Hello"));
         // Without a keyboard there's nothing to go by.
         let step = find("action:layout-swap").unwrap();

@@ -62,14 +62,26 @@ pub fn choice_field<T: Choice>(title: &'static str, labels: &[(T, &'static str)]
 
 /// A folder, typed or picked. `empty`: which one it is while the box is empty.
 pub fn folder_field(title: &'static str, empty: &'static str, get: Get<String>, set: Set<String>) -> SettingItem {
+    path_field(title, format!("folder-{title}"), empty, true, get, set)
+}
+
+/// A folder or a file, as [`folder_field`]. `key`: which box it is.
+pub(super) fn path_field(
+    title: &'static str,
+    key: String,
+    empty: &'static str,
+    folder: bool,
+    get: impl Fn(&Settings) -> String + 'static,
+    set: impl Fn(&mut Settings, String) + Clone + Send + 'static,
+) -> SettingItem {
     SettingItem::new(
         title,
         SettingField::render(move |_, window, cx| {
-            let input = bound_input(format!("folder-{title}"), get(cfg(cx)), empty, false, set, window, cx);
-            let target = input.clone();
+            let input = bound_input(key.clone(), get(cfg(cx)), empty, false, set.clone(), window, cx);
+            let (target, set) = (input.clone(), set.clone());
             let browse = Button::new("browse").outline().label("Browse…").on_click(move |_, window, cx| {
-                let target = target.clone();
-                pick_path(true, window, cx, move |path, window, cx| {
+                let (target, set) = (target.clone(), set.clone());
+                pick_path(folder, window, cx, move |path, window, cx| {
                     // set_value doesn't emit Change, so store it ourselves
                     target.update(cx, |st, cx| st.set_value(path.clone(), window, cx));
                     update(cx, move |s| set(s, path.clone()));
@@ -130,12 +142,12 @@ pub fn number_between(title: &'static str, min: f64, max: f64, get: Get<u64>, se
 }
 
 /// An input bound to a setting, kept under `key` so typing isn't reset.
-pub(super) fn bound_input(key: String, value: String, empty: &'static str, masked: bool, set: Set<String>, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+pub(super) fn bound_input(key: String, value: String, empty: &'static str, masked: bool, set: impl Fn(&mut Settings, String) + Clone + Send + 'static, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let state = window.use_keyed_state(SharedString::from(key), cx, move |window, cx| {
         let input = cx.new(|cx| InputState::new(window, cx).masked(masked).placeholder(empty).default_value(value));
         let sub = cx.subscribe(&input, move |_, input, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
-                let v = input.read(cx).value().trim().to_string();
+                let (v, set) = (input.read(cx).value().trim().to_string(), set.clone());
                 update(cx, move |s| set(s, v.clone()));
             }
         });

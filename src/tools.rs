@@ -1,8 +1,11 @@
-//! Explorer helper tools: Windows Terminal and Zed here, 7-Zip zip/extract.
+//! What works on the File Explorer window in front: "Open with" (`openers`), and
+//! 7-Zip zip/extract.
 //! Explorer COM access is done through raw vtables (windows-sys has no COM wrappers).
 //! Callers are on an STA thread with COM already initialized (`jobs::launch`),
 //! several at once when the user opens several things.
 
+use crate::openers::{Gets, Opener, PATH};
+use crate::settings;
 use crate::platform::{shell::{self, LaunchOutcome}, wide, window::{activate, class_name, windows_of_class}};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -457,67 +460,90 @@ fn activate_new_window(class: &str, before: &[HWND], launched_from: HWND, secs: 
     false
 }
 
-/// Windows Terminal in the folder the window `fg` shows, else in `elsewhere`, else
-/// (none was chosen, or it's gone) in the user's own. `pump(ms)` waits while dispatching messages.
-pub fn open_terminal(fg: HWND, elsewhere: Option<PathBuf>, pump: &dyn Fn(u64)) -> LaunchOutcome {
-    const TERMINAL: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+/// A program whose window Drawer waits for: one that comes to the front by itself
+/// only sometimes.
+struct Awaited {
+    file: &'static str,
+    /// Of its windows.
+    class: &'static str,
+    secs: u64,
+    /// Without its window it didn't open. If not, it's only waited for as it
+    /// opens as administrator: that helper can't hand us the foreground, and a
+    /// running one may open the paths in a window it already has.
+    must_show: bool,
+}
 
-    let mut dir = here(fg, false).pop().or_else(|| elsewhere.map(|p| p.to_string_lossy().into_owned()).filter(|p| is_dir(p))).or_else(|| env("USERPROFILE")).unwrap_or_else(|| r"C:\".into());
-    let seen = windows_of_class(TERMINAL, false);
+/// With an elevated profile, Terminal's first window opens and closes at once and
+/// the real one follows after the UAC prompt, so it's one that stays.
+const AWAITED: [Awaited; 2] =
+    [Awaited { file: "wt.exe", class: "CASCADIA_HOSTING_WINDOW_CLASS", secs: 30, must_show: true }, Awaited { file: "Zed.exe", class: "Zed::Window", secs: 10, must_show: false }];
+
+/// Those that the administrator's helper opens, and only as they are in
+/// `openers::KNOWN`: it takes paths and nothing else.
+pub fn opens_as_admin(o: &Opener) -> bool {
+    (o.is_plain("wt.exe") && o.gets == Gets::Folder) || o.is_plain("Zed.exe")
+}
+
+/// What `o` opens for the window `fg`, and the folder to start in.
+fn targets(fg: HWND, o: &Opener) -> (Vec<String>, Option<PathBuf>) {
+    let mut paths = here(fg, o.gets == Gets::Selection);
+    if paths.is_empty() {
+        let set = settings::folder(&o.folder).map(|p| p.to_string_lossy().into_owned()).filter(|p| is_dir(p));
+        // With nothing selected anywhere, a program just comes up.
+        let own = || if o.gets == Gets::Folder { env("USERPROFILE").or_else(|| Some(r"C:\".into())) } else { None };
+        paths.extend(set.or_else(own));
+    }
+    // Only where nothing else says it: a program keeps the folder it started in
+    // from being deleted.
+    let first = paths.first().filter(|_| !o.arguments.contains(PATH)).map(PathBuf::from);
+    let dir = first.and_then(|p| if is_dir(&p.to_string_lossy()) { Some(p) } else { p.parent().map(Path::to_path_buf) });
+    (paths, dir)
+}
+
+/// The program `exe` of `o`, on what the window `fg` shows. Through the shell, as
+/// Explorer does: `wt.exe` is an app alias, and a program may be set to run as
+/// administrator, which needs ShellExecute. `pump(ms)` waits while dispatching
+/// messages.
+pub fn open_with(fg: HWND, o: &Opener, exe: &Path, pump: &dyn Fn(u64)) -> LaunchOutcome {
+    let (paths, dir) = targets(fg, o);
+    let file = exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let awaited = AWAITED.iter().find(|a| a.file.eq_ignore_ascii_case(&file));
+    let seen = awaited.map(|a| windows_of_class(a.class, false)).unwrap_or_default();
     // Elevated without a UAC prompt, when that's set up in Settings.
-    let started = if crate::elevate::launch(&crate::elevate::Launch::Terminal { dir: dir.clone() }, pump) {
+    let elevated = opens_as_admin(o) && {
+        let launch = match paths.first() {
+            Some(dir) if o.is_plain("wt.exe") => crate::elevate::Launch::Terminal { dir: dir.clone() },
+            _ => crate::elevate::Launch::Zed { exe: exe.to_string_lossy().into_owned(), paths: paths.clone() },
+        };
+        crate::elevate::launch(&launch, pump)
+    };
+    let started = if elevated {
         LaunchOutcome::Opened
     } else {
         unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        // A trailing backslash would escape the closing quote.
-        if dir.ends_with('\\') {
-            dir.push('.');
-        }
-        // Through the shell, as Explorer and AutoHotkey's Run do: wt.exe is an
-        // app alias, and a profile set to run as administrator makes it re-launch
-        // itself elevated, which works reliably from ShellExecute.
-        match shell::start_program("wt.exe", &format!("-d \"{dir}\"")) {
-            LaunchOutcome::Failed(_) => LaunchOutcome::Failed("Windows Terminal (wt.exe) not found".into()),
+        match shell::start_program_in(exe, &o.arguments_for(&paths), dir.as_deref()) {
+            LaunchOutcome::Failed(e) => LaunchOutcome::Failed(format!("{}\n{e}", o.title())),
             other => other,
         }
     };
-
-    // With an elevated profile, a first window opens and closes at once and
-    // the real one follows after the UAC prompt, so wait for a window that stays.
-    with_window(started, || activate_new_window(TERMINAL, &seen, fg, 30, pump))
+    match awaited {
+        Some(a) if a.must_show => with_window(started, || activate_new_window(a.class, &seen, fg, a.secs, pump)),
+        Some(a) if elevated => {
+            activate_new_window(a.class, &seen, fg, a.secs, pump);
+            started
+        }
+        _ => started,
+    }
 }
 
-/// Only a terminal that was started gets a window to wait for (`appeared`):
+/// Only a program that was started gets a window to wait for (`appeared`):
 /// after a no, the next one to come would be another launch's.
 fn with_window(started: LaunchOutcome, appeared: impl FnOnce() -> bool) -> LaunchOutcome {
     match started {
         LaunchOutcome::Opened if appeared() => LaunchOutcome::Opened,
-        LaunchOutcome::Opened => LaunchOutcome::Failed("Windows Terminal window did not appear".into()),
+        LaunchOutcome::Opened => LaunchOutcome::Failed("Its window did not appear".into()),
         LaunchOutcome::Declined => LaunchOutcome::Declined,
         LaunchOutcome::Failed(e) => LaunchOutcome::Failed(e),
-    }
-}
-
-/// Zed on what the active Explorer window shows: its selected files and
-/// folders, else the folder itself (the desktop's, on the desktop). With
-/// nothing to open, Zed just comes up. Through the shell, like the terminal:
-/// Zed may be set to run as administrator, which needs ShellExecute.
-pub fn open_zed(fg: HWND, exe: &str, pump: &dyn Fn(u64)) -> LaunchOutcome {
-    let targets = here(fg, true);
-    // Elevated without a UAC prompt, when that's set up in Settings. The
-    // helper can't hand us the foreground, so bring its window up ourselves;
-    // a running Zed may open the paths in a window it already has.
-    let seen = windows_of_class("Zed::Window", false);
-    if crate::elevate::launch(&crate::elevate::Launch::Zed { exe: exe.to_string(), paths: targets.clone() }, pump) {
-        activate_new_window("Zed::Window", &seen, fg, 10, pump);
-        return LaunchOutcome::Opened;
-    }
-    // A trailing backslash would escape the closing quote.
-    let args: Vec<String> = targets.iter().map(|t| format!("\"{}\"", if t.ends_with('\\') { format!("{t}.") } else { t.clone() })).collect();
-    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    match shell::start_program(exe, &args.join(" ")) {
-        LaunchOutcome::Failed(e) => LaunchOutcome::Failed(format!("Zed: {e}")),
-        other => other,
     }
 }
 
@@ -562,13 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_started_terminal_is_waited_for() {
+    fn only_a_started_program_is_waited_for() {
         use LaunchOutcome::*;
         let never = || panic!("waited for a window");
         assert_eq!(with_window(Declined, never), Declined);
         assert_eq!(with_window(Failed("not found".into()), never), Failed("not found".into()));
         assert_eq!(with_window(Opened, || true), Opened);
-        assert_eq!(with_window(Opened, || false), Failed("Windows Terminal window did not appear".into()));
+        assert_eq!(with_window(Opened, || false), Failed("Its window did not appear".into()));
     }
 
     #[test]

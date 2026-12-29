@@ -44,7 +44,7 @@ gpui_kit::assets::icon_assets!(
         RefreshCw,
 
         Camera,
-        // Zoom room
+        // Open with
         Video,
         // patterns
         Download,

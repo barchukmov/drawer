@@ -436,7 +436,7 @@ pub enum Page {
     Language,
     Refinement,
     Ocr,
-    OpenHere,
+    OpenWith,
     Zip,
     Downloads,
     Programs,
@@ -446,7 +446,7 @@ pub enum Page {
 impl Page {
     #[cfg_attr(not(test), allow(dead_code))]
     pub const ALL: [Page; 12] =
-        [Page::Shortcuts, Page::Search, Page::History, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Downloads, Page::Programs, Page::Drawer];
+        [Page::Shortcuts, Page::Search, Page::History, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenWith, Page::Zip, Page::Downloads, Page::Programs, Page::Drawer];
 }
 
 /// What the window shows.

@@ -25,6 +25,7 @@ mod keys;
 mod log;
 mod media;
 mod ocr;
+mod openers;
 mod patterns;
 mod pdf;
 mod platform;
@@ -64,6 +65,7 @@ fn ask_running(message: ToTray) -> bool {
 /// their own with this.
 pub(crate) fn register_commands(to: &Registry) {
     tray::actions::register(to);
+    tray::actions::openers(to, &openers::first());
     patterns::register(to);
     spotlight::keys::register(to);
 }
@@ -77,6 +79,7 @@ fn main() {
     // and go by the commands there are.
     register_commands(registry::shared());
     settings::commands_from(registry::shared());
+    settings::when_set(|s| tray::actions::openers(registry::shared(), &s.openers));
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // The speech engine, the admin-launch helper and its setup: no window, no

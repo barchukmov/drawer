@@ -11,6 +11,7 @@ use crate::base::messages::{to_tray, ToTray};
 use crate::core::commands::{Command, Does, Global, How, Meta, Run};
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
+use crate::openers::Opener;
 use crate::settings::Hotkey;
 use std::sync::Arc;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -38,10 +39,7 @@ pub enum Do {
     Screenshot,
     Dictate,
     Dictations,
-    Terminal,
     SevenZip,
-    Zed,
-    ZoomRoom,
     Convert,
     SearchBar,
     History,
@@ -73,11 +71,11 @@ const fn hk(mods: u32, vk: u32) -> Hotkey {
 const CTRL_ALT: u32 = MOD_CONTROL | MOD_ALT;
 const CTRL_SHIFT: u32 = MOD_CONTROL | MOD_SHIFT;
 
-static BUILT_IN: [Action; 16] = [
+static BUILT_IN: [Action; 13] = [
     Action {
         id: "layout-swap",
         title: "Fix text typed in the wrong language",
-        keywords: "swap keyboard language hebrew english layout retype",
+        keywords: "swap keyboard language layout retype",
         icon: "languages",
         how: How::Selection,
         key: Some(hk(CTRL_SHIFT, VK_F10 as u32)),
@@ -163,17 +161,6 @@ static BUILT_IN: [Action; 16] = [
         does: Do::Dictations,
     },
     Action {
-        id: "terminal",
-        title: "Open in Terminal",
-        keywords: "terminal windows shell console cmd powershell wt here folder",
-        icon: "square-terminal",
-        how: How::Launch,
-        key: Some(hk(CTRL_ALT, 'T' as u32)),
-        late: false,
-        in_bar: true,
-        does: Do::Terminal,
-    },
-    Action {
         id: "7zip",
         title: "Zip or unzip",
         keywords: "7zip 7-zip zip unzip extract archive compress",
@@ -183,28 +170,6 @@ static BUILT_IN: [Action; 16] = [
         late: false,
         in_bar: true,
         does: Do::SevenZip,
-    },
-    Action {
-        id: "zed",
-        title: "Open in Zed",
-        keywords: "zed editor code here folder",
-        icon: "code",
-        how: How::Launch,
-        key: Some(hk(CTRL_ALT, 'Z' as u32)),
-        late: false,
-        in_bar: true,
-        does: Do::Zed,
-    },
-    Action {
-        id: "zoom-room",
-        title: "Open my Zoom room",
-        keywords: "zoom meeting private personal room video call meet",
-        icon: "video",
-        how: How::Launch,
-        key: None,
-        late: false,
-        in_bar: true,
-        does: Do::ZoomRoom,
     },
     Action {
         id: "convert",
@@ -263,6 +228,17 @@ fn described(a: &Action) -> Meta {
     }
 }
 
+/// The commands of "Open with" (`openers`), as the user has them now.
+pub fn openers(to: &Registry, list: &[Opener], run: impl Fn(Opener) -> Run) {
+    let command = |o: &Opener| {
+        let meta = Meta { id: o.id.clone(), title: o.title(), keywords: o.keywords(), icon: o.icon().into(), default_key: None, place: Place::Anywhere };
+        Command { meta: Arc::new(meta), late: false, does: Does::Global { how: How::Launch, in_bar: true, run: run(o.clone()) } }
+    };
+    for e in to.set_listed(list.iter().map(command).collect()) {
+        crate::log!("{e}");
+    }
+}
+
 /// As each process starts. `run` has what each does.
 pub fn register(to: &Registry, run: impl Fn(Do) -> Run) {
     for a in &BUILT_IN {
@@ -311,6 +287,7 @@ pub(crate) mod tests {
     /// Without what they do, for tests of what goes by the commands.
     pub fn register(to: &Registry) {
         super::register(to, |_| Run::Job(Arc::new(|_| Err("This one is only described".into()))));
+        super::openers(to, &crate::openers::first(), |_| Run::Launch(Arc::new(|_| Err("This one is only described".into()))));
     }
 
     #[test]
@@ -319,15 +296,15 @@ pub(crate) mod tests {
         register(&r);
         let ask = |command: &str, picked: Option<&str>| asked(&r, command, picked.map(String::from)).map(|x| (x.command.meta.id.clone(), x.picked));
         let runs = |id: &str, picked: Option<&str>| Some((id.to_string(), picked.map(String::from)));
-        assert_eq!(ask("action:zed", None), runs("action:zed", None));
-        assert_eq!(ask("action:zed", Some("open שלום")), runs("action:zed", Some("open שלום")));
+        assert_eq!(ask("action:7zip", None), runs("action:7zip", None));
+        assert_eq!(ask("action:7zip", Some("open שלום")), runs("action:7zip", Some("open שלום")));
         // The bar counts the others itself.
         assert_eq!(ask("action:ocr", Some("ocr")), runs("action:ocr", None));
         // These run, but aren't counted.
         for bad in ["a\nb".to_string(), "a\0".into(), "x".repeat(MAX_QUERY + 1)] {
-            assert_eq!(ask("action:zed", Some(&bad)), runs("action:zed", None));
+            assert_eq!(ask("action:7zip", Some(&bad)), runs("action:7zip", None));
         }
-        for bad in ["", "nope", "action:zed\nx", "action:zed ", "zed"] {
+        for bad in ["", "nope", "action:7zip\nx", "action:7zip ", "zed"] {
             assert_eq!(ask(bad, Some("zed")), None);
         }
     }

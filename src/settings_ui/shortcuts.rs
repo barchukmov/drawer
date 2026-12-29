@@ -202,7 +202,7 @@ fn row_id(item_id: &str) -> SharedString {
 
 /// An item's shortcut box. Click, then press the keys. Backspace / Delete
 /// removes the shortcut, Esc cancels.
-fn hotkey_box(item: &ItemRef, current: Option<Hotkey>, cx: &App) -> impl IntoElement {
+pub(super) fn hotkey_box(item: &ItemRef, current: Option<Hotkey>, cx: &App) -> impl IntoElement {
     let r = cx.global::<Recorder>();
     let recording = r.item.as_ref().is_some_and(|i| i.id == item.id);
     if recording {
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(anywhere(&r, &list, Some(&app("y")))[2].item, app("y"));
         // one that's listed already doesn't show twice or move
         assert_eq!(anywhere(&r, &list, Some(&app("x"))), rows);
-        assert_eq!(anywhere(&r, &list, Some(&r.find("action:zed").unwrap().item())), rows);
+        assert_eq!(anywhere(&r, &list, Some(&r.find("action:7zip").unwrap().item())), rows);
         // nor does one of the other list
         assert_eq!(anywhere(&r, &list, Some(&r.find("search:pin").unwrap().item())), rows);
     }
@@ -499,7 +499,7 @@ mod tests {
         };
         let before = all(&r).len();
         assert_eq!(before, r.all().len() - TWINS.len()); // each pair is one
-        for (like, id) in [("action:zed", "action:late"), ("clipboard:copy", "clipboard:late")] {
+        for (like, id) in [("action:7zip", "action:late"), ("clipboard:copy", "clipboard:late")] {
             let mut c = r.find(like).unwrap();
             c.meta = Arc::new(Meta { id: id.into(), title: "Late one".into(), keywords: "tardy".into(), ..(*c.meta).clone() });
             r.register(c).unwrap();

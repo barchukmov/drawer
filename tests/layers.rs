@@ -48,7 +48,7 @@ const LAYERS: &[(Layer, &str)] = &[
     // What's below `base` logs too, and so what a log leaves out goes with that.
     (Platform, "platform::** base::redact http log clip keys elevate startup player"),
     (Platform, "clipboard::capture clipboard::picture dictation::mic"),
-    (Base, "base::** settings bindings tasks programs"),
+    (Base, "base::** settings bindings openers tasks programs"),
     (Core, "core::** actions"),
     // A new source needs no line here.
     (Search, "search::** spotlight::sources::** spotlight::bias spotlight::documents spotlight::fuzzy"),

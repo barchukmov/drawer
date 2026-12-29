@@ -83,6 +83,7 @@ impl fmt::Display for Problem {
             Some(Button::Settings(Page::Programs)) => "Settings → Programs",
             Some(Button::Settings(Page::Ocr)) => "Settings → OCR",
             Some(Button::Settings(Page::Refinement)) => "Settings → Text cleanup",
+            Some(Button::Settings(Page::OpenWith)) => "Settings → Open with",
             Some(Button::Settings(Page::Shortcuts)) => "Settings → Shortcuts",
             Some(Button::Settings(_)) => "Settings",
             Some(Button::Windows("ms-settings:sound")) => "Windows Settings → Sound",

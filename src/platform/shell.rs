@@ -63,9 +63,9 @@ pub fn open(name: &str) -> LaunchOutcome {
     shell_execute(Some("open"), Path::new(name), None, None)
 }
 
-/// Starts a program with arguments, inheriting the working directory.
-pub fn start_program(exe: &str, args: &str) -> LaunchOutcome {
-    shell_execute(None, Path::new(exe), Some(args), None)
+/// Starts a program with arguments, in this folder.
+pub fn start_program_in(exe: &Path, args: &str, dir: Option<&Path>) -> LaunchOutcome {
+    shell_execute(None, exe, Some(args), dir)
 }
 
 /// Elevates a desktop executable or, when no target is known, its AppsFolder id.

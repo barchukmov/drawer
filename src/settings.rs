@@ -4,6 +4,7 @@ use crate::base::messages::{SendResult, ToTray};
 use crate::base::refs::{ItemRef, Place};
 use crate::base::storage;
 use crate::bindings::{self, Binding};
+use crate::openers::{self, Older, Opener};
 use crate::programs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -34,7 +35,7 @@ impl Secret {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Engine {
-    /// Local model, but Hebrew goes to the cloud when a cloud key is set.
+    /// Local model, but what isn't in Latin letters goes to the cloud when a cloud key is set.
     Auto,
     /// Always the local model.
     Fluid,
@@ -319,7 +320,9 @@ settings! {
         /// deleted because of them.
         loaded_ok: bool = false;
         /// Keyboard shortcuts: actions, apps, files and folders (`bindings`).
-        bindings: Vec<Binding> = bindings::first(commands().defaults(Place::Anywhere), &programs::default_everything());
+        bindings: Vec<Binding> = bindings::first(commands().defaults(Place::Anywhere), &openers::first(), &programs::default_everything());
+        /// What "Open with" has, as the user ordered it (`openers`).
+        openers: Vec<Opener> = openers::first();
         /// The search bar's own, only while it's open.
         search_bindings: Vec<Binding> = commands().defaults(Place::Search);
         /// The History's, on a copy. Apart from those on a dictation, as the
@@ -331,7 +334,7 @@ settings! {
         /// already, and may have removed. Also of commands that aren't here now.
         shortcuts_known: Vec<String> = late_ids(commands()).collect();
         /// Shortcuts that are off while a program is focused.
-        shortcuts_off: Vec<OffRule> = OffRule::from_terminal_skip("AfterFX.exe");
+        shortcuts_off: Vec<OffRule> = Vec::new();
         /// Exe names of programs whose copies the History never keeps.
         clip_skip: Vec<String> = Vec::new();
         /// What this version doesn't know, for the one that does.
@@ -352,8 +355,8 @@ settings! {
         vision_key: Secret = Secret::default(), "vision_key" as secret(),
             above "\n; OCR + text cleanup. API keys are stored here in plain text: keep this file private.\n";
         /// Comma-separated Vision language hints, e.g. "en,iw". Empty = auto-detect.
-        vision_langs: String = "en,iw".into(), "vision_langs" as text(),
-            above "; language hints, comma-separated (en, iw = Hebrew); empty = auto-detect\n";
+        vision_langs: String = String::new(), "vision_langs" as text(),
+            above "; language hints, comma-separated (en, fr); empty = auto-detect\n";
         /// Local cap on Vision calls per calendar month (1,000 are free).
         vision_limit: u32 = 1000, "vision_limit" as number();
         engine: Engine = Engine::Auto, "cleanup_engine" as engine(), above "; auto | fluid | cloud\n";
@@ -370,8 +373,8 @@ settings! {
         anthropic_key: Secret = Secret::default(), "anthropic_key" as secret();
         anthropic_model: String = "claude-haiku-5-5".into(), "anthropic_model" as some_text();
         cloud_first: Cloud = Cloud::Gemini, "cleanup_cloud" as choice(), above "; with a key for both: gemini | claude\n";
-        /// With `Engine::Auto`, a text with Hebrew in it goes to the cloud, if there's a key.
-        hebrew_cloud: bool = true, "cleanup_hebrew_to_cloud" as flag();
+        /// With `Engine::Auto`, a text in another alphabet than Latin goes to the cloud, if there's a key.
+        non_latin_cloud: bool = true, "cleanup_non_latin_to_cloud" as flag();
         /// What the models are told; empty = Drawer's own (`cleanup`).
         cloud_prompt: String = String::new(), "cleanup_prompt" as lines(),
             above "; the clean-up prompts, on one line: \\n is a new line, \\\\ a backslash; empty = Drawer's own\n";
@@ -381,20 +384,15 @@ settings! {
         everything_exe: String = String::new(), "everything_exe" as text(),
             above "\n; Programs. Empty paths: Drawer looks for them.\n";
         seven_zip: String = String::new(), "seven_zip" as text();
-        zed_exe: String = String::new(), "zed_exe" as text();
         ffmpeg_exe: String = String::new(), "ffmpeg_exe" as text();
         yt_dlp_exe: String = String::new(), "yt_dlp_exe" as text();
         node_exe: String = String::new(), "node_exe" as text();
-        /// Where Terminal opens when no folder is in front; empty = the user's own.
-        terminal_folder: String = String::new(), "terminal_folder" as text(), above "\n; Folders. Empty: the usual one.\n";
         /// Empty = Windows' Downloads. See `download_folder()`.
-        download_dir: String = String::new(), "download_folder" as text();
+        download_dir: String = String::new(), "download_folder" as text(), above "\n; Folders. Empty: the usual one.\n";
         /// Save what's captured of the screen as a file too.
         screenshot_save: bool = false, "screenshot_save" as flag();
         /// Empty = Windows' Screenshots.
         screenshot_folder: String = String::new(), "screenshot_folder" as text();
-        /// A link to a Zoom meeting, or one that redirects to it.
-        zoom_room: String = "https://meet.barchuk.mov".into(), "zoom_room" as text();
 
         message_time: MessageTime = MessageTime::Normal, "message_time" as choice(), above "\n; Messages: short | normal | long, and the corner they show in\n";
         message_corner: Corner = Corner::BottomRight, "message_corner" as choice();
@@ -545,6 +543,12 @@ impl Settings {
         Ok(lost)
     }
 
+    /// Takes one out of "Open with", and its shortcut.
+    pub fn remove_opener(&mut self, id: &str) {
+        self.openers.retain(|o| o.id != id);
+        bindings::remove(&mut self.bindings, id);
+    }
+
     pub fn unbind(&mut self, item: &ItemRef) {
         bindings::remove(self.list_of(item), &item.id);
     }
@@ -569,6 +573,10 @@ struct Current {
 impl Current {
     fn set(&mut self, s: Settings) {
         crate::base::redact::set([&s.vision_key.0, &s.gemini_key.0, &s.anthropic_key.0]);
+        // In turn, so that what's told last is what's set.
+        if let Some(tell) = ON_SET.get() {
+            tell(&s);
+        }
         (self.settings, self.of) = (Some(s), self.turn());
     }
 
@@ -583,6 +591,14 @@ impl Current {
             self.of = since;
         }
     }
+}
+
+/// Hears of all settings that are set, given once as each process starts. It may
+/// not ask for them itself.
+static ON_SET: OnceLock<fn(&Settings)> = OnceLock::new();
+
+pub fn when_set(tell: fn(&Settings)) {
+    let _ = ON_SET.set(tell);
 }
 
 static CURRENT: Mutex<Current> = Mutex::new(Current { settings: None, of: 0, last: 0 });
@@ -726,6 +742,7 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
     let mut clip_saved = false;
     let mut off = Vec::new();
     let mut off_saved = false;
+    let (mut open, mut open_saved, mut older, mut is_older) = (Vec::new(), false, Older::default(), false);
     // The lines of the values, and whose couldn't be read.
     let (mut value_lines, mut bad) = (Vec::new(), Vec::new());
     // An editor may have put a byte order mark first.
@@ -755,6 +772,22 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             "shortcut_off" => add(&mut off, OffRule::parse(v)),
             "shortcuts_off_saved" => mark(&mut off_saved),
             "clipboard_skip" => add(&mut s.clip_skip, (!v.is_empty()).then(|| v.into())),
+            openers::KEY => add(&mut open, Opener::parse(v)),
+            openers::SAVED_KEY => mark(&mut open_saved),
+            // From before the list. They're in it once it's saved.
+            k @ ("terminal_folder" | "zed_exe" | "zoom_room") => {
+                *match k {
+                    "zed_exe" => &mut older.zed_exe,
+                    "zoom_room" => &mut older.zoom_room,
+                    _ => &mut older.terminal_folder,
+                } = v.into();
+                mark(&mut is_older)
+            }
+            // Hebrew was the only one.
+            "cleanup_hebrew_to_cloud" => {
+                s.non_latin_cloud = v == "1";
+                true
+            }
             // before rules for any shortcut, only the terminal one had them
             "terminal_skip" => {
                 s.shortcuts_off = OffRule::from_terminal_skip(v);
@@ -783,10 +816,18 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
     if off_saved || !off.is_empty() {
         s.shortcuts_off = off;
     }
+    // An id is one command's.
+    let mut ids = std::collections::HashSet::new();
+    open.retain(|o| ids.insert(o.id.clone()));
+    if open_saved || !open.is_empty() {
+        s.openers = open;
+    } else if is_older || found_saved || !found.is_empty() {
+        s.openers = older.list();
+    }
     s.bindings = if found_saved || !found.is_empty() {
         found
     } else {
-        bindings::first(commands.defaults(Place::Anywhere), &programs::chosen_everything(&s).unwrap_or_else(programs::default_everything))
+        bindings::first(commands.defaults(Place::Anywhere), &s.openers, &programs::chosen_everything(&s).unwrap_or_else(programs::default_everything))
     };
     // What's there was saved, also if the line that says so is gone.
     search_saved |= !search.is_empty();
@@ -832,7 +873,8 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
         }
     }
     for b in [&mut s.bindings, &mut s.search_bindings, &mut s.clip_bindings, &mut s.dictation_bindings].into_iter().flatten() {
-        if let Some(title) = commands.title(&b.item.id) {
+        // The list's own come first: the registry has them as they were.
+        if let Some(title) = s.openers.iter().find(|o| o.id == b.item.id).map(Opener::title).or_else(|| commands.title(&b.item.id)) {
             b.item.title = title;
         }
     }
@@ -849,6 +891,10 @@ pub(crate) fn to_text(s: &Settings) -> String {
             Some(lines) => lines.iter().for_each(|line| text += &format!("{line}\n")),
             None => text += &format!("{}={}\n", value.key, (value.print)(s)),
         }
+    }
+    text += &format!("\n; Open with, one per line: {}=<id><TAB><name><TAB>program | link | zoom<TAB><path or address><TAB>selection | folder<TAB><arguments><TAB><folder>\n{}=1\n", openers::KEY, openers::SAVED_KEY);
+    for o in &s.openers {
+        text += &format!("{}={}\n", openers::KEY, o.format());
     }
     let mut shortcuts = String::from(
         "\n; Shortcuts, one per line: shortcut=<modifiers>,<virtual key><TAB><source><TAB><item id><TAB><title>\n\
@@ -982,10 +1028,10 @@ mod tests {
     #[test]
     fn values_read_as_they_always_did() {
         let mut keys: Vec<&str> = Settings::VALUES.iter().map(|v| v.key).collect();
-        assert_eq!(keys.len(), 44);
+        assert_eq!(keys.len(), 41);
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 44);
+        assert_eq!(keys.len(), 41);
         // A number that isn't one leaves the last good one; only "1" is on; a
         // model is never nothing; an engine's name is in any case.
         let s = super::parse("copy_ms=500\ncopy_ms=soon\n vision_limit = 7 \nfluid_port=70000\nclipboard_history=true\ndictation_cleanup=1\ngemini_model=\nanthropic_model=m\ncleanup_engine=CLOUD\ncleanup_engine=x\nvision_key=a=b\nvision_langs=\n", &NoCommands);
@@ -1188,10 +1234,10 @@ mod tests {
     #[test]
     fn new_settings_are_as_it_always_was() {
         for s in [parse(""), parse("copy_ms=400\n"), parse(&to_text(&Settings::default()))] {
-            assert!(s.hebrew_cloud && s.dictation_paste && !s.screenshot_save && s.clip_skip.is_empty());
+            assert!(s.non_latin_cloud && s.dictation_paste && !s.screenshot_save && s.clip_skip.is_empty());
             assert_eq!((s.cloud_first, s.message_time, s.message_corner), (Cloud::Gemini, MessageTime::Normal, Corner::BottomRight));
             assert_eq!((s.image_limit(), s.search_results, s.recent_limit(), s.dictation_minutes, s.dictation_hold_ms), (1 << 30, 50, 100, 10, 500));
-            assert!([&s.cloud_prompt, &s.local_prompt, &s.terminal_folder, &s.screenshot_folder].iter().all(|v| v.is_empty()) && s.download_folder().is_none());
+            assert!([&s.cloud_prompt, &s.local_prompt, &s.screenshot_folder].iter().all(|v| v.is_empty()) && s.download_folder().is_none());
         }
         let s = parse("dictation_minutes=900\nsearch_results=0\nfluid_port=1\nrecent_searches=lots\nclipboard_image_mb=x\ndownload_folder=here\n");
         assert_eq!((s.dictation_minutes, s.search_results, s.fluid_port), (60, 10, LOWEST_PORT));

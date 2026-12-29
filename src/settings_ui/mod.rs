@@ -9,6 +9,7 @@
 //! control for it, is said in a short note (`fields::note`).
 
 mod fields;
+mod openers;
 mod picker;
 mod ranking;
 mod rows;
@@ -208,7 +209,7 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         shortcuts::frame_starts(cx);
         // In the order of `Page`.
-        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::downloads(), tools::programs(), tools::drawer()];
+        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), openers::page(cx), tools::zip(), tools::downloads(), tools::programs(), tools::drawer()];
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -373,7 +374,9 @@ mod tests {
             let notes = items[0].id.clone();
             std::fs::create_dir_all(&saved_dir).unwrap();
             std::fs::write(saved_dir.join("items.jsonl"), crate::collections::to_text::<crate::saved_texts::store::Saved>(items, &saved_dir).unwrap()).unwrap();
-            let wrong = Settings { seven_zip: r"C:\gone\7zG.exe".into(), ..Settings::default() };
+            let mut opens = crate::openers::Older { zoom_room: "https://meet.example.com".into(), ..Default::default() }.list();
+            opens.push(crate::openers::Opener::program("action:open-1".into(), r"C:\Program Files\Viewer\viewer.exe"));
+            let wrong = Settings { seven_zip: r"C:\gone\7zG.exe".into(), openers: opens, ..Settings::default() };
             cx.set_global(Current::new(wrong, None));
             let made = std::rc::Rc::new(std::cell::RefCell::new(None));
             let put = made.clone();
@@ -413,10 +416,15 @@ mod tests {
                 cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(Page::Refinement), cx)));
                 wait(1500).await;
                 shot("tool.png");
-                for (page, name) in [(Page::Shortcuts, "shortcuts.png"), (Page::History, "texts.png"), (Page::Drawer, "drawer.png"), (Page::Dictation, "dictation.png"), (Page::Language, "language.png"), (Page::Ocr, "ocr.png"), (Page::OpenHere, "open-here.png"), (Page::Zip, "zip.png"), (Page::Downloads, "downloads.png")] {
+                for (page, name) in [(Page::Shortcuts, "shortcuts.png"), (Page::History, "texts.png"), (Page::Drawer, "drawer.png"), (Page::Dictation, "dictation.png"), (Page::Language, "language.png"), (Page::Ocr, "ocr.png"), (Page::OpenWith, "open-with.png"), (Page::Zip, "zip.png"), (Page::Downloads, "downloads.png")] {
                     cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(page), cx)));
                     wait(1500).await;
                     shot(name);
+                    if page == Page::OpenWith {
+                        cx.update(|cx| super::reveal("opener-add".into(), cx));
+                        wait(700).await;
+                        shot("open-with-end.png");
+                    }
                 }
 
                 let handle = cx.update(|cx| {

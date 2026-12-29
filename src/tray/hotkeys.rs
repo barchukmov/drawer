@@ -229,7 +229,7 @@ mod tests {
         register_commands(&r);
         let key = |vk: u8, source: &str, id: &str| bindings::Binding { hotkey: settings::Hotkey { mods: MOD_CONTROL | MOD_ALT, vk: vk.into() }, item: core::refs::ItemRef { source: source.into(), id: id.into(), title: "Secret one".into() } };
         let gone = key(b'G', "actions", "action:gone");
-        let bindings = vec![key(b'Z', "actions", "action:zed"), gone.clone(), key(b'Y', "everything", r"C:\gone.txt")];
+        let bindings = vec![key(b'Z', "actions", "action:7zip"), gone.clone(), key(b'Y', "everything", r"C:\gone.txt")];
         let mut s = settings::Settings { bindings, ..settings::Settings::default() };
         s.shortcuts_off = vec![settings::OffRule { exe: "game.exe".into(), item: "action:gone".into() }];
         let asked = RefCell::new(Vec::new());
@@ -243,7 +243,7 @@ mod tests {
         assert!(standing(&state).ends_with("1 for something missing"));
 
         // Once it's there, it's on as any other.
-        let mut command = r.find("action:zed").unwrap();
+        let mut command = r.find("action:7zip").unwrap();
         command.meta = std::sync::Arc::new(core::commands::Meta { id: "action:gone".into(), ..(*command.meta).clone() });
         r.register(command).unwrap();
         assert_eq!(register_all(&s, &r, "notepad.exe", register).0, [Reg::On; 3]);
