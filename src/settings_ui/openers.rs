@@ -192,5 +192,5 @@ pub fn page(cx: &mut App) -> SettingPage {
     let list: Vec<SettingGroup> = cfg(cx).openers.iter().map(group).collect();
     // Only for those the helper opens; or to remove it, once there are none.
     let admin = cfg(cx).openers.iter().any(opens_as_admin) || looked(ADMIN, crate::elevate::status, cx).is_some_and(|s| s != Status::Off);
-    SettingPage::new("Open with").icon(icon("app-window")).groups(list).group(SettingGroup::new().item(add)).groups(admin.then(as_admin))
+    super::tools::page(crate::base::messages::Page::OpenWith).groups(list).group(SettingGroup::new().item(add)).groups(admin.then(as_admin))
 }

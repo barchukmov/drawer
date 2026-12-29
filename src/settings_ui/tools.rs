@@ -5,10 +5,11 @@ use super::fields::{
 };
 use super::rows::{chips, tool};
 use super::{cfg, picker, update};
-use crate::base::messages::{to_tray, ToTray};
+use crate::base::messages::{to_tray, Page, ToTray};
 use crate::icons::icon;
 use crate::programs;
-use crate::settings::{Cloud, Corner, Engine, MessageTime, Secret, LOWEST_PORT};
+use crate::optional::Feature;
+use crate::settings::{Cloud, Corner, Engine, MessageTime, Secret, Settings, LOWEST_PORT};
 use gpui_kit::component::{
     button::Button,
     h_flex,
@@ -38,7 +39,60 @@ fn clear_history() -> Vec<String> {
     [crate::clipboard::ask(crate::clipboard::Do::Clear, ""), crate::dictation::ask(crate::dictation::Do::Clear, "")].into_iter().filter_map(Result::err).collect()
 }
 
-pub fn history(cx: &App) -> SettingPage {
+/// Every feature, on or off. One that's on has its page.
+pub fn features() -> SettingPage {
+    let rows = Feature::ALL.map(|f| {
+        let (name, sign) = look(f.page());
+        SettingItem::render(move |_, _, cx| {
+            let on = cfg(cx).is_on(f);
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(icon(sign).size_4().text_color(cx.theme().muted_foreground))
+                .child(div().flex_1().min_w_0().text_sm().child(name))
+                .child(Switch::new(f.name()).accessibility_label(name).checked(on).on_click(move |on, _, cx| {
+                    let on = *on;
+                    update(cx, move |s| s.turn(f, on));
+                }))
+        })
+        .keywords([name])
+    });
+    page(Page::Features).group(SettingGroup::new().items(rows))
+}
+
+/// What a page is called, and its icon.
+fn look(page: Page) -> (&'static str, &'static str) {
+    match page {
+        Page::Features => ("Features", "layout-grid"),
+        Page::Shortcuts => ("Shortcuts", "keyboard"),
+        Page::Search => ("Search", "search"),
+        Page::History => ("History", "clipboard-list"),
+        Page::Saved => ("Saved items", "bookmark"),
+        Page::Dictation => ("Dictation", "mic"),
+        Page::Language => ("Keyboard layout", "languages"),
+        Page::Refinement => ("Text cleanup", "sparkles"),
+        Page::Ocr => ("OCR", "scan-text"),
+        Page::Screenshots => ("Screenshots", "camera"),
+        Page::OpenWith => ("Open with", "external-link"),
+        Page::Zip => ("Zip or unzip", "file-archive"),
+        Page::Downloads => ("Downloads", "download"),
+        Page::Convert => ("Convert files", "refresh-cw"),
+        Page::Programs => ("Programs", "app-window"),
+        Page::Drawer => ("Drawer", "settings"),
+    }
+}
+
+pub(super) fn page(page: Page) -> SettingPage {
+    let (name, sign) = look(page);
+    SettingPage::new(name).icon(icon(sign))
+}
+
+pub fn saved(cx: &App) -> SettingPage {
+    page(Page::Saved).group(super::texts::group(cx))
+}
+
+pub fn history() -> SettingPage {
     let clear = SettingItem::render(|_, _, _| {
         button_row(Button::new("clear-history").outline().label("Clear history…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
@@ -64,14 +118,13 @@ pub fn history(cx: &App) -> SettingPage {
     let entries = SettingGroup::new().items([
         SettingItem::new("Save clipboard history", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, move |s| s.clip_history = v))),
         number_field("Copied items to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
-        number_field("Dictations to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32),
         clear.keywords(["Clear history", "clipboard", "dictations", "recordings"]),
     ]);
     let limits = SettingGroup::new().title("Limits").items([
         never_kept(),
         number_between("Images (MB)", 50., 1_000_000., |s| s.clip_image_mb as u64, |s, v| s.clip_image_mb = v as u32),
     ]);
-    SettingPage::new("History").icon(icon("clipboard-list")).groups([entries, limits, super::texts::group(cx)])
+    page(Page::History).groups([entries, limits])
 }
 
 /// The programs whose copies aren't kept.
@@ -99,9 +152,10 @@ fn never_kept() -> SettingItem {
     .keywords([TITLE, "program", "exclude", "private"])
 }
 
-pub fn dictation() -> SettingPage {
-    SettingPage::new("Dictation").icon(icon("mic")).groups([
-        SettingGroup::new().item(SettingItem::new("Clean up dictated text", SettingField::switch(|cx| cfg(cx).dictation_clean, |v, cx| update(cx, move |s| s.dictation_clean = v)))),
+pub fn dictation(s: &Settings) -> SettingPage {
+    let clean = s.is_on(Feature::Cleanup).then(|| switch_field("Clean up dictated text", |s| s.dictation_clean, |s, v| s.dictation_clean = v));
+    page(Page::Dictation).groups([
+        SettingGroup::new().items(clean).item(number_field("Dictations to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32)),
         SettingGroup::new().title("Recording").items([
             number_between("Hold time (ms)", 200., 3000., |s| s.dictation_hold_ms as u64, |s, v| s.dictation_hold_ms = v as u32),
             number_between("Longest recording (minutes)", 1., 60., |s| s.dictation_minutes as u64, |s, v| s.dictation_minutes = v as u32),
@@ -115,7 +169,12 @@ pub fn dictation() -> SettingPage {
 }
 
 pub fn language() -> SettingPage {
-    SettingPage::new("Keyboard layout").icon(icon("languages")).group(layouts()).groups([SettingGroup::new().title("Copy and paste timing").items([
+    page(Page::Language).group(layouts())
+}
+
+/// Of everything that copies the selection or pastes.
+fn timing() -> SettingGroup {
+    SettingGroup::new().title("Copy and paste timing").items([
         number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),
         number_field("Longest wait before pasting (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
         number_field("Wait after pasting (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
@@ -136,7 +195,7 @@ pub fn language() -> SettingPage {
             button_row(Button::new("calibrate").outline().label("Calibrate timings…").on_click(|_, window, _| ask_and_close(&ToTray::Calibrate { interactive: true }, window)))
         })
         .keywords(["Calibrate timings"]),
-    ])])
+    ])
 }
 
 fn layouts() -> SettingGroup {
@@ -146,7 +205,7 @@ fn layouts() -> SettingGroup {
 }
 
 pub fn cleanup() -> SettingPage {
-    SettingPage::new("Text cleanup").icon(icon("sparkles")).groups([
+    page(Page::Refinement).groups([
         SettingGroup::new().items([SettingItem::new(
             "Model to use",
             SettingField::dropdown(
@@ -178,7 +237,7 @@ pub fn cleanup() -> SettingPage {
 }
 
 pub fn ocr() -> SettingPage {
-    SettingPage::new("OCR").icon(icon("scan-text")).groups([SettingGroup::new().title("Google Cloud Vision").items([
+    page(Page::Ocr).groups([SettingGroup::new().title("Google Cloud Vision").items([
         secret_field("API key", |s| &s.vision_key, |s, v| s.vision_key = Secret(v)),
         text_field("Language codes", "Auto", |s| s.vision_langs.clone(), |s, v| s.vision_langs = v),
         number_field("Monthly limit (images)", 1_000_000., |s| s.vision_limit as u64, |s, v| s.vision_limit = v as u32),
@@ -190,18 +249,25 @@ pub fn ocr() -> SettingPage {
             })
         })),
     ])])
-    .group(SettingGroup::new().title("Screenshot").items([
+}
+
+pub fn screenshots() -> SettingPage {
+    page(Page::Screenshots).group(SettingGroup::new().items([
         switch_field("Save as files", |s| s.screenshot_save, |s, v| s.screenshot_save = v),
         folder_field("Folder", "Pictures\\Screenshots", |s| s.screenshot_folder.clone(), |s, v| s.screenshot_folder = v),
     ]))
 }
 
+pub fn convert() -> SettingPage {
+    page(Page::Convert).group(SettingGroup::new().title("Programs").item(program_field(&programs::FFMPEG)))
+}
+
 pub fn zip() -> SettingPage {
-    SettingPage::new("Zip or unzip").icon(icon("file-archive")).groups([SettingGroup::new().item(program_field(&programs::SEVEN_ZIP))])
+    page(Page::Zip).groups([SettingGroup::new().item(program_field(&programs::SEVEN_ZIP))])
 }
 
 pub fn downloads() -> SettingPage {
-    SettingPage::new("Downloads").icon(icon("download")).groups([
+    page(Page::Downloads).groups([
         SettingGroup::new().items([
             says("Video", || crate::download::asked_for(true)),
             says("Audio", || crate::download::asked_for(false)),
@@ -211,10 +277,13 @@ pub fn downloads() -> SettingPage {
     ])
 }
 
-/// Every program Drawer uses, also those on their tool's page.
-pub fn programs() -> SettingPage {
-    let group = |(title, programs): &(&'static str, &'static [&'static programs::Program])| SettingGroup::new().title(*title).items(programs.iter().map(|p| program_field(p)));
-    SettingPage::new("Programs").icon(icon("app-window")).groups(programs::ALL.iter().map(group))
+/// Every program that what's on uses, also those on their tool's page.
+pub fn programs(s: &Settings) -> SettingPage {
+    let groups = programs::ALL.iter().filter_map(|(title, programs)| {
+        let used: Vec<_> = programs.iter().filter(|p| p.is_used(s)).map(|p| program_field(p)).collect();
+        (!used.is_empty()).then(|| SettingGroup::new().title(*title).items(used))
+    });
+    page(Page::Programs).groups(groups)
 }
 
 /// A click on the tray icon opens this window, and its menu has only what may be in
@@ -242,7 +311,7 @@ pub fn drawer() -> SettingPage {
             })
         }),
     );
-    SettingPage::new("Drawer").icon(icon("settings")).groups([SettingGroup::new().item(start.keywords(["startup", "sign in", "autostart", "boot"])).item(quit.keywords(["Quit Drawer", "exit"]))])
+    page(Page::Drawer).groups([SettingGroup::new().item(start.keywords(["startup", "sign in", "autostart", "boot"])).item(quit.keywords(["Quit Drawer", "exit"]))])
         .group(SettingGroup::new().title("Messages").items([
             choice_field("How long messages stay", &[(MessageTime::Short, "1.6 s, errors 3.6 s"), (MessageTime::Normal, "2.6 s, errors 6 s"), (MessageTime::Long, "5.2 s, errors 12 s")], |s| s.message_time, |s, v| s.message_time = v),
             choice_field(
@@ -252,6 +321,7 @@ pub fn drawer() -> SettingPage {
                 |s, v| s.message_corner = v,
             ),
         ]))
+        .group(timing())
         .group(SettingGroup::new().title("Updates").items([
             says("Source", || crate::update::source().map_or("None".into(), |p| p.display().to_string())),
         ]))

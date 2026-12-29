@@ -26,6 +26,7 @@ mod log;
 mod media;
 mod ocr;
 mod openers;
+mod optional;
 mod patterns;
 mod pdf;
 mod platform;
@@ -79,7 +80,10 @@ fn main() {
     // and go by the commands there are.
     register_commands(registry::shared());
     settings::commands_from(registry::shared());
-    settings::when_set(|s| tray::actions::openers(registry::shared(), &s.openers));
+    settings::when_set(|s| {
+        registry::shared().turn_off(&s.features_off);
+        tray::actions::openers(registry::shared(), &s.openers);
+    });
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // The speech engine, the admin-launch helper and its setup: no window, no

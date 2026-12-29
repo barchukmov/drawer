@@ -14,6 +14,8 @@ use crate::core::commands::{after_launch, Act, Offer};
 use crate::core::refs::ItemRef;
 use crate::core::registry::Registry as Commands;
 use crate::platform::shell::LaunchOutcome;
+use crate::base::refs::SAVED;
+use crate::optional::Feature;
 use crate::settings::Settings;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -69,7 +71,7 @@ impl Registry {
     /// The sources for these settings. For a worker thread.
     pub fn open(&self, settings: &Settings) -> Sources {
         let makes = self.makes.read().unwrap_or_else(|p| p.into_inner()).clone(); // one may register another
-        Sources::new(makes.iter().map(|make| make(settings)))
+        Sources::new(makes.iter().map(|make| make(settings)).filter(|s| s.name() != SAVED || settings.is_on(Feature::Saved)))
     }
 }
 

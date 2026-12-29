@@ -9,6 +9,7 @@
 use crate::base::{messages::Page, notices::{Button, Problem}};
 use crate::core::text::{Change, CleanError};
 use crate::http;
+use crate::optional::Feature;
 use crate::settings::{Cloud, Engine, Settings};
 use serde_json::{Value, json};
 use std::sync::{Mutex, MutexGuard};
@@ -514,8 +515,9 @@ fn end(s: Server) {
 
 /// Frees the model's memory after `fluid_idle_min` minutes without use.
 pub fn idle_check(cfg: &Settings) {
-    if cfg.fluid_idle_min > 0 {
-        lock(&LOCAL).stop_if_idle(Duration::from_secs(cfg.fluid_idle_min as u64 * 60), end);
+    let minutes = cfg.unload_after(Feature::Cleanup);
+    if minutes > 0 {
+        lock(&LOCAL).stop_if_idle(Duration::from_secs(minutes as u64 * 60), end);
     }
 }
 

@@ -28,6 +28,7 @@ use crate::base::notices::Problem;
 use crate::bindings::Binding;
 use crate::core::commands::{Command, Does, Global};
 use crate::core::refs::{ItemRef, Place};
+use crate::optional::{self, Feature};
 use crate::settings::Hotkey;
 use std::sync::RwLock;
 
@@ -36,32 +37,53 @@ pub const RESERVED: &str = "plugin:";
 
 /// The commands, and which of them are a list that's changed as a whole.
 #[derive(Default)]
-pub struct Registry(RwLock<Vec<(Command, bool)>>);
+pub struct Registry {
+    commands: RwLock<Vec<(Command, bool)>>,
+    /// Their commands are here, but only for the settings file (`Commands`).
+    off: RwLock<Vec<Feature>>,
+}
 
 /// This process's. Empty in tests, which fill their own with
 /// `crate::register_commands`: what goes by commands is given a registry.
 pub fn shared() -> &'static Registry {
-    static SHARED: Registry = Registry(RwLock::new(Vec::new()));
+    static SHARED: Registry = Registry { commands: RwLock::new(Vec::new()), off: RwLock::new(Vec::new()) };
     &SHARED
 }
 
 impl Registry {
     /// Refuses, with why, what the files or the lists couldn't hold.
     pub fn register(&self, command: Command) -> Result<(), String> {
-        add(&mut self.0.write().unwrap_or_else(|p| p.into_inner()), command, false)
+        add(&mut self.commands.write().unwrap_or_else(|p| p.into_inner()), command, false)
     }
 
     /// Those the user made (`openers`), in place of the ones there were. Gives what
     /// was refused of them.
     pub fn set_listed(&self, commands: Vec<Command>) -> Vec<String> {
-        let mut all = self.0.write().unwrap_or_else(|p| p.into_inner());
+        let mut all = self.commands.write().unwrap_or_else(|p| p.into_inner());
         all.retain(|(_, listed)| !listed);
         commands.into_iter().filter_map(|c| add(&mut all, c, true).err()).collect()
     }
 
     /// In the order they were registered, which is the one Settings lists.
     pub fn all(&self) -> Vec<Command> {
-        self.0.read().unwrap_or_else(|p| p.into_inner()).iter().map(|(c, _)| c.clone()).collect()
+        let off = self.off();
+        self.commands.read().unwrap_or_else(|p| p.into_inner()).iter().filter(|(c, listed)| is_on(&off, &c.meta.id, *listed)).map(|(c, _)| c.clone()).collect()
+    }
+
+    /// From here on, what these features have isn't there.
+    pub fn turn_off(&self, features: &[Feature]) {
+        *self.off.write().unwrap_or_else(|p| p.into_inner()) = features.to_vec();
+    }
+
+    fn off(&self) -> Vec<Feature> {
+        self.off.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Whether what has this id isn't there only because its feature is off:
+    /// nothing is wrong with what points at it.
+    pub fn is_off(&self, id: &str) -> bool {
+        let listed = self.named(id).is_some_and(|(_, listed)| listed);
+        !is_on(&self.off(), id, listed)
     }
 
     pub fn of(&self, place: Place) -> Vec<Command> {
@@ -71,20 +93,26 @@ impl Registry {
     /// The command an item's id names. For a text one, the id goes on with the
     /// text: `pattern:<id>:<text>`.
     pub fn find(&self, id: &str) -> Option<Command> {
+        let (command, listed) = self.named(id)?;
+        is_on(&self.off(), &command.meta.id, listed).then_some(command)
+    }
+
+    /// Also if it's off.
+    fn named(&self, id: &str) -> Option<(Command, bool)> {
         let names = |c: &Command| match id.strip_prefix(c.meta.id.as_str()) {
             Some("") => true,
             Some(rest) => matches!(c.does, Does::Text { .. }) && rest.starts_with(':'),
             None => false,
         };
-        self.0.read().unwrap_or_else(|p| p.into_inner()).iter().map(|(c, _)| c).find(|c| names(c)).cloned()
+        self.commands.read().unwrap_or_else(|p| p.into_inner()).iter().find(|(c, _)| names(c)).cloned()
     }
 
-    /// Whether it's a command, and not here. Of anything else (an app, a file)
+    /// Whether it's a command, and not here, or of a feature that's off. Of anything else (an app, a file)
     /// only its source can tell.
     pub fn is_missing(&self, item: &ItemRef) -> bool {
         use crate::base::refs::{ACTIONS, PATTERNS};
         let command = [ACTIONS, PATTERNS].contains(&item.source.as_str()) || Place::of(&item.source) != Place::Anywhere || item.id.starts_with(RESERVED);
-        command && self.find(&item.id).is_none()
+        self.is_off(&item.id) || command && self.find(&item.id).is_none()
     }
 
     /// What a shortcut that works anywhere runs. None if it opens its item
@@ -96,20 +124,30 @@ impl Registry {
     /// What `hotkey` is for in the window of `place`, going by its `keys`. None:
     /// nothing. An error, to show, if that command is missing.
     pub fn pressed(&self, keys: &[Binding], place: Place, hotkey: Hotkey) -> Option<Result<Command, Problem>> {
-        let item = &keys.iter().find(|b| Place::of(&b.item.source) == place && b.hotkey == hotkey)?.item;
+        let item = &keys.iter().find(|b| Place::of(&b.item.source) == place && b.hotkey == hotkey && !self.is_off(&b.item.id))?.item;
         Some(self.find(&item.id).ok_or_else(|| missing(item)))
     }
 
-    /// The keys a place has until the user changes them.
+    /// Those of features that are off too.
+    fn whole(&self, place: Place) -> Vec<Command> {
+        self.commands.read().unwrap_or_else(|p| p.into_inner()).iter().map(|(c, _)| c).filter(|c| c.meta.place == place).cloned().collect()
+    }
+
+    /// The keys a place has until the user changes them. A feature that's off has
+    /// its own for when it's on.
     pub fn defaults(&self, place: Place) -> Vec<Binding> {
-        bindings(self.of(place))
+        bindings(self.whole(place))
     }
 
     /// Those a saved file gets if its `shortcuts_known` lacks them, unless the
     /// keys are taken.
     pub fn late(&self, place: Place) -> Vec<Binding> {
-        bindings(self.of(place).into_iter().filter(|c| c.late).collect())
+        bindings(self.whole(place).into_iter().filter(|c| c.late).collect())
     }
+}
+
+fn is_on(off: &[Feature], id: &str, listed: bool) -> bool {
+    off.is_empty() || optional::has(id, listed, |f| !off.contains(&f))
 }
 
 fn add(all: &mut Vec<(Command, bool)>, command: Command, listed: bool) -> Result<(), String> {
@@ -148,7 +186,7 @@ impl crate::settings::Commands for Registry {
     }
 
     fn title(&self, id: &str) -> Option<String> {
-        self.find(id).filter(|c| c.meta.id == id).map(|c| c.meta.title.clone())
+        self.named(id).map(|(c, _)| c).filter(|c| c.meta.id == id).map(|c| c.meta.title.clone())
     }
 }
 

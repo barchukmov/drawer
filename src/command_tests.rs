@@ -349,6 +349,45 @@ fn what_opened_before_still_does() {
 }
 
 #[test]
+fn a_feature_that_s_off_is_nowhere_and_comes_back_as_it_was() {
+    use crate::optional::Feature;
+    let r = commands();
+    let ids = |r: &crate::core::registry::Registry| r.all().iter().map(|c| c.meta.id.clone()).collect::<Vec<_>>();
+    let all = ids(&r);
+    // Every command is of some feature, but the one that opens Settings.
+    r.turn_off(&Feature::ALL);
+    assert_eq!(ids(&r), ["action:settings"]);
+    for f in Feature::ALL {
+        r.turn_off(&[f]);
+        assert!(f == Feature::Saved || ids(&r).len() < all.len(), "{f:?}");
+    }
+
+    let s = parse("");
+    let zip = s.bindings.iter().find(|b| b.item.id == "action:7zip").unwrap();
+    r.turn_off(&[Feature::Zip, Feature::Cleanup]);
+    assert!(r.is_missing(&zip.item) && r.is_off("action:7zip") && r.find("action:7zip").is_none());
+    assert!(r.find("action:ocr").is_some() && r.find("action:ocr-clean").is_none());
+    // Its key in a window of ours does nothing, and isn't an error.
+    let clean = s.clip_bindings.iter().find(|b| b.item.id == "clipboard:copy-cleaned").unwrap();
+    assert!(r.pressed(&s.clip_bindings, Place::Clipboard, clean.hotkey).is_none());
+    // What was never there is missing, not off.
+    assert!(!r.is_off("action:gone"));
+
+    // The file keeps its shortcuts and settings, read while it's off too.
+    let mut off = s.clone();
+    off.turn(Feature::Zip, false);
+    off.turn(Feature::History, false);
+    assert!(!off.keeps_copies() && off.clip_history);
+    let mut again = crate::settings::read_with(&to_text(&off), &r);
+    assert_eq!((again.features_off.len(), again.shortcut_of("action:7zip")), (2, Some(zip.hotkey)));
+    again.turn(Feature::Zip, true);
+    again.turn(Feature::History, true);
+    assert!(again.keeps_copies() && again.features_off.is_empty());
+    r.turn_off(&[]);
+    assert_eq!(ids(&r), all);
+}
+
+#[test]
 fn the_list_s_commands_follow_it() {
     let r = commands();
     let mut list = crate::openers::first();

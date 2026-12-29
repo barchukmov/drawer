@@ -51,6 +51,7 @@ gpui_kit::assets::icon_assets!(
         // settings
         Ban,
         FolderPlus,
+        LayoutGrid,
         GripVertical,
         PinOff,
         ScanText,

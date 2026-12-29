@@ -253,7 +253,7 @@ fn transcribe_with(exe: &Path, samples: &[i16], files: &(PathBuf, PathBuf)) -> A
 /// Frees the model's memory after as long without use as the cleanup model's.
 pub fn idle_check(cfg: &Settings) {
     let Ok(mut slot) = ENGINE.try_lock() else { return }; // in use
-    let limit = Duration::from_secs(cfg.fluid_idle_min as u64 * 60);
+    let limit = Duration::from_secs(cfg.unload_after(crate::optional::Feature::Dictation) as u64 * 60);
     if !limit.is_zero() && slot.as_ref().is_some_and(|e| e.used.elapsed() >= limit) {
         *slot = None;
     }

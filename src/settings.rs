@@ -5,6 +5,7 @@ use crate::base::refs::{ItemRef, Place};
 use crate::base::storage;
 use crate::bindings::{self, Binding};
 use crate::openers::{self, Older, Opener};
+use crate::optional::{self, Feature};
 use crate::programs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -252,6 +253,10 @@ fn text_as(read: fn(&str) -> Option<String>) -> Codec<String> {
     Codec::new(read, String::clone)
 }
 
+fn features() -> Codec<Vec<Feature>> {
+    Codec::new(|v| Some(optional::read(v)), |off| optional::print(off))
+}
+
 fn secret() -> Codec<Secret> {
     Codec::new(|v| Some(Secret(v.into())), |s| s.0.clone())
 }
@@ -344,6 +349,8 @@ settings! {
     }
 
     values {
+        /// The user can turn each of these off; those that a later version adds are on.
+        features_off: Vec<Feature> = Vec::new(), "features_off" as features(), above "\n; Features that are off, comma-separated\n";
         /// How long to wait for the app to put the selection on the clipboard.
         copy_ms: u64 = 400, "copy_ms" as number();
         /// Max wait for the app to pick up our text before pasting.
@@ -543,6 +550,31 @@ impl Settings {
         Ok(lost)
     }
 
+    pub fn is_on(&self, feature: Feature) -> bool {
+        !self.features_off.contains(&feature)
+    }
+
+    pub fn turn(&mut self, feature: Feature, on: bool) {
+        self.features_off.retain(|f| *f != feature);
+        if !on {
+            self.features_off.push(feature);
+        }
+    }
+
+    /// Whether what's copied is kept.
+    pub fn keeps_copies(&self) -> bool {
+        self.clip_history && self.is_on(Feature::History)
+    }
+
+    /// The idle minutes after which this one's model goes. 0: it stays.
+    pub fn unload_after(&self, feature: Feature) -> u32 {
+        if self.is_on(feature) { self.fluid_idle_min } else { 1 }
+    }
+
+    pub fn cleans_dictations(&self) -> bool {
+        self.dictation_clean && self.is_on(Feature::Cleanup)
+    }
+
     /// Takes one out of "Open with", and its shortcut.
     pub fn remove_opener(&mut self, id: &str) {
         self.openers.retain(|o| o.id != id);
@@ -703,7 +735,7 @@ fn edit_and_tell<T>(
     tell: impl FnOnce(&Settings, &ToTray) -> SendResult,
 ) -> Result<(Settings, T, SendResult), String> {
     let (s, result) = edit_at(path, change)?;
-    let expect_capture = confirm(&s).then_some(s.clip_history);
+    let expect_capture = confirm(&s).then(|| s.keeps_copies());
     let answer = tell(&s, &ToTray::SettingsChanged { expect_capture });
     Ok((s, result, answer))
 }
@@ -1028,10 +1060,10 @@ mod tests {
     #[test]
     fn values_read_as_they_always_did() {
         let mut keys: Vec<&str> = Settings::VALUES.iter().map(|v| v.key).collect();
-        assert_eq!(keys.len(), 41);
+        assert_eq!(keys.len(), 42);
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 41);
+        assert_eq!(keys.len(), 42);
         // A number that isn't one leaves the last good one; only "1" is on; a
         // model is never nothing; an engine's name is in any case.
         let s = super::parse("copy_ms=500\ncopy_ms=soon\n vision_limit = 7 \nfluid_port=70000\nclipboard_history=true\ndictation_cleanup=1\ngemini_model=\nanthropic_model=m\ncleanup_engine=CLOUD\ncleanup_engine=x\nvision_key=a=b\nvision_langs=\n", &NoCommands);

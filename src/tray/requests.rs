@@ -56,7 +56,7 @@ pub fn accept(hwnd: HWND, commands: &Registry, message: ToTray) -> bool {
         // Settings waits to hear that this process, which records the copies,
         // follows the switch: so not from the queue.
         ToTray::SettingsChanged { expect_capture: Some(expected) } => {
-            return confirms(reload_settings(hwnd).then(|| settings::get().clip_history), expected);
+            return confirms(reload_settings(hwnd).then(|| settings::get().keeps_copies()), expected);
         }
         ToTray::Quit => return unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0,
         ToTray::Run { command, picked } => match actions::asked(commands, &command, picked) {
@@ -148,7 +148,11 @@ pub fn reload_settings(hwnd: HWND) -> bool {
     };
     log!("settings reloaded: {}", counts(&s));
     spotlight::prepare_shortcuts(&s.bindings);
+    let dictates = s.is_on(crate::optional::Feature::Dictation);
     settings::set(s);
+    if !dictates {
+        dictation::session::on_escape(hwnd, desk::busy()); // nothing listens from here on
+    }
     if let Err(e) = hotkeys::register_hotkeys(hwnd) {
         ui::notify(&e, ui::Kind::Error);
     }

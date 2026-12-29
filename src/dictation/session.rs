@@ -215,7 +215,7 @@ fn start(ctx: &Ctx) -> Result<(), Problem> {
         if engine::warm(&cfg).is_err() {
             log!("dictation: could not warm up speech engine");
         }
-        if cfg.dictation_clean && !cleanup::use_cloud("", &cfg) {
+        if cfg.cleans_dictations() && !cleanup::use_cloud("", &cfg) {
             if cleanup::start_server(&cfg).is_err() {
                 log!("dictation: could not warm up cleanup model");
             }
@@ -650,7 +650,7 @@ struct Refined {
 
 /// The step dictations go through, if they do.
 fn cleaner(cfg: &Settings) -> Option<&'static TextStep> {
-    cfg.dictation_clean.then(steps::clean_up)
+    cfg.cleans_dictations().then(steps::clean_up)
 }
 
 /// From a recording to its text, noting in the list with `save` how it goes,

@@ -34,6 +34,8 @@ use crate::collections::Record as _;
 use crate::core::content::{Body, Look, Origin};
 use crate::core::refs::Place;
 use crate::dictation::store as dictations;
+use crate::optional::Feature;
+use crate::settings::Settings;
 use gpui_kit::Keystroke;
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -188,9 +190,10 @@ impl Filter {
     }
 
     /// What to say if there's nothing of the kind. `dictate`: the keys to do so.
-    pub fn nothing(self, dictate: Option<&str>) -> String {
+    pub fn nothing(self, dictate: Option<&str>, dictates: bool) -> String {
         let nothing = match self {
-            Filter::All => "Nothing copied or dictated yet",
+            Filter::All if dictates => "Nothing copied or dictated yet",
+            Filter::All => "Nothing copied yet",
             Filter::Text => "No text copied yet",
             Filter::Links => "No links copied yet",
             Filter::Files => "No files copied yet",
@@ -202,10 +205,21 @@ impl Filter {
         nothing.into()
     }
 
+    /// Those there are, going by which features are on.
+    pub fn all(cfg: &Settings) -> Vec<(Filter, &'static str)> {
+        let (history, dictation) = (cfg.is_on(Feature::History), cfg.is_on(Feature::Dictation));
+        let has = |f| match f {
+            Filter::Dictations => dictation,
+            Filter::Kept => true,
+            _ => history,
+        };
+        FILTERS.into_iter().filter(|(f, _)| has(*f)).collect()
+    }
+
     /// The one after it, and after the last the first.
-    pub fn next(self) -> Filter {
-        let at = FILTERS.iter().position(|f| f.0 == self).unwrap_or(0);
-        FILTERS[(at + 1) % FILTERS.len()].0
+    pub fn next(self, among: &[(Filter, &str)]) -> Filter {
+        let at = among.iter().position(|f| f.0 == self).map_or(0, |at| at + 1);
+        among.get(at).or(among.first()).map_or(self, |f| f.0)
     }
 
     /// A dictation that couldn't be saved is a copy, and the only one there is,
@@ -393,8 +407,11 @@ impl Snapshot {
     /// have a filter. Each list's own order stays, also where its times don't
     /// agree with it, as after the clock was set back. At the same second a copy
     /// comes first.
-    pub fn rows(&self) -> Vec<Row> {
-        let (mut copies, mut dictations) = (self.copies.rows().iter().peekable(), self.dictations.rows().iter().peekable());
+    /// Those of a feature that's off aren't shown.
+    pub fn rows(&self, cfg: &Settings) -> Vec<Row> {
+        let of = |side: &'_ Side, feature| if cfg.is_on(feature) { side.rows().to_vec() } else { Vec::new() };
+        let (copies, dictations) = (of(&self.copies, Feature::History), of(&self.dictations, Feature::Dictation));
+        let (mut copies, mut dictations) = (copies.iter().peekable(), dictations.iter().peekable());
         let mut rows = Vec::with_capacity(copies.len() + dictations.len());
         loop {
             let next = match (copies.peek(), dictations.peek()) {
@@ -468,13 +485,13 @@ mod tests {
         }
 
         fn read(&mut self, change: Change) {
-            self.list.read(Ok(self.snapshot.rows()), change, |all| matching(all, self.filter, self.query));
+            self.list.read(Ok(self.snapshot.rows(&Settings::default())), change, |all| matching(all, self.filter, self.query));
         }
 
         fn filter(&mut self, filter: Filter) {
             self.filter = filter;
             let change = filtered(self.list.current());
-            self.list.arrange(matching(&self.snapshot.rows(), filter, self.query), change);
+            self.list.arrange(matching(&self.snapshot.rows(&Settings::default()), filter, self.query), change);
         }
 
         fn select(&mut self, id: &str) {
@@ -495,19 +512,19 @@ mod tests {
         let copies = vec![copy("6", 60, ""), copy("5", 40, ""), copy("4", 40, ""), copy("2", 0, ""), copy("1", 0, "")];
         let said = vec![dictation("6", 70, ""), dictation("5", 40, ""), dictation("4", 10, ""), dictation("1", 0, "")];
         let both = snapshot(copies, said);
-        let rows = both.rows();
+        let rows = both.rows(&Settings::default());
         // Those whose time isn't known are the oldest.
         assert_eq!(ids(&rows), ["dictation:6", "clipboard:6", "clipboard:5", "clipboard:4", "dictation:5", "dictation:4", "clipboard:2", "clipboard:1", "dictation:1"]);
-        assert_eq!(ids(&both.rows()), ids(&rows));
+        assert_eq!(ids(&both.rows(&Settings::default())), ids(&rows));
 
         // The clock was set back: the newest copy is still above the others.
         let both = snapshot(vec![copy("3", 20, ""), copy("2", 90, "")], vec![dictation("1", 50, "")]);
-        assert_eq!(ids(&both.rows()), ["dictation:1", "clipboard:3", "clipboard:2"]);
+        assert_eq!(ids(&both.rows(&Settings::default())), ["dictation:1", "clipboard:3", "clipboard:2"]);
         // A kept one stays where it is.
         let mut kept = copy("1", 10, "");
         kept.pinned = true;
-        assert_eq!(ids(&snapshot(vec![copy("2", 20, ""), kept], vec![]).rows()), ["clipboard:2", "clipboard:1"]);
-        assert!(snapshot(vec![], vec![]).rows().is_empty());
+        assert_eq!(ids(&snapshot(vec![copy("2", 20, ""), kept], vec![]).rows(&Settings::default())), ["clipboard:2", "clipboard:1"]);
+        assert!(snapshot(vec![], vec![]).rows(&Settings::default()).is_empty());
     }
 
     #[test]
@@ -520,7 +537,7 @@ mod tests {
         copies[6].content.body = Body::Image(crate::core::content::ImageRef { png: PathBuf::new(), size: (1, 1), bytes: 0 });
         (copies[1].pinned, copies[6].pinned) = (true, true);
         let said = vec![dictation("2", 2, "one"), dictations::Entry { kept: true, ..dictation("1", 1, "https://a.b") }];
-        let rows = snapshot(copies, said).rows();
+        let rows = snapshot(copies, said).rows(&Settings::default());
         let found = |filter, query: &str| matching(&rows, filter, query).into_iter().map(|i| rows[i].id.as_str().replace("clipboard:", "c").replace("dictation:", "d")).collect::<Vec<_>>().join(" ");
         for (filter, ids) in [
             (Filter::All, "c9 c8 c7 c6 c5 c4 c3 d2 d1"),
@@ -539,7 +556,7 @@ mod tests {
             assert_eq!(found(Filter::All, query), ids, "{query}");
         }
         assert_eq!(found(Filter::Kept, "a.b"), "c8 d1");
-        let round: Vec<Filter> = std::iter::successors(Some(Filter::All), |f| Some(f.next())).take(FILTERS.len() + 1).collect();
+        let round: Vec<Filter> = std::iter::successors(Some(Filter::All), |f| Some(f.next(&Filter::all(&Settings::default())))).take(FILTERS.len() + 1).collect();
         assert_eq!(round[..FILTERS.len()], FILTERS.map(|f| f.0));
         assert_eq!(round[FILTERS.len()], Filter::All);
     }
@@ -632,7 +649,7 @@ mod tests {
         s.read(Change::Refresh);
         assert_eq!(s.on(), "clipboard:2");
         // The menu from before is for the one that went, not for that row.
-        assert_eq!(commands::by_label(&r, &s.snapshot.rows(), &menu, &remove, now).err().unwrap().text, "That dictation is gone.");
+        assert_eq!(commands::by_label(&r, &s.snapshot.rows(&Settings::default()), &menu, &remove, now).err().unwrap().text, "That dictation is gone.");
 
         // Copied again, it moves up.
         assert_eq!(press(&s, "clipboard:copy"), [ToTray::Clipboard(Request { what: ClipboardVerb::Copy, id: "2".into() })]);
@@ -655,11 +672,11 @@ mod tests {
         assert_eq!((s.on(), s.shown().len(), s.snapshot.problem().as_deref()), ("clipboard:1", 4, Some("Copies unread · Dictations unread")));
         s.snapshot.copies(Ok(vec![]));
         s.snapshot.dictations(Ok(vec![]));
-        assert_eq!((s.snapshot.rows().len(), s.snapshot.problem()), (0, None));
+        assert_eq!((s.snapshot.rows(&Settings::default()).len(), s.snapshot.problem()), (0, None));
         // Not read even once isn't empty either.
         let mut never = Snapshot::default();
         never.copies(Err("Copies unread".into()));
-        assert_eq!((never.rows().len(), never.problem().is_some()), (0, true));
+        assert_eq!((never.rows(&Settings::default()).len(), never.problem().is_some()), (0, true));
     }
 
     /// It opens on the rows of the last time, and something was copied since.

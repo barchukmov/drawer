@@ -21,10 +21,11 @@ mod tools;
 
 use crate::base::messages::{find_tray, to_tray, SendResult, ToTray, NOT_APPLIED};
 use crate::features::saved::Listed;
+use crate::optional::Feature;
 use crate::settings::Settings;
 use crate::spotlight::control::Page;
 use gpui_kit::component::{
-    setting::{SelectIndex, Settings as SettingsPanel, SettingsState},
+    setting::{SelectIndex, SettingPage, Settings as SettingsPanel, SettingsState},
     v_flex, ActiveTheme as _, Theme,
 };
 use gpui_kit::*;
@@ -131,14 +132,14 @@ fn unconfirmed(answer: SendResult) -> Option<String> {
 /// be made.
 fn commit<T: Send + 'static>(cx: &mut App, change: impl Fn(&mut Settings) -> Result<T, String> + Send + 'static, done: impl FnOnce(T, &mut App) + 'static) -> bool {
     let now = cx.global_mut::<Current>();
-    let (recorded, warned, window) = (now.shown.clip_history, now.warning.is_some(), now.window);
+    let (recorded, warned, window) = (now.shown.keeps_copies(), now.warning.is_some(), now.window);
     let made = now.ask(&change);
     retitle(cx);
     if !made {
         crate::spotlight::edits::log("settings change failed"); // why may name a saved item
         return false;
     }
-    let confirm = move |s: &Settings| warned || s.clip_history != recorded;
+    let confirm = move |s: &Settings| warned || s.keeps_copies() != recorded;
     let saving = crate::spotlight::edits::change_settings(confirm, change);
     cx.spawn(async move |cx| {
         let saved = saving.await.map(|(s, value, told)| {
@@ -208,8 +209,7 @@ struct SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         shortcuts::frame_starts(cx);
-        // In the order of `Page`.
-        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), openers::page(cx), tools::zip(), tools::downloads(), tools::programs(), tools::drawer()];
+        let pages = shown(cfg(cx)).into_iter().map(|p| page(p, cx)).collect::<Vec<_>>();
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -221,8 +221,37 @@ impl Render for SettingsView {
     }
 }
 
-fn at(page: Page) -> SelectIndex {
-    SelectIndex { page_ix: page as usize, group_ix: None }
+/// The pages there are, in their order: a feature's only while it's on.
+fn shown(s: &Settings) -> Vec<Page> {
+    Page::ALL.into_iter().filter(|p| Feature::of_page(*p).is_none_or(|f| s.is_on(f))).collect()
+}
+
+fn page(page: Page, cx: &mut App) -> SettingPage {
+    match page {
+        Page::Features => tools::features(),
+        Page::Shortcuts => shortcuts::page(cx),
+        Page::Search => search::page(cx),
+        Page::History => tools::history(),
+        Page::Saved => tools::saved(cx),
+        Page::Dictation => tools::dictation(cfg(cx)),
+        Page::Language => tools::language(),
+        Page::Refinement => tools::cleanup(),
+        Page::Ocr => tools::ocr(),
+        Page::Screenshots => tools::screenshots(),
+        Page::OpenWith => openers::page(cx),
+        Page::Zip => tools::zip(),
+        Page::Downloads => tools::downloads(),
+        Page::Convert => tools::convert(),
+        Page::Programs => tools::programs(cfg(cx)),
+        Page::Drawer => tools::drawer(),
+    }
+}
+
+/// Where a page is. For one that isn't there, where to turn it on.
+fn at(page: Page, s: &Settings) -> SelectIndex {
+    let shown = shown(s);
+    let place = |page| shown.iter().position(|p| *p == page);
+    SelectIndex { page_ix: place(page).or_else(|| place(Page::Features)).unwrap_or(0), group_ix: None }
 }
 
 /// The request loop waits for this task, so a second click focuses the
@@ -230,7 +259,8 @@ fn at(page: Page) -> SelectIndex {
 pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
     if let Some((panel, handle)) = cx.try_global::<Panel>().map(|p| (p.0.clone(), p.1)) {
         if let Some(page) = page {
-            panel.update(cx, |s, cx| s.set_selected_index(at(page), cx));
+            let at = at(page, cfg(cx));
+            panel.update(cx, |s, cx| s.set_selected_index(at, cx));
         }
         let _ = handle.update(cx, |_, window, _| window.activate_window());
         return Task::ready(());
@@ -249,7 +279,7 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         let panel = cx.new(|cx| {
             let mut state = SettingsState::new(window, cx);
             if let Some(page) = page {
-                state.set_selected_index(at(page), cx);
+                state.set_selected_index(at(page, cfg(cx)), cx);
             }
             state
         });
@@ -376,6 +406,8 @@ mod tests {
             std::fs::write(saved_dir.join("items.jsonl"), crate::collections::to_text::<crate::saved_texts::store::Saved>(items, &saved_dir).unwrap()).unwrap();
             let mut opens = crate::openers::Older { zoom_room: "https://meet.example.com".into(), ..Default::default() }.list();
             opens.push(crate::openers::Opener::program("action:open-1".into(), r"C:\Program Files\Viewer\viewer.exe"));
+            crate::register_commands(crate::core::registry::shared());
+            crate::tray::actions::openers(crate::core::registry::shared(), &opens);
             let wrong = Settings { seven_zip: r"C:\gone\7zG.exe".into(), openers: opens, ..Settings::default() };
             cx.set_global(Current::new(wrong, None));
             let made = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -386,7 +418,7 @@ mod tests {
                 texts::init(cx);
                 let panel = cx.new(|cx| {
                     let mut state = SettingsState::new(window, cx);
-                    state.set_selected_index(at(Page::Programs), cx);
+                    state.set_selected_index(at(Page::Programs, cfg(cx)), cx);
                     state
                 });
                 cx.set_global(Panel(panel.clone(), window.window_handle()));
@@ -413,11 +445,11 @@ mod tests {
                 });
                 wait(1500).await;
                 shot("found.png");
-                cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(Page::Refinement), cx)));
+                cx.update(|cx| panel.update(cx, |s, cx| { let at = at(Page::Refinement, cfg(cx)); s.set_selected_index(at, cx) }));
                 wait(1500).await;
                 shot("tool.png");
-                for (page, name) in [(Page::Shortcuts, "shortcuts.png"), (Page::History, "texts.png"), (Page::Drawer, "drawer.png"), (Page::Dictation, "dictation.png"), (Page::Language, "language.png"), (Page::Ocr, "ocr.png"), (Page::OpenWith, "open-with.png"), (Page::Zip, "zip.png"), (Page::Downloads, "downloads.png")] {
-                    cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(page), cx)));
+                for (page, name) in [(Page::Shortcuts, "shortcuts.png"), (Page::Features, "features.png"), (Page::Saved, "texts.png"), (Page::History, "history.png"), (Page::Convert, "convert.png"), (Page::Screenshots, "screenshots.png"), (Page::Drawer, "drawer.png"), (Page::Dictation, "dictation.png"), (Page::Language, "language.png"), (Page::Ocr, "ocr.png"), (Page::OpenWith, "open-with.png"), (Page::Zip, "zip.png"), (Page::Downloads, "downloads.png")] {
+                    cx.update(|cx| panel.update(cx, |s, cx| { let at = at(page, cfg(cx)); s.set_selected_index(at, cx) }));
                     wait(1500).await;
                     shot(name);
                     if page == Page::OpenWith {
@@ -427,8 +459,23 @@ mod tests {
                     }
                 }
 
+                // With most of them off, their pages and shortcuts are gone.
+                cx.update(|cx| {
+                    let few = |f: &Feature| ![Feature::Search, Feature::Zip].contains(f);
+                    cx.global_mut::<Current>().shown.features_off = Feature::ALL.into_iter().filter(few).collect();
+                    crate::core::registry::shared().turn_off(&cfg(cx).features_off);
+                });
+                for (page, name) in [(Page::Features, "few-features.png"), (Page::Shortcuts, "few-shortcuts.png"), (Page::Programs, "few-programs.png")] {
+                    cx.update(|cx| panel.update(cx, |s, cx| { let at = at(page, cfg(cx)); s.set_selected_index(at, cx) }));
+                    wait(1200).await;
+                    shot(name);
+                }
+                cx.update(|cx| {
+                    cx.global_mut::<Current>().shown.features_off.clear();
+                    crate::core::registry::shared().turn_off(&[]);
+                });
                 let handle = cx.update(|cx| {
-                    panel.update(cx, |s, cx| s.set_selected_index(at(Page::History), cx));
+                    panel.update(cx, |s, cx| { let at = at(Page::Saved, cfg(cx)); s.set_selected_index(at, cx) });
                     cx.global::<Panel>().1
                 });
                 wait(800).await;
@@ -512,7 +559,7 @@ mod tests {
                 for (query, id, times) in [("no", &*notes.to_ref(), 4), ("memo", &notes.to_ref(), 2), ("set", "action:settings", 3), ("", r"C:\Windows\notepad.exe", 1), ("old", r"C:\gone\old.txt", 1)] {
                     (0..times).for_each(|_| crate::spotlight::history::record(query, id));
                 }
-                cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(Page::Search), cx)));
+                cx.update(|cx| panel.update(cx, |s, cx| { let at = at(Page::Search, cfg(cx)); s.set_selected_index(at, cx) }));
                 wait(800).await;
                 handle.update(cx, |_, window, cx| ranking::show(window, cx)).unwrap();
                 wait(5000).await;

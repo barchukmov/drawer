@@ -3,6 +3,7 @@
 
 use super::commands::Meta;
 use super::content::{Body, Content, Look, Origin};
+use crate::optional::Feature;
 use crate::settings::{Hotkey, Settings};
 use crate::base::notices::Problem;
 use std::sync::atomic::AtomicBool;
@@ -116,7 +117,7 @@ impl Kept {
     pub fn label(&self, content: &Content, cfg: &Settings) -> Option<String> {
         let (title, cloud) = match &content.body {
             Body::Text(t) if content.look() == Look::Plain && !t.start.trim().is_empty() => (self.title, (self.uses_cloud)(&t.start, t.full.is_none(), cfg)),
-            Body::Image(_) => (self.on_image, (self.uses_cloud)("", false, cfg)),
+            Body::Image(_) if cfg.is_on(Feature::Ocr) => (self.on_image, (self.uses_cloud)("", false, cfg)),
             _ => return None,
         };
         Some(match cloud {

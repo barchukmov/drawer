@@ -8,7 +8,7 @@
 
 use super::commands::{self, Chosen, Now, Step};
 use super::playback::{Playback, Started};
-use super::{copies, filtered, matching, opened, said, Entry, Filter, Opening, Part, Row, Snapshot, Source, FILTERS};
+use super::{copies, filtered, matching, opened, said, Entry, Filter, Opening, Part, Row, Snapshot, Source};
 use crate::actions;
 use crate::base::messages::{to_tray, Mode, SendResult, ToTray};
 use crate::base::notices::Problem;
@@ -23,6 +23,7 @@ use crate::core::text::Kept;
 use crate::dictation::store as dictations;
 use crate::features::saved;
 use crate::icons::{bundled, icon};
+use crate::optional::Feature;
 use crate::saved_texts::{self, store::{free_name, Name, What}};
 use crate::settings;
 use crate::spotlight::shell::{self, Pane};
@@ -164,7 +165,7 @@ impl History {
     /// Shows both lists as they were last read.
     fn show(&mut self, change: Change, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        self.list.read(Ok(self.snapshot.rows()), change, |all| matching(all, self.filter, &query));
+        self.list.read(Ok(self.snapshot.rows(&settings::get())), change, |all| matching(all, self.filter, &query));
         if let Some(why) = self.snapshot.problem() {
             self.list.warn(&why);
         }
@@ -307,7 +308,7 @@ impl History {
             Err(e) => return self.show_error(e.text, cx),
         };
         let (meta, work, silence) = match step {
-            Step::NextFilter => return self.set_filter(self.filter.next(), cx),
+            Step::NextFilter => return self.set_filter(self.filter.next(&Filter::all(&settings::get())), cx),
             Step::Name(copy) => return self.start_naming(copy, window, cx),
             Step::Play(e) => return self.play(&e, cx),
             Step::Switch(mode) => return shell::switch_to(mode, window, cx),
@@ -461,7 +462,7 @@ impl History {
     }
 
     fn filters(&self, cx: &mut Context<Self>) -> Div {
-        let filters = FILTERS.map(|(f, name)| {
+        let filters = Filter::all(&settings::get()).into_iter().map(|(f, name)| {
             let on = f == self.filter;
             let theme = cx.theme();
             div()
@@ -672,7 +673,7 @@ impl Render for History {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sign = if self.filter == Filter::Dictations { "mic" } else { "clipboard-list" };
         // Until it's read, nobody knows whether there's nothing.
-        let nothing = if self.opening.is_over() { self.filter.nothing(self.dictate_keys.as_deref()) } else { String::new() };
+        let nothing = if self.opening.is_over() { self.filter.nothing(self.dictate_keys.as_deref(), settings::get().is_on(Feature::Dictation)) } else { String::new() };
         let is_none = self.list.current().is_none() && self.list.read_error().is_none() && self.query(cx).trim().is_empty();
         let list = if is_none && !nothing.is_empty() {
             // That there are other kinds doesn't make it "No matches".

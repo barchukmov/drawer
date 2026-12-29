@@ -60,7 +60,7 @@ pub fn start() {
 
 /// Whether the History keeps what this program copies.
 fn wants(cfg: &settings::Settings, exe: &str) -> bool {
-    cfg.clip_history && !cfg.skips_copies_of(exe)
+    cfg.keeps_copies() && !cfg.skips_copies_of(exe)
 }
 
 /// Waits until it's open. If it can't be, what's asked of it later says why.

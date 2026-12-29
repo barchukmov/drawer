@@ -429,24 +429,43 @@ pub const WM_TASK: u32 = WM_APP + 11;
 /// The pages of Settings, in the order it lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
+    Features,
     Shortcuts,
     Search,
     History,
+    Saved,
     Dictation,
     Language,
     Refinement,
     Ocr,
+    Screenshots,
     OpenWith,
     Zip,
     Downloads,
+    Convert,
     Programs,
     Drawer,
 }
 
 impl Page {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Page; 12] =
-        [Page::Shortcuts, Page::Search, Page::History, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenWith, Page::Zip, Page::Downloads, Page::Programs, Page::Drawer];
+    pub const ALL: [Page; 16] = [
+        Page::Features,
+        Page::Shortcuts,
+        Page::Search,
+        Page::History,
+        Page::Saved,
+        Page::Dictation,
+        Page::Language,
+        Page::Refinement,
+        Page::Ocr,
+        Page::Screenshots,
+        Page::OpenWith,
+        Page::Zip,
+        Page::Downloads,
+        Page::Convert,
+        Page::Programs,
+        Page::Drawer,
+    ];
 }
 
 /// What the window shows.

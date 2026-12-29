@@ -489,7 +489,7 @@ pub fn page(cx: &App) -> SettingPage {
     let clear = add_row("Recent searches", "Clear recent searches", "rotate-ccw", |window, cx| {
         after(edits::clear_recent(), window, cx, |_, _, _| {});
     });
-    SettingPage::new("Search").icon(icon("search")).group(problem).groups(lists.map(|g| if unknown { SettingGroup::new() } else { g })).groups([
+    super::tools::page(crate::base::messages::Page::Search).group(problem).groups(lists.map(|g| if unknown { SettingGroup::new() } else { g })).groups([
         SettingGroup::new()
             .title("Ranking")
             .item(ranks)

@@ -10,6 +10,7 @@
 //! quietly something else.
 
 use crate::base::{messages::Page, models, notices::{Button, Problem}};
+use crate::optional::Feature;
 use crate::settings::{self, Settings};
 use crate::platform::find::find_tool;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ pub struct Program {
     pub name: &'static str,
     /// The file to choose, or what kind of file.
     pub file: &'static str,
+    /// The features that need it. None: all of Drawer does.
+    used_by: &'static [Feature],
     /// The extension a chosen file must have.
     pub ext: &'static str,
     pub get: fn(&Settings) -> &String,
@@ -29,6 +32,7 @@ pub struct Program {
 }
 
 pub static EVERYTHING: Program = Program {
+    used_by: &[],
     name: "Everything",
     file: "Everything.exe",
     ext: "exe",
@@ -39,6 +43,7 @@ pub static EVERYTHING: Program = Program {
 };
 
 pub static SEVEN_ZIP: Program = Program {
+    used_by: &[Feature::Zip],
     name: "7-Zip",
     file: "7zG.exe",
     ext: "exe",
@@ -49,6 +54,7 @@ pub static SEVEN_ZIP: Program = Program {
 };
 
 pub static FFMPEG: Program = Program {
+    used_by: &[Feature::Downloads, Feature::Convert],
     name: "FFmpeg",
     file: "ffmpeg.exe",
     ext: "exe",
@@ -59,6 +65,7 @@ pub static FFMPEG: Program = Program {
 };
 
 pub static YT_DLP: Program = Program {
+    used_by: &[Feature::Downloads],
     name: "yt-dlp",
     file: "yt-dlp.exe",
     ext: "exe",
@@ -69,6 +76,7 @@ pub static YT_DLP: Program = Program {
 };
 
 pub static NODE: Program = Program {
+    used_by: &[Feature::Downloads],
     name: "Node.js",
     file: "node.exe",
     ext: "exe",
@@ -79,6 +87,7 @@ pub static NODE: Program = Program {
 };
 
 pub static LLAMA_SERVER: Program = Program {
+    used_by: &[Feature::Cleanup],
     name: "llama.cpp",
     file: "llama-server.exe",
     ext: "exe",
@@ -89,6 +98,7 @@ pub static LLAMA_SERVER: Program = Program {
 };
 
 pub static CLEANUP_MODEL: Program = Program {
+    used_by: &[Feature::Cleanup],
     name: "Cleanup model",
     file: ".gguf",
     ext: "gguf",
@@ -99,6 +109,7 @@ pub static CLEANUP_MODEL: Program = Program {
 };
 
 pub static SPEECH_ENGINE: Program = Program {
+    used_by: &[Feature::Dictation],
     name: "Speech engine",
     file: "parakeet.dll",
     ext: "dll",
@@ -109,6 +120,7 @@ pub static SPEECH_ENGINE: Program = Program {
 };
 
 pub static SPEECH_MODEL: Program = Program {
+    used_by: &[Feature::Dictation],
     name: "Speech model",
     file: ".gguf",
     ext: "gguf",
@@ -125,6 +137,10 @@ pub static ALL: [(&str, &[&Program]); 2] = [
 ];
 
 impl Program {
+    pub fn is_used(&self, s: &Settings) -> bool {
+        self.used_by.is_empty() || self.used_by.iter().any(|f| s.is_on(*f))
+    }
+
     /// What Settings calls it.
     pub fn title(&self) -> String {
         format!("{} ({})", self.name, self.file)

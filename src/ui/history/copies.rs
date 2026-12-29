@@ -9,6 +9,7 @@ use crate::core::registry::Registry;
 use crate::core::content::{file_name, Body, Content, Icon, Look, Origin};
 use crate::core::steps;
 use crate::icons::{icon, nick_icon};
+use crate::optional::Feature;
 use crate::platform::shell::LaunchOutcome;
 use crate::settings::Settings;
 use crate::spotlight::keys::{self, key, Can, Row};
@@ -27,12 +28,14 @@ pub struct Target {
     /// The text steps that can be done, by their action's id, and what each is
     /// called on this.
     steps: Vec<(&'static str, String)>,
+    /// Whether an image's text can be read.
+    reads: bool,
 }
 
 impl Target {
     pub fn new(entry: Option<Entry>, cfg: &Settings) -> Target {
         let steps = entry.iter().flat_map(|e| steps::for_kept().filter_map(|(s, k)| Some((s.meta.id.as_str(), k.label(&e.content, cfg)?)))).collect();
-        Target { entry, steps }
+        Target { entry, steps, reads: cfg.is_on(Feature::Ocr) }
     }
 
     /// Asks the tray for something about the entry.
@@ -72,7 +75,10 @@ static ROWS: [Row<Target>; 8] = [
         icon: "file-text",
         key: key(MOD_SHIFT, VK_RETURN),
         late: false,
-        offer: |t| t.asks(Do::CopyPlain, After::Hide),
+        offer: |t| {
+            let read = t.reads || !matches!(t.entry.as_ref()?.content.body, Body::Image(_));
+            read.then(|| t.asks(Do::CopyPlain, After::Hide)).flatten()
+        },
     },
     Row {
         id: "clipboard:read-image",

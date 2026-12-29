@@ -12,6 +12,8 @@ It also does OCR (select any part of the screen, get the text on the clipboard),
 cleans up messy text with a local or cloud LLM, opens the folder you're in with any program
 you choose, and opens any program, file, folder or link with a shortcut.
 
+You choose what it does: **Settings → Features** turns each feature on or off.
+
 Drawer started as a vibecoded, modern replacement for [LangOver](https://langover.com/).
 Issues and suggestions are welcome — [open an issue](https://github.com/barchukmov/drawer/issues).
 
@@ -31,6 +33,15 @@ Download from [Releases](https://github.com/barchukmov/drawer/releases):
 Running Drawer yourself opens Settings; at sign-in it starts in the tray
 (`drawer.exe --background`) and says **Drawer is running** in the corner. **Settings → Drawer →
 Start with Windows** turns starting at sign-in on or off.
+
+## Features
+
+**Settings → Features** lists what Drawer can do, each with a switch: Search, History, Saved items, Dictation, Keyboard layout,
+Text cleanup, OCR, Screenshots, Open with, Zip or unzip, Downloads and Convert files. All are on in a new install.
+
+One that's off has no page in Settings, isn't found in the search bar, and leaves its shortcuts to other programs. With History off,
+nothing you copy is saved. Its settings, shortcuts and what it saved stay on this PC, and are back when you turn it on again.
+What needs two of them, like cleaning up text from the screen, needs both on.
 
 ## Shortcuts
 
@@ -106,7 +117,7 @@ ranked lower: −60. An item ranked lower: −80. A full alias comes before ever
 ## Saved items
 
 For what you copy again and again: an address, a link, a reply, a logo. Type a name (*notes*, say)
-and the text in the empty row of **Settings → History → Saved items**; Shift+Enter starts a new line.
+and the text in the empty row of **Settings → Saved items**; Shift+Enter starts a new line.
 For an image or files, paste or drop them where the text goes. It's saved as you type, and
 another empty row comes below it. In History, `Ctrl+S` adds the selected copied item, a text
 with its formatting (until you edit it). Then search for the name and press Enter: it's on the
@@ -211,8 +222,8 @@ you pinned. Typing searches in the one that's chosen.
 
 If you changed a shortcut it stays as you made it.
 
-**Settings → History** turns saving clipboard history on or off, sets how many copied items (500) and dictations (200)
-to keep, which programs' copies are never kept, and how much disk space images may take, and clears it, all but what you pinned. If part of it can't be read the window says so, and goes on
+**Settings → History** turns saving clipboard history on or off, sets how many copied items (500)
+to keep (**Settings → Dictation** has the number of dictations, 200), which programs' copies are never kept, and how much disk space images may take, and clears it, all but what you pinned. If part of it can't be read the window says so, and goes on
 with the rest. It stays on this PC, **unencrypted**, in `clipboard\` and `dictation\` next to `drawer.exe`.
 
 ### What you copied
@@ -293,7 +304,7 @@ Drawer copies the selection, maps each character through the keyboard layouts,
 pastes the result, and then restores your clipboard. Text cleanup leaves its result there instead. Some apps are slow to copy or
 paste. Fixing a text in the wrong language learns how long each app needs: the waits get shorter while the text
 lands, a paste that didn't land is done again with longer ones, and pressing the shortcut again after a failure
-does the same swap once more, not the reverse. **Settings → Keyboard layout** shows what it learned, and the waits
+does the same swap once more, not the reverse. **Settings → Drawer** shows what it learned, and the waits
 it begins with; **Calibrate timings…** finds good ones to begin with. The notes are in `drawer-timing.json`: app
 names and times, never your text.
 
@@ -323,7 +334,7 @@ then lists the recordings again, without their texts and all marked as pinned, s
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
 Esc, a right click, or pressing another Drawer shortcut cancels (and runs that one). Drawer reads the
 pixels from its own capture, so the clipboard is only touched to hand you the text.
-A screenshot is copied; **Settings → OCR** can have it saved as a file too.
+A screenshot is copied; **Settings → Screenshots** can have it saved as a file too.
 
 ## Build
 

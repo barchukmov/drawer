@@ -354,13 +354,19 @@ fn place_name(place: Place) -> &'static str {
     }
 }
 
+/// What has a shortcut, without what's of a feature that's off: it has it again
+/// when that's on.
+fn on<'a>(commands: &'a Registry, bound: &'a [Binding]) -> impl Iterator<Item = &'a ItemRef> {
+    bound.iter().map(|b| &b.item).filter(|i| !commands.is_off(&i.id))
+}
+
 /// What the list shows: what has a shortcut, then an item being recorded
 /// for the first time (it stays there once bound), then the commands without
 /// one.
 fn anywhere(commands: &Registry, bound: &[Binding], recording: Option<&ItemRef>) -> Vec<Row> {
     let recording = recording.filter(|i| Place::of(&i.source) == Place::Anywhere && commands.find(&i.id).is_none_or(|c| matches!(c.does, Does::Text { .. })));
     let mut rows: Vec<Row> = Vec::new();
-    for item in bound.iter().map(|b| &b.item).chain(recording) {
+    for item in on(commands, bound).chain(recording) {
         if !rows.iter().any(|r| r.item.id == item.id) {
             // With a text, one for texts can have a shortcut.
             rows.push(Row { takes_key: true, ..Row::of(commands, item.clone()) });
@@ -375,7 +381,7 @@ fn in_window(commands: &Registry, bound: &[Binding], place: Place, recording: Op
     let mut rows = Vec::new();
     add_commands(&mut rows, commands, place);
     let recording = recording.filter(|i| Place::of(&i.source) == place);
-    for item in bound.iter().map(|b| &b.item).chain(recording) {
+    for item in on(commands, bound).chain(recording) {
         if !rows.iter().any(|r| r.item.id == item.id) {
             rows.push(Row::of(commands, item.clone()));
         }
@@ -387,11 +393,11 @@ fn in_window(commands: &Registry, bound: &[Binding], place: Place, recording: Op
 /// does the same on a copy and on a dictation is there once, for both, unless
 /// the user gave them different keys.
 fn in_history(commands: &Registry, s: &Settings, recording: Option<&ItemRef>) -> Vec<Row> {
-    let on = |place, bound, kind: &'static str| in_window(commands, bound, place, recording).into_iter().map(move |mut r| {
+    let of = |place, bound, kind: &'static str| in_window(commands, bound, place, recording).into_iter().map(move |mut r| {
         r.keywords.push(kind.into());
         r
     });
-    let mut rows: Vec<Row> = on(Place::Clipboard, &s.clip_bindings, "clipboard").chain(on(Place::Dictation, &s.dictation_bindings, "dictation")).collect();
+    let mut rows: Vec<Row> = of(Place::Clipboard, &s.clip_bindings, "clipboard").chain(of(Place::Dictation, &s.dictation_bindings, "dictation")).collect();
     for (copy, said) in TWINS {
         let [Some(a), Some(b)] = [copy, said].map(|id| rows.iter().position(|r| r.item.id == id)) else { continue };
         if items_of(commands, s, &rows[a].item).len() > 1 {
@@ -430,10 +436,10 @@ fn anywhere_group(cx: &App) -> SettingGroup {
 
 pub fn page(cx: &App) -> SettingPage {
     let (commands, s, recording) = (registry::shared(), cfg(cx), cx.global::<Recorder>().item.as_ref());
-    let group = |place, rows: Vec<Row>| SettingGroup::new().title(place_name(place)).items(rows.into_iter().map(hotkey_row));
+    let group = |place, rows: Vec<Row>| (!rows.is_empty()).then(|| SettingGroup::new().title(place_name(place)).items(rows.into_iter().map(hotkey_row)));
     let search = in_window(commands, &s.search_bindings, Place::Search, recording);
     let windows = [group(Place::Search, search), group(Place::Clipboard, in_history(commands, s, recording))];
-    SettingPage::new("Shortcuts").icon(icon("keyboard")).group(anywhere_group(cx)).groups(windows)
+    super::tools::page(messages::Page::Shortcuts).group(anywhere_group(cx)).groups(windows.into_iter().flatten())
 }
 
 #[cfg(test)]
