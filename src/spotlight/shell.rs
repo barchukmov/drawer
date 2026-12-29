@@ -350,13 +350,8 @@ pub fn run(show: Option<Mode>) {
     if !super::find().is_null() {
         return; // already running
     }
-    // The tray starts this once the files are moved. Before, some could be the
-    // new ones and some the old.
-    if crate::base::gate::here().is_ok_and(|dir| crate::base::gate::busy(&dir)) {
-        crate::log!("search window: the saved items are being moved, so not now");
-        return;
-    }
     crate::settings::set(crate::settings::load());
+    crate::features::saved::open();
     // What takes long to read (the installed apps) is ready by the first search.
     super::sources::registered().prepare_search();
     let mode = show.unwrap_or(Mode::Search);
@@ -494,7 +489,6 @@ mod tests {
     }
 
     /// Reads the code: the window's thread waits for no tray and no log file.
-    /// The one line that's written at once is from before there's a window.
     #[test]
     fn telling_the_tray_and_the_log_is_for_other_threads() {
         let code = include_str!("shell.rs").split("mod tests {").next().unwrap();
@@ -503,7 +497,7 @@ mod tests {
         let ready = code.find("to_tray(").unwrap();
         assert!(code[..ready].trim_end().ends_with("background_executor().spawn(async move { say_ready(||"));
         let direct = code.matches("log!(").count() - code.matches("edits::later(move || crate::log!(").count();
-        assert_eq!(direct, 1);
+        assert_eq!(direct, 0);
     }
 
     /// Reads the code: the tray sends what the user asked for as soon as it

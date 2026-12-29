@@ -471,7 +471,6 @@ impl Button {
             Button::CancelTask(_) => "Cancel",
             Button::Settings(_) | Button::Windows(_) => "Open settings",
             Button::CopyHeld(_) => "Copy",
-            Button::RestoreSaved => "Restore backup",
         }
     }
 }
@@ -483,19 +482,6 @@ pub fn activate(button: Button) {
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),
         Button::CopyHeld(id) => crate::tray::requests::copy_held(MAIN_WND.get(), id),
-        Button::RestoreSaved => restore_saved(),
-    }
-}
-
-/// Shortcuts go on meanwhile.
-fn restore_saved() {
-    use crate::saved_texts::migration;
-    match crate::platform::wait::background(migration::restore) {
-        Ok(replaced) => {
-            crate::tray::requests::reload_settings(MAIN_WND.get());
-            notify(replaced.notice(), Kind::News);
-        }
-        Err(e) => notify(e, Kind::Error),
     }
 }
 

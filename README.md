@@ -109,8 +109,7 @@ with its formatting (until you edit it). Then search for the name and press Ente
 clipboard. The tag button adds nicknames, other names to find it by. A saved item can also have a
 shortcut or a pin, like anything the search finds.
 They're kept in `clipboard\saved\`, unencrypted, so keep that folder private if one holds a key. Files
-are only pointed to, where they are. Older versions had the texts in `drawer.ini`: they're moved when
-Drawer starts, and `drawer-backup\` has the files as they were, so keep that private too.
+are only pointed to, where they are.
 
 ## Convert files
 

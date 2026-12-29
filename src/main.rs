@@ -154,11 +154,5 @@ fn main() {
 
     std::mem::forget(only); // Windows lets go of it, once no thread of ours runs any more
 
-    // Before anything reads the settings, or can write a file.
-    let moved = saved_texts::migration::at_startup(|dir| platform::process::others::wait_until_alone(dir, std::time::Duration::from_secs(10), spotlight::close));
-    if matches!(moved, saved_texts::migration::Outcome::Elsewhere) {
-        return;
-    }
-
-    tray::window::run(tray::window::Start { open_settings, calibrate, background, updated: has(update::AFTER_UPDATE), moved });
+    tray::window::run(tray::window::Start { open_settings, calibrate, background, updated: has(update::AFTER_UPDATE) });
 }

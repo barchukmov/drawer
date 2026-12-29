@@ -26,8 +26,7 @@
 //! 2. **Only a missing list is an empty one,** and only until one was seen. One
 //!    that's gone since isn't written again from memory, which may be old.
 //!    (Both. As in the clipboard, one that was there but damaged or in use
-//!    counts as seen.) With [`Policy::BEGINS`] off, a missing one is never
-//!    empty. (Saved items: what they were before may still be elsewhere.)
+//!    counts as seen.)
 //! 3. **Every change starts from the list as it is on disk,** read with the list
 //!    locked against other threads and processes, and is saved entirely or not
 //!    at all. If not, memory is what's on disk again. (Both.)

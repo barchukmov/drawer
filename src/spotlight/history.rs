@@ -296,17 +296,4 @@ mod tests {
         assert_eq!(fs::read(backup).unwrap(), b"unreadable");
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
-    #[test]
-    fn no_pick_is_counted_while_the_saved_items_move() {
-        let dir = std::env::temp_dir().join(format!("drawer-ranks-moving-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("drawer-history.tsv");
-        std::fs::write(&path, "5\t\ttext:a\n").unwrap();
-        std::fs::write(dir.join("drawer-migration.json"), r#"{"state":"moving"}"#).unwrap();
-        let why = update(&path, |c| c.by_item.clear()).unwrap_err();
-        assert!(why.contains("hasn't finished moving"), "{why}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"5\t\ttext:a\n");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

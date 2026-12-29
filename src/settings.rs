@@ -1217,9 +1217,8 @@ mod tests {
         assert!(bindings::of(&parse(&format!("everything_hotkey=3,0\neverything_exe={exe}\n")).bindings, exe).is_none());
     }
 
-    /// Not the settings' any more: an older build saved them here since they were
-    /// moved, and the next start moves these too. Until then they stay to the
-    /// byte, and in their order.
+    /// They aren't the settings' any more, but they're the user's: they stay to
+    /// the byte, and in their order.
     #[test]
     fn saved_items_of_an_older_build_stay() {
         let path = temp("older-items");
@@ -1230,17 +1229,6 @@ mod tests {
             assert!(!format!("{s:?}").contains("hush"));
             assert!(fs::read_to_string(&path).unwrap().ends_with(&format!("\n{lines}")));
         }
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn no_settings_are_saved_while_the_saved_items_move() {
-        let path = temp("moving");
-        fs::write(&path, "clipboard_keep=5\n").unwrap();
-        fs::write(path.with_file_name("drawer-migration.json"), r#"{"state":"moving"}"#).unwrap();
-        let why = edit_at(&path, |_| Ok(())).map(drop).unwrap_err();
-        assert!(why.contains("hasn't finished moving"), "{why}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "clipboard_keep=5\n");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

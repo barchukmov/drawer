@@ -3,21 +3,16 @@
 //! anything the search finds, one can have a shortcut, a pin or a nickname;
 //! those know it by its id (`saved:<id>`), so its name is only a label.
 //!
-//! - `store` is the list, and changing it;
-//! - `migration` moved them there from drawer.ini, as the tray started;
-//! - `legacy` reads what older builds had in drawer.ini, for that.
-//!
-//! Who shows or copies one reads them with [`now`]. That also has them while
-//! they couldn't be moved. What the rest of Drawer does with them, and the
-//! thread that changes them, is in `crate::features::saved`.
+//! `store` is the list, and changing it. Who shows or copies one reads them with
+//! [`now`]. What the rest of Drawer does with them, and the thread that changes
+//! them, is in `crate::features::saved`.
 
-pub mod legacy;
-pub mod migration;
 pub mod store;
 
-pub use self::migration::now;
 pub use self::store::{dir, SavedId, SavedItem};
+use self::store::Saved;
 use crate::base::messages::LinkMark;
+use crate::collections::Policy as _;
 
 /// The search window's source of these.
 pub const SOURCE: &str = crate::base::refs::SAVED;
@@ -27,32 +22,24 @@ pub const SOURCE: &str = crate::base::refs::SAVED;
 #[derive(Clone, Default)]
 pub struct Now {
     pub items: Vec<SavedItem>,
-    /// The ids by the names they had in drawer.ini, until all of it is moved:
-    /// what points at an item may still have its name.
-    names: Vec<(String, SavedId)>,
 }
 
 impl Now {
-    /// Those of the list, which is all there is after the move.
-    pub fn listed(items: Vec<SavedItem>) -> Now {
-        Now { items, names: Vec::new() }
-    }
-
     /// What an `ItemRef::id` points at. None if it's gone, or not one of these.
     pub fn of_ref(&self, id: &str) -> Option<&SavedItem> {
-        match SavedId::of_ref(id) {
-            Some(id) => self.get(&id),
-            None => {
-                let name = id.strip_prefix("text:")?;
-                // The first, as ever, if there are two.
-                self.get(&self.names.iter().find(|(n, _)| store::same(n, name))?.1)
-            }
-        }
+        self.get(&SavedId::of_ref(id)?)
     }
 
     pub fn get(&self, id: &SavedId) -> Option<&SavedItem> {
         self.items.iter().find(|t| t.id == *id)
     }
+}
+
+/// The items as they are now: none yet if there's no list, but one that can't be
+/// read is an error. Reads files.
+pub fn now() -> Result<Now, String> {
+    let items = store::read(&dir()).map_err(|why| Saved::says(&why))?;
+    Ok(Now { items: items.unwrap_or_default() })
 }
 
 /// Whether it's still the link that was offered as `link`. If it holds anything
@@ -82,7 +69,7 @@ pub(crate) mod tests {
     }
 
     pub fn now_with(all: &[(&str, &str)]) -> Now {
-        Now::listed(items(all))
+        Now { items: items(all) }
     }
 
     #[test]
@@ -97,17 +84,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// After the move, what's still by name points at one that was gone then. A
-    /// new item of that name isn't it.
+    /// Nor by the names that older builds had for them.
     #[test]
-    fn names_mean_something_only_until_the_move() {
-        let mut now = now_with(&[("notes", "a"), ("Notes", "b")]);
+    fn only_an_id_leads_to_one() {
+        let now = now_with(&[("notes", "a"), ("Notes", "b")]);
         assert_eq!(now.of_ref("saved:2-1").unwrap().text.0, "b");
         for gone in ["saved:3-1", "saved:notes", "text:notes", "notes", r"C:\notes"] {
             assert!(now.of_ref(gone).is_none(), "{gone}");
         }
-        now.names = now.items.iter().map(|t| (t.name.clone(), t.id.clone())).collect();
-        assert_eq!(now.of_ref("text:NOTES").unwrap().text.0, "a");
-        assert!(now.of_ref("text:gone").is_none());
     }
 }

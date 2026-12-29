@@ -7,7 +7,6 @@
 
 pub mod search;
 
-use crate::base::gate;
 use crate::base::refs::SAVED;
 use crate::clipboard::store::Copied;
 use crate::collections::{Change, Outcome, Policy as _, Refusal, Reply, Worker};
@@ -19,15 +18,17 @@ use crate::saved_texts::{self, Now};
 use crate::spotlight::bias::{self, Bias};
 use crate::spotlight::names::{self, Edit, NameError};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Whoever changes them, in order. A list that couldn't be opened is tried again
-/// at the next change: nobody begins one, so it can only be the one there was.
+/// at the next change.
 struct Editor {
     open: Mutex<Option<Open>>,
+    /// There was a list as it was opened: one that's gone since isn't begun anew.
+    seen: AtomicBool,
     /// The rows with something typed that may not be saved yet. They're here so
     /// that it outlives the window it was typed in.
     rows: Mutex<Vec<Row>>,
@@ -47,7 +48,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Editor {
     const fn new() -> Editor {
-        Editor { open: Mutex::new(None), rows: Mutex::new(Vec::new()) }
+        Editor { open: Mutex::new(None), seen: AtomicBool::new(false), rows: Mutex::new(Vec::new()) }
     }
 
     fn worker(&self, dir: impl FnOnce() -> PathBuf) -> Result<Worker<Saved>, Refusal> {
@@ -63,7 +64,13 @@ impl Editor {
             return Ok(o.worker.clone());
         }
         // Who asks for a change hears of it, and nobody else changes them.
-        let (worker, opened) = Worker::start(dir(), Saved, || {})?;
+        let dir = dir();
+        // If that can't be told, there may be one.
+        let there = dir.join(Saved::LIST).try_exists().unwrap_or(true);
+        if self.seen.fetch_or(there, Ordering::SeqCst) && !there {
+            return Err(Refusal::Lost);
+        }
+        let (worker, opened) = Worker::start(dir, Saved, || {})?;
         *open = Some(Open { worker: worker.clone(), opened: Some(opened.into_receiver()) });
         Ok(worker)
     }
@@ -150,14 +157,18 @@ impl<T> Asked<T> {
             Ok(Ok((result, listed))) => (result, Some(listed)),
             Ok(Err(why)) | Err(why) => (Err(why), None),
         };
-        // Until they're moved, the list hasn't all there is to show, if there is
-        // one at all: that's why, then.
-        let closed = gate::closed();
         if result.is_err() {
             crate::log!("a change of the saved items was refused");
         }
-        let listed = listed.filter(|_| closed.is_none());
-        (result.map_err(|why| closed.unwrap_or_else(|| Saved::says(&why))), listed)
+        (result.map_err(|why| Saved::says(&why)), listed)
+    }
+}
+
+/// As the process that changes them starts, so that a list that goes away later
+/// isn't taken for one that was never there. Waits for nothing.
+pub fn open() {
+    if let Err(why) = EDITOR.worker(saved_texts::dir) {
+        crate::log!("could not open the saved items: {why:?}");
     }
 }
 
@@ -304,23 +315,6 @@ impl Row {
 
     fn save(&self, s: &mut Store, typed: &str, text: &str) -> Result<Stands, Refusal> {
         let mut own = lock(&self.id);
-        if own.as_ref().is_some_and(|id| is_provisional(id) && s.get(id.as_str()).is_none()) {
-            if let Some(why) = gate::closed() {
-                return Err(why.into());
-            }
-            // Typed before the items were moved, which gave this one its id. If it
-            // can't be told which it is, it's a new one: nothing goes over another.
-            let name = self.name().unwrap_or_default();
-            let mut same = s.entries().iter().filter(|t| t.name == name);
-            let found = same.next().filter(|_| same.next().is_none()).map(|t| t.id.clone());
-            if found.is_none() && !text.is_empty() {
-                let id = s.save(Name::Like(typed.into()), What::Text(text.into())).outcome.whole()?;
-                let name = s.get(id.as_str()).map(|t| t.name.clone()).unwrap_or_default();
-                *own = Some(id.clone());
-                return Ok(Stands { item: Some((id, name)), bad_name: None });
-            }
-            *own = found;
-        }
         let Some(id) = own.clone() else {
             let name = match store::check(s.entries(), typed, None) {
                 Ok(name) if !text.is_empty() => name,
@@ -385,12 +379,6 @@ impl Row {
             Ok(Some((id, name)))
         }
     }
-}
-
-/// Whether it's only the item's line in drawer.ini, which it goes by until the
-/// items are moved. Those made for good begin with the time.
-fn is_provisional(id: &SavedId) -> bool {
-    id.as_str().starts_with("0-")
 }
 
 /// What was typed in a row, asked for like any [`change`].
@@ -530,8 +518,7 @@ fn called_in(item: &ItemRef, now: impl FnOnce() -> Result<Now, String>) -> Optio
 
 /// For the rules of nicknames, which can't see the saved items. Reads files.
 fn called_now(item: &ItemRef) -> Option<ItemRef> {
-    // Until they're moved, some may be missing that weren't removed.
-    called_in(item, || gate::closed().map_or_else(saved_texts::now, Err))
+    called_in(item, saved_texts::now)
 }
 
 /// What a row for `item` shows, such as its shortcut's: the item as it's called
@@ -600,7 +587,7 @@ mod tests {
         }
 
         fn now(&self) -> Now {
-            Now::listed(self.store.entries().to_vec())
+            Now { items: self.store.entries().to_vec() }
         }
 
         fn names(&self) -> Vec<&str> {
@@ -793,18 +780,6 @@ mod tests {
     }
 
     #[test]
-    fn what_was_typed_before_the_move_finds_its_item() {
-        let mut w = World::new("moved");
-        let row = |line: u32, name: &str| Row::of(1, Some((SavedId::parse(&format!("0-{line}")).unwrap(), name.into())));
-        let moved = row(3, "mail");
-        assert_eq!(w.types(&moved, "post", "y").item, Some((w.id.clone(), "post".into())));
-        assert_eq!(w.store.get(w.id.as_str()).unwrap().text.0, "y");
-        // One that can't be found goes over nothing, and isn't lost.
-        assert_eq!(w.types(&row(4, "gone"), "post", "z").item.unwrap().1, "post 2");
-        assert_eq!((w.names(), w.store.get(w.id.as_str()).unwrap().text.0.as_str()), (vec!["post", "post 2"], "y"));
-    }
-
-    #[test]
     fn an_image_goes_where_there_is_nothing_yet() {
         let mut w = World::new("filled");
         w.store.save(Name::Typed("Image".into()), What::Text("x".into())).outcome.whole().unwrap();
@@ -854,9 +829,14 @@ mod tests {
             let name = name.to_string();
             editor.change(|| dir.0.clone(), move |s| s.save(Name::Typed(name), What::Text("x".into())).outcome.whole())
         };
+        // One that can't be read, and is taken away then, isn't begun anew.
+        fs::write(&away, "damaged").unwrap();
+        fs::rename(&away, &list).unwrap();
+        assert!(add("a").wait().0.is_err());
         fs::rename(&list, &away).unwrap();
         let (result, listed) = add("a").wait();
-        assert!(result.is_err() && listed.is_none() && !list.exists()); // never begun anew
+        assert!(result.is_err() && listed.is_none() && !list.exists());
+        fs::write(&away, "").unwrap();
         fs::rename(&away, &list).unwrap();
         // In the order they're asked for, also if nobody waits for the first.
         drop(add("a"));
@@ -882,7 +862,9 @@ mod tests {
         fn new(name: &str) -> Desk {
             let (dir, store) = temp(&format!("feature-{name}"));
             drop(store);
-            Desk { editor: Editor::new(), dir }
+            let editor = Editor::new();
+            assert!(editor.worker(|| dir.0.clone()).is_ok_and(|w| w.read(|_| Ok(())).wait().whole().is_ok()));
+            Desk { editor, dir }
         }
 
         fn types(&self, row: &Row, name: &str, text: &str) -> RowAsked {
