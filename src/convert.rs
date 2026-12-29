@@ -157,21 +157,26 @@ macro_rules! full_from {
     };
 }
 
-/// What the encoder is told beside the choices of a [`Job`].
-pub fn facts(format: Format) -> &'static str {
+/// What the encoder is told beside the choices of a [`Job`], for this file
+/// (`from`) and the encoder's number.
+pub fn facts(format: Format, from: Option<&Info>, number: Option<u32>) -> String {
+    let level = number.or(format.levels().map(|l| l.1)).unwrap_or_default();
+    let v = from.and_then(|i| i.video.as_ref());
+    let (deep, alpha) = (v.is_some_and(|v| v.deep || v.hdr), v.is_some_and(|v| v.alpha));
+    let pcm = if from.is_some_and(|i| i.deep_audio) { "PCM 24-bit" } else { "PCM 16-bit" };
     match format {
-        H264 => concat!("libx264, preset ", x26_preset!(), ", yuv420p, AAC"),
-        H265 => concat!("libx265, preset ", x26_preset!(), ", yuv420p, 10-bit if the source is, AAC"),
-        WebM => concat!("libvpx-vp9, good, cpu-used ", vp9_speed!(), ", yuv420p, alpha if the source has it, Opus"),
-        ProRes => "prores_ks, yuv422p10le, yuv444p10le from 4444, at least 4444 if the source has alpha, PCM 16-bit, 24-bit if the source is",
-        Gif => concat!("gif, 256 colors, sierra2_4a dither, max ", gif_fps!(), " fps and ", gif_width!(), " px wide unless set"),
-        Mp3 => "libmp3lame, CBR, ABR for a file size",
-        M4a => "aac, AAC-LC",
-        Wav => "PCM 16-bit, 24-bit if the source is",
-        Jpg => concat!("mjpeg, yuvj444p from quality ", full_from!(), ", yuvj420p below"),
-        Png => "png, compression level 9, lossless",
-        WebP => "libwebp, lossy, compression level 4, yuv420p",
-        Cut => "stream copy, cut at keyframes",
+        H264 => concat!("libx264, preset ", x26_preset!(), ", yuv420p").into(),
+        H265 => format!("libx265, preset {}, {}", x26_preset!(), if deep { "yuv420p10le" } else { "yuv420p" }),
+        WebM => format!("libvpx-vp9, cpu-used {}, {}", vp9_speed!(), if alpha { "yuva420p" } else { "yuv420p" }),
+        ProRes => format!("prores_ks, {}, {pcm}", if alpha { "yuva444p10le" } else if level > 3 { "yuv444p10le" } else { "yuv422p10le" }),
+        Gif => "gif, 256 colors, sierra2_4a".into(),
+        Mp3 => "libmp3lame".into(),
+        M4a => "aac, AAC-LC".into(),
+        Wav => pcm.into(),
+        Jpg => format!("mjpeg, {}", if level >= full_from!() { "yuvj444p" } else { "yuvj420p" }),
+        Png => "png, compression level 9".into(),
+        WebP => "libwebp, compression level 4".into(),
+        Cut => "stream copy".into(),
     }
 }
 
@@ -355,7 +360,7 @@ pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, folder: Option<&Path>, can
         return Err("It can't be cropped without converting it".into());
     }
     if kind != Kind::Sound && info.tiles {
-        return Err("This HEIC is in tiles, which ffmpeg can't join yet".into());
+        return Err("Tiled HEIC not supported".into());
     }
     let job = &match job.size {
         Size::Exact(0, 0) => Job { size: Size::Same, ..job.clone() },
@@ -1205,7 +1210,7 @@ impl Work<'_> {
     /// Copies the streams, but for a new sound that the file's kind can't hold.
     fn cut(&mut self) -> Result<(), String> {
         let ext = ext_of(self.file);
-        let Some(kind) = container(&ext) else { return Err("This kind of file can't be cut without converting it".into()) };
+        let Some(kind) = container(&ext) else { return Err("Can't cut this format without re-encoding".into()) };
         let trims = self.job.trim.is_some();
         let mut a = self.source(false);
         if let Some((_, to)) = self.job.trim.filter(|_| self.blind()) {
@@ -1597,7 +1602,7 @@ fn why(errors: &str) -> String {
         ("No space left on device", "The disk is full"),
         ("Permission denied", "Windows doesn't allow it here"),
         ("moov atom not found", "The file is damaged, or not finished"),
-        ("Invalid data found when processing input", "The file is damaged, or isn't what its name says"),
+        ("Invalid data found when processing input", "The file is damaged"),
         ("No such file or directory", "The file isn't there any more"),
         // x264's own floor.
         ("requested bitrate is too low", TOO_SMALL),

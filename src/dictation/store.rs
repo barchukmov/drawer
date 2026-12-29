@@ -123,7 +123,7 @@ impl Policy for Dictations {
     fn says(why: &Refusal) -> String {
         match why {
             // Unlike another collection's, its files make a new list.
-            Refusal::Lost => "The list of dictations is gone (history.jsonl in Drawer's dictation folder), so nothing more is kept. Put it back, or restart Drawer to make a new one from the recordings.".into(),
+            Refusal::Lost => "The list of dictations is gone. Restart Drawer to make a new one from the recordings.".into(),
             why => why.about(&Self::NAMES),
         }
     }

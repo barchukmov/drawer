@@ -100,6 +100,10 @@ picked and how often, to reset one or all of it: that erases the learned query a
 `drawer-history.tsv`. Both files live beside the executable.
 Use both controls to clear both records.
 
+**Order of the results.** Points decide it. How well the name matches: 0 to 100. Opened before: 3 each time, up to 15,
+and with the same search 12 each time, up to 36. An app that matches well: up to 35. In a folder ranked higher: +25,
+ranked lower: −60. An item ranked lower: −80. A full alias comes before everything, then pinned items that match.
+
 ## Saved items
 
 For what you copy again and again: an address, a link, a reply, a logo. Type a name (*notes*, say)
@@ -121,11 +125,12 @@ Delete takes one out. Then choose what to convert to and press **Start** (Ctrl+E
 converted; the others stay in the list.
 
 - **Presets** for videos, also on the keys 1 to 4: H.264 of at most 170 MB for WhatsApp, the audio as MP3 at
-  320 kbit/s, H.264 at 12,000 and at 5,000 kbit/s. Each only fills in the settings below it.
+  320 kbit/s, H.264 at 12,000 and at 5,000 kbit/s. Each only fills in the settings below it. The WhatsApp one uses CRF 18,
+  and two passes at the bitrate that fits only if the file would come out over 170 MB. A bitrate is the video's own; the audio is added to it.
 - **Video**: H.264, H.265, VP9 by CRF, bitrate or file size; ProRes by profile; GIF. **Audio**: MP3, AAC by bitrate or
   file size; WAV. **Image**: JPG, WebP by quality or file size; PNG. With the resolution in pixels, the frame rate and
   the audio bitrate. Crop on the picture and trim on the line below it; those are each file's own.
-- **No re-encode**: trim, or replace the audio of a video, with the streams copied.
+- **Stream copy**: trim, or replace the audio of a video, with the streams copied.
 - **PDF**: combine them in the order of the list, or split one, every page or as `1-3, 5`.
 
 You can go on while it converts: add files, change the settings and press Start again. That batch waits for the one
@@ -165,7 +170,7 @@ Cleanup runs locally by default, with no internet and no cost:
   unzip it anywhere, and point Settings → *llama-server.exe* at it (or put it in a
   `llama\` folder next to `drawer.exe`). If FluidVoice's model isn't there and none is chosen, Drawer uses the
   first `.gguf` in a `models\` folder next to `drawer.exe`. Drawer starts the server hidden on first
-  use (on `127.0.0.1:47611`), and stops it after 15 idle minutes and when it quits;
+  use (on `127.0.0.1:47611`), and stops it after 15 idle minutes (0: never) and when it quits;
   the port and the minutes are in Settings.
 - **Cloud** — Gemini (`gemini-2.5-flash`) or Claude (`claude-haiku-5-5`) with an API
   key from [Google AI Studio](https://aistudio.google.com/apikey) or the
@@ -217,7 +222,7 @@ Drawer keeps what you copy: text (with its formatting), links, colours, files an
 cleaned up (see *Text cleanup*) and leaves the entry as it is; if it goes to the cloud, the window says so first. It never
 pastes: that's Ctrl+V, where you want it.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
-borrows the clipboard for, nor text over 16 MB or images over 67 megapixels. Images take up to 1 GB in all, unless you set another limit.
+borrows the clipboard for, nor text over 16 MB, formatting over 4 MB or images over 67 megapixels. Images take up to 1 GB in all, unless you set another limit; beyond that the oldest are deleted, but not the pinned ones.
 
 ### What you dictated
 
@@ -254,7 +259,17 @@ dictated text*, or choose *Local model only*, to keep that here too.
 ## Opening programs, zip or unzip
 
 Terminal opens in the folder of the File Explorer window in front, or on the desktop; with another window in front, in
-your user folder or the one you choose in **Settings → Open program here**, which also says what Zed opens and has your Zoom room's address.
+your user folder or the one you choose in **Settings → Open program here**. Zed opens the files and folders selected in
+File Explorer, or the folder itself if none are; with another window in front it opens on its own. Your Zoom room's address is there
+too: the link to your meeting on zoom.us, or an address that redirects to it.
+
+The archive shortcut packs each selected folder into a .zip of its name, next to it, and unpacks each selected file into a folder of
+its name. 7-Zip shows what it's doing, and asks before it replaces anything.
+
+**Open Zed and Terminal as administrator without asking** installs a helper in Program Files and a scheduled task that open only a
+genuine Zed or Windows Terminal, without a UAC prompt. The trade-off: any program running as you can use them too, on a folder it
+picks, and a folder's settings can run tools. That's close to leaving both apps elevated for anything on this account.
+
 Terminal needs [Windows Terminal](https://aka.ms/terminal); the archive shortcut needs
 [7-Zip](https://www.7-zip.org/).
 

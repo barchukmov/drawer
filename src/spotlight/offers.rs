@@ -51,7 +51,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: OPEN,
         title: "Open",
-        subtitle: "The result, as Enter does",
         keywords: "start run launch",
         icon: "external-link",
         key: key(0, VK_RETURN),
@@ -61,7 +60,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: REVEAL,
         title: "Show in folder",
-        subtitle: "Where the result is, in Explorer",
         keywords: "reveal explorer location containing",
         icon: "folder-open",
         key: key(MOD_CONTROL, VK_RETURN),
@@ -71,7 +69,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: ADMIN,
         title: "Run as administrator",
-        subtitle: "A program or a script, after Windows asks",
         keywords: "elevated open uac",
         icon: "shield",
         key: key(MOD_CONTROL | MOD_SHIFT, VK_RETURN),
@@ -81,7 +78,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: CONVERT,
         title: "Convert",
-        subtitle: "A video, an image, an audio file or a PDF into something else",
         keywords: "format compress resize trim",
         icon: "refresh-cw",
         key: None,
@@ -91,7 +87,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: COPY_URL,
         title: "Copy URL",
-        subtitle: "The web address the result opens",
         keywords: "link address clipboard",
         icon: "link",
         key: key(MOD_CONTROL | MOD_SHIFT, VK_C),
@@ -101,7 +96,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: PIN,
         title: "Pin",
-        subtitle: "First, while the search matches it",
         keywords: "favorite top unpin",
         icon: "pin",
         key: key(MOD_CONTROL, VK_P),
@@ -111,7 +105,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: NICKNAME,
         title: "Alias",
-        subtitle: "A short name that finds it",
         keywords: "nickname name tag",
         icon: "tag",
         key: key(MOD_CONTROL, VK_N),
@@ -121,7 +114,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: SHORTCUT,
         title: "Shortcut",
-        subtitle: "Keys that open it from anywhere",
         keywords: "hotkey keyboard binding",
         icon: "keyboard",
         key: key(MOD_CONTROL, VK_K),
@@ -131,7 +123,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: FAVORITE,
         title: "Rank its folder higher",
-        subtitle: "Everything in that folder comes higher in the results",
         keywords: "favorite favor boost directory",
         icon: "folder-heart",
         key: key(MOD_CONTROL, VK_F),
@@ -144,7 +135,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: PUSH_DOWN,
         title: "Rank lower",
-        subtitle: "It comes further down in the results",
         keywords: "push down back bury hide",
         icon: "arrow-down",
         key: key(MOD_CONTROL, VK_B),
@@ -154,7 +144,6 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: RESET,
         title: "Reset ranking",
-        subtitle: "Forget how often you picked it",
         keywords: "history clear picks",
         icon: "rotate-ccw",
         key: key(MOD_CONTROL, VK_R),

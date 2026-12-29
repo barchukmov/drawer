@@ -139,7 +139,7 @@ pub fn post_json(url: &str, headers: &[(&str, &str)], body: &serde_json::Value, 
 fn describe_status(status: u32) -> &'static str {
     match status {
         // Google answers 400 to a wrong key.
-        400 => "the request was not accepted, often a wrong key or setting",
+        400 => "request not accepted, check the key",
         401 => "the key was not accepted",
         402 => "there is a billing problem with the account",
         403 => "the key has no access to this",

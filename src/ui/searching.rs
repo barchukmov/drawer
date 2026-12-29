@@ -49,7 +49,7 @@ pub trait Searcher: Sized + 'static {
     }
 
     fn fix_button(&self, fix: &Offer, cx: &mut Context<Self>) -> AnyElement {
-        let button = Button::new("fix").xsmall().outline().label(fix.label().to_string()).tooltip(fix.meta.subtitle.clone());
+        let button = Button::new("fix").xsmall().outline().label(fix.label().to_string());
         // The query keeps the focus.
         let button = button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| _ = this.mend(window, cx)));
         div().flex_shrink_0().on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()).child(button).into_any_element()

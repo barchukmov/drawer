@@ -44,7 +44,7 @@ pub fn open_store() {
 /// From the window (or Settings): asks the tray. Only that it's accepted: the
 /// list says how it went, and the tray shows what didn't.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Dictation(Request { what, id: id.into() })).or_refused("That didn't work; the dictation may be gone already.")
+    to_tray(&ToTray::Dictation(Request { what, id: id.into() })).or_refused("That didn't work.")
 }
 
 /// What the window asks for, and the user's last copy as they did.
@@ -201,7 +201,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let held = fs::File::options().read(true).share_mode(1).open(store::recording(&t.0, &playing)).unwrap();
         let (went, shown) = tray.ask(Do::Clear, "").unwrap();
-        assert!(went.unwrap_err().starts_with("One wasn't deleted") && shown);
+        assert!(went.unwrap_err().starts_with("1 not deleted") && shown);
         drop(held);
         // Another Drawer took it out.
         Store::open(t.0.clone(), Dictations).unwrap().remove(&playing).outcome.whole().unwrap();

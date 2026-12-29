@@ -46,7 +46,7 @@ fn calls_in(text: &str, month: &str) -> Result<u32, String> {
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
-        let damaged = || format!("The Vision usage file is damaged at line {}. Expected one YYYY-MM=count per month.", i + 1);
+        let damaged = || format!("The Vision usage file is damaged at line {}.", i + 1);
         let (key, count) = line.split_once('=').ok_or_else(damaged)?;
         let (key, count) = (key.trim(), count.trim());
         let (year, m) = key.split_once('-').ok_or_else(damaged)?;
@@ -55,7 +55,7 @@ fn calls_in(text: &str, month: &str) -> Result<u32, String> {
             return Err(damaged());
         }
         if !seen.insert(key) {
-            return Err(format!("The Vision usage file is damaged. A month is listed twice at line {}.", i + 1));
+            return Err(format!("The Vision usage file is damaged at line {}.", i + 1));
         }
         let n = count.parse::<u32>().map_err(|_| damaged())?;
         if key == month {

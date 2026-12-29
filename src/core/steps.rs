@@ -41,7 +41,6 @@ const COPY_CLEANED: Kept = Kept {
     name: "copy-cleaned",
     title: "Copy cleaned-up text",
     short: "Copy cleaned up",
-    subtitle: "Fixes mistakes in the copy; the original stays as it is",
     keywords: "fix correct spelling clean ai",
     icon: "sparkles",
     key: Some(Hotkey { mods: MOD_CONTROL, vk: VK_E as u32 }),
@@ -79,7 +78,6 @@ pub fn register(to: &Registry, list: &str) {
         let meta = Meta {
             id: command_id(list, k),
             title: k.title.into(),
-            subtitle: k.subtitle.into(),
             keywords: k.keywords.into(),
             icon: k.icon.into(),
             default_key: k.key,
@@ -155,7 +153,7 @@ fn problem(e: CleanError) -> Problem {
         CleanError::NoKey => Problem { text: "Cloud cleanup needs a Gemini or Anthropic API key.".into(), button: Some(Button::Settings(Page::Refinement)) },
         CleanError::EngineFailed(why) => why.into(),
         CleanError::TooLong => "The text is too long to clean up".into(),
-        CleanError::PromptTooLong => Problem::new("Your prompt for the local model is too long for this text. Make it shorter.", Button::Settings(Page::Refinement)),
+        CleanError::PromptTooLong => Problem::new("Your prompt for the local model is too long. Shorten it.", Button::Settings(Page::Refinement)),
         CleanError::Empty => "Cleanup returned nothing".into(),
         CleanError::Refused => "The cleanup service declined this text".into(),
         CleanError::Cancelled => "The cleanup was canceled".into(),
@@ -177,13 +175,13 @@ pub mod tests {
 
     /// A step only the tests have, registered as the others are.
     pub(super) fn shout() -> TextStep {
-        let meta = Meta { id: "test-shout".into(), title: "Shout".into(), subtitle: String::new(), keywords: String::new(), icon: "type".into(), default_key: None, place: Place::Anywhere };
+        let meta = Meta { id: "test-shout".into(), title: "Shout".into(), keywords: String::new(), icon: "type".into(), default_key: None, place: Place::Anywhere };
         let run = |text: &str, _: &StepContext<'_>| match text.to_uppercase() {
             _ if text.contains("fail") => Err("It didn't work".into()),
             new if new == text => Ok(Change::Unchanged),
             new => Ok(Change::Changed(new)),
         };
-        let kept = Kept { name: "copy-shouted", title: "Copy shouted", short: "Copy shouted", subtitle: "Louder", keywords: "loud", icon: "sparkles", key: None, on_image: "Read and shout", uses_cloud: |_, _, _| Some(false) };
+        let kept = Kept { name: "copy-shouted", title: "Copy shouted", short: "Copy shouted", keywords: "loud", icon: "sparkles", key: None, on_image: "Read and shout", uses_cloud: |_, _, _| Some(false) };
         let words = Words { result: "Shouted text", done: "Shouted", unchanged: "Loud already" };
         TextStep { meta: Arc::new(meta), words, kept: Some(kept), run: Arc::new(run) }
     }

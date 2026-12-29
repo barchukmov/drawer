@@ -231,7 +231,7 @@ pub fn on_held(hwnd: HWND) {
     let copy = move || {
         while let Some((id, since)) = HELD_ASKED.with_borrow_mut(|q| q.pop_front()) {
             match held::copy(hwnd, id, since) {
-                Ok(what) => ui::notify(format!("Copied\n{what}"), ui::Kind::Info),
+                Ok(_) => ui::notify("Copied", ui::Kind::Info),
                 Err(e) => ui::notify(e, ui::Kind::Error),
             }
         }

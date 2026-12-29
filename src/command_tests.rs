@@ -54,7 +54,7 @@ fn every_command_has_a_bundled_icon() {
 
 /// Like one an add-on would bring, with a default key, counting its runs.
 fn late(id: &str, place: Place, vk: char, runs: &Arc<AtomicUsize>) -> Command {
-    let meta = Meta { id: id.into(), title: "Late one".into(), subtitle: String::new(), keywords: String::new(), icon: "no-such-icon".into(), default_key: Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: vk as u32 }), place };
+    let meta = Meta { id: id.into(), title: "Late one".into(), keywords: String::new(), icon: "no-such-icon".into(), default_key: Some(Hotkey { mods: MOD_CONTROL | MOD_SHIFT, vk: vk as u32 }), place };
     let runs = runs.clone();
     let run = Run::Job(Arc::new(move |_| {
         runs.fetch_add(1, Ordering::Relaxed);

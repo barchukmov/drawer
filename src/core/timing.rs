@@ -187,7 +187,7 @@ pub fn says() -> String {
     }
     let line = |(app, a): (&String, &App)| {
         let w = a.waits(&crate::settings::get());
-        let failed = if a.failed == 0 { String::new() } else { format!(", {} failed. Last: {}", a.failed, a.last_failure) };
+        let failed = if a.failed == 0 { String::new() } else { format!(", {} failed", a.failed) };
         format!("{app}: copy {} ms, before {} ms, after {} ms. {} landed{failed}", w.copy, w.before, w.after, a.landed)
     };
     notes.iter().map(line).collect::<Vec<_>>().join("\n")

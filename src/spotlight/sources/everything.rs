@@ -258,12 +258,12 @@ fn exchange(kind: usize, build: impl FnOnce(u32) -> Vec<u8>) -> Result<Asked, St
         let err = unsafe { GetLastError() };
         crate::log!("everything: query not delivered (error {err})");
         if err == ERROR_TIMEOUT {
-            return Err("Everything is busy and didn't take the search.".into());
+            return Err("Everything is busy".into());
         }
         return Ok(Asked::NotRunning); // gone
     }
     if accepted == 0 {
-        return Err("Everything refused the search. Check that IPC is turned on in its options.".into());
+        return Err("Turn on IPC in Everything's options".into());
     }
     let start = Instant::now();
     loop {
@@ -740,13 +740,12 @@ impl Source for Everything<'_> {
     }
 }
 
-const NOT_RUNNING: &str = "Everything isn't running, so files and folders can't be found";
+const NOT_RUNNING: &str = "Everything isn't running";
 
 fn not_running(exe: &Path) -> Unanswered {
     let meta = Meta {
         id: "everything:start".into(),
         title: "Start Everything".into(),
-        subtitle: "The search needs it for files and folders".into(),
         keywords: String::new(),
         icon: "play".into(),
         default_key: None,

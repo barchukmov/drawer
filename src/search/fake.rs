@@ -31,7 +31,7 @@ pub fn items(source: &str, titles: &[&str]) -> Vec<Item> {
 pub fn commands() -> Registry {
     let r = Registry::default();
     for id in [OPEN, REVEAL, ADMIN, COPY_URL] {
-        let meta = Meta { id: id.into(), title: id.into(), subtitle: String::new(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search };
+        let meta = Meta { id: id.into(), title: id.into(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search };
         r.register(Command { meta: Arc::new(meta), late: false, does: Does::Offered }).unwrap();
     }
     r

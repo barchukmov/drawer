@@ -47,7 +47,7 @@ pub fn run_command(c: Global, ctx: &Ctx, from_search: bool, picked: Option<Strin
     let ctx = *ctx;
     desk::take_soon(ctx.hwnd, &c.meta.id.clone(), move || {
         if from_search && !restore_target(ctx.target) && c.how == How::Selection {
-            return ui::notify("Could not return to the original window. Selection left unchanged.", Kind::Error);
+            return ui::notify("Could not return to the original window", Kind::Error);
         }
         run(c, &ctx, picked);
     });
@@ -172,7 +172,7 @@ pub fn clean(c: &Ctx) -> Result<(), Problem> {
     // Twice over the same selection, it would be there twice.
     let what = format!("{} {}", step.meta.id, c.target as usize);
     if work::runs(&what) {
-        ui::notify("Still cleaning up\nThe last text in this window isn't done yet", Kind::Hint);
+        ui::notify("Still cleaning up", Kind::Hint);
         return Ok(());
     }
     let Some(text) = selected(&c)? else {
@@ -210,9 +210,11 @@ pub fn screenshot(c: &Ctx) -> Result<(), Problem> {
     let (notice, kind) = match saved {
         None => outcome.notice("Screenshot copied"),
         Some(Ok(path)) => outcome.notice(Problem::new("Screenshot copied and saved", Button::ShowFile(path))),
-        Some(Err(e)) => {
+        Some(Err(_)) => {
             log!("could not save the capture");
-            (outcome.notice("Screenshot copied").0.followed_by(&e), Kind::Error)
+            let (notice, _) = outcome.notice("Screenshot copied");
+            let button = notice.button.unwrap_or(Button::Settings(crate::base::messages::Page::Ocr));
+            (Problem::new(format!("{}\nNot saved", notice.text), button), Kind::Error)
         }
     };
     ui::notify(notice, kind);
@@ -258,18 +260,16 @@ fn selected(c: &Ctx) -> Result<Option<String>, Problem> {
 /// that stays, and the result is only copied. Returns what to say.
 fn replace_selected(c: &Ctx, text: &str, change: Change, words: Words, since: Baseline) -> work::Told {
     let new = match change {
-        Change::Unchanged => return Ok((format!("{}\nNothing was changed", words.unchanged).into(), Kind::Info)),
+        Change::Unchanged => return Ok((words.unchanged.into(), Kind::Info)),
         Change::Changed(new) => new,
     };
     let moved_on = in_front(c.target) && !matches!(selected(c), Ok(Some(now)) if now == text);
     let to = if moved_on { To::Copy } else { To::Replace(c.into()) };
     let outcome = deliver(c.hwnd, Request { what: words.result, content: Content::plain(new, Origin::Cleaned), to, since, history: Record::History });
-    let more = match outcome {
-        Outcome::Copied(Why::CopyRequested) => return Ok((format!("{}\nCopied, not pasted: the selection changed", words.done).into(), Kind::Hint)),
-        Outcome::Pasted { on_clipboard: true } => "\nCopied to clipboard",
-        _ => "",
-    };
-    Ok(outcome.notice(format!("{}{more}", words.done)))
+    if outcome == Outcome::Copied(Why::CopyRequested) {
+        return Ok((delivery::NOT_PASTED.into(), Kind::Hint));
+    }
+    Ok(outcome.notice(words.done))
 }
 
 /// drawer's snip overlay. None = cancelled, or replaced by another shortcut.
@@ -335,7 +335,7 @@ mod tests {
         // The engine only knows bare line feeds: that's no change.
         for (text, answer) in [("One.\r\nTwo.", "One.\nTwo."), ("  One.\r\n\r\n", "One.")] {
             let (notice, kind) = select(text, &cleans_to(answer)).unwrap();
-            assert_eq!((notice.text.as_str(), notice.button, kind), ("Already clean\nNothing was changed", None, Kind::Info));
+            assert_eq!((notice.text.as_str(), notice.button, kind), ("Already clean", None, Kind::Info));
             assert_eq!((fake::on_clipboard(), pastes()), (had.clone(), 0));
         }
         assert!(!held::any());
@@ -345,7 +345,7 @@ mod tests {
     fn a_changed_selection_is_replaced() {
         mine();
         let (notice, kind) = select("  um one\r\ntwo\r\n", &cleans_to("One\ntwo.")).unwrap();
-        assert_eq!((notice.text.as_str(), kind), ("Cleaned up\nCopied to clipboard", Kind::Info));
+        assert_eq!((notice.text.as_str(), kind), ("Cleaned up", Kind::Info));
         let new = "  One\r\ntwo.\r\n";
         assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some(new.into())], Some(new)));
     }
@@ -379,9 +379,9 @@ mod tests {
     #[test]
     fn a_step_only_has_to_be_listed() {
         let shout = steps::find("test-shout").unwrap();
-        assert_eq!(select("one", shout).unwrap().0.text, "Shouted\nCopied to clipboard");
+        assert_eq!(select("one", shout).unwrap().0.text, "Shouted");
         assert_eq!(fake::pasted(), [Some("ONE".into())]);
-        assert_eq!(select("ONE", shout).unwrap().0.text, "Loud already\nNothing was changed");
+        assert_eq!(select("ONE", shout).unwrap().0.text, "Loud already");
         assert!(select("fail", shout).is_err());
         assert_eq!(pastes(), 1);
     }
@@ -408,7 +408,7 @@ mod tests {
         fake::answer_copy(|| fake::copies(EDITOR, "one"));
         let went_on = || fake::answer_copy(|| fake::copies(EDITOR, "something else"));
         let (notice, _) = cleaned(steps::find("test-shout").unwrap(), went_on).unwrap();
-        assert_eq!(notice.text, "Shouted\nCopied, not pasted: the selection changed");
+        assert_eq!(notice.text, delivery::NOT_PASTED);
         assert_eq!((pastes(), fake::text().as_deref()), (0, Some("ONE")));
     }
 

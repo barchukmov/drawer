@@ -401,7 +401,7 @@ pub fn start_server(cfg: &Settings) -> Result<(), Problem> {
         }
         if !alive(process) {
             stop_server();
-            return Err(Problem::new("llama-server exited while starting. The cleanup model may be the wrong file.", Button::Settings(Page::Programs)));
+            return Err(Problem::new("Could not start the cleanup model. Choose another file.", Button::Settings(Page::Programs)));
         }
     }
     stop_server();

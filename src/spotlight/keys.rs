@@ -25,7 +25,6 @@ pub struct Row<T: 'static> {
     /// change one.
     pub id: &'static str,
     pub title: &'static str,
-    pub subtitle: &'static str,
     pub keywords: &'static str,
     pub icon: &'static str,
     pub key: Option<Hotkey>,
@@ -77,7 +76,6 @@ pub fn register_rows<T>(to: &Registry, rows: &[Row<T>]) {
         let meta = Meta {
             id: r.id.into(),
             title: r.title.into(),
-            subtitle: r.subtitle.into(),
             keywords: r.keywords.into(),
             icon: r.icon.into(),
             default_key: r.key,
@@ -279,7 +277,7 @@ pub(crate) mod tests {
         for c in [Place::Search, Place::Clipboard, Place::Dictation].into_iter().flat_map(|p| r.of(p)) {
             let m = &c.meta;
             assert_eq!(crate::icons::bundled(&m.icon), m.icon, "{}", m.id);
-            assert!(![&m.title, &m.subtitle, &m.keywords].iter().any(|s| s.is_empty()), "{}", m.id);
+            assert!(![&m.title, &m.keywords].iter().any(|s| s.is_empty()), "{}", m.id);
         }
     }
 
@@ -302,7 +300,6 @@ pub(crate) mod tests {
         const NEW: [Row<bool>; 1] = [Row {
             id: "search:water",
             title: "Water it",
-            subtitle: "A test's",
             keywords: "plants",
             icon: "pin",
             key: key(MOD_CONTROL, VK_J),

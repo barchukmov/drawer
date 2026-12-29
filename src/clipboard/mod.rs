@@ -119,7 +119,7 @@ pub struct Waiting {
 
 /// Acceptance only. A committed edit triggers a refresh; errors are shown by the tray.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work; the copied item may be gone already.")
+    to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work.")
 }
 
 /// The synchronous message only queues a request. What uses the clipboard waits
@@ -326,8 +326,7 @@ fn copy_stepped(hwnd: HWND, words: Words, content: Content, private: bool, since
         (false, true) => Record::History,
         (false, false) => Record::Kept, // the history has it
     };
-    let done = if changed { words.done } else { words.unchanged };
-    deliver(hwnd, delivery::Request { what: words.result, content, to: To::Copy, since, history }).notice(format!("Text copied\n{done}"))
+    deliver(hwnd, delivery::Request { what: words.result, content, to: To::Copy, since, history }).notice("Text copied")
 }
 
 /// As the tray begins to quit: from here on nothing that's copied is kept.
@@ -468,11 +467,11 @@ mod tests {
         let _t = Temp(dir.clone());
         let mut store = Store::open(dir, Copies).unwrap();
         for (step, text, result) in [
-            (cleans_to("One.\nTwo."), "One.\r\nTwo.".to_string(), Ok(("One.\r\nTwo.".to_string(), "Text copied\nAlready clean"))),
-            (cleans_to("One.\nTwo."), "um one\r\ntwo".into(), Ok(("One.\r\nTwo.".into(), "Text copied\nCleaned up"))),
+            (cleans_to("One.\nTwo."), "One.\r\nTwo.".to_string(), Ok(("One.\r\nTwo.".to_string(), "Text copied"))),
+            (cleans_to("One.\nTwo."), "um one\r\ntwo".into(), Ok(("One.\r\nTwo.".into(), "Text copied"))),
             (cut_off(), "um one".into(), Err(CUT_OFF)),
-            (shout.clone(), long("ONE"), Ok((long("ONE"), "Text copied\nLoud already"))),
-            (shout.clone(), long("one"), Ok((long("ONE"), "Text copied\nShouted"))),
+            (shout.clone(), long("ONE"), Ok((long("ONE"), "Text copied"))),
+            (shout.clone(), long("one"), Ok((long("ONE"), "Text copied"))),
             (shout.clone(), long("fail"), Err("It didn't work")),
         ] {
             store.copied(Copied::Text { text: text.clone(), html: Some(b"<b>".to_vec()), rtf: None }, "Zed".into(), Some(100)).outcome.whole().unwrap();

@@ -146,7 +146,7 @@ fn bindings(commands: Vec<Command>) -> Vec<Binding> {
 
 /// What to say when something that points at a missing command is used.
 pub fn missing(item: &ItemRef) -> Problem {
-    format!("This version of Drawer doesn't have \"{}\". Its shortcut is saved in case it returns.", item.title).into()
+    format!("\"{}\" not found", item.title).into()
 }
 
 #[cfg(test)]
@@ -157,7 +157,7 @@ mod tests {
     use std::sync::Arc;
 
     fn global(id: &str) -> Command {
-        let meta = Meta { id: id.into(), title: "Late one".into(), subtitle: String::new(), keywords: String::new(), icon: "gone".into(), default_key: Some(Hotkey { mods: 3, vk: 65 }), place: Place::Anywhere };
+        let meta = Meta { id: id.into(), title: "Late one".into(), keywords: String::new(), icon: "gone".into(), default_key: Some(Hotkey { mods: 3, vk: 65 }), place: Place::Anywhere };
         Command { meta: Arc::new(meta), late: true, does: Does::Global { how: How::Instant, in_bar: true, run: Run::Job(Arc::new(|_| Ok(()))) } }
     }
 

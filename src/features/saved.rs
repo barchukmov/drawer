@@ -542,7 +542,7 @@ pub fn name_in_file(item: &ItemRef, edit: Edit) -> Result<(), NameError> {
 
 /// What to say of what points at a saved item that's gone. None for another's.
 pub fn says_gone(item: &ItemRef) -> Option<&'static str> {
-    (item.source == SAVED).then_some("Not found. This saved item was deleted.")
+    (item.source == SAVED).then_some("Deleted")
 }
 
 #[cfg(test)]

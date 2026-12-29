@@ -172,12 +172,12 @@ pub fn installed() -> Vec<Hkl> {
 pub fn says_pair() -> String {
     let has = |l| installed().iter().any(|&h| lang(h) == l);
     let missing = match (has(LANG_ENGLISH), has(LANG_HEBREW)) {
-        (true, true) => return "Both keyboards are in Windows. With more than one for a language, it's the one you used last.".into(),
-        (true, false) => "Hebrew isn't",
-        (false, true) => "English isn't",
-        (false, false) => "Neither is",
+        (true, true) => return "Installed".into(),
+        (true, false) => "Hebrew",
+        (false, true) => "English",
+        (false, false) => "English and Hebrew",
     };
-    format!("{missing} among the keyboards in Windows, so there's nothing to swap to. Add it in Windows Settings, under Language.")
+    format!("Add {missing} in Windows Settings → Language")
 }
 
 // ----------------------------------------------- the wrong keyboard ----
@@ -374,7 +374,7 @@ fn read(c: &Ctx, wait: u64, seen: &mut Seen) -> Result<Option<String>, Problem> 
             got = copy((wait * 3).max(PATIENCE_MS))?;
         }
         if got.is_none() {
-            return Err("Nothing to retype\nThe app didn't copy any text".into());
+            return Err("Nothing to retype".into());
         }
     }
     Ok(got.map(|(text, _)| text).filter(|t| !t.is_empty()))
@@ -610,7 +610,7 @@ mod tests {
     fn a_program_that_copies_nothing_is_told() {
         fake::copies(OTHER, "mine");
         fake::answer_copy(|| {});
-        assert!(flip_again(&caps_on_english()).unwrap_err().text.contains("didn't copy any text"));
+        assert!(flip_again(&caps_on_english()).unwrap_err().text.contains("Nothing to retype"));
         assert_eq!((fake::pasted().len(), fake::text().as_deref()), (0, Some("mine")));
     }
 

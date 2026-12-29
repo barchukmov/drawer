@@ -52,7 +52,6 @@ struct Action {
     /// Stable: saved in drawer.ini, after [`PREFIX`].
     id: &'static str,
     title: &'static str,
-    subtitle: &'static str,
     /// More words the search bar finds it by, space-separated.
     keywords: &'static str,
     /// A Lucide icon bundled in `icons.rs`.
@@ -78,7 +77,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "layout-swap",
         title: "Fix text typed in the wrong language",
-        subtitle: "Retype the selection in the other keyboard layout (Hebrew \u{21c4} English)",
         keywords: "swap keyboard language hebrew english layout retype",
         icon: "languages",
         how: How::Selection,
@@ -90,7 +88,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "caps-swap",
         title: "Fix text typed with Caps Lock on",
-        subtitle: "Retype the selection with Caps Lock flipped",
         keywords: "caps lock flip case upper lower retype",
         icon: "case-sensitive",
         how: How::Selection,
@@ -102,7 +99,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "clean-selection",
         title: "Clean up the selected text",
-        subtitle: "Fix typos, punctuation and filler words in place",
         keywords: "cleanup clean fix typos grammar",
         icon: "sparkles",
         how: How::Selection,
@@ -114,7 +110,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "ocr",
         title: "Copy text from the screen",
-        subtitle: "Select an area; its text goes to the clipboard (OCR)",
         keywords: "ocr snip screenshot read text",
         icon: "scan-text",
         how: How::Exclusive,
@@ -126,7 +121,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "ocr-clean",
         title: "Copy and clean up text from the screen",
-        subtitle: "Select an area; its text is cleaned up and goes to the clipboard (OCR)",
         keywords: "ocr snip screenshot read text cleanup",
         icon: "wand-sparkles",
         how: How::Exclusive,
@@ -138,7 +132,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "screenshot",
         title: "Take a screenshot",
-        subtitle: "Select an area, or Ctrl+click a window; the picture goes to the clipboard",
         keywords: "screenshot screen capture snip picture image window print",
         icon: "camera",
         how: How::Exclusive,
@@ -150,7 +143,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "dictate",
         title: "Dictate",
-        subtitle: "Start talking; again to stop, and the text is pasted and copied",
         keywords: "dictation dictate voice speech microphone transcribe talk record",
         icon: "mic",
         how: How::Instant,
@@ -162,7 +154,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "dictations",
         title: "Show dictations",
-        subtitle: "What you dictated, in History: copy it, play it, or transcribe it again",
         keywords: "history dictation dictated voice speech recordings transcripts",
         icon: "mic",
         how: How::Instant,
@@ -174,7 +165,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "terminal",
         title: "Open in Terminal",
-        subtitle: "Opens the folder shown in Explorer",
         keywords: "terminal windows shell console cmd powershell wt here folder",
         icon: "square-terminal",
         how: How::Launch,
@@ -186,7 +176,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "7zip",
         title: "Zip or unzip",
-        subtitle: "Extract the selected archives, or zip the selected folders",
         keywords: "7zip 7-zip zip unzip extract archive compress",
         icon: "file-archive",
         how: How::Launch,
@@ -198,7 +187,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "zed",
         title: "Open in Zed",
-        subtitle: "Opens the files selected in Explorer, or its folder",
         keywords: "zed editor code here folder",
         icon: "code",
         how: How::Launch,
@@ -210,7 +198,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "zoom-room",
         title: "Open my Zoom room",
-        subtitle: "Start the Zoom app in my private room",
         keywords: "zoom meeting private personal room video call meet",
         icon: "video",
         how: How::Launch,
@@ -222,7 +209,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "convert",
         title: "Convert files",
-        subtitle: "Videos, images and audio to other formats and sizes; combine and separate PDFs",
         keywords: "convert transcode compress resize crop trim video image audio sound mp4 mp3 webm webp gif prores wav png jpg pdf combine merge separate split",
         icon: "refresh-cw",
         how: How::Instant,
@@ -234,7 +220,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "search-bar",
         title: "Search bar",
-        subtitle: "Show or hide the search bar",
         keywords: "spotlight search launcher",
         icon: "text-search",
         how: How::Instant,
@@ -246,7 +231,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "clipboard",
         title: "History",
-        subtitle: "Find what was copied or dictated before, and copy it again",
         keywords: "history clipboard paste copied dictated images files text",
         icon: "clipboard-list",
         how: How::Instant,
@@ -258,7 +242,6 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "settings",
         title: "Open Drawer settings",
-        subtitle: "Shortcuts, OCR, cleanup and search settings",
         keywords: "drawer settings preferences options config",
         icon: "settings",
         how: How::Instant,
@@ -273,7 +256,6 @@ fn described(a: &Action) -> Meta {
     Meta {
         id: format!("{PREFIX}{}", a.id),
         title: a.title.into(),
-        subtitle: a.subtitle.into(),
         keywords: a.keywords.into(),
         icon: a.icon.into(),
         default_key: a.key,

@@ -94,6 +94,8 @@ pub enum Outcome {
     Owing(HeldId, Box<Outcome>),
 }
 
+pub const NOT_PASTED: &str = "Copied, not pasted";
+
 /// Why it wasn't pasted, or not even copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
@@ -149,8 +151,8 @@ impl Outcome {
     pub fn notice(self, done: impl Into<Problem>) -> (Problem, Kind) {
         match self {
             Outcome::Pasted { .. } | Outcome::Copied(Why::CopyRequested) => (done.into(), Kind::Info),
-            Outcome::Copied(why) => (format!("Copied, not pasted\n{}", why.says()).into(), Kind::Hint),
-            Outcome::Held(id, why) => (Problem::new(format!("Not copied yet\n{}", why.says()), Button::CopyHeld(id)), Kind::Hint),
+            Outcome::Copied(_) => (NOT_PASTED.into(), Kind::Hint),
+            Outcome::Held(id, _) => (Problem::new("Not copied", Button::CopyHeld(id)), Kind::Hint),
             Outcome::Failed(e) => (e, Kind::Error),
             Outcome::Owing(id, rest) if rest.pasted() => {
                 let done = done.into().text;
@@ -160,7 +162,7 @@ impl Outcome {
             // The button is for the result; the tray's menu has both.
             Outcome::Owing(_, rest) => {
                 let (p, _) = rest.notice(done);
-                (Problem { text: format!("{}. {}. Right-click the tray icon to copy it", p.text, held::NOT_PUT_BACK), ..p }, Kind::Error)
+                (Problem { text: format!("{}\n{}: right-click the tray icon", p.text, held::NOT_PUT_BACK), ..p }, Kind::Error)
             }
         }
     }
@@ -422,7 +424,7 @@ mod tests {
             assert!(fake::pasted().is_empty());
             assert_eq!(fake::text().as_deref(), Some("result"));
             assert!(!fake::has(clip::register(PRIVATE)) && clip::restored() != clip::seq());
-            assert_eq!(outcome.notice("").0.text, "Copied, not pasted\nYou switched to another window");
+            assert_eq!(outcome.notice("").0.text, NOT_PASTED);
         }
     }
 
@@ -705,7 +707,7 @@ mod tests {
         fake::lock(false);
         assert!(!outcome.pasted() && fake::pasted().is_empty());
         let (notice, _) = outcome.notice("");
-        assert!(notice.text.starts_with("Not copied yet") && notice.text.contains(held::NOT_PUT_BACK), "{notice}");
+        assert!(notice.text.starts_with("Not copied") && notice.text.contains(held::NOT_PUT_BACK), "{notice}");
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
         assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Test"));
         assert_eq!(held::copy(TRAY, held::list()[0].0, Baseline::now()), Ok("Your clipboard"));

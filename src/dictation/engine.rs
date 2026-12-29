@@ -132,7 +132,7 @@ impl Engine {
         let (tx, answers) = channel();
         let e = Engine { child, answers, ready: false, files, used: Instant::now() };
         if given == 0 || !sent {
-            return Err("Could not start the speech engine: it closed at once.".into());
+            return Err("Could not start the speech engine.".into());
         }
         std::thread::spawn(move || {
             while let Some(a) = answer(&mut reader) {

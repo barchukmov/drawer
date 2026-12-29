@@ -66,7 +66,7 @@ pub fn show(window: &mut Window, cx: &mut App) {
                 popup.replace(Some(picker.downgrade()));
                 if damaged {
                     picker.update(cx, |p, cx| {
-                        p.list.warn("Could not read the ranking. Reset all rankings to back up the file and start over.");
+                        p.list.warn("Could not read the ranking. Reset all rankings.");
                         cx.notify();
                     });
                 }
@@ -85,7 +85,7 @@ fn reset_all(popup: Popup) -> Button {
                 window.close_dialog(cx);
             }
             if let Some(path) = backup {
-                window.push_notification(Notification::success(crate::base::redact::text(&format!("Rankings reset. Original file saved at {}", path.display()))), cx);
+                window.push_notification(Notification::success(crate::base::redact::text(&format!("Rankings reset\n{}", path.display()))), cx);
             }
         });
     })

@@ -85,7 +85,7 @@ fn update(path: &Path, edit: impl FnOnce(&mut Counts)) -> Result<(), String> {
     storage::edit(path, |old| {
         let (mut c, damaged) = parse(old.unwrap_or_default());
         if let Some(line) = damaged {
-            return Err(format!("Line {line} of drawer-history.tsv is damaged, so the search ranking stays as it is. Reset all rankings to start over."));
+            return Err(format!("Line {line} of drawer-history.tsv is damaged. Reset all rankings to start over."));
         }
         edit(&mut c);
         Ok(serialize(&mut c))

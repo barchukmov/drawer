@@ -26,6 +26,8 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Button {
     Settings(Page),
+    /// The dictations, to transcribe one again.
+    Dictations,
     Windows(&'static str),
     ShowFile(PathBuf),
     CancelTask(TaskId),
@@ -47,14 +49,6 @@ pub struct Problem {
 impl Problem {
     pub fn new(text: impl Into<String>, button: Button) -> Self {
         Self { text: text.into(), button: Some(button) }
-    }
-
-    pub fn followed_by(self, sentence: &str) -> Self {
-        Self { text: format!("{}. {sentence}", self.text.trim_end_matches('.')), ..self }
-    }
-
-    pub fn context(self, context: impl fmt::Display) -> Self {
-        Self { text: format!("{context}: {}", self.text), ..self }
     }
 }
 

@@ -184,11 +184,11 @@ fn plan(list: &List, function: Function, choice: &Choice, save: &SaveTo, edit: i
     if function == Function::Trim {
         free.retain(|f| edit(&f.path).trim.is_some());
         if free.is_empty() {
-            return Err("No trim set".into());
+            return Err("No trim".into());
         }
     }
     if function == Function::Combine && free.len() < 2 {
-        return Err("Combine needs 2 PDFs".into());
+        return Err("Add another PDF".into());
     }
     let what = |f: &list::File| match function {
         Function::Combine => Ok(Request::Combine(free.iter().map(|f| f.path.clone()).collect())),
@@ -197,8 +197,8 @@ fn plan(list: &List, function: Function, choice: &Choice, save: &SaveTo, edit: i
             let (pages, count) = (choice.pages.trim(), if let Known::Pages(n) = f.known { n } else { usize::MAX });
             match pdf::ranges(pages, count) {
                 Some(_) => Ok(Request::Separate(f.path.clone(), Some(pages.into()))),
-                None if count == usize::MAX => Err("Pages as 1-3, 5".to_string()),
-                None => Err(format!("Pages as 1-3, 5, within 1-{count}")),
+                None if count == usize::MAX => Err("Pages: 1-3, 5".to_string()),
+                None => Err(format!("Pages: 1-{count}")),
             }
         }
         _ => {
@@ -769,7 +769,7 @@ mod tests {
     fn a_trim_is_for_the_trimmed_files() {
         let l = list(&["a.mp4", "b.mp4"]);
         let c = Choice::new(Function::Trim);
-        assert_eq!(plan(&l, Function::Trim, &c, whole).err(), Some("No trim set".into()));
+        assert_eq!(plan(&l, Function::Trim, &c, whole).err(), Some("No trim".into()));
         let edit = |f: &PathBuf| {
             let mut e = Edit::default();
             e.trim = f.ends_with("b.mp4").then_some((1., 2.));
@@ -785,14 +785,14 @@ mod tests {
         let c = Choice::new(Function::Combine);
         let p = plan(&l, Function::Combine, &c, whole).unwrap();
         assert_eq!(p.0[0].0, Request::Combine(vec![r"C:\b.pdf".into(), r"C:\a.pdf".into()]));
-        assert_eq!(plan(&list(&["b.pdf"]), Function::Combine, &c, whole).err(), Some("Combine needs 2 PDFs".into()));
+        assert_eq!(plan(&list(&["b.pdf"]), Function::Combine, &c, whole).err(), Some("Add another PDF".into()));
 
         let p = plan(&l, Function::Split, &c, whole).unwrap();
         assert_eq!(p.0.iter().map(|p| p.0.clone()).collect::<Vec<_>>(), [Request::Separate(r"C:\b.pdf".into(), None), Request::Separate(r"C:\a.pdf".into(), None)]);
         l.files[0].known = Known::Pages(4);
         let ranges = |pages: &str| plan(&l, Function::Split, &Choice { ranges: true, pages: pages.into(), ..c.clone() }, whole);
         assert_eq!(ranges("1-3").unwrap().0[0].0, Request::Separate(r"C:\b.pdf".into(), Some("1-3".into())));
-        assert_eq!(ranges("5").err(), Some("Pages as 1-3, 5, within 1-4".into()));
+        assert_eq!(ranges("5").err(), Some("Pages: 1-4".into()));
         assert!(ranges("").is_err());
     }
 

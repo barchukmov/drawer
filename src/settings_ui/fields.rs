@@ -34,11 +34,6 @@ pub fn text_field(title: &'static str, empty: &'static str, get: Get<String>, se
     )
 }
 
-/// What Drawer does by itself, in a sentence or a few.
-pub fn note(text: &'static str) -> SettingItem {
-    SettingItem::render(move |_, _, cx| div().w_full().text_sm().text_color(cx.theme().muted_foreground).child(text)).keywords([text])
-}
-
 /// Something to read, looked up off this thread.
 pub fn says(title: &'static str, look: fn() -> String) -> SettingItem {
     SettingItem::new(title, SettingField::render(move |_, _, cx| div().max_w_96().text_sm().child(looked(title, look, cx).unwrap_or_default())))
@@ -285,7 +280,7 @@ pub fn program_field(p: &'static Program) -> SettingItem {
                 let target = target.clone();
                 pick_path(false, window, cx, move |path, window, cx| {
                     if !std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case(p.ext)) {
-                        window.push_notification(Notification::error(crate::base::redact::text(&format!("{} is a .{} file.", p.name, p.ext))), cx);
+                        window.push_notification(Notification::error(crate::base::redact::text(&format!("Choose a .{} file.", p.ext))), cx);
                         return;
                     }
                     // set_value doesn't emit Change, so store it ourselves

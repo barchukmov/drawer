@@ -15,7 +15,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -190,10 +189,6 @@ impl Converter {
             State::Running(Some(p)) => div().text_color(primary).child(format!("{p}%")),
             State::Done(_) => div().text_color(theme.success).child("Done"),
         };
-        let state = state.id(("state", ix)).when(skipped, |d| {
-            let why: SharedString = self.function.why_not(&f.path).into();
-            d.tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
-        });
         let made = if let State::Done(made) = &f.state { Some(made.clone()) } else { None };
         let reveal = made.clone().map(|made| {
             Button::new(("reveal", ix)).xsmall().ghost().icon(icon("folder")).tooltip("Show in folder").on_click(cx.listener(move |this, _, _, cx| {
@@ -306,7 +301,7 @@ impl Converter {
                     .border_color(border)
                     .text_sm()
                     .text_color(muted)
-                    .child("Drop files or folders anywhere here"),
+                    .child("Drop files"),
             )
     }
 
@@ -354,11 +349,7 @@ impl Converter {
             Control::Rate => row.child(self.number(Typed::Rate, 84., "kbit/s", cx)),
             Control::Bytes => row.child(self.number(Typed::Mb, 84., "MB", cx)),
         };
-        let note = match (choice.control, self.function.format().and_then(Format::levels)) {
-            (Control::Level, Some((range, _))) => Some(format!("{}-{}, {} = larger file", range.start(), range.end(), if image { "higher" } else { "lower" })),
-            _ => comes_to,
-        };
-        Some(setting("Rate control", row, note, cx))
+        Some(setting("Rate control", row, comes_to, cx))
     }
 
     fn resolution_row(&self, format: Format, choice: &Choice, crop: Option<[f32; 4]>, cx: &mut Context<Self>) -> Div {
@@ -370,7 +361,7 @@ impl Converter {
             Some(s) => resolutions(format, s, crop).into_iter().map(|p| (p.label().into(), !custom && Some(p.size) == out, p.is)).collect(),
             None => {
                 let short = |n: u32| (SharedString::from(format!("{n} px, shorter side")), choice.resolution == Resolution::Short(n), Resolution::Short(n));
-                let source = if format == Format::Gif { "Source, max 640 px wide" } else { "Source" };
+                let source = if format == Format::Gif { "max 640 px wide" } else { "Source" };
                 std::iter::once((source.into(), choice.resolution == Resolution::Source, Resolution::Source)).chain([2160, 1440, 1080, 720].map(short)).collect()
             }
         };
@@ -382,7 +373,7 @@ impl Converter {
             return setting("Resolution", how, None, cx);
         }
         let boxes = beside(how).child(self.number(Typed::Width, 50., "", cx)).child(div().text_sm().text_color(cx.theme().muted_foreground).child("×")).child(self.number(Typed::Height, 50., "", cx));
-        setting("Resolution", boxes, out.map(|o| format!("= {}", pixels(o))), cx)
+        setting("Resolution", boxes, out.map(pixels), cx)
     }
 
     fn fps_row(&self, choice: &Choice, cx: &mut Context<Self>) -> Div {
@@ -466,7 +457,7 @@ impl Converter {
         let rows = self.preset_row(choice, cx).into_iter().chain([self.function_row(cx)]).collect::<Vec<_>>();
         let own = self.own_rows(choice, cx);
         let muted = cx.theme().muted_foreground;
-        let facts = self.function.format().map(|f| div().pl(px(LABEL + 12.)).pt_1().text_xs().text_color(muted).child(facts(f)));
+        let facts = self.function.format().map(|f| div().pl(px(LABEL + 12.)).pt_1().text_xs().text_color(muted).child(facts(f, self.list.selected().filter(|x| self.function.takes(&x.path)).and_then(File::info), choice.level.parse().ok())));
         v_flex()
             .size_full()
             .child(
@@ -513,7 +504,7 @@ impl Converter {
             Err(why) => (0, Some(why)),
         };
         let save = &self.memory.save;
-        let mut entries = vec![(SharedString::from("Same folder as each file"), SaveTo::Beside), ("Downloads".into(), SaveTo::Downloads)];
+        let mut entries = vec![(SharedString::from("Same folder"), SaveTo::Beside), ("Downloads".into(), SaveTo::Downloads)];
         if let SaveTo::Folder(f) = save {
             entries.push((f.display().to_string().into(), save.clone()));
         }

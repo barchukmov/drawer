@@ -86,7 +86,7 @@ pub fn next(hwnd: HWND) {
     let Some(turn) = QUEUE.with_borrow_mut(VecDeque::pop_front) else { return };
     if turn.until.is_some_and(|until| Instant::now() > until) {
         log!("{}: its turn came too late", turn.what);
-        show::notify("Not done\nDrawer was busy for too long. Try again", Kind::Hint);
+        show::notify("Not done. Try again", Kind::Hint);
         return wake(hwnd);
     }
     run(hwnd, turn);

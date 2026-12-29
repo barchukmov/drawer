@@ -142,10 +142,10 @@ fn set_shortcut(item: &ItemRef, h: Hotkey, window: &mut Window, cx: &mut App) ->
         return false;
     }
     let items = items_of(registry::shared(), cfg(cx), item);
-    let (title, handle) = (settings::titles(std::slice::from_ref(item)), window.window_handle());
+    let handle = window.window_handle();
     super::commit(cx, move |s| bind(s, h, items.clone()), move |taken, cx| {
         if !taken.is_empty() {
-            let msg = format!("{} was the shortcut for {}; now it's for {title}.", settings::describe(h), settings::titles(&taken));
+            let msg = format!("{} removed from {}", settings::describe(h), settings::titles(&taken));
             let _ = handle.update(cx, |_, window, cx| window.push_notification(Notification::warning(crate::base::redact::text(&msg)), cx));
         }
     })
@@ -238,8 +238,7 @@ fn hotkey_box(item: &ItemRef, current: Option<Hotkey>, cx: &App) -> impl IntoEle
 }
 
 /// Says why a row has no shortcut box, or what's wrong with its shortcut.
-const MISSING: &str = "Not found. The shortcut will work again if it comes back.";
-const BY_TEXT: &str = "Appears when you paste a matching link";
+const MISSING: &str = "Not found";
 
 /// What the keys of one of the History's commands do on its other kind of
 /// entry, if the user gave them something else there. Neither loses them.
@@ -252,7 +251,7 @@ fn clash(commands: &Registry, s: &Settings, item: &ItemRef) -> Option<String> {
             Place::Anywhere | Place::Search => return None,
         };
         let does = commands.find(&other.item.id).map_or(other.item.title, |c| c.meta.title.clone());
-        (own.item.id == item.id).then(|| format!("{} does something else on {on}: \"{does}\".", settings::describe(own.hotkey)))
+        (own.item.id == item.id).then(|| format!("{} on {on}: {does}", settings::describe(own.hotkey)))
     })
 }
 
@@ -287,7 +286,7 @@ impl Row {
 
     /// By its title now: the file has the one from when it was bound.
     fn command(c: &Command) -> Row {
-        let keywords = [&c.meta.subtitle, &c.meta.keywords].into_iter().filter(|k| !k.is_empty()).cloned().collect();
+        let keywords = [&c.meta.keywords].into_iter().filter(|k| !k.is_empty()).cloned().collect();
         Row { item: c.item(), keywords, missing: false, takes_key: !matches!(c.does, Does::Text { .. }), only_on: None }
     }
 
@@ -298,7 +297,7 @@ impl Row {
 
 fn hotkey_row(row: Row) -> SettingItem {
     let title = row.title();
-    let Row { item, keywords: more, missing, takes_key, .. } = row;
+    let Row { item, keywords: more, missing, .. } = row;
     let place = Place::of(&item.source);
     let mut keywords = vec![title.clone(), place_name(place).into()];
     keywords.extend(more);
@@ -330,9 +329,6 @@ fn hotkey_row(row: Row) -> SettingItem {
             });
         });
         let remove = tool("hotkey-rm", "x", "Remove the shortcut").on_click(move |_, _, cx| remove_shortcut(&gone, cx));
-        if !takes_key {
-            return h_flex().w_full().gap_1().items_center().child(title).child(div().text_sm().text_color(cx.theme().muted_foreground).child(BY_TEXT)).into_any_element();
-        }
         // Without a shortcut the buttons keep their space, so the boxes line up.
         let button = |b: Button| div().flex_shrink_0().when(current.is_none(), |d| d.invisible()).child(b);
         h_flex()
@@ -613,10 +609,10 @@ mod tests {
         s.bind(key('G'), r.find("dictation:again").unwrap().item()).unwrap();
         s.bind(key('E'), item("dictation", "dictation:gone")).unwrap();
         let want = [
-            ("clipboard:copy-cleaned", "Ctrl+E does something else on dictations: \"DICTATION:GONE\"."),
-            ("clipboard:save", "Ctrl+G does something else on dictations: \"Transcribe again\"."),
-            ("dictation:again", "Ctrl+G does something else on copied items: \"Add to saved items\"."),
-            ("dictation:gone", "Ctrl+E does something else on copied items: \"Copy cleaned-up text\"."),
+            ("clipboard:copy-cleaned", "Ctrl+E on dictations: DICTATION:GONE"),
+            ("clipboard:save", "Ctrl+G on dictations: Transcribe again"),
+            ("dictation:again", "Ctrl+G on copied items: Add to saved items"),
+            ("dictation:gone", "Ctrl+E on copied items: Copy cleaned-up text"),
         ];
         assert_eq!(told(&s), want.map(|(a, b)| (a.to_string(), b.to_string())));
         // Changed on one side, it's over.

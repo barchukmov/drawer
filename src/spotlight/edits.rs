@@ -219,9 +219,9 @@ fn bind_now(item: &Item, hotkey: Option<Hotkey>) -> Result<Bound, NotBound> {
     };
     let (_, taken, told): (_, Vec<ItemRef>, SendResult) = crate::settings::edit_confirmed(|_| false, change).map_err(NotBound::Failed)?;
     let notice = match hotkey {
-        Some(h) if !taken.is_empty() => format!("{} now opens {} (it was for {}).", describe(h), item.title, crate::settings::titles(&taken)),
-        Some(h) => format!("{} now opens {}.", describe(h), item.title),
-        None => format!("{} has no shortcut now.", item.title),
+        Some(h) if !taken.is_empty() => format!("{} set, removed from {}", describe(h), crate::settings::titles(&taken)),
+        Some(h) => format!("{} set", describe(h)),
+        None => "Shortcut removed".into(),
     };
     Ok(Bound { notice, warning: told.or_warn(NOT_APPLIED), bindings: super::read_shortcuts() })
 }

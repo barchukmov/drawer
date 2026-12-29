@@ -809,7 +809,7 @@ fn a_collection_that_cannot_be_opened_says_so_each_time() {
     fs::write(list(&t.0), "{\"text\": \"secret").unwrap();
     let (w, opened) = Worker::start(t.0.clone(), Notes, || panic!()).unwrap();
     let why = opened.wait().whole().unwrap_err().about(&Notes::NAMES);
-    assert_eq!(why, "Could not read the notes: line 1 is damaged. The files were left as they are.");
+    assert_eq!(why, "Could not read the notes: line 1 is damaged.");
     fs::remove_file(list(&t.0)).unwrap(); // it's not begun again, either
     let refused = w.change(|c| add_full(c, "a", None)).wait().whole().unwrap_err();
     assert_eq!(refused.about(&Notes::NAMES), why);

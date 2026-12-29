@@ -29,7 +29,6 @@ const KIND: &str = "text command";
 struct Pattern {
     id: &'static str,
     title: &'static str,
-    subtitle: &'static str,
     /// A Lucide icon bundled in `icons.rs`.
     icon: &'static str,
     /// Whether the text, all of it, is of this form: gives it back tidied, in
@@ -44,7 +43,6 @@ const BUILT_IN: &[Pattern] = &[
     Pattern {
         id: "youtube-video", // from when it was for YouTube only
         title: "Download video",
-        subtitle: "Best quality, with yt-dlp",
         icon: "download",
         read: crate::download::link,
         run: crate::download::best_video,
@@ -52,7 +50,6 @@ const BUILT_IN: &[Pattern] = &[
     Pattern {
         id: "download-audio",
         title: "Download audio",
-        subtitle: "Best quality, with yt-dlp",
         icon: "file-music",
         read: crate::download::link,
         run: crate::download::best_audio,
@@ -65,7 +62,6 @@ pub fn register(to: &Registry) {
         let meta = Meta {
             id: format!("{PREFIX}{}", p.id),
             title: p.title.into(),
-            subtitle: p.subtitle.into(),
             keywords: String::new(),
             icon: p.icon.into(),
             default_key: None,
@@ -132,7 +128,7 @@ mod tests {
         crate::log::init();
         let r = Registry::default();
         let title = format!("Hidden title {}", std::process::id());
-        let meta = Meta { id: "pattern:late".into(), title: title.clone(), subtitle: String::new(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Anywhere };
+        let meta = Meta { id: "pattern:late".into(), title: title.clone(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Anywhere };
         let run = |text: &str, _: &Task| if text == "hidden good" { Ok(Finished { text: text.into(), button: None }) } else { Err(text.into()) };
         let does = Does::Text { read: Arc::new(|t| Some(t.into())), run: Arc::new(run) };
         r.register(Command { meta: Arc::new(meta), late: true, does }).unwrap();

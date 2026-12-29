@@ -115,7 +115,6 @@ pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: COPY,
         title: "Copy",
-        subtitle: "The cleaned-up text, or the original if there's none",
         keywords: "use again",
         icon: "copy",
         key: key(0, VK_RETURN),
@@ -125,7 +124,6 @@ pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: COPY_RAW,
         title: "Copy the original text",
-        subtitle: "As it was heard, before it was cleaned up",
         keywords: "raw uncorrected",
         icon: "file-text",
         key: key(MOD_SHIFT, VK_RETURN),
@@ -135,7 +133,6 @@ pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: PLAY,
         title: "Play the recording",
-        subtitle: "Or stop it",
         keywords: "listen hear sound audio stop",
         icon: "play",
         key: key(MOD_CONTROL, VK_SPACE),
@@ -145,7 +142,6 @@ pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: AGAIN,
         title: "Transcribe again",
-        subtitle: "From the recording",
         keywords: "retry redo repeat",
         icon: "refresh-cw",
         key: key(MOD_CONTROL, VK_R),
@@ -155,7 +151,6 @@ pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: KEEP,
         title: "Pin",
-        subtitle: "Never cleared, however many come after it",
         keywords: "keep unkeep unpin favorite save hold",
         icon: "pin",
         key: key(MOD_CONTROL, VK_P),
@@ -168,7 +163,6 @@ pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: REMOVE,
         title: "Delete",
-        subtitle: "The text and its recording",
         keywords: "remove forget",
         icon: "x",
         key: key(0, VK_DELETE),
@@ -220,7 +214,7 @@ fn section(row: &HistoryRow, s: &Section, offers: &[Offer], copied: Option<&str>
     let done = copied == Some(command);
     let button = offers.iter().find(|o| o.meta.id == command).map(|offer| {
         let name = offer.label();
-        let tip = SharedString::from(keys::hint(command).map_or(name.to_string(), |keys| format!("{name} ({keys} closes too)")));
+        let tip = SharedString::from(keys::hint(command).map_or(name.to_string(), |keys| format!("{name} ({keys})")));
         let (offer, row) = (offer.clone(), row.clone());
         div()
             .id(s.label)

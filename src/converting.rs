@@ -5,7 +5,6 @@
 use crate::base::messages::{to_tray, to_window, Batch, BatchNews, Conversion, Converting, ToTray, ToWindow};
 use crate::convert::{self, Job};
 use crate::pdf::{self, Split};
-use crate::core::content::size_text;
 use crate::tasks::{self, Finished, Task};
 use crate::base::notices::{Button, Problem};
 use crate::media;
@@ -166,7 +165,7 @@ fn run(r: &Request, folder: Option<&Path>, place: Option<&Place>, task: &Task, n
         Request::Files(jobs) => return files(jobs, folder, place, task, news),
         Request::Combine(files) => {
             let mut progress = pdf_progress(task, news, "Combining", format!("{} PDFs", files.len()));
-            ("Could not combine them".to_string(), pdf::combine(files, folder, &mut progress).map(|made| (format!("{} PDFs combined", files.len()), made)))
+            ("Could not combine the PDFs".to_string(), pdf::combine(files, folder, &mut progress).map(|made| (format!("{} PDFs combined", files.len()), made)))
         }
         Request::Separate(file, pages) => {
             let mut progress = pdf_progress(task, news, "Splitting", name(file));
@@ -186,13 +185,12 @@ fn run(r: &Request, folder: Option<&Path>, place: Option<&Place>, task: &Task, n
             if !task.canceled() {
                 news.failed(0, &e);
             }
-            Err(format!("{title}\n{e}").into())
+            Err(title.into())
         }
     }
 }
 
 /// After "Canceled", if some of the files were done by then.
-const KEPT: &str = "The files converted before that are kept";
 
 /// Batches of the window go one after another, as they were started: ffmpeg
 /// takes the whole PC.
@@ -231,14 +229,14 @@ fn files(jobs: &[Job], folder: Option<&Path>, place: Option<&Place>, task: &Task
         std::thread::sleep(Duration::from_millis(50));
     }
     let ffmpeg = programs::FFMPEG.locate().inspect_err(|e| news.failed(0, &e.text))?;
-    each_file(jobs, folder, task, news, &|job, say| {
+    each_file(jobs, task, news, &|job, say| {
         let info = media::probe(&job.file, &canceled)?;
         Ok(convert::convert(&ffmpeg, &info, job, folder, &canceled, &|_| {}, say)?)
     })
 }
 
 /// `convert` does one, and says how far it is.
-fn each_file(jobs: &[Job], folder: Option<&Path>, task: &Task, news: &News, convert: &dyn Fn(&Job, &mut dyn FnMut(u32)) -> Result<PathBuf, Problem>) -> Result<Finished, Problem> {
+fn each_file(jobs: &[Job], task: &Task, news: &News, convert: &dyn Fn(&Job, &mut dyn FnMut(u32)) -> Result<PathBuf, Problem>) -> Result<Finished, Problem> {
     let (mut made, mut failed) = (Vec::new(), Vec::new());
     for (i, job) in jobs.iter().enumerate() {
         let what = if jobs.len() > 1 { format!("Converting {} of {}", i + 1, jobs.len()) } else { "Converting".into() };
@@ -249,7 +247,6 @@ fn each_file(jobs: &[Job], folder: Option<&Path>, task: &Task, news: &News, conv
         say(0);
         let done = convert(job, &mut |p| say(p));
         if let Ok(file) = &done {
-            task.cancel_hint(KEPT);
             news.say(Converting::Made { file: i, path: file.clone() });
         }
         // Too late for the last file: then it's all done.
@@ -262,26 +259,18 @@ fn each_file(jobs: &[Job], folder: Option<&Path>, task: &Task, news: &News, conv
                 // Not why: that can name the user's files.
                 crate::log!("converting: file {} of {} failed", i + 1, jobs.len());
                 news.failed(i, &e.text);
-                failed.push(Problem { text: format!("{}: {}", name(&job.file), e.text.replace('\n', ". ")), ..e });
+                failed.push(e);
             }
         }
     }
     let Some(last) = made.last().cloned() else {
-        let title = if failed.len() == 1 { "Could not convert it".into() } else { format!("Could not convert any of the {} files", failed.len()) };
-        let first = failed.remove(0);
-        return Err(Problem { text: format!("{title}\n{}", first.text), ..first });
+        let title = if failed.len() == 1 { format!("Could not convert\n{}", name(&jobs[0].file)) } else { format!("Could not convert {} files", failed.len()) };
+        return Err(Problem { text: title, ..failed.remove(0) });
     };
     let text = match (made.len(), failed.first()) {
-        (n, Some(first)) => format!("{n} converted, {} not\n{first}", failed.len()),
-        (1, None) => {
-            let size = |f: &Path| std::fs::metadata(f).map(|m| size_text(m.len())).unwrap_or_default();
-            format!("Converted, {} (was {})\n{}", size(&last), size(&jobs[0].file), name(&last))
-        }
-        (n, None) => match folder {
-            // A drive has no name of its own.
-            Some(dir) => format!("{n} files converted\nThey're in {}", dir.file_name().map_or(dir.to_string_lossy(), |n| n.to_string_lossy())),
-            None => format!("{n} files converted\nEach is next to its original"),
-        },
+        (n, Some(_)) => format!("{n} converted, {} failed", failed.len()),
+        (1, None) => format!("Converted\n{}", name(&last)),
+        (n, None) => format!("{n} files converted"),
     };
     Ok(Finished { text, button: Some(Button::ShowFile(last)) })
 }
@@ -402,7 +391,7 @@ mod tests {
         ];
         let end = run(&crossed(&Request::Files(jobs)).unwrap(), None, None, &Task::alone(), &nobody()).unwrap();
         println!("{}", end.text);
-        assert!(end.text.starts_with("4 converted, 1 not\ngone.mp4: "), "{}", end.text);
+        assert_eq!(end.text, "4 converted, 1 failed");
         let is = |name: &str| media::probe(&dir.join(name), &|| false).unwrap();
         let size = |i: &media::Info| i.video.as_ref().map(|v| (v.width, v.height));
         let small = is("קליפ 1 2.mp4");
@@ -427,7 +416,7 @@ mod tests {
         assert_eq!(pdf::pages(&whole), Ok(3));
         println!("{} | {}", ask(Request::Separate(whole.clone(), None)).unwrap().text, ask(Request::Separate(whole.clone(), Some("1-2".into()))).unwrap().text);
         assert_eq!(std::fs::read_dir(dir.join("b combined pages")).unwrap().count(), 3);
-        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not split b combined.pdf\nIt has no such pages".into());
+        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not split b combined.pdf".into());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -484,7 +473,7 @@ mod tests {
         let (id, ended) = as_task("batch", move |task, _| {
             let video = media::Video { width: 64, height: 64, fps: 30., codec: "H.264".into(), id: "h264".into(), hdr: false, deep: false, alpha: false, rgb: false };
             let info = Info { length: 4., video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false, rates: Default::default() };
-            each_file(&jobs, None, task, &nobody(), &|one, say| Ok(convert::convert(&ffmpeg, &info, one, None, &|| task.canceled(), &|c| job.take(c), say)?))
+            each_file(&jobs, task, &nobody(), &|one, say| Ok(convert::convert(&ffmpeg, &info, one, None, &|| task.canceled(), &|c| job.take(c), say)?))
         });
         assert!(until(|| tool.hangs()));
         assert!(dir.names().iter().any(|n| n.ends_with(".part")));
@@ -502,7 +491,7 @@ mod tests {
         let job = |n: &str| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::Level(18), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
         for (name, jobs, end) in [("late one", vec![job("a.mkv")], Ok("a.mp4")), ("late two", vec![job("b.mkv"), job("c.mkv")], Err("Canceled"))] {
             let (_, ended) = as_task(name, move |task, cancel| {
-                each_file(&jobs, None, task, &nobody(), &|job, _| {
+                each_file(&jobs, task, &nobody(), &|job, _| {
                     let made = job.file.with_extension("mp4");
                     std::fs::write(&made, "made").unwrap();
                     cancel();
@@ -523,7 +512,7 @@ mod tests {
         tool.hang_at(1);
         let ffprobe = tool.exe();
         let (id, ended) = as_task("probe", move |task, _| {
-            each_file(&[job], None, task, &nobody(), &|job, _| {
+            each_file(&[job], task, &nobody(), &|job, _| {
                 media::probe_with(&ffprobe, &job.file, LIMIT * 2, &|| task.canceled(), &|_| {})?;
                 panic!("converted")
             })

@@ -3,7 +3,7 @@
 //! bar's edits (`spotlight::edits`), never on this thread: the page shows the
 //! lists as they were read last.
 
-use super::fields::{button_row, note, number_between, number_field, pick_path, program_field};
+use super::fields::{button_row, number_between, number_field, pick_path, program_field};
 use super::rows::{row, titled, tool};
 use super::{picker, reveal};
 use crate::core::refs::ItemRef;
@@ -298,7 +298,7 @@ fn icon_button(n: &Nick, cx: &App) -> impl IntoElement {
                 if is_icon_file(&path) {
                     set(&nick, Some(path), w, cx);
                 } else {
-                    w.push_notification(Notification::error("An icon comes from an .exe, .lnk, .ico, .png or .jpg file."), cx);
+                    w.push_notification(Notification::error("Choose an .exe, .lnk, .ico, .png or .jpg file."), cx);
                 }
             });
         }))
@@ -492,11 +492,6 @@ pub fn page(cx: &App) -> SettingPage {
     SettingPage::new("Search").icon(icon("search")).group(problem).groups(lists.map(|g| if unknown { SettingGroup::new() } else { g })).groups([
         SettingGroup::new()
             .title("Ranking")
-            .item(note(
-                "Points decide the order. How well the name matches: 0 to 100. Opened before: 3 each time, up to 15, and with the same search \
-                 12 each time, up to 36. An app that matches well: up to 35. In a folder ranked higher: +25, ranked lower: −60. \
-                 An item ranked lower: −80. A full alias comes before everything, then pinned items that match.",
-            ))
             .item(ranks)
             .item(number_between("Results to show", 10., 200., |s| s.search_results as u64, |s, v| s.search_results = v as u32)),
         SettingGroup::new()

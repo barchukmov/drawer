@@ -7,7 +7,7 @@ use crate::base::notices::{Button, Problem, TaskId};
 use crate::base::redact;
 use crate::log;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -21,7 +21,7 @@ pub struct Finished {
 pub enum News {
     /// Only a new request (including a duplicate) can reclaim the toast.
     Progress { snapshot: Snapshot, reveal: bool },
-    Canceled(Option<&'static str>),
+    Canceled,
     End(Result<Finished, Problem>),
 }
 
@@ -31,7 +31,6 @@ pub enum News {
 #[derive(Default)]
 struct Stop {
     asked: AtomicBool,
-    hint: OnceLock<&'static str>,
 }
 
 /// The tray and toast only need the ID and the last display line(s). A snapshot
@@ -108,7 +107,7 @@ impl Registry {
             return (ended.id, None);
         }
         // Of an earlier one: this one goes on.
-        self.pending.retain(|w| w.key != key || !matches!(w.news, News::Canceled(_)));
+        self.pending.retain(|w| w.key != key || !matches!(w.news, News::Canceled));
         let (snapshot, worker) = if let Some(r) = self.active.iter().find(|r| r.key == key && !r.canceled()) {
             (r.latest.clone(), None)
         } else {
@@ -171,7 +170,7 @@ impl Registry {
             return; // a restarted task keeps its toast while the old worker exits
         }
         // Canceled too late, it's done, and what it made is there.
-        let news = if r.canceled() && result.is_err() { News::Canceled(r.stop.hint.get().copied()) } else { News::End(result) };
+        let news = if r.canceled() && result.is_err() { News::Canceled } else { News::End(result) };
         self.pending.push(Waiting { key: r.key, id, news });
     }
 }
@@ -195,11 +194,6 @@ impl Task {
     #[cfg(test)]
     pub fn alone() -> Task {
         Task { id: TaskId(u64::MAX - 1), tray: 0, stop: Arc::default() }
-    }
-
-    /// Optional detail below "Canceled", once the worker has stopped.
-    pub fn cancel_hint(&self, hint: &'static str) {
-        let _ = self.stop.hint.set(hint);
     }
 
     pub fn canceled(&self) -> bool {
@@ -338,7 +332,7 @@ mod tests {
         assert_eq!(tasks.snapshots(), [menu[0].clone()]);
         assert!(!tasks.step(Snapshot::new(b, "90%")));
         tasks.finish(b, Err("Stopped".into()));
-        assert!(matches!(tasks.pending.pop().map(|w| w.news), Some(News::Canceled(None))));
+        assert!(matches!(tasks.pending.pop().map(|w| w.news), Some(News::Canceled)));
         let (c, _) = tasks.enter("list b".into(), "C");
         assert_ne!(b, c);
         assert!(!tasks.cancel(menu[1].id()));
@@ -352,12 +346,11 @@ mod tests {
     }
 
     #[test]
-    fn cancel_hint_belongs_to_one_worker_and_never_replaces_a_restart() {
+    fn canceled_never_replaces_a_restart() {
         let mut tasks = Registry::new();
         for restart in [false, true] {
             let (id, stop) = tasks.enter("download".into(), "Downloading");
-            let task = Task { id, tray: 0, stop: stop.unwrap() };
-            task.cancel_hint("Kept");
+            assert!(stop.is_some());
             tasks.cancel(id);
             if restart {
                 tasks.enter("download".into(), "Restarted");
@@ -366,7 +359,7 @@ mod tests {
             if restart {
                 assert!(matches!(&waiting(&tasks)[..], [News::Progress { reveal: true, .. }]));
             } else {
-                assert!(matches!(tasks.pending.pop().map(|w| w.news), Some(News::Canceled(Some("Kept")))));
+                assert!(matches!(tasks.pending.pop().map(|w| w.news), Some(News::Canceled)));
             }
         }
     }
@@ -434,7 +427,7 @@ mod tests {
         tasks.finish(other, Err("Stopped".into()));
         let (new, worker) = tasks.enter("again".into(), "Converting");
         assert!(worker.is_some());
-        assert!(matches!(&tasks.take()[..], [News::Progress { snapshot, .. }, News::Canceled(None)] if snapshot.id == new));
+        assert!(matches!(&tasks.take()[..], [News::Progress { snapshot, .. }, News::Canceled] if snapshot.id == new));
     }
 
     #[test]

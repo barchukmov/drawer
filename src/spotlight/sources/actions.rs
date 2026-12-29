@@ -38,7 +38,7 @@ pub struct Actions<'a>(pub &'a Registry);
 
 fn item(c: &Command) -> Item {
     let m = &c.meta;
-    let mut it = Item::new(actions::SOURCE, m.id.clone(), m.title.clone(), m.subtitle.clone(), 0, Arc::new(()));
+    let mut it = Item::new(actions::SOURCE, m.id.clone(), m.title.clone(), String::new(), 0, Arc::new(()));
     it.icon = Some(Icon::Own(m.icon.clone()));
     it
 }
@@ -136,7 +136,7 @@ pub mod tests {
     pub fn commands() -> Registry {
         let r = Registry::default();
         actions::tests::register(&r);
-        let open = Meta { id: OPEN.into(), title: "Open".into(), subtitle: String::new(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search };
+        let open = Meta { id: OPEN.into(), title: "Open".into(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search };
         r.register(Command { meta: Arc::new(open), late: false, does: Does::Offered }).unwrap();
         r
     }

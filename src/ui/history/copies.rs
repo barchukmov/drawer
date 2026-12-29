@@ -59,7 +59,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: COPY,
         title: "Copy",
-        subtitle: "The copy as it was, back on the clipboard",
         keywords: "again use",
         icon: "copy",
         key: key(0, VK_RETURN),
@@ -69,7 +68,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: COPY_PLAIN,
         title: "Copy as plain text",
-        subtitle: "Without formatting; files as their paths, an image's text",
         keywords: "unformatted paths ocr",
         icon: "file-text",
         key: key(MOD_SHIFT, VK_RETURN),
@@ -79,7 +77,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: "clipboard:read-image",
         title: "Copy text from image",
-        subtitle: "Reads the text in it",
         keywords: "ocr scan",
         icon: "scan-text",
         key: key(MOD_CONTROL, VK_T),
@@ -89,7 +86,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: OPEN,
         title: "Open link or folder",
-        subtitle: "In the browser, or where the files are",
         keywords: "browser explorer reveal show",
         icon: "external-link",
         key: key(MOD_CONTROL, VK_RETURN),
@@ -103,7 +99,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: SAVE,
         title: "Add to saved items",
-        subtitle: "Under a name, to find it in search",
         keywords: "save keep snippet bookmark name",
         icon: "bookmark",
         key: key(MOD_CONTROL, VK_S),
@@ -113,7 +108,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: PIN,
         title: "Pin",
-        subtitle: "Never cleared, however many come after it",
         keywords: "keep unkeep unpin favorite hold",
         icon: "pin",
         key: key(MOD_CONTROL, VK_P),
@@ -126,7 +120,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: REMOVE,
         title: "Delete",
-        subtitle: "From history",
         keywords: "remove forget",
         icon: "x",
         key: key(0, VK_DELETE),
@@ -136,7 +129,6 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: NEXT_TYPE,
         title: "Next type",
-        subtitle: "All, text, links, files, images, dictations, screen text, pinned",
         keywords: "filter kind tab",
         icon: "chevron-right",
         key: key(0, VK_TAB),

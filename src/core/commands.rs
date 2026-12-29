@@ -39,7 +39,6 @@ pub struct Meta {
     /// changes.
     pub id: String,
     pub title: String,
-    pub subtitle: String,
     /// More words it's found by, space-separated.
     pub keywords: String,
     /// A Lucide icon bundled in `icons.rs`. Whoever draws it has another for
@@ -209,7 +208,7 @@ mod tests {
 
     #[test]
     fn only_what_is_offered_can_be_done() {
-        let meta = |id: &str, title: &str| Arc::new(Meta { id: id.into(), title: title.into(), subtitle: String::new(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search });
+        let meta = |id: &str, title: &str| Arc::new(Meta { id: id.into(), title: title.into(), keywords: String::new(), icon: String::new(), default_key: None, place: Place::Search });
         let (pin, reveal) = (meta("search:pin", "Pin"), meta("search:reveal", "Show in folder"));
         let now = [Offer { meta: pin.clone(), label: Some("Unpin".into()), act: Act::Work(Arc::new(|| Ok(After::Changed))) }];
         let found = offered(&now, &pin).unwrap();

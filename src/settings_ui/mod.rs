@@ -240,7 +240,7 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
         cx.set_global(match read {
             Ok(s) => Current::new(s, None),
-            Err(e) => Current::new(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing default settings. Clipboard history may be on or off."))),
+            Err(e) => Current::new(Settings { clip_history: false, ..Settings::default() }, Some(e)),
         });
         let keys = shortcuts::init(window.window_handle().window_id(), cx);
         search::init(cx);
@@ -413,7 +413,7 @@ mod tests {
                 cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(Page::Refinement), cx)));
                 wait(1500).await;
                 shot("tool.png");
-                for (page, name) in [(Page::History, "texts.png"), (Page::Drawer, "drawer.png"), (Page::Dictation, "dictation.png"), (Page::Language, "language.png"), (Page::Ocr, "ocr.png"), (Page::OpenHere, "open-here.png"), (Page::Zip, "zip.png"), (Page::Downloads, "downloads.png")] {
+                for (page, name) in [(Page::Shortcuts, "shortcuts.png"), (Page::History, "texts.png"), (Page::Drawer, "drawer.png"), (Page::Dictation, "dictation.png"), (Page::Language, "language.png"), (Page::Ocr, "ocr.png"), (Page::OpenHere, "open-here.png"), (Page::Zip, "zip.png"), (Page::Downloads, "downloads.png")] {
                     cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(page), cx)));
                     wait(1500).await;
                     shot(name);

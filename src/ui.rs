@@ -4,7 +4,6 @@ pub(crate) mod history;
 pub(crate) mod list;
 pub(crate) mod searching;
 
-use crate::settings;
 use std::cell::Cell;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -222,14 +221,10 @@ pub fn add_tray(hwnd: HWND) {
         ICON.set(make_icon(size, NAVY));
         BUSY_ICON.set(make_icon(size, ORANGE));
     }
-    let s = settings::get();
     let busy = BUSY_TEXT.with_borrow(|b| b.clone());
     let tip = match &busy {
         Some(t) => format!("Drawer — {t}"),
-        None => match crate::bindings::of(&s.bindings, crate::actions::LAYOUT_SWAP) {
-            Some(b) => format!("Drawer — {} fixes text typed in the wrong language", settings::describe(b.hotkey)),
-            None => "Drawer".into(),
-        },
+        None => "Drawer".into(),
     };
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -283,8 +278,7 @@ pub fn show_task_news() -> bool {
         any |= !matches!(item, News::Progress { reveal: false, .. });
         match item {
             News::Progress { snapshot, reveal } => crate::toast::task(&snapshot, reveal),
-            News::Canceled(Some(hint)) => notify(format!("Canceled\n{hint}"), Kind::Hint),
-            News::Canceled(None) => notify("Canceled", Kind::Hint),
+            News::Canceled => notify("Canceled", Kind::Hint),
             News::End(Ok(f)) => crate::toast::done(&f.text, f.button),
             News::End(Err(e)) => notify(e, Kind::Error),
         }
@@ -401,8 +395,8 @@ fn show_menu(hwnd: HWND) {
         None => {}
         Some(Pick::Settings) => open_settings(),
         Some(Pick::Restart) => {
-            if let Err(e) = crate::update::restart(hwnd) {
-                notify(format!("Couldn't restart Drawer: {e}"), Kind::Error);
+            if crate::update::restart(hwnd).is_err() {
+                notify("Could not restart Drawer", Kind::Error);
             }
         }
         Some(Pick::Quit) => unsafe {
@@ -474,6 +468,7 @@ impl Button {
     pub fn label(&self) -> &'static str {
         match self {
             Button::ShowFile(_) => "Show in folder",
+            Button::Dictations => "Show dictations",
             Button::CancelTask(_) => "Cancel",
             Button::Settings(_) | Button::Windows(_) => "Open settings",
             Button::CopyHeld(_) => "Copy",
@@ -485,6 +480,11 @@ pub fn activate(button: Button) {
     match button {
         Button::CancelTask(id) => tasks::cancel(id),
         Button::Settings(page) => show_settings(Some(page)),
+        Button::Dictations => {
+            if let Err(e) = crate::spotlight::toggle_mode(crate::spotlight::control::Mode::Dictations) {
+                notify(e, Kind::Error);
+            }
+        }
         Button::ShowFile(path) => crate::jobs::launch(MAIN_WND.get(), "show in folder".into(), move || Ok(crate::platform::shell::reveal(&path))),
         Button::Windows(address) => crate::jobs::launch(MAIN_WND.get(), "Windows Settings".into(), move || Ok(crate::platform::shell::open(address))),
         Button::CopyHeld(id) => crate::tray::requests::copy_held(MAIN_WND.get(), id),

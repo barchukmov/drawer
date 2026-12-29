@@ -100,7 +100,6 @@ pub struct Kept {
     pub title: &'static str,
     /// `title` in a word or two, for the bottom line.
     pub short: &'static str,
-    pub subtitle: &'static str,
     pub keywords: &'static str,
     pub icon: &'static str,
     pub key: Option<Hotkey>,

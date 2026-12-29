@@ -65,12 +65,12 @@ fn ago(minutes: u64) -> String {
 /// click, as it may have to wait). Returns what it's from.
 pub fn copy(hwnd: HWND, id: HeldId, since: Baseline) -> Result<&'static str, Problem> {
     let held = HELD.with_borrow(|h| h.iter().find(|h| h.id == id).cloned());
-    let held = held.ok_or("That result is gone\nIt was copied already, or newer ones took its place")?;
+    let held = held.ok_or("That result is gone")?;
     // Not with the list borrowed: this may wait, and handle messages.
     let kept = match clip::write(hwnd, &held.formats, held.record, true, Since::Asked(since)) {
         Written::Yes => None,
-        Written::NewerCopy => Some("Not copied yet\nYou copied something else meanwhile"),
-        Written::Failed => Some("Failed to copy to clipboard\nThe result is still kept"),
+        Written::NewerCopy => Some("Not copied"),
+        Written::Failed => Some("Not copied"),
     };
     if let Some(why) = kept {
         return Err(Problem::new(why, Button::CopyHeld(id)));

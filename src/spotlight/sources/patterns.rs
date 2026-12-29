@@ -18,7 +18,7 @@ pub struct Patterns<'a>(pub &'a Registry);
 
 fn item((c, text): (Command, String)) -> Item {
     let m = &c.meta;
-    let mut it = Item::new(patterns::SOURCE, patterns::item_id(m, &text), m.title.clone(), m.subtitle.clone(), 0, Arc::new(()));
+    let mut it = Item::new(patterns::SOURCE, patterns::item_id(m, &text), m.title.clone(), String::new(), 0, Arc::new(()));
     it.icon = Some(Icon::Own(m.icon.clone()));
     it.boost = BOOST;
     it

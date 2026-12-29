@@ -49,7 +49,7 @@ pub const GROUPS: [(&str, &[Function]); 5] = [
     ("Video", &[To(H264), To(H265), To(WebM), To(ProRes), To(Gif)]),
     ("Audio", &[To(Mp3), To(M4a), To(Wav)]),
     ("Image", &[To(Jpg), To(Png), To(WebP)]),
-    ("No re-encode", &[Trim, Replace]),
+    ("Stream copy", &[Trim, Replace]),
     ("PDF", &[Combine, Split]),
 ];
 
@@ -62,8 +62,8 @@ impl Function {
             To(ProRes) => "ProRes (.mov)",
             To(M4a) => "AAC (.m4a)",
             To(f) => f.title(),
-            Trim => "Trim, stream copy",
-            Replace => "Replace audio, stream copy",
+            Trim => "Trim",
+            Replace => "Replace audio",
             Combine => "Combine PDFs",
             Split => "Split PDF",
         }
@@ -89,25 +89,6 @@ impl Function {
     pub fn name(self) -> &'static str {
         let label = self.label();
         label.split_once(" (").map_or(label, |l| l.0)
-    }
-
-    /// Why a file that isn't for it is skipped.
-    pub fn why_not(self, file: &Path) -> String {
-        let is = match what(file) {
-            Some(What::Video) => "a video",
-            Some(What::Gif) => "a GIF",
-            Some(What::Sound) => "an audio file",
-            Some(What::Image) => "an image",
-            Some(What::Pdf) => "a PDF",
-            None => "this file",
-        };
-        match self {
-            To(_) => format!("{} can't be made from {is}", self.name()),
-            Trim => "Only videos and audio files can be trimmed".into(),
-            Replace => "Only a video's audio can be replaced".into(),
-            Combine => "Only PDFs can be combined".into(),
-            Split => "Only PDFs can be split".into(),
-        }
     }
 
     /// Of a job for the converter. None: PDFs, which it doesn't do.
@@ -335,7 +316,7 @@ impl Choice {
     }
 
     /// What the settings come to for this file, as far as that's plain
-    /// arithmetic: "+ 192 kbit/s audio = 12,192 kbit/s, 63 MB".
+    /// arithmetic: "12,192 kbit/s, 63 MB".
     pub fn comes_to(&self, function: Function, info: &Info, trim: Option<(f64, f64)>) -> Option<String> {
         let seconds = trim.map_or(info.length, |t| t.1 - t.0);
         if seconds <= 0. {
@@ -346,19 +327,17 @@ impl Choice {
             (To(Wav), _) => {
                 let bits = if info.deep_audio { 24 } else { 16 };
                 let kbits = info.rates.samples? as f64 * info.rates.channels? as f64 * bits as f64 / 1000.;
-                Some(format!("= {}", mb(kbits)))
+                Some(mb(kbits))
             }
-            (To(Mp3 | M4a), Control::Rate) => Some(format!("= {}", mb(self.kbits()? as f64))),
+            (To(Mp3 | M4a), Control::Rate) => Some(mb(self.kbits()? as f64)),
             (To(Mp3 | M4a), Control::Bytes) => Some(format!("max {} kbit/s", grouped(((self.bytes()? as f64 * 8. / seconds / 1000.) as u64).min(320)))),
             (To(H264 | H265 | WebM), Control::Rate) => {
-                let (video, audio) = (self.kbits()? as u64, self.sound_rate(info));
-                let size = mb((video + audio) as f64);
-                Some(if audio == 0 { format!("= {size}") } else { format!("+ {audio} kbit/s audio = {} kbit/s, {size}", grouped(video + audio)) })
+                let whole = self.kbits()? as u64 + self.sound_rate(info);
+                Some(format!("{} kbit/s, {}", grouped(whole), mb(whole as f64)))
             }
             (To(H264 | H265 | WebM), Control::Bytes) => {
                 let total = self.bytes()? as f64 * 8. / seconds / 1000.;
-                let crf = function.format().and_then(Format::levels)?.1;
-                Some(format!("CRF {crf}. If over {} MB: 2-pass, max {} kbit/s", self.mb.trim(), grouped((total as u64).saturating_sub(self.sound_rate(info)))))
+                Some(format!("max {} kbit/s", grouped((total as u64).saturating_sub(self.sound_rate(info)))))
             }
             _ => None,
         }
@@ -442,7 +421,7 @@ pub fn rates(function: Function, source: Option<f64>) -> Vec<(Option<f64>, Strin
     let same = match source.filter(|f| *f > 0.) {
         Some(f) if gif && f > GIF_FPS => fps_text(GIF_FPS),
         Some(f) => format!("{} (source)", fps_text(f)),
-        None if gif => format!("Source, max {GIF_FPS}"),
+        None if gif => format!("max {GIF_FPS}"),
         None => "Source".into(),
     };
     let others = if gif { &GIF_RATES[..] } else { &RATES[..] };
@@ -458,10 +437,10 @@ pub struct Preset {
 }
 
 pub const PRESETS: [Preset; 4] = [
-    Preset { label: "WhatsApp: H.264, max 170 MB", function: To(H264), control: Control::Bytes, value: "170", audio: 128 },
-    Preset { label: "Audio from video: MP3, 320 kbit/s", function: To(Mp3), control: Control::Rate, value: "320", audio: 192 },
-    Preset { label: "H.264, 12,000 kbit/s", function: To(H264), control: Control::Rate, value: "12000", audio: 192 },
-    Preset { label: "H.264, 5,000 kbit/s", function: To(H264), control: Control::Rate, value: "5000", audio: 192 },
+    Preset { label: "WhatsApp", function: To(H264), control: Control::Bytes, value: "170", audio: 128 },
+    Preset { label: "MP3", function: To(Mp3), control: Control::Rate, value: "320", audio: 192 },
+    Preset { label: "H.264 12,000 kbit/s", function: To(H264), control: Control::Rate, value: "12000", audio: 192 },
+    Preset { label: "H.264 5,000 kbit/s", function: To(H264), control: Control::Rate, value: "5000", audio: 192 },
 ];
 
 impl Preset {
@@ -499,9 +478,9 @@ mod tests {
         let labels = |file: &str| all().filter(|f| f.takes(Path::new(file))).map(Function::label).collect::<Vec<_>>();
         let video = ["H.264 (.mp4)", "H.265 (.mp4)", "VP9 (.webm)", "ProRes (.mov)", "GIF"];
         let sound = ["MP3", "AAC (.m4a)", "WAV"];
-        assert_eq!(labels("a.MOV"), [&video[..], &sound, &["Trim, stream copy", "Replace audio, stream copy"]].concat());
+        assert_eq!(labels("a.MOV"), [&video[..], &sound, &["Trim", "Replace audio"]].concat());
         assert_eq!(labels("a.gif"), video);
-        assert_eq!(labels("a.wav"), [&sound[..], &["Trim, stream copy"]].concat());
+        assert_eq!(labels("a.wav"), [&sound[..], &["Trim"]].concat());
         assert_eq!(labels("a.png"), ["JPG", "PNG", "WebP"]);
         assert_eq!(labels("a.pdf"), ["Combine PDFs", "Split PDF"]);
         assert!(labels("a.txt").is_empty() && labels("pdf").is_empty());
@@ -581,12 +560,12 @@ mod tests {
         let new = Choice::new;
         assert_eq!(of(To(H264), new(To(H264)), true), None); // CRF: nobody knows
         let rate = PRESETS[2].choice();
-        assert_eq!(of(To(H264), rate.clone(), true).unwrap(), "+ 192 kbit/s audio = 12,192 kbit/s, 145 MB");
-        assert_eq!(of(To(H264), rate.clone(), false).unwrap(), "= 143 MB");
-        assert_eq!(rate.comes_to(To(H264), &info(100., true), Some((0., 10.))).unwrap(), "+ 192 kbit/s audio = 12,192 kbit/s, 15 MB");
-        assert_eq!(of(To(H264), PRESETS[0].choice(), true).unwrap(), "CRF 18. If over 170 MB: 2-pass, max 13,472 kbit/s");
-        assert_eq!(of(To(Mp3), new(To(Mp3)), true).unwrap(), "= 3.8 MB");
-        assert_eq!(of(To(Wav), new(To(Wav)), true).unwrap(), "= 18 MB");
+        assert_eq!(of(To(H264), rate.clone(), true).unwrap(), "12,192 kbit/s, 145 MB");
+        assert_eq!(of(To(H264), rate.clone(), false).unwrap(), "12,000 kbit/s, 143 MB");
+        assert_eq!(rate.comes_to(To(H264), &info(100., true), Some((0., 10.))).unwrap(), "12,192 kbit/s, 15 MB");
+        assert_eq!(of(To(H264), PRESETS[0].choice(), true).unwrap(), "max 13,472 kbit/s");
+        assert_eq!(of(To(Mp3), new(To(Mp3)), true).unwrap(), "3.8 MB");
+        assert_eq!(of(To(Wav), new(To(Wav)), true).unwrap(), "18 MB");
         assert_eq!(rate.comes_to(To(H264), &info(0., true), None), None);
     }
 
@@ -598,8 +577,7 @@ mod tests {
         assert_eq!(of(To(WebM), Choice { audio: None, ..Choice::new(To(WebM)) }), "VP9, CRF 24, no audio");
         assert_eq!(of(To(ProRes), Choice::new(To(ProRes))), "ProRes, 422 HQ");
         assert_eq!(of(To(Mp3), Choice::new(To(Mp3))), "MP3, 320 kbit/s");
-        assert_eq!((of(To(Png), Choice::new(To(Png))), of(Trim, Choice::new(Trim))), ("PNG".into(), "Trim, stream copy".into()));
-        assert_eq!(To(H264).why_not(Path::new("a.pdf")), "H.264 can't be made from a PDF");
+        assert_eq!((of(To(Png), Choice::new(To(Png))), of(Trim, Choice::new(Trim))), ("PNG".into(), "Trim".into()));
     }
 
     #[test]

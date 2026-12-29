@@ -127,7 +127,7 @@ pub fn by_label(commands: &Registry, rows: &[Row], was: &Row, shown: &Offer, now
     };
     let id = shown.meta.id.as_str();
     if !WHATEVER_IT_SAYS.contains(&id) && !says_the_same(was, row) {
-        return Err("That item has changed meanwhile, so nothing was done.".into());
+        return Err("That item has changed.".into());
     }
     let offers = offers(commands, Some(row), now);
     let offer = keys::by_label(&offers, shown)?;
@@ -298,7 +298,7 @@ mod tests {
         let again = [a_text("2-1", "two"), a_dictation("2-1", "Two.")];
         for (was, ids) in [(&copy, vec![copies::COPY, copies::REMOVE, copies::SAVE]), (&said, vec![said::COPY, "dictation:copy-raw", "dictation:again", said::REMOVE])] {
             for id in ids {
-                assert_eq!(why(choose(&again, was, id)), "That item has changed meanwhile, so nothing was done.", "{id}");
+                assert_eq!(why(choose(&again, was, id)), "That item has changed.", "{id}");
             }
         }
         // Which is all the same to these.
