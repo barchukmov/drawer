@@ -1,15 +1,16 @@
 //! Rows bound to one setting.
 
 use super::{cfg, update};
-use crate::settings::{Secret, Settings};
+use crate::icons::icon;
+use crate::settings::{Choice, Secret, Settings};
 use crate::programs::Program;
 use gpui_kit::component::{
     button::Button,
     h_flex,
     notification::Notification,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     setting::{NumberFieldOptions, SettingField, SettingItem},
-    ActiveTheme as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -33,11 +34,100 @@ pub fn text_field(title: &'static str, empty: &'static str, get: Get<String>, se
     )
 }
 
+/// What Drawer does by itself, in a sentence or a few.
+pub fn note(text: &'static str) -> SettingItem {
+    SettingItem::render(move |_, _, cx| div().w_full().text_sm().text_color(cx.theme().muted_foreground).child(text)).keywords([text])
+}
+
+/// Something to read, looked up off this thread.
+pub fn says(title: &'static str, look: fn() -> String) -> SettingItem {
+    SettingItem::new(title, SettingField::render(move |_, _, cx| div().max_w_96().text_sm().child(looked(title, look, cx).unwrap_or_default())))
+}
+
+pub fn switch_field(title: &'static str, get: Get<bool>, set: Set<bool>) -> SettingItem {
+    SettingItem::new(title, SettingField::switch(move |cx| get(cfg(cx)), move |v, cx| update(cx, move |s| set(s, v))))
+}
+
+/// One of a few, each with what it's called here.
+pub fn choice_field<T: Choice>(title: &'static str, labels: &[(T, &'static str)], get: Get<T>, set: Set<T>) -> SettingItem {
+    let options = labels.iter().map(|(c, label)| (c.name().into(), (*label).into())).collect();
+    SettingItem::new(
+        title,
+        SettingField::dropdown(
+            options,
+            move |cx| get(cfg(cx)).name().into(),
+            move |v: SharedString, cx| {
+                if let Some(c) = T::named(&v) {
+                    update(cx, move |s| set(s, c));
+                }
+            },
+        ),
+    )
+}
+
+/// A folder, typed or picked. `empty`: which one it is while the box is empty.
+pub fn folder_field(title: &'static str, empty: &'static str, get: Get<String>, set: Set<String>) -> SettingItem {
+    SettingItem::new(
+        title,
+        SettingField::render(move |_, window, cx| {
+            let input = bound_input(format!("folder-{title}"), get(cfg(cx)), empty, false, set, window, cx);
+            let target = input.clone();
+            let browse = Button::new("browse").outline().label("Browse…").on_click(move |_, window, cx| {
+                let target = target.clone();
+                pick_path(true, window, cx, move |path, window, cx| {
+                    // set_value doesn't emit Change, so store it ourselves
+                    target.update(cx, |st, cx| st.set_value(path.clone(), window, cx));
+                    update(cx, move |s| set(s, path.clone()));
+                });
+            });
+            h_flex().gap_2().child(Input::new(&input).aria_label(title).w_80()).child(browse)
+        }),
+    )
+    .keywords(["folder", "path"])
+}
+
+/// What a model is told: `built_in` until the user writes their own. Emptied, or put
+/// back as it was, it's the built-in one again, also when a later Drawer changes that.
+pub fn prompt_field(title: &'static str, built_in: &'static str, get: Get<String>, set: Set<String>) -> SettingItem {
+    SettingItem::render(move |_, window, cx| {
+        let now = get(cfg(cx));
+        let own = !now.is_empty();
+        let state = window.use_keyed_state(SharedString::from(format!("prompt-{title}")), cx, move |window, cx| {
+            let text = if own { now } else { built_in.to_string() };
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 14).indent_with_tab(false).default_value(text));
+            let sub = window.subscribe(&input, cx, move |input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let v = input.read(cx).value().trim().to_string();
+                    let v = if v == built_in { String::new() } else { v };
+                    update(cx, move |s| set(s, v.clone()));
+                }
+                InputEvent::Blur if input.read(cx).value().trim().is_empty() => input.update(cx, |st, cx| st.set_value(built_in, window, cx)),
+                _ => {}
+            });
+            (input, sub)
+        });
+        let input = state.read(cx).0.clone();
+        let target = input.clone();
+        let restore = Button::new("restore").outline().icon(icon("rotate-ccw")).label("Restore default").disabled(!own).on_click(move |_, window, cx| {
+            target.update(cx, |st, cx| st.set_value(built_in, window, cx));
+            update(cx, move |s| set(s, String::new()));
+        });
+        v_flex().w_full().gap_2().child(div().text_sm().child(title)).child(Textarea::new(&input).aria_label(title)).child(button_row(restore))
+    })
+    .id(SharedString::from(format!("prompt-row-{title}")))
+    .keywords([title, "prompt", "instructions"])
+}
+
 pub fn number_field(title: &'static str, max: f64, get: Get<u64>, set: Set<u64>) -> SettingItem {
+    number_between(title, 0., max, get, set)
+}
+
+/// With the range the setting itself has (`settings`).
+pub fn number_between(title: &'static str, min: f64, max: f64, get: Get<u64>, set: Set<u64>) -> SettingItem {
     SettingItem::new(
         title,
         SettingField::number_input(
-            NumberFieldOptions { min: 0., max, step: if max > 1000. { 50. } else { 1. } },
+            NumberFieldOptions { min, max, step: if max > 1000. { 50. } else { 1. } },
             move |cx| get(cfg(cx)) as f64,
             move |v, cx| update(cx, move |s| set(s, v.max(0.).round() as u64)),
         ),

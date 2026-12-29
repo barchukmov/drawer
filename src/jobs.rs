@@ -5,7 +5,7 @@
 //! prompt, a new window), so it gets a thread of its own ([`launch`]).
 
 use crate::base::messages::WM_LAUNCH_FAILED;
-use crate::base::notices::Problem;
+use crate::base::notices::{Button, Problem};
 use crate::platform::shell::LaunchOutcome;
 use crate::core::commands::{Ctx, Global, How, Run};
 use crate::core::content::{Content, Origin};
@@ -15,7 +15,7 @@ use crate::core::{selection, steps};
 use crate::settings;
 use crate::spotlight::{history, recent};
 use crate::ui::{self, Kind};
-use crate::platform::wait::pump_for;
+use crate::platform::wait::{background, pump_for};
 use crate::tray::exclusive;
 use crate::features::read_text;
 use crate::{clip, log, ocr, programs, tools};
@@ -171,15 +171,27 @@ pub fn snip_text_clean(c: &Ctx) -> Result<(), Problem> {
 pub fn screenshot(c: &Ctx) -> Result<(), Problem> {
     let since = Baseline::now();
     let Some(shot) = snip("Select an area, or Ctrl+click a window…")? else { return Ok(()) };
-    let formats = vec![(clip::register("PNG"), shot.png()?), (CF_DIB, shot.dib())];
+    let png = shot.png()?;
+    let cfg = settings::get();
+    let file = cfg.screenshot_save.then(|| png.clone());
+    let formats = vec![(clip::register("PNG"), png), (CF_DIB, shot.dib())];
     log!("captured {} × {}", shot.w, shot.h);
-    let (notice, kind) = delivery::copy(c.hwnd, "Screenshot", formats, true, since, Record::History).notice("Screenshot copied");
+    let outcome = delivery::copy(c.hwnd, "Screenshot", formats, true, since, Record::History);
+    let saved = file.map(|png| background(move || crate::snip::save(&png, settings::folder(&cfg.screenshot_folder))));
+    let (notice, kind) = match saved {
+        None => outcome.notice("Screenshot copied"),
+        Some(Ok(path)) => outcome.notice(Problem::new("Screenshot copied and saved", Button::ShowFile(path))),
+        Some(Err(e)) => {
+            log!("could not save the capture");
+            (outcome.notice("Screenshot copied").0.followed_by(&e), Kind::Error)
+        }
+    };
     ui::notify(notice, kind);
     Ok(())
 }
 
 pub fn terminal(c: &Ctx) -> Result<LaunchOutcome, Problem> {
-    Ok(tools::open_terminal(c.target, &pump_for))
+    Ok(tools::open_terminal(c.target, settings::folder(&settings::get().terminal_folder), &pump_for))
 }
 
 pub fn zed(c: &Ctx) -> Result<LaunchOutcome, Problem> {
@@ -195,7 +207,7 @@ pub fn seven_zip(c: &Ctx) -> Result<LaunchOutcome, Problem> {
 }
 
 pub fn zoom_room(_: &Ctx) -> Result<LaunchOutcome, Problem> {
-    Ok(crate::zoom::open_room())
+    crate::zoom::open_room(&settings::get().zoom_room)
 }
 
 pub fn search_bar(_: &Ctx) -> Result<(), Problem> {

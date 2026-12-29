@@ -134,6 +134,10 @@ impl crate::settings::Commands for Registry {
     fn late(&self, place: Place) -> Vec<Binding> {
         Registry::late(self, place)
     }
+
+    fn title(&self, id: &str) -> Option<String> {
+        self.find(id).filter(|c| c.meta.id == id).map(|c| c.meta.title.clone())
+    }
 }
 
 fn bindings(commands: Vec<Command>) -> Vec<Binding> {

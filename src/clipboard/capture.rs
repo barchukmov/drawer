@@ -32,8 +32,9 @@ static WATCH: AtomicIsize = AtomicIsize::new(0);
 pub struct Keeper {
     /// Once, before any copy is noticed. False: it can't keep any.
     pub open: fn() -> bool,
-    /// Whether copies are to be kept now. Asked before one is read.
-    pub wants: fn() -> bool,
+    /// Whether copies are to be kept now, of the program with this exe (empty if
+    /// that isn't known). Asked before one is read.
+    pub wants: fn(&str) -> bool,
     /// A copy, as what Drawer put it there if it did, and else what the program
     /// that copied it calls itself.
     pub keep: fn(Copied, Option<clip::Record>, &dyn Fn() -> String),
@@ -123,7 +124,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let from = if fresh { FROM.take() } else { source_exe() };
-            if let Some(keeper) = KEEPER.get().filter(|k| (k.wants)()) {
+            if let Some(keeper) = KEEPER.get().filter(|k| (k.wants)(&from)) {
                 // Reading may take a while, and Drawer have quit meanwhile.
                 if let Some((copied, ours)) = to_keep(hwnd).filter(|_| !stopped()) {
                     (keeper.keep)(copied, ours, &|| app_name(&from));

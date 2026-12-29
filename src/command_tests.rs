@@ -197,7 +197,9 @@ fn a_window_s_keys_count_without_their_marker() {
             Place::Clipboard => s.clip_bindings.clone(),
             _ => s.dictation_bindings.clone(),
         };
-        assert_eq!(of(&s), [Binding { hotkey: key, item: item(source, id, "X") }], "{line}");
+        // By the name it has now, not the one in the file.
+        let title = commands().find(id).unwrap().meta.title.clone();
+        assert_eq!(of(&s), [Binding { hotkey: key, item: item(source, id, &title) }], "{line}");
         assert_eq!(of(&parse(&to_text(&s))), of(&s));
         // None that could be read: the defaults, and the line stays.
         let s = parse(&format!("shortcuts_saved=1\n{line}=junk\n"));

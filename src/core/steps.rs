@@ -175,6 +175,7 @@ fn problem(e: CleanError) -> Problem {
         CleanError::NoKey => Problem { text: "Cloud cleanup needs a Gemini or Anthropic API key.".into(), button: Some(Button::Settings(Page::Refinement)) },
         CleanError::EngineFailed(why) => why.into(),
         CleanError::TooLong => "The text is too long to clean up".into(),
+        CleanError::PromptTooLong => Problem::new("Your prompt for the local model is too long for this text. Make it shorter.", Button::Settings(Page::Refinement)),
         CleanError::Empty => "Cleanup returned nothing".into(),
         CleanError::Refused => "The cleanup service declined this text".into(),
         CleanError::Cancelled => "The cleanup was canceled".into(),

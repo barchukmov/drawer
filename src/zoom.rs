@@ -1,20 +1,22 @@
 //! Opens the user's own Zoom room in the Zoom app, without a browser.
 //!
 //! Zoom registers the `zoommtg:` link type, which starts the app straight
-//! into a meeting. The meeting's number and password come from where [`ROOM`]
-//! redirects to, so neither is in the source, and changing the redirect is
-//! enough to change the room.
+//! into a meeting. The room is a setting: a link on zoom.us, or one that redirects
+//! there, so that changing the redirect is enough to change the room.
 
+use crate::base::{messages::Page, notices::{Button, Problem}};
 use crate::http;
 use crate::platform::shell::{self, LaunchOutcome};
 
-/// Redirects to the room's link on zoom.us.
-const ROOM: &str = "https://meet.barchuk.mov";
-
 /// Blocks on the network: call it on a launch thread. When the app can't be
 /// used, the link opens in the browser instead.
-pub fn open_room() -> LaunchOutcome {
-    or_browser(in_app(), || shell::open(ROOM))
+pub fn open_room(room: &str) -> Result<LaunchOutcome, Problem> {
+    let room = room.trim();
+    // It's opened as it is: only ever a web page.
+    if !room.starts_with("https://") {
+        return Err(Problem::new("Set your Zoom room's address. It starts with https://.", Button::Settings(Page::OpenHere)));
+    }
+    Ok(or_browser(in_app(room), || shell::open(room)))
 }
 
 /// The browser is for when the app can't, not for when the user said no.
@@ -26,12 +28,17 @@ fn or_browser(app: Result<LaunchOutcome, String>, browser: impl FnOnce() -> Laun
 }
 
 /// Errors are logged, so they never have the link in them.
-fn in_app() -> Result<LaunchOutcome, String> {
+fn in_app(room: &str) -> Result<LaunchOutcome, String> {
     if !installed() {
         return Err("the Zoom app isn't installed".into());
     }
-    let link = http::redirect(ROOM, (5_000, 5_000))?;
-    let app = app_link(&link).ok_or("the redirect isn't to a Zoom meeting")?;
+    let app = match app_link(room) {
+        Some(app) => app,
+        None => {
+            let link = http::redirect(room, (5_000, 5_000)).map_err(|_| "its address doesn't lead to a meeting")?;
+            app_link(&link).ok_or("the redirect isn't to a Zoom meeting")?
+        }
+    };
     match shell::open(&app) {
         LaunchOutcome::Failed(_) => Err("the Zoom app didn't start".into()),
         outcome => Ok(outcome),
@@ -100,6 +107,6 @@ mod tests {
     #[ignore]
     fn the_room_redirects_to_a_meeting() {
         assert!(installed());
-        assert!(app_link(&http::redirect(ROOM, (5_000, 5_000)).unwrap()).is_some());
+        assert!(app_link(&http::redirect(&crate::settings::Settings::default().zoom_room, (5_000, 5_000)).unwrap()).is_some());
     }
 }

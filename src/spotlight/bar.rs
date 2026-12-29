@@ -31,7 +31,6 @@ use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Duration;
 
-const LIMIT: usize = 50;
 pub(crate) const WIDTH: f32 = 680.;
 /// A selection is looked at after this long, so the panel doesn't come and go
 /// while typing or passing over results.
@@ -139,7 +138,7 @@ impl Bar {
         keys::set_current(crate::settings::get().window_bindings());
         Bar {
             list,
-            session: Session::new(LIMIT, Eligible::All),
+            session: Session::new(crate::settings::get().search_results as usize, Eligible::All),
             _search: None,
             errors: Vec::new(),
             launching: false,
@@ -182,6 +181,7 @@ impl Bar {
             s.focus(window, cx);
             s.select_all(window, cx);
         });
+        self.session.show_at_most(crate::settings::get().search_results as usize);
         self.look(true, cx); // it may have been edited since
         // So may the results, and their pins: a saved item was renamed in
         // Settings, say.

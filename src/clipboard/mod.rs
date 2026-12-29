@@ -48,13 +48,18 @@ thread_local! {
 pub fn start() {
     capture::start(capture::Keeper {
         open: || open_store().inspect_err(|why| crate::log!("could not open the copies: {why:?}")).is_ok(),
-        wants: || settings::get().clip_history,
+        wants: |exe| wants(&settings::get(), exe),
         keep: |copied, ours, app| {
             if let Err(why) = record(copied, ours, app) {
                 crate::log!("could not save clipboard entry: {why:?}");
             }
         },
     });
+}
+
+/// Whether the History keeps what this program copies.
+fn wants(cfg: &settings::Settings, exe: &str) -> bool {
+    cfg.clip_history && !cfg.skips_copies_of(exe)
 }
 
 /// Waits until it's open. If it can't be, what's asked of it later says why.
@@ -347,6 +352,18 @@ mod tests {
         for (what, id) in [(Do::Clear, ""), (Do::Pin, "1-1"), (Do::Unpin, "1-1"), (Do::Remove, "1-1"), (Do::Copy, "1-1"), (Do::Step(steps::CLEAN.into()), "1-1")] {
             assert!(!asked(std::ptr::null_mut(), Request { what, id: id.into() }));
         }
+    }
+
+    #[test]
+    fn the_copies_of_an_excluded_program_are_not_kept() {
+        let cfg = settings::read_with("clipboard_skip=KeePass.exe\nclipboard_skip=b c.exe\n", &crate::core::registry::Registry::default());
+        for (exe, kept) in [(r"C:\Program Files\KeePass\keepass.EXE", false), (r"D:\b c.exe", false), (r"C:\KeePass.exe\other.exe", true), ("", true)] {
+            assert_eq!(wants(&cfg, exe), kept, "{exe}");
+        }
+        // They're still there once it's saved.
+        let again = settings::read_with(&settings::to_text(&cfg), &crate::core::registry::Registry::default());
+        assert_eq!(again.clip_skip, ["KeePass.exe", "b c.exe"]);
+        assert!(!wants(&settings::Settings { clip_history: false, ..Default::default() }, ""));
     }
 
     #[test]

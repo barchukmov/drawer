@@ -163,6 +163,18 @@ pub fn installed() -> Vec<Hkl> {
     }
 }
 
+/// What the layouts of Windows mean for [`Mode::Lang`], for the user.
+pub fn says_pair() -> String {
+    let has = |l| installed().iter().any(|&h| lang(h) == l);
+    let missing = match (has(LANG_ENGLISH), has(LANG_HEBREW)) {
+        (true, true) => return "Both keyboards are in Windows. With more than one for a language, it's the one you used last.".into(),
+        (true, false) => "Hebrew isn't",
+        (false, true) => "English isn't",
+        (false, false) => "Neither is",
+    };
+    format!("{missing} among the keyboards in Windows, so there's nothing to swap to. Add it in Windows Settings, under Language.")
+}
+
 // ----------------------------------------------- the wrong keyboard ----
 
 #[derive(Clone, Copy, PartialEq, Debug)]
