@@ -1,4 +1,4 @@
-//! What can be done with the text itself (`crate::patterns`): a YouTube link
+//! What can be done with the text itself (`crate::patterns`): what a link is to
 //! can be downloaded, say. Picking one hands it to the tray.
 
 use crate::platform::shell::LaunchOutcome;
@@ -83,7 +83,7 @@ mod tests {
         let found = Patterns(&r).search(&Query { text: link.into(), candidates: 9 }, &AtomicBool::new(false));
         let file = Item::new("everything", r"C:\a.url".into(), link.into(), String::new(), 0, Arc::new(()));
         let out = engine::merge(link, &[Ok(vec![file]), found], &sources, &Relevance, 9, |_| true);
-        assert_eq!((out.items.len(), out.items[0].title.as_str()), (2, "Download video"));
+        assert_eq!(out.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Download video", "Download audio", link]);
         assert!(engine::sure(&out.items));
         // Enter's, and the link itself, is all there is to do with it.
         let (it, offers) = (&out.items[0].item, Patterns(&r).offers(&out.items[0], link).unwrap());

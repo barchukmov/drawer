@@ -40,14 +40,24 @@ struct Pattern {
     run: fn(&str, &Task) -> Result<Finished, Problem>,
 }
 
-const BUILT_IN: &[Pattern] = &[Pattern {
-    id: "youtube-video",
-    title: "Download video",
-    subtitle: "YouTube, best quality MP4, to Downloads",
-    icon: "download",
-    read: crate::youtube::link,
-    run: crate::youtube::download,
-}];
+const BUILT_IN: &[Pattern] = &[
+    Pattern {
+        id: "youtube-video", // from when it was for YouTube only
+        title: "Download video",
+        subtitle: "Best quality, with yt-dlp",
+        icon: "download",
+        read: crate::download::link,
+        run: crate::download::best_video,
+    },
+    Pattern {
+        id: "download-audio",
+        title: "Download audio",
+        subtitle: "Best quality, with yt-dlp",
+        icon: "file-music",
+        read: crate::download::link,
+        run: crate::download::best_audio,
+    },
+];
 
 /// As each process starts.
 pub fn register(to: &Registry) {

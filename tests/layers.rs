@@ -55,7 +55,7 @@ const LAYERS: &[(Layer, &str)] = &[
     (Search, "spotlight::history spotlight::links spotlight::names spotlight::recent"),
     (Collections, "collections::** saved_texts saved_texts::store"),
     (Collections, "clipboard::store clipboard::hash dictation::store dictation::wav"),
-    (Features, "features::** calibrate cleanup convert converting media ocr patterns pdf snip tools update youtube zoom"),
+    (Features, "features::** calibrate cleanup convert converting download media ocr patterns pdf snip tools update zoom"),
     (Features, "clipboard dictation dictation::engine dictation::session"),
     // The lists of text steps and of sources: they name the features' own.
     (Features, "core::steps spotlight::sources spotlight::sources::patterns"),

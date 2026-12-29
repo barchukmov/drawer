@@ -516,7 +516,7 @@ mod tests {
         }
         // One for texts has no box; with a text, it's an item like any other.
         let video = "pattern:youtube-video";
-        assert!(rows.iter().filter(|r| !r.takes_key).map(|r| r.item.id.as_str()).eq([video]));
+        assert!(rows.iter().filter(|r| !r.takes_key).map(|r| r.item.id.as_str()).eq([video, "pattern:download-audio"]));
         let link = item("patterns", "pattern:youtube-video:https://www.youtube.com/watch?v=jNQXAC9IVRw");
         for rows in [anywhere(&r, &[bound(link.clone())], None), anywhere(&r, &[], Some(&link))] {
             assert!(rows[0].item.id == link.id && rows[0].takes_key && !rows[0].missing);

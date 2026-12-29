@@ -63,16 +63,18 @@ or copies, Ctrl+P keeps what's selected in the History, and so on) work only whi
 
 Drag a file or folder out of the results, or files and images out of the History, into
 Explorer, a web page or any other app. It's a copy or a link: the original stays where it is.
-`Ctrl+Shift+C` copies the web address of the selected result, if it has one: a saved link, a YouTube
+`Ctrl+Shift+C` copies the web address of the selected result, if it has one: a saved link, a pasted
 link or an internet shortcut.
 
-Paste a YouTube link into search and it offers **Download video**: the best quality there is, as an
-MP4 in Downloads (H.264 where YouTube has it at that size, which is up to 1080p). It needs
+Paste a link into search and it offers **Download video** and **Download audio**, from any
+[site yt-dlp knows](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md), into Downloads. Video is the best
+quality there is, as an MP4 where that can hold it (H.264 where there is some at that size); audio is the
+best there is, AAC if there's a choice. Of a page with several, it takes the first. It needs
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org/) installed. What a pasted
 text offers is a list in `src/patterns.rs`: each entry says which texts it's for and what to do.
 
 All of them can be changed or turned off in **Settings** (click the tray icon,
-or right-click → Settings…), which is also where you quit Drawer (**Settings → Drawer → Quit Drawer**). The settings window is built with [GPUI](https://www.gpui.rs/)
+or right-click → Settings…). Right-clicking the tray icon also restarts or quits Drawer. The settings window is built with [GPUI](https://www.gpui.rs/)
 and [gpui-kit](https://gpui-kit.com/), with a title bar modeled on [Zed](https://zed.dev/)'s; changes save as you make them. Click a shortcut
 and press the new keys (Backspace turns it off). If an older AutoHotkey script still holds one of these
 keys, quit it first or pick another shortcut. While Drawer is working the tray icon

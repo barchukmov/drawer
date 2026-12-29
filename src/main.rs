@@ -42,7 +42,7 @@ mod tools;
 mod tray;
 mod ui;
 mod update;
-mod youtube;
+mod download;
 mod zoom;
 
 use base::messages::{self, to_tray, SendResult, ToTray};
