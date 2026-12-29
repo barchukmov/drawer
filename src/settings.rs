@@ -56,6 +56,56 @@ impl Engine {
     }
 }
 
+/// A setting that's one of a few, each with its name in the file.
+pub trait Choice: Copy + PartialEq + Send + 'static {
+    const NAMES: &'static [(Self, &'static str)];
+
+    fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(c, _)| *c == self).map_or("", |(_, name)| name)
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(c, _)| *c)
+    }
+}
+
+/// The cloud service that's used when there's a key for both.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cloud {
+    Gemini,
+    Claude,
+}
+
+impl Choice for Cloud {
+    const NAMES: &'static [(Self, &'static str)] = &[(Cloud::Gemini, "gemini"), (Cloud::Claude, "claude")];
+}
+
+/// How long a message stays up.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MessageTime {
+    Short,
+    Normal,
+    Long,
+}
+
+impl Choice for MessageTime {
+    const NAMES: &'static [(Self, &'static str)] = &[(MessageTime::Short, "short"), (MessageTime::Normal, "normal"), (MessageTime::Long, "long")];
+}
+
+/// Where on the screen messages show.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Corner {
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+impl Choice for Corner {
+    const NAMES: &'static [(Self, &'static str)] =
+        &[(Corner::BottomRight, "bottom-right"), (Corner::BottomLeft, "bottom-left"), (Corner::TopRight, "top-right"), (Corner::TopLeft, "top-left")];
+}
+
 /// One shortcut is off while this program is focused, so the program gets
 /// the keys itself.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +143,10 @@ pub trait Commands: Sync {
     fn defaults(&self, place: Place) -> Vec<Binding>;
     /// Of those, the ones an older file gets, once (`Settings::shortcuts_known`).
     fn late(&self, place: Place) -> Vec<Binding>;
+    /// What a command is called now: the file has its name from when its key was set.
+    fn title(&self, _id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Until there are any, and in tests.
@@ -147,6 +201,41 @@ fn flag() -> Codec<bool> {
 
 fn number<T: std::str::FromStr + ToString>() -> Codec<T> {
     Codec::new(|v| v.parse().ok(), T::to_string)
+}
+
+/// A whole number, brought into this range.
+fn between<const MIN: u32, const MAX: u32>() -> Codec<u32> {
+    Codec::new(|v| v.parse::<u32>().ok().map(|n| n.clamp(MIN, MAX)), u32::to_string)
+}
+
+fn port() -> Codec<u16> {
+    Codec::new(|v| v.parse::<u16>().ok().map(|n| n.max(LOWEST_PORT)), u16::to_string)
+}
+
+/// Below are the system's own.
+pub const LOWEST_PORT: u16 = 1024;
+
+fn choice<T: Choice>() -> Codec<T> {
+    Codec::new(T::named, |c| c.name().into())
+}
+
+/// A text of several lines on one: `\n` is a line's end, `\\` a backslash.
+fn lines() -> Codec<String> {
+    Codec::new(|v| Some(unescape(v)), |s| s.replace("\r\n", "\n").replace('\r', "\n").trim().replace('\\', "\\\\").replace('\n', "\\n"))
+}
+
+fn unescape(v: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(v.len()), v.chars());
+    while let Some(c) = rest.next() {
+        match (c, rest.clone().next()) {
+            ('\\', Some(next @ ('n' | '\\'))) => {
+                out.push(if next == 'n' { '\n' } else { next });
+                rest.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn text() -> Codec<String> {
@@ -243,6 +332,8 @@ settings! {
         shortcuts_known: Vec<String> = late_ids(commands()).collect();
         /// Shortcuts that are off while a program is focused.
         shortcuts_off: Vec<OffRule> = OffRule::from_terminal_skip("AfterFX.exe");
+        /// Exe names of programs whose copies the History never keeps.
+        clip_skip: Vec<String> = Vec::new();
         /// What this version doesn't know, for the one that does.
         unknown: Unknown = Unknown::default();
         /// The values whose lines couldn't be read.
@@ -270,7 +361,7 @@ settings! {
         llama_server: String = String::new(), "llama_server" as text();
         /// GGUF model; defaults to FluidVoice's Fluid-1.1 Pico.
         fluid_model: String = String::new(), "fluid_model" as text();
-        fluid_port: u16 = 47611, "fluid_port" as number();
+        fluid_port: u16 = 47611, "fluid_port" as port();
         /// Stop llama-server after this many idle minutes (0 = never).
         fluid_idle_min: u32 = 15, "fluid_idle_minutes" as number();
         gemini_key: Secret = Secret::default(), "gemini_key" as secret();
@@ -278,6 +369,13 @@ settings! {
         gemini_model: String = "gemini-2.5-flash".into(), "gemini_model" as some_text();
         anthropic_key: Secret = Secret::default(), "anthropic_key" as secret();
         anthropic_model: String = "claude-haiku-5-5".into(), "anthropic_model" as some_text();
+        cloud_first: Cloud = Cloud::Gemini, "cleanup_cloud" as choice(), above "; with a key for both: gemini | claude\n";
+        /// With `Engine::Auto`, a text with Hebrew in it goes to the cloud, if there's a key.
+        hebrew_cloud: bool = true, "cleanup_hebrew_to_cloud" as flag();
+        /// What the models are told; empty = Drawer's own (`cleanup`).
+        cloud_prompt: String = String::new(), "cleanup_prompt" as lines(),
+            above "; the clean-up prompts, on one line: \\n is a new line, \\\\ a backslash; empty = Drawer's own\n";
+        local_prompt: String = String::new(), "cleanup_prompt_local" as lines();
 
         /// Paths of the programs in `programs`; empty = Drawer looks for them.
         everything_exe: String = String::new(), "everything_exe" as text(),
@@ -287,16 +385,40 @@ settings! {
         ffmpeg_exe: String = String::new(), "ffmpeg_exe" as text();
         yt_dlp_exe: String = String::new(), "yt_dlp_exe" as text();
         node_exe: String = String::new(), "node_exe" as text();
+        /// Where Terminal opens when no folder is in front; empty = the user's own.
+        terminal_folder: String = String::new(), "terminal_folder" as text(), above "\n; Folders. Empty: the usual one.\n";
+        /// Empty = Windows' Downloads. See `download_folder()`.
+        download_dir: String = String::new(), "download_folder" as text();
+        /// Save what's captured of the screen as a file too.
+        screenshot_save: bool = false, "screenshot_save" as flag();
+        /// Empty = Windows' Screenshots.
+        screenshot_folder: String = String::new(), "screenshot_folder" as text();
+        /// A link to a Zoom meeting, or one that redirects to it.
+        zoom_room: String = "https://meet.barchuk.mov".into(), "zoom_room" as text();
+
+        message_time: MessageTime = MessageTime::Normal, "message_time" as choice(), above "\n; Messages: short | normal | long, and the corner they show in\n";
+        message_corner: Corner = Corner::BottomRight, "message_corner" as choice();
+
+        search_results: u32 = 50, "search_results" as between::<10, 200>(), above "\n; Search\n";
+        recent_searches: u32 = 100, "recent_searches" as between::<0, 1000>();
 
         /// Keep what's copied, for the History.
         clip_history: bool = true, "clipboard_history" as flag(), above "\n; History: what's copied\n";
         /// Copies kept, besides the pinned.
         clip_keep: u32 = 500, "clipboard_keep" as number();
+        /// What the copied images may take of the disk, in MB.
+        clip_image_mb: u32 = 1024, "clipboard_image_mb" as between::<50, 1_000_000>();
 
         /// Clean up what's dictated before pasting it.
         dictation_clean: bool = true, "dictation_cleanup" as flag(), above "\n; Dictation. Empty paths: where FluidVoice has them.\n";
         /// Dictations kept, with their recordings.
         dictation_keep: u32 = 200, "dictation_keep" as number();
+        /// A recording stops after this long.
+        dictation_minutes: u32 = 10, "dictation_minutes" as between::<1, 60>();
+        /// Held longer than this, the shortcut stops the recording when let go.
+        dictation_hold_ms: u32 = 500, "dictation_hold_ms" as between::<200, 3000>();
+        /// Paste the text, rather than only copy it.
+        dictation_paste: bool = true, "dictation_paste" as flag();
         /// parakeet.dll and the model for it; empty = where FluidVoice has them
         /// (`dictation::engine::paths`).
         speech_dll: String = String::new(), "speech_engine" as text();
@@ -341,7 +463,11 @@ impl Settings {
 
     /// Whether the value under `key` is the user's, or a new install's.
     fn known(&self, key: &str) -> bool {
-        self.loaded_ok && !Settings::VALUES.iter().any(|v| v.key == key && self.unread_lines(v).is_some())
+        self.loaded_ok && !self.is_unread(key)
+    }
+
+    fn is_unread(&self, key: &str) -> bool {
+        Settings::VALUES.iter().any(|v| v.key == key && self.unread_lines(v).is_some())
     }
 
     fn list_of(&mut self, item: &ItemRef) -> &mut Vec<Binding> {
@@ -362,6 +488,27 @@ impl Settings {
     /// if that isn't known.
     pub fn clipboard_limit(&self) -> Option<usize> {
         self.known("clipboard_keep").then_some(self.clip_keep as usize)
+    }
+
+    /// The most bytes the copied images may take; no limit if that isn't known.
+    pub fn image_limit(&self) -> u64 {
+        if self.is_unread("clipboard_image_mb") { u64::MAX } else { (self.clip_image_mb as u64) << 20 }
+    }
+
+    /// How many recent searches to keep; all if that isn't known.
+    pub fn recent_limit(&self) -> usize {
+        if self.is_unread("recent_searches") { usize::MAX } else { self.recent_searches as usize }
+    }
+
+    /// Whether the copies of a program aren't to be kept. `exe`: its path or name.
+    pub fn skips_copies_of(&self, exe: &str) -> bool {
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+        !name.is_empty() && self.clip_skip.iter().any(|s| s.eq_ignore_ascii_case(name))
+    }
+
+    /// Where downloads go; None = Windows' Downloads. It may not exist (any more).
+    pub fn download_folder(&self) -> Option<PathBuf> {
+        folder(&self.download_dir)
     }
 
     /// Whether a shortcut's line couldn't be read, so there's no telling whose it is.
@@ -401,6 +548,12 @@ impl Settings {
     pub fn unbind(&mut self, item: &ItemRef) {
         bindings::remove(self.list_of(item), &item.id);
     }
+}
+
+/// A folder the user chose, if they did. A path that depends on where Drawer was
+/// started from is none.
+pub fn folder(set: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(set.trim())).filter(|p| p.is_absolute())
 }
 
 /// What this process goes by. Each change and each reading of the file has a
@@ -601,6 +754,7 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             "clipboard_shortcuts_saved" => mark(&mut clip_saved),
             "shortcut_off" => add(&mut off, OffRule::parse(v)),
             "shortcuts_off_saved" => mark(&mut off_saved),
+            "clipboard_skip" => add(&mut s.clip_skip, (!v.is_empty()).then(|| v.into())),
             // before rules for any shortcut, only the terminal one had them
             "terminal_skip" => {
                 s.shortcuts_off = OffRule::from_terminal_skip(v);
@@ -677,6 +831,11 @@ fn parse(text: &str, commands: &dyn Commands) -> Settings {
             s.shortcuts_known.push(id);
         }
     }
+    for b in [&mut s.bindings, &mut s.search_bindings, &mut s.clip_bindings, &mut s.dictation_bindings].into_iter().flatten() {
+        if let Some(title) = commands.title(&b.item.id) {
+            b.item.title = title;
+        }
+    }
     s
 }
 
@@ -721,6 +880,10 @@ pub(crate) fn to_text(s: &Settings) -> String {
         shortcuts += &format!("shortcut_off={}\t{}\n", clean(&r.exe), clean(&r.item));
     }
     text += &shortcuts;
+    text += "\n; Programs whose copies the History never keeps: clipboard_skip=<exe>\n";
+    for exe in &s.clip_skip {
+        text += &format!("clipboard_skip={}\n", exe.replace(['\n', '\r'], " "));
+    }
     if !s.unknown.0.is_empty() {
         text += "\n; Not read by the Drawer that saved this, and kept as it was\n";
         for line in &s.unknown.0 {
@@ -730,13 +893,15 @@ pub(crate) fn to_text(s: &Settings) -> String {
     text
 }
 
-/// "Pin", or "Pin, Keep and Play the recording". Each name once: Keep is one
-/// thing to the user, and two commands.
+/// "Alias", or "Pin, Pin (History) and Play the recording". Each name once: Pin
+/// in the History is one thing to the user, and two commands.
 pub fn titles(items: &[ItemRef]) -> String {
     let mut names: Vec<&str> = Vec::new();
     for i in items {
-        if !names.contains(&i.title.as_str()) {
-            names.push(&i.title);
+        // The search has a Pin too.
+        let name = if matches!(i.id.as_str(), "clipboard:pin" | "dictation:keep") { "Pin (History)" } else { &i.title };
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
     let last = names.pop().unwrap_or_default();
@@ -817,10 +982,10 @@ mod tests {
     #[test]
     fn values_read_as_they_always_did() {
         let mut keys: Vec<&str> = Settings::VALUES.iter().map(|v| v.key).collect();
-        assert_eq!(keys.len(), 27);
+        assert_eq!(keys.len(), 44);
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 27);
+        assert_eq!(keys.len(), 44);
         // A number that isn't one leaves the last good one; only "1" is on; a
         // model is never nothing; an engine's name is in any case.
         let s = super::parse("copy_ms=500\ncopy_ms=soon\n vision_limit = 7 \nfluid_port=70000\nclipboard_history=true\ndictation_cleanup=1\ngemini_model=\nanthropic_model=m\ncleanup_engine=CLOUD\ncleanup_engine=x\nvision_key=a=b\nvision_langs=\n", &NoCommands);
@@ -1005,6 +1170,33 @@ mod tests {
             assert_eq!(lines(), [format!("{key}=700")]);
         }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_prompt_comes_back_as_it_was() {
+        let prompt = "Fix = it; keep C:\\new\\notes and \\\\n.\n\n  - שלום\n; not a comment\nshortcut=1\\";
+        let s = Settings { cloud_prompt: prompt.into(), local_prompt: format!("\r\n{}\r\n", prompt.replace('\n', "\r\n")), ..Settings::default() };
+        for _ in 0..2 {
+            let s = parse(&to_text(&s));
+            assert_eq!((s.cloud_prompt.as_str(), s.local_prompt.as_str()), (prompt, prompt));
+            assert!(s.unknown.0.is_empty());
+        }
+    }
+
+    /// Nothing may change for who never opens Settings, nor with a file from
+    /// before there were these.
+    #[test]
+    fn new_settings_are_as_it_always_was() {
+        for s in [parse(""), parse("copy_ms=400\n"), parse(&to_text(&Settings::default()))] {
+            assert!(s.hebrew_cloud && s.dictation_paste && !s.screenshot_save && s.clip_skip.is_empty());
+            assert_eq!((s.cloud_first, s.message_time, s.message_corner), (Cloud::Gemini, MessageTime::Normal, Corner::BottomRight));
+            assert_eq!((s.image_limit(), s.search_results, s.recent_limit(), s.dictation_minutes, s.dictation_hold_ms), (1 << 30, 50, 100, 10, 500));
+            assert!([&s.cloud_prompt, &s.local_prompt, &s.terminal_folder, &s.screenshot_folder].iter().all(|v| v.is_empty()) && s.download_folder().is_none());
+        }
+        let s = parse("dictation_minutes=900\nsearch_results=0\nfluid_port=1\nrecent_searches=lots\nclipboard_image_mb=x\ndownload_folder=here\n");
+        assert_eq!((s.dictation_minutes, s.search_results, s.fluid_port), (60, 10, LOWEST_PORT));
+        // One that can't be read deletes nothing.
+        assert_eq!((s.recent_limit(), s.image_limit(), s.download_folder()), (usize::MAX, u64::MAX, None));
     }
 
     /// They aren't the settings' any more, but they're the user's: they stay to

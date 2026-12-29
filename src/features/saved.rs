@@ -504,7 +504,7 @@ pub fn still_there(item: &ItemRef, now: impl FnOnce() -> Result<Now, String>) ->
     if item.source != SAVED || now()?.of_ref(&item.id).is_some() {
         return Ok(());
     }
-    Err(format!("{} was removed. Search again.", item.title))
+    Err(format!("{} was deleted. Search again.", item.title))
 }
 
 /// The item as it's called now, None if it was removed. If that can't be told,
@@ -542,7 +542,7 @@ pub fn name_in_file(item: &ItemRef, edit: Edit) -> Result<(), NameError> {
 
 /// What to say of what points at a saved item that's gone. None for another's.
 pub fn says_gone(item: &ItemRef) -> Option<&'static str> {
-    (item.source == SAVED).then_some("Missing. This saved item was removed.")
+    (item.source == SAVED).then_some("Not found. This saved item was deleted.")
 }
 
 #[cfg(test)]
@@ -695,7 +695,7 @@ mod tests {
         let (b, now) = (dir.load(), w.now());
         assert!(now.of_ref(&gone.id).is_none());
         assert!(titled(&b, &now) == b && b.pinned == [gone.clone()] && b.nicks[0].item == gone);
-        assert_eq!(still_there(&gone, || Ok(now)), Err("mail was removed. Search again.".into()));
+        assert_eq!(still_there(&gone, || Ok(now)), Err("mail was deleted. Search again.".into()));
         dir.try_update::<String>(|b| {
             b.set_pinned(gone.clone(), false);
             Ok(names::remove_in(b, &gone, "m"))

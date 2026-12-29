@@ -12,8 +12,6 @@ use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 /// Samples a second: what the speech engine takes.
 pub const RATE: u32 = 16_000;
-/// Longer recordings stop here, and are turned into text.
-const LONGEST: Duration = Duration::from_secs(10 * 60);
 /// Recorded on after the stop: people let go on the last syllable.
 const TAIL: Duration = Duration::from_millis(150);
 /// Without a sound buffer for this long, the microphone is gone.
@@ -108,15 +106,15 @@ pub enum News {
 }
 
 impl Mic {
-    /// Returns at once; `news` is called on the recording's thread.
-    pub fn open(news: impl Fn(News) + Send + 'static) -> Result<Mic, String> {
+    /// Returns at once. After `longest` it stops by itself. `news` is called on the recording's thread.
+    pub fn open(longest: Duration, news: impl Fn(News) + Send + 'static) -> Result<Mic, String> {
         let shared = Arc::new(Shared::default());
         let (tx, end) = channel();
         let s = shared.clone();
         std::thread::Builder::new()
             .name("microphone".into())
             .spawn(move || {
-                let r = record(&s, || news(News::Started));
+                let r = record(&s, longest, || news(News::Started));
                 let by_itself = r != Ok(End::Stopped);
                 let _ = tx.send(r);
                 if by_itself {
@@ -163,7 +161,7 @@ fn problem(what: &str, code: u32) -> Failure {
 }
 
 /// Records into `shared` until told to stop.
-fn record(shared: &Shared, started: impl FnOnce()) -> Result<End, Failure> {
+fn record(shared: &Shared, longest: Duration, started: impl FnOnce()) -> Result<End, Failure> {
     struct Event(HANDLE);
     impl Drop for Event {
         fn drop(&mut self) {
@@ -220,7 +218,7 @@ fn record(shared: &Shared, started: impl FnOnce()) -> Result<End, Failure> {
                 if shared.stop.load(Ordering::SeqCst) && Instant::now() >= *stop_at.get_or_insert_with(|| Instant::now() + TAIL) {
                     break;
                 }
-                if t0.elapsed() >= LONGEST {
+                if t0.elapsed() >= longest {
                     result = Ok(End::TooLong);
                     break;
                 }

@@ -1,10 +1,10 @@
 //! The shortcuts: registered with Windows, let go where they're off or while a
 //! window records one, and run when pressed.
 
-use super::exclusive;
 use crate::base::messages::{self, Recorder};
 use crate::bindings::{self, Reg};
 use crate::core::commands::{Ctx, How};
+use crate::core::desk;
 use crate::core::registry::{self, Registry};
 use crate::platform::window::{on_foreground_change, program_of};
 use crate::{jobs, keys, log, settings, settings_ui, spotlight, ui};
@@ -160,20 +160,20 @@ pub fn on_hotkey(hwnd: HWND, id: i32, lp: LPARAM) {
     };
     // By its id: what else is opened may name a file.
     log!("shortcut {id} pressed ({})", command.as_ref().map_or("an item", |c| c.meta.id.as_str()));
-    let how = command.as_ref().map_or(How::Launch, |c| c.how); // anything else is opened
+    let ctx = |target| Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF };
     let mut target = fg;
-    if let Some(before) = exclusive::waiting_for_user() {
+    if let Some(before) = desk::waiting_for_user() {
         // The snip is up: any shortcut cancels it. A launch needn't wait for
         // that, only know the window under the snip; the rest run after it.
-        if how != How::Launch {
-            exclusive::cancel_wait_for(id, lp);
-            return;
-        }
-        exclusive::cancel_wait();
+        desk::cancel_wait();
         target = before;
+        if let Some(c) = command.as_ref().filter(|c| c.how != How::Launch) {
+            let (c, ctx) = (c.clone(), ctx(before));
+            return desk::take(hwnd, "after the snip", move || jobs::run_command(c, &ctx, false, None));
+        }
     }
     match command {
-        Some(c) => exclusive::run_command(c, &Ctx { hwnd, target, vk: (lp as usize >> 16) as u32 & 0xFFFF }, false, None),
+        Some(c) => jobs::run_command(c, &ctx(target), false, None),
         None => {
             let item = b.item.clone();
             jobs::launch(hwnd, format!("shortcut {id}"), move || spotlight::open(&item));

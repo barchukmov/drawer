@@ -472,7 +472,7 @@ fn file() -> PathBuf {
 fn failed(e: StorageError) -> String {
     match &e {
         StorageError::Read { error, .. } if error.kind() == ErrorKind::InvalidData => damaged("drawer-bias.tsv next to drawer.exe is damaged"),
-        _ => e.about("the pins and nicknames"),
+        _ => e.about("the pins and aliases"),
     }
 }
 

@@ -5,7 +5,7 @@
 
 use crate::platform::{shell::{self, LaunchOutcome}, wide, window::{activate, class_name, windows_of_class}};
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -457,12 +457,12 @@ fn activate_new_window(class: &str, before: &[HWND], launched_from: HWND, secs: 
     false
 }
 
-/// Windows Terminal in the folder the window `fg` shows, else in the user's
-/// own. `pump(ms)` waits while dispatching messages.
-pub fn open_terminal(fg: HWND, pump: &dyn Fn(u64)) -> LaunchOutcome {
+/// Windows Terminal in the folder the window `fg` shows, else in `elsewhere`, else
+/// (none was chosen, or it's gone) in the user's own. `pump(ms)` waits while dispatching messages.
+pub fn open_terminal(fg: HWND, elsewhere: Option<PathBuf>, pump: &dyn Fn(u64)) -> LaunchOutcome {
     const TERMINAL: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 
-    let mut dir = here(fg, false).pop().or_else(|| env("USERPROFILE")).unwrap_or_else(|| r"C:\".into());
+    let mut dir = here(fg, false).pop().or_else(|| elsewhere.map(|p| p.to_string_lossy().into_owned()).filter(|p| is_dir(p))).or_else(|| env("USERPROFILE")).unwrap_or_else(|| r"C:\".into());
     let seen = windows_of_class(TERMINAL, false);
     // Elevated without a UAC prompt, when that's set up in Settings.
     let started = if crate::elevate::launch(&crate::elevate::Launch::Terminal { dir: dir.clone() }, pump) {

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{SetLastError, HANDLE};
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_SYNCHRONIZE};
 
 /// The most a run can go past its deadline or cancellation, waiting for
 /// Windows to finish ending the job. Normally takes a few milliseconds.
@@ -120,7 +120,7 @@ impl Job {
 
     fn spawn_with(&self, command: &mut Command, canceled: &dyn Fn() -> bool, spawned: impl FnOnce(&Child), resume: impl FnOnce(HANDLE) -> i32) -> Result<Child, HelperError> {
         check_cancel(canceled)?;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let pending = Pending(Some(command.spawn()?));
         let child = pending.0.as_ref().unwrap();
         spawned(child);

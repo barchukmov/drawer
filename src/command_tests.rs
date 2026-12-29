@@ -197,7 +197,9 @@ fn a_window_s_keys_count_without_their_marker() {
             Place::Clipboard => s.clip_bindings.clone(),
             _ => s.dictation_bindings.clone(),
         };
-        assert_eq!(of(&s), [Binding { hotkey: key, item: item(source, id, "X") }], "{line}");
+        // By the name it has now, not the one in the file.
+        let title = commands().find(id).unwrap().meta.title.clone();
+        assert_eq!(of(&s), [Binding { hotkey: key, item: item(source, id, &title) }], "{line}");
         assert_eq!(of(&parse(&to_text(&s))), of(&s));
         // None that could be read: the defaults, and the line stays.
         let s = parse(&format!("shortcuts_saved=1\n{line}=junk\n"));
@@ -243,9 +245,9 @@ fn search_keys_are_shortcuts_too() {
     // It says all that lost it, of whichever window.
     let lost = s.bind(ctrl('P'), app).unwrap();
     assert_eq!(lost.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["clipboard:pin", "dictation:keep"]);
-    assert_eq!(crate::settings::titles(&lost), "Keep"); // one thing to the user
+    assert_eq!(crate::settings::titles(&lost), "Pin (History)"); // one thing to the user
     let more = [lost, vec![key("pin"), key("nickname")]].concat();
-    assert_eq!(crate::settings::titles(&more), format!("Keep, {} and {}", key("pin").title, key("nickname").title));
+    assert_eq!(crate::settings::titles(&more), format!("Pin (History), {} and {}", key("pin").title, key("nickname").title));
 }
 
 #[test]

@@ -17,8 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Longer text goes to a file; the list keeps its start, to show and search.
 const INLINE: usize = 16 << 10;
-/// The images together take no more than this; the oldest go first.
-const MAX_IMAGE_BYTES: u64 = 1 << 30;
 
 /// What the list has as the program of what Drawer put on the clipboard.
 pub const DRAWER: &str = "Drawer";
@@ -192,6 +190,7 @@ impl Policy for Copies {
     type Record = Entry;
 
     const NAMES: Names = Names { one: "copy", all: "the copies" };
+    const SHOWN: Names = Names { one: "copied item", all: "the copied items" };
     const FILES: &'static [&'static str] = &["txt", "html", "rtf", "png", "view.png", "icon.png"];
 
     fn stays(&self, e: &Entry) -> bool {
@@ -201,13 +200,15 @@ impl Policy for Copies {
     /// The oldest past `keep`, or past the images' share of the disk. An older
     /// image doesn't take the place of a bigger one that went.
     fn trim(&self, entries: &[Entry], keep: usize) -> Vec<String> {
+        // As with `keep`, what the user wants once it's their turn.
+        let most = crate::settings::get().image_limit();
         let (mut n, mut images) = (0, 0u64);
         let too_many = |e: &&Entry| {
             n += 1;
             let mut full = false;
             if let Body::Image(i) = &e.content.body {
                 images = images.saturating_add(i.bytes);
-                full = images > MAX_IMAGE_BYTES;
+                full = images > most;
             }
             // The one just copied stays, however big.
             n > 1 && (n > keep || full)
@@ -294,7 +295,7 @@ impl Store {
 /// A format the entry has. One that can't be read isn't one it hasn't: a
 /// new entry without it would take its place.
 fn format(tx: &Tx<Copies>, id: &str, what: &str) -> Result<Option<Vec<u8>>, Refusal> {
-    read_optional(&tx.file(id, what)).map_err(|e| format!("Could not read the formatting of the earlier copy: {e}").into())
+    read_optional(&tx.file(id, what)).map_err(|e| format!("Could not read the formatting of the earlier copied item: {e}").into())
 }
 
 /// A new entry, still to be added, with its files written.
@@ -326,11 +327,11 @@ pub fn make_new<P: Policy>(tx: &mut Tx<P>, new: Copied) -> Result<Entry, Refusal
 pub fn make_copy<P: Policy>(tx: &mut Tx<P>, e: &Entry, from: &Path) -> Result<Entry, Refusal> {
     let mut files = Vec::new();
     for &what in Copies::FILES {
-        let bytes = read_optional(&file(from, &e.id, what)).map_err(|err| Refusal::Rule(format!("Could not read that copy: {err}")))?;
+        let bytes = read_optional(&file(from, &e.id, what)).map_err(|err| Refusal::Rule(format!("Could not read that copied item: {err}")))?;
         if needs(&e.content.body) == Some(what) {
             match &bytes {
-                None => return Err("That copy is gone.".into()),
-                Some(bytes) if !is_whole(&e.content.body, bytes) => return Err("That copy's file is damaged.".into()),
+                None => return Err("That copied item is gone.".into()),
+                Some(bytes) if !is_whole(&e.content.body, bytes) => return Err("That copied item's file is damaged.".into()),
                 Some(_) => {}
             }
         }

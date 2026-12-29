@@ -1,8 +1,8 @@
-//! Converting files, asked by the convert window (`convert_ui`) and done in
+//! Converting files, asked by the convert window and done in
 //! the tray, as one task for all of them: it goes on when the window closes,
 //! and its toast can cancel it.
 
-use crate::base::messages::{to_tray, Batch, Conversion, ToTray};
+use crate::base::messages::{to_tray, to_window, Batch, BatchNews, Conversion, Converting, ToTray, ToWindow};
 use crate::convert::{self, Job};
 use crate::pdf::{self, Split};
 use crate::core::content::size_text;
@@ -10,8 +10,11 @@ use crate::tasks::{self, Finished, Task};
 use crate::base::notices::{Button, Problem};
 use crate::media;
 use crate::programs;
+use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, TryLockError};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
 
 /// A [`Conversion`] that was checked.
@@ -48,26 +51,90 @@ impl Request {
     }
 }
 
-/// From the window's process. The news of it have this `id`.
+/// From the search window's process. `id` is a new one each time.
 pub fn ask_tray(id: u64, folder: Option<PathBuf>, r: &Request) -> Result<(), String> {
-    to_tray(&ToTray::Convert(Batch { id, folder, what: r.to_message() })).or_refused("Drawer didn't take the files")
+    to_tray(&ToTray::Convert(Batch { id, folder, what: r.to_message() })).or_refused("Drawer could not start converting")
 }
 
 /// In the tray: starts what's asked for.
 pub fn asked(tray: HWND, asked: Batch) -> bool {
-    let Some(r) = Request::checked(asked.what) else { return false };
+    start(tray, asked, |news| {
+        to_window(&ToWindow::Converting(news));
+    })
+}
+
+/// `tell` is called on the task's thread, as the window may take a while.
+fn start(tray: HWND, asked: Batch, tell: impl Fn(BatchNews) + Send + 'static) -> bool {
+    let Batch { id, folder, what } = asked;
+    let Some(r) = Request::checked(what) else { return false };
+    if folder.as_ref().is_some_and(|f| !f.is_absolute()) {
+        return false;
+    }
+    // Each batch is one of its own, even of the same work.
+    let key = if id == 0 { r.key() } else { batch_key(id) };
+    if id != 0 && tasks::has(&key) {
+        return false;
+    }
     let title = match r {
         Request::Files(_) => "Converting",
         Request::Combine(_) => "Combining",
-        Request::Separate(..) => "Separating",
+        Request::Separate(..) => "Splitting",
     };
-    tasks::start(tray, r.key(), title, title, move |task| run(&r, task));
+    let news = News::new(id, tell);
+    tasks::start(tray, key, title, title, move |task| {
+        let end = run(&r, folder.as_deref(), task, &news);
+        news.canceled.set(end.is_err() && task.canceled());
+        end
+    });
     true
 }
 
-/// In the tray: stops a batch.
-pub fn stop(_id: u64) -> bool {
-    false
+/// In the tray: stops a batch, as its toast's Cancel does. Whether it was running.
+pub fn stop(id: u64) -> bool {
+    id != 0 && tasks::cancel_key(&batch_key(id))
+}
+
+fn batch_key(id: u64) -> String {
+    format!("convert-batch:{id}")
+}
+
+/// Tells the window how a batch goes; one without an id has nobody to tell.
+/// The end is told when this goes, so whatever happens it's told, and once.
+struct News {
+    id: u64,
+    tell: Box<dyn Fn(BatchNews) + Send>,
+    at: Cell<Option<(usize, u32)>>,
+    canceled: Cell<bool>,
+}
+
+impl News {
+    fn new(id: u64, tell: impl Fn(BatchNews) + Send + 'static) -> News {
+        News { id, tell: Box::new(tell), at: Cell::new(None), canceled: Cell::new(false) }
+    }
+
+    fn say(&self, what: Converting) {
+        if self.id != 0 {
+            (self.tell)(BatchNews { id: self.id, what });
+        }
+    }
+
+    /// Only forward: a PDF says 99 again after 100.
+    fn at(&self, file: usize, percent: u32) {
+        if self.at.get() < Some((file, percent)) {
+            self.at.set(Some((file, percent)));
+            self.say(Converting::At { file, percent });
+        }
+    }
+
+    fn failed(&self, file: usize, why: &str) {
+        self.say(Converting::Failed { file, why: why.replace('\n', ". ") });
+    }
+}
+
+impl Drop for News {
+    fn drop(&mut self) {
+        self.say(Converting::Ended { canceled: self.canceled.get() });
+    }
 }
 
 fn name(f: &Path) -> String {
@@ -76,7 +143,7 @@ fn name(f: &Path) -> String {
 
 /// Says how far it is, and stops the work once Cancel is pressed. The toast
 /// then says "Canceled", as for any task that fails after that.
-fn pdf_progress<'a>(task: &'a Task, what: &'static str, detail: String) -> impl FnMut(u32) -> ControlFlow<()> + 'a {
+fn pdf_progress<'a>(task: &'a Task, news: &'a News, what: &'static str, detail: String) -> impl FnMut(u32) -> ControlFlow<()> + 'a {
     let mut last = None;
     move |p| {
         if task.canceled() {
@@ -85,29 +152,39 @@ fn pdf_progress<'a>(task: &'a Task, what: &'static str, detail: String) -> impl 
         // Check every page, but only post when the percentage changes.
         if last != Some(p) {
             task.say(format!("{what} {p}%\n{detail}"));
+            news.at(0, p);
             last = Some(p);
         }
         ControlFlow::Continue(())
     }
 }
 
-fn run(r: &Request, task: &Task) -> Result<Finished, Problem> {
-    match r {
-        Request::Files(jobs) => files(jobs, task),
+fn run(r: &Request, folder: Option<&Path>, task: &Task, news: &News) -> Result<Finished, Problem> {
+    let (title, made) = match r {
+        Request::Files(jobs) => return files(jobs, folder, task, news),
         Request::Combine(files) => {
-            let mut progress = pdf_progress(task, "Combining", format!("{} PDFs", files.len()));
-            let made = pdf::combine(files, &mut progress).map_err(|e| format!("Could not combine them\n{e}"))?;
-            Ok(Finished { text: format!("{} PDFs combined\n{}", files.len(), name(&made)), button: Some(Button::ShowFile(made)) })
+            let mut progress = pdf_progress(task, news, "Combining", format!("{} PDFs", files.len()));
+            ("Could not combine them".to_string(), pdf::combine(files, folder, &mut progress).map(|made| (format!("{} PDFs combined", files.len()), made)))
         }
         Request::Separate(file, pages) => {
-            let fail = |e| format!("Could not separate {}\n{e}", name(file));
+            let mut progress = pdf_progress(task, news, "Splitting", name(file));
             let how = match pages {
-                None => Split::EachPage,
-                Some(text) => Split::Ranges(pdf::ranges(text, pdf::pages(file).map_err(fail)?).ok_or_else(|| fail("It has no such pages".into()))?),
+                None => Ok(Split::EachPage),
+                Some(text) => pdf::pages(file).and_then(|n| pdf::ranges(text, n).map(Split::Ranges).ok_or_else(|| "It has no such pages".into())),
             };
-            let mut progress = pdf_progress(task, "Separating", name(file));
-            let made = pdf::separate(file, &how, &mut progress).map_err(fail)?;
-            Ok(Finished { text: format!("PDF separated\n{}", name(&made)), button: Some(Button::ShowFile(made)) })
+            (format!("Could not split {}", name(file)), how.and_then(|how| pdf::separate(file, &how, folder, &mut progress)).map(|made| ("PDF split".into(), made)))
+        }
+    };
+    match made {
+        Ok((text, made)) => {
+            news.say(Converting::Made { file: 0, path: made.clone() });
+            Ok(Finished { text: format!("{text}\n{}", name(&made)), button: Some(Button::ShowFile(made)) })
+        }
+        Err(e) => {
+            if !task.canceled() {
+                news.failed(0, &e);
+            }
+            Err(format!("{title}\n{e}").into())
         }
     }
 }
@@ -115,25 +192,41 @@ fn run(r: &Request, task: &Task) -> Result<Finished, Problem> {
 /// After "Canceled", if some of the files were done by then.
 const KEPT: &str = "The files converted before that are kept";
 
-fn files(jobs: &[Job], task: &Task) -> Result<Finished, Problem> {
-    let ffmpeg = programs::FFMPEG.locate()?;
+/// Batches of the window go one after another: ffmpeg takes the whole PC.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn files(jobs: &[Job], folder: Option<&Path>, task: &Task, news: &News) -> Result<Finished, Problem> {
     let canceled = || task.canceled();
-    each_file(jobs, task, &|job, say| {
+    let _turn = loop {
+        match TURN.try_lock() {
+            _ if news.id == 0 => break None,
+            Ok(turn) => break Some(turn),
+            Err(TryLockError::Poisoned(turn)) => break Some(turn.into_inner()),
+            Err(TryLockError::WouldBlock) if canceled() => return Err("Canceled".into()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let ffmpeg = programs::FFMPEG.locate().inspect_err(|e| news.failed(0, &e.text))?;
+    each_file(jobs, folder, task, news, &|job, say| {
         let info = media::probe(&job.file, &canceled)?;
-        Ok(convert::convert(&ffmpeg, &info, job, &canceled, &|_| {}, say)?)
+        Ok(convert::convert(&ffmpeg, &info, job, folder, &canceled, &|_| {}, say)?)
     })
 }
 
 /// `convert` does one, and says how far it is.
-fn each_file(jobs: &[Job], task: &Task, convert: &dyn Fn(&Job, &mut dyn FnMut(u32)) -> Result<PathBuf, Problem>) -> Result<Finished, Problem> {
+fn each_file(jobs: &[Job], folder: Option<&Path>, task: &Task, news: &News, convert: &dyn Fn(&Job, &mut dyn FnMut(u32)) -> Result<PathBuf, Problem>) -> Result<Finished, Problem> {
     let (mut made, mut failed) = (Vec::new(), Vec::new());
     for (i, job) in jobs.iter().enumerate() {
         let what = if jobs.len() > 1 { format!("Converting {} of {}", i + 1, jobs.len()) } else { "Converting".into() };
-        let say = |p: u32| task.say(format!("{what}, {p}%\n{}", name(&job.file)));
+        let say = |p: u32| {
+            task.say(format!("{what}, {p}%\n{}", name(&job.file)));
+            news.at(i, p);
+        };
         say(0);
         let done = convert(job, &mut |p| say(p));
-        if done.is_ok() {
+        if let Ok(file) = &done {
             task.cancel_hint(KEPT);
+            news.say(Converting::Made { file: i, path: file.clone() });
         }
         // Too late for the last file: then it's all done.
         if task.canceled() && (done.is_err() || i + 1 < jobs.len()) {
@@ -144,6 +237,7 @@ fn each_file(jobs: &[Job], task: &Task, convert: &dyn Fn(&Job, &mut dyn FnMut(u3
             Err(e) => {
                 // Not why: that can name the user's files.
                 crate::log!("converting: file {} of {} failed", i + 1, jobs.len());
+                news.failed(i, &e.text);
                 failed.push(Problem { text: format!("{}: {}", name(&job.file), e.text.replace('\n', ". ")), ..e });
             }
         }
@@ -159,7 +253,11 @@ fn each_file(jobs: &[Job], task: &Task, convert: &dyn Fn(&Job, &mut dyn FnMut(u3
             let size = |f: &Path| std::fs::metadata(f).map(|m| size_text(m.len())).unwrap_or_default();
             format!("Converted, {} (was {})\n{}", size(&last), size(&jobs[0].file), name(&last))
         }
-        (n, None) => format!("{n} files converted\nEach is next to its original"),
+        (n, None) => match folder {
+            // A drive has no name of its own.
+            Some(dir) => format!("{n} files converted\nThey're in {}", dir.file_name().map_or(dir.to_string_lossy(), |n| n.to_string_lossy())),
+            None => format!("{n} files converted\nEach is next to its original"),
+        },
     };
     Ok(Finished { text, button: Some(Button::ShowFile(last)) })
 }
@@ -174,6 +272,72 @@ mod tests {
     use serde_json::json;
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::Arc;
+
+    fn nobody() -> News {
+        News::new(0, |_| {})
+    }
+
+    /// Starts a batch as the tray does; gives its news.
+    fn batch(id: u64, folder: Option<PathBuf>, what: &Request) -> Receiver<Converting> {
+        let (tell, told) = channel();
+        let batch = Batch { id, folder, what: what.to_message() };
+        assert!(start(std::ptr::null_mut(), batch, move |news| {
+            assert_eq!(news.id, id);
+            tell.send(news.what).unwrap();
+        }));
+        told
+    }
+
+    /// All of it, till nobody is there to tell more.
+    fn all(told: &Receiver<Converting>) -> Vec<Converting> {
+        std::iter::from_fn(|| match told.recv_timeout(LIMIT) {
+            Ok(news) => Some(news),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(e) => panic!("{e}"),
+        })
+        .collect()
+    }
+
+    const TWO_PAGES: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/MediaBox[0 0 200 100]/Count 2/Kids[3 0 R 4 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R>>endobj\n4 0 obj<</Type/Page/Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+
+    #[test]
+    fn a_batch_tells_all_and_ends_once() {
+        let (from, to) = (Folder::new("news-from"), Folder::new("news-to"));
+        let pdf = from.file("a.pdf", TWO_PAGES);
+        to.file("a 1.pdf", "mine");
+        let one = Request::Separate(pdf.clone(), Some("1".into()));
+        let news = all(&batch(9001, Some(to.0.clone()), &one));
+        let path = to.0.join("a 1 2.pdf");
+        assert_eq!(news[news.len() - 2..], [Converting::Made { file: 0, path }, Converting::Ended { canceled: false }]);
+        let (at, rest): (Vec<_>, Vec<_>) = news.iter().partition(|n| matches!(n, Converting::At { .. }));
+        assert!(rest.len() == 2 && at.windows(2).all(|w| w[0] != w[1]), "{news:?}");
+        assert_eq!(std::fs::read(to.0.join("a 1.pdf")).unwrap(), b"mine");
+        // Failed: at once, and in a folder that's gone.
+        for (id, folder, r, why) in [(9002, None, Request::Separate(pdf, Some("7".into())), "It has no such pages"), (9003, Some(to.0.join("gone")), one, "The folder isn't there any more")] {
+            let mut news = all(&batch(id, folder, &r));
+            news.retain(|n| !matches!(n, Converting::At { .. }));
+            assert_eq!(news, [Converting::Failed { file: 0, why: why.into() }, Converting::Ended { canceled: false }]);
+        }
+        assert_eq!((from.names().len(), to.names().len()), (1, 2));
+        assert!(until(|| !stop(9001)) && !stop(0));
+    }
+
+    #[test]
+    fn stop_ends_that_batch_and_leaves_nothing() {
+        let dir = Folder::new("news-stop");
+        let file = dir.file("a.mkv", "a");
+        let job = Job { file, format: Format::H264, goal: Goal::Level(18), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
+        // It waits for its turn.
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let told = batch(9010, None, &Request::Files(vec![job.clone()]));
+        let again = Batch { id: 9010, folder: None, what: Request::Files(vec![job]).to_message() };
+        assert!(!start(std::ptr::null_mut(), again, |_| panic!("told of a batch that didn't start")));
+        assert!(stop(9010));
+        assert_eq!(all(&told), [Converting::Ended { canceled: true }]);
+        assert!(!stop(9010));
+        drop(turn);
+        assert_eq!(dir.names(), ["a.mkv"]);
+    }
 
     /// What the tray makes of it.
     fn crossed(r: &Request) -> Option<Request> {
@@ -200,12 +364,12 @@ mod tests {
         let job = |file: &PathBuf, format, goal, size, crop, trim| Job { file: file.clone(), format, goal, size, crop, trim, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
         let jobs = vec![
             job(&clip, Format::H264, Goal::Bytes(400_000), Size::Short(480), Some([0.25, 0., 0.5, 1.]), Some((1., 3.))),
-            job(&clip, Format::WebM, Goal::Small, Size::Exact(320, 0), None, None),
-            job(&clip, Format::Mp3, Goal::High, Size::Same, None, Some((1., 3.))),
-            job(&photo, Format::WebP, Goal::Medium, Size::Same, Some([0., 0.125, 1., 0.75]), None),
-            job(&dir.join("gone.mp4"), Format::Mp3, Goal::High, Size::Same, None, None),
+            job(&clip, Format::WebM, Goal::Level(38), Size::Exact(320, 0), None, None),
+            job(&clip, Format::Mp3, Goal::Rate(256), Size::Same, None, Some((1., 3.))),
+            job(&photo, Format::WebP, Goal::Level(80), Size::Same, Some([0., 0.125, 1., 0.75]), None),
+            job(&dir.join("gone.mp4"), Format::Mp3, Goal::Rate(256), Size::Same, None, None),
         ];
-        let end = run(&crossed(&Request::Files(jobs)).unwrap(), &Task::alone()).unwrap();
+        let end = run(&crossed(&Request::Files(jobs)).unwrap(), None, &Task::alone(), &nobody()).unwrap();
         println!("{}", end.text);
         assert!(end.text.starts_with("4 converted, 1 not\ngone.mp4: "), "{}", end.text);
         let is = |name: &str| media::probe(&dir.join(name), &|| false).unwrap();
@@ -225,14 +389,14 @@ mod tests {
             std::fs::write(dir.join(name), s + "trailer<</Root 1 0 R>>\n%%EOF").unwrap();
             dir.join(name)
         };
-        let ask = |r: Request| run(&crossed(&r).unwrap(), &Task::alone());
+        let ask = |r: Request| run(&crossed(&r).unwrap(), None, &Task::alone(), &nobody());
         let end = ask(Request::Combine(vec![pdf("b.pdf", 2), pdf("a.pdf", 1)])).unwrap();
         assert_eq!(end.text, "2 PDFs combined\nb combined.pdf");
         let whole = dir.join("b combined.pdf");
         assert_eq!(pdf::pages(&whole), Ok(3));
         println!("{} | {}", ask(Request::Separate(whole.clone(), None)).unwrap().text, ask(Request::Separate(whole.clone(), Some("1-2".into()))).unwrap().text);
         assert_eq!(std::fs::read_dir(dir.join("b combined pages")).unwrap().count(), 3);
-        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not separate b combined.pdf\nIt has no such pages".into());
+        assert_eq!(ask(Request::Separate(whole, Some("7".into()))).err().unwrap(), "Could not split b combined.pdf\nIt has no such pages".into());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -281,7 +445,7 @@ mod tests {
     fn cancel_ends_ffmpeg_and_keeps_what_was_done_before() {
         let dir = Folder::new("batch");
         let tool = Arc::new(Tool::new("batch", "convert::tests::fake_ffmpeg"));
-        let jobs: Vec<Job> = ["a.mkv", "b.mkv", "c.mkv"].map(|n| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None }).into();
+        let jobs: Vec<Job> = ["a.mkv", "b.mkv", "c.mkv"].map(|n| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::Level(18), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None }).into();
         dir.file("b.mp4", "mine");
         tool.hang_at(2);
         let owner = Arc::new(Owner::new());
@@ -289,7 +453,7 @@ mod tests {
         let (id, ended) = as_task("batch", move |task, _| {
             let video = media::Video { width: 64, height: 64, fps: 30., codec: "H.264".into(), id: "h264".into(), hdr: false, deep: false, alpha: false, rgb: false };
             let info = Info { length: 4., video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false, rates: Default::default() };
-            each_file(&jobs, task, &|one, say| Ok(convert::convert(&ffmpeg, &info, one, &|| task.canceled(), &|c| job.take(c), say)?))
+            each_file(&jobs, None, task, &nobody(), &|one, say| Ok(convert::convert(&ffmpeg, &info, one, None, &|| task.canceled(), &|c| job.take(c), say)?))
         });
         assert!(until(|| tool.hangs()));
         assert!(dir.names().iter().any(|n| n.ends_with(".part")));
@@ -304,10 +468,10 @@ mod tests {
     #[test]
     fn canceled_after_the_last_file_it_is_done() {
         let dir = Folder::new("late");
-        let job = |n: &str| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
+        let job = |n: &str| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::Level(18), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
         for (name, jobs, end) in [("late one", vec![job("a.mkv")], Ok("a.mp4")), ("late two", vec![job("b.mkv"), job("c.mkv")], Err("Canceled"))] {
             let (_, ended) = as_task(name, move |task, cancel| {
-                each_file(&jobs, task, &|job, _| {
+                each_file(&jobs, None, task, &nobody(), &|job, _| {
                     let made = job.file.with_extension("mp4");
                     std::fs::write(&made, "made").unwrap();
                     cancel();
@@ -324,11 +488,11 @@ mod tests {
     fn cancel_ends_ffprobe_and_nothing_is_converted() {
         let dir = Folder::new("probe");
         let tool = Arc::new(Tool::new("batch-probe", "convert::tests::fake_ffmpeg"));
-        let job = Job { file: dir.file("a.mkv", "a"), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
+        let job = Job { file: dir.file("a.mkv", "a"), format: Format::H264, goal: Goal::Level(18), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
         tool.hang_at(1);
         let ffprobe = tool.exe();
         let (id, ended) = as_task("probe", move |task, _| {
-            each_file(&[job], task, &|job, _| {
+            each_file(&[job], None, task, &nobody(), &|job, _| {
                 media::probe_with(&ffprobe, &job.file, LIMIT * 2, &|| task.canceled(), &|_| {})?;
                 panic!("converted")
             })
@@ -350,10 +514,11 @@ mod tests {
         dir.file("a combined.pdf", "mine");
         std::fs::create_dir(dir.0.join("a pages")).unwrap();
         let before = dir.names();
-        for (what, at) in [("Combining", 0), ("Combining", 60), ("Combining", 100), ("Separating", 0), ("Separating", 60), ("Separating", 100)] {
+        for (what, at) in [("Combining", 0), ("Combining", 60), ("Combining", 100), ("Splitting", 0), ("Splitting", 60), ("Splitting", 100)] {
             let (files, folder) = ([a.clone(), b.clone()], dir.0.clone());
             let (_, ended) = as_task("pdf", move |task, cancel| {
-                let mut progress = pdf_progress(task, what, String::new());
+                let news = nobody();
+                let mut progress = pdf_progress(task, &news, what, String::new());
                 let mut step = |p| {
                     if p >= at && !task.canceled() {
                         // Something is there to take back.
@@ -362,7 +527,7 @@ mod tests {
                     }
                     progress(p)
                 };
-                let made = if what == "Combining" { pdf::combine(&files, &mut step) } else { pdf::separate(&files[0], &Split::EachPage, &mut step) };
+                let made = if what == "Combining" { pdf::combine(&files, None, &mut step) } else { pdf::separate(&files[0], &Split::EachPage, None, &mut step) };
                 Ok(Finished { text: made?.display().to_string(), button: None })
             });
             assert_eq!(ended.recv_timeout(LIMIT), Ok(Err("Canceled".into())), "{what} at {at}");
@@ -374,8 +539,8 @@ mod tests {
 
     #[test]
     fn requests_cross_to_the_tray() {
-        let job = Job { file: r"C:\שלום\a 'b' [1].mov".into(), format: Format::WebM, goal: Goal::Bytes(10_000_000), size: Size::Exact(1280, 720), crop: Some([0.25, 0., 0.5, 1.]), trim: Some((1.5, 9.25)), fps: Some(25.), sound: crate::convert::Sound::From(r"C:\b.wav".into()), audio_rate: Some(160) };
-        let plain = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
+        let job = Job { file: r"C:\שלום\a 'b' [1].mov".into(), format: Format::WebM, goal: Goal::Bytes(10_000_000), size: Size::Exact(1280, 720), crop: Some([0.25, 0., 0.5, 1.]), trim: Some((1.5, 9.25)), fps: Some(25.), sound: crate::convert::Sound::From(r"C:\b.wav".into()), audio_rate: Some(128) };
+        let plain = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::Level(92), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
         for r in [Request::Files(vec![job.clone(), plain.clone()]), Request::Combine(vec!["a.pdf".into(), "b.pdf".into()]), Request::Separate("a.pdf".into(), Some("1-3, 5".into())), Request::Separate("a.pdf".into(), None)] {
             assert_eq!(crossed(&r), Some(r));
         }
@@ -389,8 +554,8 @@ mod tests {
 
     #[test]
     fn only_the_same_work_has_the_same_key() {
-        let job = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
-        let other = Job { goal: Goal::Small, ..job.clone() };
+        let job = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::Level(92), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
+        let other = Job { goal: Goal::Level(60), ..job.clone() };
         let all = [
             Request::Files(vec![job.clone()]),
             Request::Files(vec![other.clone()]),

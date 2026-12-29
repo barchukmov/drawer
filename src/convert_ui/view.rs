@@ -1,9 +1,10 @@
 //! What the convert window looks like.
 
-use super::functions::{cropped, fps_text, grouped, pixels, rates, resolutions, Choice, Control, Function, Preset, Resolution, AUDIO_RATES, GROUPS, PROFILES};
+use super::functions::{cropped, fps_text, grouped, out_fps, pixels, rates, resolutions, summary, Choice, Control, Function, Preset, Resolution, AUDIO_RATES, GROUPS, PROFILES};
 use super::list::{File, Known, State};
 use super::{Converter, SaveTo, Typed};
-use crate::convert::{facts, Format, Kind};
+use crate::convert::{facts, out_size, Format, Job, Kind};
+use crate::converting::Request;
 use crate::core::content::size_text;
 use crate::icons::icon;
 use crate::media::{self, clock};
@@ -14,6 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -89,7 +91,7 @@ fn setting(name: &'static str, control: impl IntoElement, note: Option<String>, 
         .items_start()
         .gap_3()
         .child(div().w(px(LABEL)).h(px(CONTROL)).flex_shrink_0().flex().items_center().text_sm().text_color(muted).child(name))
-        .child(v_flex().flex_1().min_w_0().gap_1().child(control).children(note.map(|n| div().text_xs().text_color(muted).truncate().child(n))))
+        .child(v_flex().flex_1().min_w_0().gap_1().child(control).children(note.map(|n| div().text_xs().line_height(px(16.)).text_color(muted).child(n))))
 }
 
 /// A dropdown, and boxes beside it.
@@ -107,40 +109,52 @@ fn becomes(a: String, b: String) -> String {
 }
 
 impl Converter {
-    fn number(&self, typed: Typed, width: f32, unit: &'static str, disabled: bool, cx: &App) -> Div {
+    fn number(&self, typed: Typed, width: f32, unit: &'static str, cx: &App) -> Div {
         let muted = cx.theme().muted_foreground;
         h_flex()
             .items_center()
             .gap_1p5()
-            .child(Input::new(self.input(typed)).small().w(px(width)).disabled(disabled))
+            .child(Input::new(self.input(typed)).small().w(px(width)))
             .when(!unit.is_empty(), |d| d.child(div().text_sm().text_color(muted).child(unit)))
     }
 
-    /// The two lines that say what a file is, and what comes of it.
+    /// The two lines that say what a file is, and what comes of it: by what it was
+    /// started with, else by what's chosen now.
     fn details(&self, f: &File, choice: &Choice, cx: &App) -> (String, String) {
+        let sent = f.asked().map(|a| match (a.job(), &a.what) {
+            (Some(job), _) => format!("→ {}", summary(a.function, job)),
+            (_, Request::Separate(_, Some(pages))) => format!("→ {}, {pages}", a.function.name()),
+            _ => format!("→ {}", a.function.name()),
+        });
         let info = match &f.known {
             Known::Media(info) => info,
-            Known::Pages(n) => return (format!("{n} page{}", if *n == 1 { "" } else { "s" }), String::new()),
-            Known::Unreadable(why) => return (why.replace('\n', ". "), String::new()),
-            Known::Not | Known::Reading => return Default::default(),
+            Known::Pages(n) => return (format!("{n} page{}", if *n == 1 { "" } else { "s" }), sent.unwrap_or_default()),
+            Known::Unreadable(why) => return (why.replace('\n', ". "), sent.unwrap_or_default()),
+            Known::Not | Known::Reading => return (String::new(), sent.unwrap_or_default()),
         };
-        let edit = self.watch.read(cx).edit_of(&f.path);
-        let fits = self.function.takes(&f.path);
-        let (mut first, mut second) = (Vec::new(), Vec::new());
+        let job: Option<Job> = match f.asked() {
+            Some(asked) => asked.job().cloned(),
+            None => {
+                let edit = self.watch.read(cx).edit_of(&f.path);
+                Some(self.function).filter(|function| function.takes(&f.path)).and_then(|function| choice.job(function, &f.path, edit.crop(), edit.trim).ok())
+            }
+        };
+        let job = job.as_ref();
+        let mut first = Vec::new();
         let moves = info.length > 0.;
-        if let Some((v, size)) = info.video.as_ref().zip(f.pixels()) {
-            first.push(if fits { becomes(pixels(size), pixels(choice.out(self.function, size, edit.crop()))) } else { pixels(size) });
+        if let Some((v, (w, h))) = info.video.as_ref().zip(f.pixels()) {
+            first.push(becomes(pixels((w, h)), pixels(job.map_or((w, h), |j| out_size(j.size, j.crop, w, h, j.format)))));
             if v.fps > 0. && moves {
-                let to = if fits { choice.out_fps(self.function, v.fps) } else { v.fps };
-                first.push(format!("{} fps", becomes(fps_text(v.fps), fps_text(to))));
+                first.push(format!("{} fps", becomes(fps_text(v.fps), fps_text(job.map_or(v.fps, |j| out_fps(j, v.fps))))));
             }
         }
         if moves {
-            first.push(match edit.trim.filter(|_| fits && self.function != Function::Replace) {
-                Some((a, b)) => becomes(clock(info.length), clock(b - a)),
-                None => clock(info.length),
-            });
+            first.push(becomes(clock(info.length), clock(job.and_then(|j| j.trim).map_or(info.length, |(a, b)| b - a))));
         }
+        if let Some(sent) = sent {
+            return (first.join(" · "), sent);
+        }
+        let mut second = Vec::new();
         let kbits = |rate: Option<u64>| rate.filter(|_| moves).map(|r| format!(" {} kbit/s", grouped(r.div_ceil(1000)))).unwrap_or_default();
         if let Some(v) = &info.video {
             second.push(format!("{}{}", v.codec, kbits(info.rates.video)));
@@ -160,7 +174,8 @@ impl Converter {
         let (muted, danger, primary, soft, mark) = (theme.muted_foreground, theme.danger, theme.primary, theme.muted, theme.ring);
         let selected = self.list.index() == Some(ix);
         let (hover, active, radius) = (theme.list_hover, theme.list_active, theme.radius);
-        let fits = self.function.takes(&f.path);
+        // What was started is so whatever is chosen now.
+        let skipped = f.state == State::Ready && !self.function.takes(&f.path);
         let (first, mut second) = self.details(f, choice, cx);
         let mut second_color = muted;
         let state = match &f.state {
@@ -168,13 +183,17 @@ impl Converter {
                 (second, second_color) = (why.replace('\n', ". "), danger);
                 div().text_color(danger).child("Failed")
             }
-            _ if !fits => div().child("Not for this function"),
+            State::Ready if skipped => div().child("Skipped"),
             State::Ready if self.function == Function::Trim && self.watch.read(cx).edit_of(&f.path).trim.is_none() => div().child("No trim"),
             State::Ready => div().child("Ready"),
-            State::Running(None) => div().child("Waiting"),
+            State::Running(None) => div().child("Queued"),
             State::Running(Some(p)) => div().text_color(primary).child(format!("{p}%")),
             State::Done(_) => div().text_color(theme.success).child("Done"),
         };
+        let state = state.id(("state", ix)).when(skipped, |d| {
+            let why: SharedString = self.function.why_not(&f.path).into();
+            d.tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+        });
         let made = if let State::Done(made) = &f.state { Some(made.clone()) } else { None };
         let reveal = made.clone().map(|made| {
             Button::new(("reveal", ix)).xsmall().ghost().icon(icon("folder")).tooltip("Show in folder").on_click(cx.listener(move |this, _, _, cx| {
@@ -217,7 +236,7 @@ impl Converter {
                 .min_w_0()
                 .gap_3()
                 .items_center()
-                .when(!fits, |d| d.opacity(0.5))
+                .when(skipped, |d| d.opacity(0.5))
                 .child(div().w(px(32.)).flex_shrink_0().flex().justify_center().child(sign(&f.path, false, f.modified, cx)))
                 .child(v_flex().flex_1().min_w_0().child(div().text_sm().line_height(px(20.)).truncate().child(name)).child(line(first, muted)).when(!second.is_empty(), |d| d.child(line(second, second_color))))
                 .child(
@@ -237,7 +256,7 @@ impl Converter {
     fn files(&self, choice: &Choice, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let rows: Vec<AnyElement> = (0..self.list.files.len()).map(|ix| self.row(ix, choice, cx)).collect();
         let empty = rows.is_empty();
-        let running = self.list.is_running();
+        let stuck = self.list.files.iter().all(File::is_running);
         let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
         let count = match rows.len() {
             0 => String::new(),
@@ -256,7 +275,7 @@ impl Converter {
                     .gap_2()
                     .items_center()
                     .child(Button::new("add").small().outline().icon(icon("plus")).label("Add files").on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx))))
-                    .child(Button::new("clear").small().ghost().label("Clear").disabled(empty || running).on_click(cx.listener(|this, _, _, cx| this.clear(cx))))
+                    .child(Button::new("clear").small().ghost().label("Clear").disabled(stuck).on_click(cx.listener(|this, _, _, cx| this.clear(cx))))
                     .child(div().flex_1())
                     .child(div().text_xs().text_color(muted).child(count)),
             )
@@ -293,24 +312,24 @@ impl Converter {
 
     // -------------------------------------------------------- the settings ----
 
-    fn preset_row(&self, choice: &Choice, off: bool, cx: &mut Context<Self>) -> Option<Div> {
+    fn preset_row(&self, choice: &Choice, cx: &mut Context<Self>) -> Option<Div> {
         let all: Vec<&'static Preset> = self.presets().collect();
         if all.is_empty() {
             return None;
         }
         let now = Preset::of(self.function, choice).filter(|p| all.iter().any(|q| q.label == p.label));
         let entries = all.into_iter().map(|p| Entry::Item(p.label.into(), now.is_some_and(|n| n.label == p.label), p)).collect();
-        let menu = menu("preset", now.map_or("Custom", |p| p.label).into(), entries, off, |this, p, window, cx| this.use_preset(p, window, cx), cx);
+        let menu = menu("preset", now.map_or("Custom", |p| p.label).into(), entries, false, |this, p, window, cx| this.use_preset(p, window, cx), cx);
         Some(setting("Preset", menu, None, cx))
     }
 
-    fn function_row(&self, off: bool, cx: &mut Context<Self>) -> Div {
+    fn function_row(&self, cx: &mut Context<Self>) -> Div {
         let entries = GROUPS.iter().flat_map(|(name, all)| std::iter::once(Entry::Head(name)).chain(all.iter().map(|f| Entry::Item(f.label().into(), *f == self.function, *f)))).collect();
-        setting("Convert to", menu("function", self.function.label().into(), entries, off, |this, f, window, cx| this.choose(f, window, cx), cx), None, cx)
+        setting("Convert to", menu("function", self.function.label().into(), entries, false, |this, f, window, cx| this.choose(f, window, cx), cx), None, cx)
     }
 
     /// CRF, a bitrate or a file size.
-    fn control_row(&self, choice: &Choice, comes_to: Option<String>, off: bool, cx: &mut Context<Self>) -> Option<Div> {
+    fn control_row(&self, choice: &Choice, comes_to: Option<String>, cx: &mut Context<Self>) -> Option<Div> {
         let controls = self.function.controls();
         if controls.is_empty() {
             return None;
@@ -323,26 +342,26 @@ impl Converter {
             Control::Bytes => "File size",
         };
         let entries = controls.iter().map(|c| Entry::Item(name(*c).into(), *c == choice.control, *c)).collect();
-        let how = menu("control", name(choice.control).into(), entries, off, |this, to, _, cx| this.change(|c| c.control = to, cx), cx);
+        let how = menu("control", name(choice.control).into(), entries, false, |this, to, _, cx| this.change(|c| c.control = to, cx), cx);
         let row = beside(how);
         let sound = self.function.format().is_some_and(|f| f.makes() == Kind::Sound);
         let row = match choice.control {
-            Control::Level => row.child(self.number(Typed::Level, 64., "", off, cx)),
+            Control::Level => row.child(self.number(Typed::Level, 64., "", cx)),
             Control::Rate if sound => {
                 let entries = AUDIO_RATES.map(|k| Entry::Item(format!("{k} kbit/s").into(), choice.rate == k.to_string(), k)).into();
-                row.child(div().flex_1().min_w_0().child(menu("rate", format!("{} kbit/s", choice.rate).into(), entries, off, |this, k, _, cx| this.change(|c| c.rate = k.to_string(), cx), cx)))
+                row.child(div().flex_1().min_w_0().child(menu("rate", format!("{} kbit/s", choice.rate).into(), entries, false, |this, k, _, cx| this.change(|c| c.rate = k.to_string(), cx), cx)))
             }
-            Control::Rate => row.child(self.number(Typed::Rate, 84., "kbit/s", off, cx)),
-            Control::Bytes => row.child(self.number(Typed::Mb, 84., "MB", off, cx)),
+            Control::Rate => row.child(self.number(Typed::Rate, 84., "kbit/s", cx)),
+            Control::Bytes => row.child(self.number(Typed::Mb, 84., "MB", cx)),
         };
         let note = match (choice.control, self.function.format().and_then(Format::levels)) {
-            (Control::Level, Some((range, _))) => Some(format!("{}-{}, {} is larger", range.start(), range.end(), if image { "higher" } else { "lower" })),
+            (Control::Level, Some((range, _))) => Some(format!("{}-{}, {} = larger file", range.start(), range.end(), if image { "higher" } else { "lower" })),
             _ => comes_to,
         };
         Some(setting("Rate control", row, note, cx))
     }
 
-    fn resolution_row(&self, format: Format, choice: &Choice, crop: Option<[f32; 4]>, off: bool, cx: &mut Context<Self>) -> Div {
+    fn resolution_row(&self, format: Format, choice: &Choice, crop: Option<[f32; 4]>, cx: &mut Context<Self>) -> Div {
         let size = self.list.selected().filter(|f| self.function.takes(&f.path)).and_then(File::pixels);
         let custom = choice.resolution == Resolution::Custom;
         // What's chosen may be larger than this file: then it's the source's size.
@@ -358,23 +377,23 @@ impl Converter {
         entries.push(("Custom".into(), custom, Resolution::Custom));
         let shown = entries.iter().find(|e| e.1).map(|e| e.0.clone()).unwrap_or_default();
         let entries = entries.into_iter().map(|(name, on, is)| Entry::Item(name, on, is)).collect();
-        let how = menu("resolution", shown, entries, off, |this, to, _, cx| this.change(|c| c.resolution = to, cx), cx);
+        let how = menu("resolution", shown, entries, false, |this, to, _, cx| this.change(|c| c.resolution = to, cx), cx);
         if !custom {
             return setting("Resolution", how, None, cx);
         }
-        let boxes = beside(how).child(self.number(Typed::Width, 50., "", off, cx)).child(div().text_sm().text_color(cx.theme().muted_foreground).child("×")).child(self.number(Typed::Height, 50., "", off, cx));
+        let boxes = beside(how).child(self.number(Typed::Width, 50., "", cx)).child(div().text_sm().text_color(cx.theme().muted_foreground).child("×")).child(self.number(Typed::Height, 50., "", cx));
         setting("Resolution", boxes, out.map(|o| format!("= {}", pixels(o))), cx)
     }
 
-    fn fps_row(&self, choice: &Choice, off: bool, cx: &mut Context<Self>) -> Div {
+    fn fps_row(&self, choice: &Choice, cx: &mut Context<Self>) -> Div {
         let source = self.list.selected().filter(|f| self.function.takes(&f.path)).and_then(File::fps);
         let all = rates(self.function, source);
         let shown = all.iter().find(|r| r.0 == choice.fps).map(|r| r.1.clone()).unwrap_or_default();
         let entries = all.into_iter().map(|(fps, name)| Entry::Item(name.into(), fps == choice.fps, fps)).collect();
-        setting("Frame rate", menu("fps", shown.into(), entries, off, |this, fps, _, cx| this.change(|c| c.fps = fps, cx), cx), None, cx)
+        setting("Frame rate", menu("fps", shown.into(), entries, false, |this, fps, _, cx| this.change(|c| c.fps = fps, cx), cx), None, cx)
     }
 
-    fn audio_row(&self, format: Format, choice: &Choice, off: bool, cx: &mut Context<Self>) -> Div {
+    fn audio_row(&self, format: Format, choice: &Choice, cx: &mut Context<Self>) -> Div {
         let name = |k: u32| match format {
             Format::ProRes => "PCM".to_string(),
             Format::WebM => format!("Opus, {k} kbit/s"),
@@ -384,21 +403,21 @@ impl Converter {
         let mut entries: Vec<Entry<Option<u32>>> = rates.iter().map(|k| Entry::Item(name(*k).into(), choice.audio == Some(*k), Some(*k))).collect();
         entries.push(Entry::Item("Remove".into(), choice.audio.is_none(), None));
         let shown = choice.audio.map_or("Remove".into(), name);
-        setting("Audio", menu("audio", shown.into(), entries, off, |this, to, _, cx| this.change(|c| c.audio = to, cx), cx), None, cx)
+        setting("Audio", menu("audio", shown.into(), entries, false, |this, to, _, cx| this.change(|c| c.audio = to, cx), cx), None, cx)
     }
 
-    fn crop_row(&self, off: bool, cx: &mut Context<Self>) -> Div {
+    fn crop_row(&self, cx: &mut Context<Self>) -> Div {
         let watch = self.watch.read(cx);
         let (form, there) = (watch.edit().form, watch.size().is_some());
         let crop = watch.edit().crop();
         let cut = self.list.selected().and_then(File::pixels).filter(|_| crop.is_some()).map(|s| pixels(cropped(s, crop)));
         let shown = FORMS.iter().find(|f| f.0 == form).map_or("Free", |f| f.1);
         let entries = FORMS.iter().map(|(f, name)| Entry::Item((*name).into(), *f == form, *f)).collect();
-        let how = menu("crop", shown.into(), entries, off || !there, |this, form, _, cx| this.watch.update(cx, |w, cx| w.set_form(form, cx)), cx);
+        let how = menu("crop", shown.into(), entries, !there, |this, form, _, cx| this.watch.update(cx, |w, cx| w.set_form(form, cx)), cx);
         setting("Crop", beside(how).children(cut.map(plain)), None, cx)
     }
 
-    fn own_rows(&self, choice: &Choice, off: bool, cx: &mut Context<Self>) -> Vec<Div> {
+    fn own_rows(&self, choice: &Choice, cx: &mut Context<Self>) -> Vec<Div> {
         let mut all = Vec::new();
         let selected = self.list.selected().filter(|f| self.function.takes(&f.path));
         let edit = self.watch.read(cx).edit();
@@ -406,21 +425,21 @@ impl Converter {
         if self.function == Function::To(Format::Wav) {
             all.extend(comes_to.clone().map(|c| setting("File size", plain(c), None, cx)));
         }
-        all.extend(self.control_row(choice, comes_to, off, cx));
+        all.extend(self.control_row(choice, comes_to, cx));
         if self.function == Function::To(Format::ProRes) {
             let entries = PROFILES.iter().enumerate().map(|(n, p)| Entry::Item((*p).into(), choice.level == n.to_string(), n)).collect();
             let shown = choice.level.parse::<usize>().ok().and_then(|n| PROFILES.get(n)).copied().unwrap_or_default();
-            all.push(setting("Profile", menu("profile", shown.into(), entries, off, |this, n, _, cx| this.change(|c| c.level = n.to_string(), cx), cx), None, cx));
+            all.push(setting("Profile", menu("profile", shown.into(), entries, false, |this, n, _, cx| this.change(|c| c.level = n.to_string(), cx), cx), None, cx));
         }
         if let Some(format) = self.function.format().filter(|_| self.function.draws()) {
-            all.push(self.resolution_row(format, choice, edit.crop(), off, cx));
+            all.push(self.resolution_row(format, choice, edit.crop(), cx));
             if self.function.has_fps() {
-                all.push(self.fps_row(choice, off, cx));
+                all.push(self.fps_row(choice, cx));
             }
             if self.function.has_audio() {
-                all.push(self.audio_row(format, choice, off, cx));
+                all.push(self.audio_row(format, choice, cx));
             }
-            all.push(self.crop_row(off, cx));
+            all.push(self.crop_row(cx));
         }
         match self.function {
             Function::Trim => {
@@ -429,14 +448,14 @@ impl Converter {
             }
             Function::Replace => {
                 let name = choice.sound.as_ref().and_then(|f| f.file_name()).map_or("Choose file…".into(), |n| n.to_string_lossy().into_owned());
-                let pick = Button::new("sound").small().outline().max_w_full().label(name).disabled(off).on_click(cx.listener(|this, _, window, cx| this.pick_sound(window, cx)));
+                let pick = Button::new("sound").small().outline().max_w_full().label(name).on_click(cx.listener(|this, _, window, cx| this.pick_sound(window, cx)));
                 all.push(setting("New audio", h_flex().w_full().child(pick), None, cx));
             }
             Function::Split => {
                 let name = |ranges| if ranges { "Ranges" } else { "Every page" };
                 let entries = [false, true].map(|r| Entry::Item(name(r).into(), choice.ranges == r, r)).into();
-                let how = menu("pages", name(choice.ranges).into(), entries, off, |this, to, _, cx| this.change(|c| c.ranges = to, cx), cx);
-                all.push(setting("Pages", beside(how).when(choice.ranges, |d| d.child(div().flex_1().min_w_0().child(Input::new(self.input(Typed::Pages)).small().w_full().disabled(off)))), None, cx));
+                let how = menu("pages", name(choice.ranges).into(), entries, false, |this, to, _, cx| this.change(|c| c.ranges = to, cx), cx);
+                all.push(setting("Pages", beside(how).when(choice.ranges, |d| d.child(div().flex_1().min_w_0().child(Input::new(self.input(Typed::Pages)).small().w_full()))), None, cx));
             }
             _ => {}
         }
@@ -444,9 +463,8 @@ impl Converter {
     }
 
     fn panel(&self, choice: &Choice, preview: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let off = self.list.is_running();
-        let rows = self.preset_row(choice, off, cx).into_iter().chain([self.function_row(off, cx)]).collect::<Vec<_>>();
-        let own = self.own_rows(choice, off, cx);
+        let rows = self.preset_row(choice, cx).into_iter().chain([self.function_row(cx)]).collect::<Vec<_>>();
+        let own = self.own_rows(choice, cx);
         let muted = cx.theme().muted_foreground;
         let facts = self.function.format().map(|f| div().pl(px(LABEL + 12.)).pt_1().text_xs().text_color(muted).child(facts(f)));
         v_flex()
@@ -468,15 +486,17 @@ impl Converter {
 
     /// What's to say in one line, and whether it's bad.
     fn status(&self, wrong: Option<String>) -> (String, bool) {
+        let mut said = None;
         if self.list.is_running() {
-            let left = self.list.files.iter().filter(|f| matches!(f.state, State::Running(_))).count();
-            return (format!("{} of {}", self.sent.saturating_sub(left), self.sent), false);
+            let left = self.list.files.iter().filter(|f| f.is_running()).count();
+            said = Some(format!("{} of {}", self.sent.saturating_sub(left), self.sent));
         }
-        if let Some(note) = &self.note {
-            return note.clone();
+        let more = self.note.clone().or(wrong.filter(|w| !w.is_empty()).map(|w| (w, false)));
+        if let Some((more, bad)) = more {
+            return (said.into_iter().chain([more]).collect::<Vec<_>>().join(" · "), bad);
         }
-        if let Some(wrong) = wrong.filter(|w| !w.is_empty()) {
-            return (wrong, false);
+        if let Some(said) = said {
+            return (said, false);
         }
         match self.list.ends() {
             (0, 0) => Default::default(),
@@ -499,23 +519,19 @@ impl Converter {
         }
         let shown = entries.iter().find(|e| e.1 == *save).map(|e| e.0.clone()).unwrap_or_default();
         let entries = entries.into_iter().map(|(name, to)| Entry::Item(name, to == *save, Some(to))).chain([Entry::Item("Choose folder…".into(), false, None)]).collect();
-        let to = menu("save", shown, entries, running, |this, to, window, cx| match to {
+        let to = menu("save", shown, entries, false, |this, to, window, cx| match to {
             Some(to) => this.save_to(to, cx),
             None => this.pick_folder(window, cx),
         }, cx);
         let (status, bad) = self.status(wrong);
         let (border, muted, danger) = (cx.theme().border, cx.theme().muted_foreground, cx.theme().danger);
-        let button = Button::new("start").primary().small().min_w(px(110.));
-        let button = if running {
-            button.label("Cancel").disabled(self.canceling).on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
-        } else {
-            let label = match files {
-                0 => "Start".into(),
-                1 => "Start 1 file".into(),
-                n => format!("Start {n} files"),
-            };
-            button.label(label).disabled(files == 0).on_click(cx.listener(|this, _, _, cx| this.start(cx)))
+        let label = match files {
+            0 => "Start".into(),
+            1 => "Start 1 file".into(),
+            n => format!("Start {n} files"),
         };
+        let start = Button::new("start").primary().small().min_w(px(110.)).label(label).disabled(files == 0).on_click(cx.listener(|this, _, _, cx| this.start(cx)));
+        let cancel = running.then(|| Button::new("cancel").outline().small().min_w(px(76.)).label("Cancel").disabled(!self.list.can_stop()).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))));
         h_flex()
             .flex_shrink_0()
             .h(px(BOTTOM))
@@ -527,7 +543,8 @@ impl Converter {
             .child(div().flex_shrink_0().text_sm().text_color(muted).child("Save to"))
             .child(div().w(px(230.)).flex_shrink_0().child(to))
             .child(div().flex_1().min_w_0().text_sm().text_right().truncate().text_color(if bad { danger } else { muted }).child(status))
-            .child(button)
+            .children(cancel)
+            .child(start)
     }
 }
 
@@ -535,7 +552,7 @@ impl Render for Converter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.dropping &= cx.has_active_drag(); // they may have left the window
         let view = window.viewport_size();
-        let right = (f32::from(view.width) * 0.5).clamp(400., 560.);
+        let right = (f32::from(view.width) * 0.5).clamp(412., 560.);
         let preview = (f32::from(view.height) - BARS - SETTINGS).clamp(130., 440.);
         let crops = self.function.draws();
         self.watch.update(cx, |w, cx| w.set_place((right - 2. * PAD, preview - PAD - LINE), crops, cx));

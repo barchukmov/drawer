@@ -410,7 +410,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 }
 
 // What the tray's threads post to its window, without anything in it: each
-// means that there's something in a queue. `main` has 6 and 12, `ui` 1.
+// means that there's something in a queue. `tray` has 6 and 12, `ui` 1.
 
 /// A launch failed (`jobs::show_failures`).
 pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
@@ -419,6 +419,10 @@ pub const WM_LAUNCH_FAILED: u32 = WM_APP + 7;
 pub const WM_CLIPBOARD_ASKED: u32 = WM_APP + 8;
 /// News from dictation's threads, or a text to paste (`dictation::session`).
 pub const WM_DICTATION: u32 = WM_APP + 9;
+/// A turn at the clipboard and the keyboard is over (`core::desk`).
+pub const WM_TURN: u32 = WM_APP + 13;
+/// Work on a text or a picture is done, or further on (`core::work`).
+pub const WM_WORK: u32 = WM_APP + 14;
 /// A task has something to say (`tasks`).
 pub const WM_TASK: u32 = WM_APP + 11;
 
@@ -434,14 +438,15 @@ pub enum Page {
     Ocr,
     OpenHere,
     Zip,
+    Downloads,
     Programs,
     Drawer,
 }
 
 impl Page {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Page; 11] =
-        [Page::Shortcuts, Page::Search, Page::History, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Programs, Page::Drawer];
+    pub const ALL: [Page; 12] =
+        [Page::Shortcuts, Page::Search, Page::History, Page::Dictation, Page::Language, Page::Refinement, Page::Ocr, Page::OpenHere, Page::Zip, Page::Downloads, Page::Programs, Page::Drawer];
 }
 
 /// What the window shows.

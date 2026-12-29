@@ -85,6 +85,31 @@ impl Function {
         }
     }
 
+    /// Without what the file is called.
+    pub fn name(self) -> &'static str {
+        let label = self.label();
+        label.split_once(" (").map_or(label, |l| l.0)
+    }
+
+    /// Why a file that isn't for it is skipped.
+    pub fn why_not(self, file: &Path) -> String {
+        let is = match what(file) {
+            Some(What::Video) => "a video",
+            Some(What::Gif) => "a GIF",
+            Some(What::Sound) => "an audio file",
+            Some(What::Image) => "an image",
+            Some(What::Pdf) => "a PDF",
+            None => "this file",
+        };
+        match self {
+            To(_) => format!("{} can't be made from {is}", self.name()),
+            Trim => "Only videos and audio files can be trimmed".into(),
+            Replace => "Only a video's audio can be replaced".into(),
+            Combine => "Only PDFs can be combined".into(),
+            Split => "Only PDFs can be split".into(),
+        }
+    }
+
     /// Of a job for the converter. None: PDFs, which it doesn't do.
     pub fn format(self) -> Option<Format> {
         match self {
@@ -246,7 +271,7 @@ impl Choice {
 
     fn goal(&self, function: Function) -> Result<Goal, String> {
         let level = |what: &str| -> Result<Goal, String> {
-            let Some((range, _)) = function.format().and_then(Format::levels) else { return Ok(Goal::High) };
+            let Some((range, _)) = function.format().and_then(Format::levels) else { return Ok(Goal::Level(0)) };
             whole(&self.level).filter(|n| range.contains(n)).map(Goal::Level).ok_or_else(|| format!("{what}: {}-{}", range.start(), range.end()))
         };
         if function.controls().is_empty() {
@@ -304,16 +329,6 @@ impl Choice {
         }
     }
 
-    /// The frames a second of what's made of a video of `fps`.
-    pub fn out_fps(&self, function: Function, fps: f64) -> f64 {
-        match self.fps {
-            _ if !function.has_fps() => fps,
-            Some(f) => f,
-            None if function == To(Gif) => fps.min(GIF_FPS),
-            None => fps,
-        }
-    }
-
     /// kbit/s of the sound in what's made.
     fn sound_rate(&self, info: &Info) -> u64 {
         if info.audio.is_some() { self.audio.unwrap_or(0) as u64 } else { 0 }
@@ -341,7 +356,8 @@ impl Choice {
             }
             (To(H264 | H265 | WebM), Control::Bytes) => {
                 let total = self.bytes()? as f64 * 8. / seconds / 1000.;
-                Some(format!("max {} kbit/s video", grouped((total as u64).saturating_sub(self.sound_rate(info)))))
+                let crf = function.format().and_then(Format::levels)?.1;
+                Some(format!("CRF {crf}. If over {} MB: 2-pass, max {} kbit/s", self.mb.trim(), grouped((total as u64).saturating_sub(self.sound_rate(info)))))
             }
             _ => None,
         }
@@ -352,6 +368,32 @@ impl Choice {
         let of = |c: &Choice| c.job(function, Path::new(""), None, None).ok();
         of(self).is_some_and(|job| Some(job) == of(other))
     }
+}
+
+/// The frames a second of what a job makes of a video of `fps`.
+pub fn out_fps(job: &Job, fps: f64) -> f64 {
+    job.fps.unwrap_or(if job.format == Gif { fps.min(GIF_FPS) } else { fps })
+}
+
+/// A job's settings in one line: "H.264, CRF 18, AAC 192 kbit/s".
+pub fn summary(function: Function, job: &Job) -> String {
+    let mut all = vec![function.name().to_string()];
+    all.extend(match job.goal {
+        Goal::Level(n) => match job.format {
+            H264 | H265 | WebM => Some(format!("CRF {n}")),
+            ProRes => PROFILES.get(n as usize).map(|p| p.to_string()),
+            Jpg | WebP => Some(format!("quality {n}")),
+            _ => None,
+        },
+        Goal::Rate(k) => Some(format!("{} kbit/s", grouped(k as u64))),
+        Goal::Bytes(n) => Some(format!("max {} MB", n as f64 / 1e6)),
+    });
+    all.extend(match (&job.sound, job.audio_rate) {
+        (Sound::Remove, _) => Some("no audio".to_string()),
+        (_, Some(k)) => Some(format!("{} {k} kbit/s", if job.format == WebM { "Opus" } else { "AAC" })),
+        _ => None,
+    });
+    all.join(", ")
 }
 
 /// A resolution to choose, and what it is for the file that shows.
@@ -541,10 +583,22 @@ mod tests {
         assert_eq!(of(To(H264), rate.clone(), true).unwrap(), "= 11,808 kbit/s video, 143 MB");
         assert_eq!(of(To(H264), rate.clone(), false).unwrap(), "= 12,000 kbit/s video, 143 MB");
         assert_eq!(rate.comes_to(To(H264), &info(100., true), Some((0., 10.))).unwrap(), "= 11,808 kbit/s video, 14 MB");
-        assert_eq!(of(To(H264), PRESETS[0].choice(), true).unwrap(), "max 13,472 kbit/s video");
+        assert_eq!(of(To(H264), PRESETS[0].choice(), true).unwrap(), "CRF 18. If over 170 MB: 2-pass, max 13,472 kbit/s");
         assert_eq!(of(To(Mp3), new(To(Mp3)), true).unwrap(), "= 3.8 MB");
         assert_eq!(of(To(Wav), new(To(Wav)), true).unwrap(), "= 18 MB");
         assert_eq!(rate.comes_to(To(H264), &info(0., true), None), None);
+    }
+
+    #[test]
+    fn a_line_says_what_a_file_was_sent_with() {
+        let of = |f, c: Choice| summary(f, &c.job(f, Path::new(r"C:\a.mov"), None, None).unwrap());
+        assert_eq!(of(To(H264), Choice::new(To(H264))), "H.264, CRF 18, AAC 192 kbit/s");
+        assert_eq!(of(To(H264), PRESETS[0].choice()), "H.264, max 170 MB, AAC 128 kbit/s");
+        assert_eq!(of(To(WebM), Choice { audio: None, ..Choice::new(To(WebM)) }), "VP9, CRF 24, no audio");
+        assert_eq!(of(To(ProRes), Choice::new(To(ProRes))), "ProRes, 422 HQ");
+        assert_eq!(of(To(Mp3), Choice::new(To(Mp3))), "MP3, 320 kbit/s");
+        assert_eq!((of(To(Png), Choice::new(To(Png))), of(Trim, Choice::new(Trim))), ("PNG".into(), "Trim, stream copy".into()));
+        assert_eq!(To(H264).why_not(Path::new("a.pdf")), "H.264 can't be made from a PDF");
     }
 
     #[test]

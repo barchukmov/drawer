@@ -69,7 +69,7 @@ pub fn copy(hwnd: HWND, id: HeldId, since: Baseline) -> Result<&'static str, Pro
     // Not with the list borrowed: this may wait, and handle messages.
     let kept = match clip::write(hwnd, &held.formats, held.record, true, Since::Asked(since)) {
         Written::Yes => None,
-        Written::NewerCopy => Some("Ready to copy\nYou copied something else meanwhile"),
+        Written::NewerCopy => Some("Not copied yet\nYou copied something else meanwhile"),
         Written::Failed => Some("Failed to copy to clipboard\nThe result is still kept"),
     };
     if let Some(why) = kept {
@@ -95,7 +95,7 @@ pub fn hold_clipboard(was: Saved) -> Option<HeldId> {
 }
 
 /// For a notice, with the button that copies what [`hold_clipboard`] kept.
-pub const NOT_PUT_BACK: &str = "Your clipboard couldn't be put back";
+pub const NOT_PUT_BACK: &str = "Could not restore your clipboard";
 
 #[cfg(test)]
 mod tests {

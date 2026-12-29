@@ -443,7 +443,7 @@ fn other_names(key: u64, t: &SavedItem, nicks: Vec<String>, window: &mut Window,
         return None;
     }
     let (item, named) = (t.item_ref(), t.item_ref());
-    let chips = chips(nicks, "Remove nickname", move |nick, w, cx| remove_nick(&item, nick, w, cx), cx);
+    let chips = chips(nicks, "Remove alias", move |nick, w, cx| remove_nick(&item, nick, w, cx), cx);
     let done = move |window: &mut Window| {
         keys(|k| k.naming = None);
         window.refresh();
@@ -451,7 +451,7 @@ fn other_names(key: u64, t: &SavedItem, nicks: Vec<String>, window: &mut Window,
     let input = naming.then(|| {
         let name = Typing::new(NameBox::new(named, None));
         name_input(
-            "Nickname",
+            "Alias",
             format!("text-nick-{key}"),
             "",
             true,
@@ -486,11 +486,11 @@ fn text_row(i: usize, t: &SavedItem, bias: &Bias) -> SettingItem {
     let keywords: Vec<String> = [TITLE.to_string(), t.name.clone()].into_iter().chain(nicks.clone()).collect();
     SettingItem::render(move |_, window, cx| {
         let b = boxes(key, Some(&t), window, cx);
-        let more = tool("add-nick", "tag", "Add nickname").on_click(move |_, window, _| {
+        let more = tool("add-nick", "tag", "Add alias").on_click(move |_, window, _| {
             add_nick(key, window);
         });
         let gone = t.id.clone();
-        let remove = tool("remove", "x", "Remove").on_click(move |_, window, cx| {
+        let remove = tool("remove", "x", "Delete").on_click(move |_, window, cx| {
             let id = gone.clone();
             change(None, saved::change(move |s| s.remove(id.as_str()).outcome.whole()), window, cx, move |_, _, cx| {
                 // Nothing is to be made again in a row that's gone.

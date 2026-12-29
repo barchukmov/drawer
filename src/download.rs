@@ -59,6 +59,11 @@ const BEST: [&str; 4] = ["-f", "bv*+ba/b", "-S", "res,fps,hdr:12,vcodec:h264,aco
 /// or that of the video.
 const BEST_AUDIO: [&str; 5] = ["-f", "ba[acodec^=mp4a]/ba/b", "-x", "--audio-format", "best"];
 
+/// For Settings, in yt-dlp's own terms.
+pub fn asked_for(video: bool) -> String {
+    if video { format!("{}, then MP4 without re-encoding", BEST.join(" ")) } else { BEST_AUDIO.join(" ") }
+}
+
 /// The file's name: the title, and the id, which keeps it its own.
 const NAME: &str = "%(title).150B [%(id).60B].%(ext)s";
 
@@ -130,7 +135,11 @@ pub fn best_audio(link: &str, task: &Task) -> Result<Finished, Problem> {
 }
 
 fn download(what: What, link: &str, task: &Task) -> Result<Finished, Problem> {
-    let folder = elevate::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads).ok_or("Windows has no Downloads folder.")?;
+    let folder = match crate::settings::get().download_folder() {
+        Some(chosen) if !chosen.is_dir() => return Err(format!("The download folder isn't there\n{}", chosen.display()).into()),
+        Some(chosen) => chosen,
+        None => elevate::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads).ok_or("Windows has no Downloads folder.")?,
+    };
     let exe = programs::YT_DLP.locate()?;
     let ffmpeg = programs::FFMPEG.locate()?;
     let node = programs::NODE.locate().ok();

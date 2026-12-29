@@ -302,7 +302,7 @@ fn last_line(err: impl Read) -> String {
         }
         // What comes after it only says that it stops.
         if last.contains("matches no streams") {
-            last = "It has no picture or sound".into();
+            last = "It has no picture or audio".into();
             let _ = std::io::copy(&mut err, &mut std::io::sink());
             break;
         }

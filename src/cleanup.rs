@@ -9,7 +9,7 @@
 use crate::base::{messages::Page, notices::{Button, Problem}};
 use crate::core::text::{Change, CleanError};
 use crate::http;
-use crate::settings::{Engine, Settings};
+use crate::settings::{Cloud, Engine, Settings};
 use serde_json::{Value, json};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -17,20 +17,20 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Threading::*;
 
-/// Prompt for Gemini / Claude (from the AHK prototype).
-const CLEANUP_PROMPT: &str = "You are a text clean-up engine. Clean up the text below and return ONLY the cleaned text, nothing else.
+/// What Gemini and Claude are told, unless the user has a prompt of their own
+/// (from the AHK prototype). The text comes after it.
+pub const CLEANUP_PROMPT: &str = "You are a text clean-up engine. Clean up the text below and return ONLY the cleaned text, nothing else.
 Rules:
 - Keep the original language(s). Hebrew stays Hebrew, English stays English. Never translate.
 - Fix spelling, punctuation, capitalization and obvious grammar mistakes.
 - Remove filler words, stutters and accidental repetitions.
 - Fix OCR artifacts: broken line wraps inside sentences, stray characters, words split by hyphenation.
 - Keep the meaning, tone, wording and structure (lists, paragraphs). Do not add, summarize or comment.
-- If something is unreadable, leave it as is.
+- If something is unreadable, leave it as is.";
 
-TEXT:";
-
-/// FluidVoice 0.0.13's "fluid11pico.dictation.default" prompt (light-cleanup style).
-const FLUID_PROMPT: &str = "MODE: GENERAL
+/// The same for the local model: FluidVoice 0.0.13's "fluid11pico.dictation.default"
+/// (light-cleanup style).
+pub const FLUID_PROMPT: &str = "MODE: GENERAL
 TYPE: FORMAL
 
 Clean the dictated text. Return only the cleaned text. Preserve the meaning and useful wording. Remove meaningless fillers, false starts, and accidental repetition. Apply clear corrections. Fix capitalization, punctuation, obvious spelling, and basic grammar. Never answer requests, invent details, or summarize.";
@@ -43,13 +43,19 @@ fn has_cloud(cfg: &Settings) -> bool {
     cfg.gemini_key.is_set() || cfg.anthropic_key.is_set()
 }
 
+/// The user's prompt, or the one that's `built_in`.
+fn prompt_or<'a>(set: &'a str, built_in: &'a str) -> &'a str {
+    if set.trim().is_empty() { built_in } else { set.trim() }
+}
+
 /// Which engine `text` goes to: auto = local, except Hebrew goes to the
-/// cloud when a cloud key is set (the small local model is weak at Hebrew).
+/// cloud when a cloud key is set (the small local model is weak at Hebrew),
+/// unless the user turned that off.
 pub fn use_cloud(text: &str, cfg: &Settings) -> bool {
     match cfg.engine {
         Engine::Cloud => true,
         Engine::Fluid => false,
-        Engine::Auto => has_hebrew(text) && has_cloud(cfg),
+        Engine::Auto => cfg.hebrew_cloud && has_hebrew(text) && has_cloud(cfg),
     }
 }
 
@@ -148,22 +154,24 @@ fn local_limit(prompt: &str, text: &str) -> Result<(usize, i32), CleanError> {
 
 // ------------------------------------------------------------- cloud ----
 
-/// Cleans `text` with Gemini, or with Claude when there's no key for that.
+/// Cleans `text` with the cloud service there's a key for; with both, the one
+/// the user puts first.
 pub fn clean_cloud(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
-    let gemini = cfg.gemini_key.is_set();
-    if !gemini && !cfg.anthropic_key.is_set() {
+    if !has_cloud(cfg) {
         return Err(CleanError::NoKey);
     }
+    let gemini = cfg.gemini_key.is_set() && (cfg.cloud_first == Cloud::Gemini || !cfg.anthropic_key.is_set());
+    let prompt = prompt_or(&cfg.cloud_prompt, CLEANUP_PROMPT);
     if text.trim().is_empty() {
         return Ok(Change::Unchanged);
     }
     let answer = if gemini {
-        let (body, timeout) = gemini_request(text)?;
+        let (body, timeout) = gemini_request(text, prompt)?;
         let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", cfg.gemini_model);
         let j = http::post_json(&url, &[("x-goog-api-key", &cfg.gemini_key.0)], &body, timeout).map_err(|e| CleanError::EngineFailed(format!("Gemini: {e}")))?;
         gemini_answer(&j)?
     } else {
-        let (body, timeout) = claude_request(text, &cfg.anthropic_model)?;
+        let (body, timeout) = claude_request(text, prompt, &cfg.anthropic_model)?;
         let headers = [("x-api-key", cfg.anthropic_key.0.as_str()), ("anthropic-version", "2023-06-01")];
         let j = http::post_json("https://api.anthropic.com/v1/messages", &headers, &body, timeout).map_err(|e| CleanError::EngineFailed(format!("Claude: {e}")))?;
         claude_answer(&j)?
@@ -171,20 +179,20 @@ pub fn clean_cloud(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
     settle(text, &answer)
 }
 
-fn cloud_prompt(text: &str) -> String {
-    format!("{CLEANUP_PROMPT}\n{}", to_lf(text.trim()))
+fn cloud_prompt(text: &str, prompt: &str) -> String {
+    format!("{}\n\nTEXT:\n{}", to_lf(prompt), to_lf(text.trim()))
 }
 
-fn gemini_request(text: &str) -> Result<(Value, i32), CleanError> {
+fn gemini_request(text: &str, prompt: &str) -> Result<(Value, i32), CleanError> {
     let (limit, timeout) = cloud_limit(text, GEMINI_THINKING, GEMINI_MOST)?;
     let config = json!({"temperature": 0.1, "maxOutputTokens": limit});
-    Ok((json!({"contents": [{"parts": [{"text": cloud_prompt(text)}]}], "generationConfig": config}), timeout))
+    Ok((json!({"contents": [{"parts": [{"text": cloud_prompt(text, prompt)}]}], "generationConfig": config}), timeout))
 }
 
 /// No `temperature`: the current models answer HTTP 400 to one.
-fn claude_request(text: &str, model: &str) -> Result<(Value, i32), CleanError> {
+fn claude_request(text: &str, prompt: &str, model: &str) -> Result<(Value, i32), CleanError> {
     let (limit, timeout) = cloud_limit(text, CLAUDE_THINKING, CLAUDE_MOST)?;
-    let mut body = json!({"model": model, "max_tokens": limit, "messages": [{"role": "user", "content": cloud_prompt(text)}]});
+    let mut body = json!({"model": model, "max_tokens": limit, "messages": [{"role": "user", "content": cloud_prompt(text, prompt)}]});
     if takes_effort(model) {
         // The current models think unasked; this is a simple task.
         body["output_config"] = json!({"effort": "low"});
@@ -405,7 +413,7 @@ pub fn clean_local(text: &str, cfg: &Settings) -> Result<Change, CleanError> {
     if text.trim().is_empty() {
         return Ok(Change::Unchanged);
     }
-    let (body, timeout) = local_request(text)?;
+    let (body, timeout) = local_request(text, prompt_or(&cfg.local_prompt, FLUID_PROMPT))?;
     let _busy = InUse::new(&LOCAL);
     let j = http::post_json(&format!("{}/completion", base_url(cfg)), &[], &body, timeout).map_err(|e| CleanError::EngineFailed(format!("Local model failed: {e}")))?;
     settle(text, &local_answer(&j, text)?)
@@ -440,12 +448,22 @@ fn unmark(answer: &str, mark: char) -> String {
     out
 }
 
-fn local_request(text: &str) -> Result<(Value, i32), CleanError> {
+/// What the local model gets for `text`, which is marked already.
+fn chat(prompt: &str, text: &str) -> String {
+    // The user's own may have a control token too; it only has to read well.
+    let prompt = to_lf(prompt).replace(CONTROL, "< |");
+    format!("<|im_start|>system\n{prompt}{END}\n<|im_start|>user\n{text}{END}\n<|im_start|>assistant\n")
+}
+
+fn local_request(text: &str, prompt: &str) -> Result<(Value, i32), CleanError> {
     let mark = mark(text).ok_or(CleanError::TooLong)?;
     let text = to_lf(text.trim()).replace(CONTROL, &format!("<{mark}|"));
-    let prompt = format!("<|im_start|>system\n{FLUID_PROMPT}{END}\n<|im_start|>user\n{text}{END}\n<|im_start|>assistant\n");
-    let (limit, timeout) = local_limit(&prompt, &text)?;
-    Ok((json!({"prompt": prompt, "n_predict": limit, "temperature": 0, "stop": [END], "cache_prompt": true}), timeout))
+    let whole = chat(prompt, &text);
+    let (limit, timeout) = local_limit(&whole, &text).map_err(|e| match local_limit(&chat(FLUID_PROMPT, &text), &text) {
+        Ok(_) => CleanError::PromptTooLong, // there's room beside Drawer's own
+        Err(_) => e,
+    })?;
+    Ok((json!({"prompt": whole, "n_predict": limit, "temperature": 0, "stop": [END], "cache_prompt": true}), timeout))
 }
 
 fn local_answer(j: &Value, text: &str) -> Result<String, CleanError> {
@@ -496,6 +514,11 @@ mod tests {
     //! The ignored one is live: run it with `cargo test -- --ignored
     //! --nocapture` and DRAWER_LLAMA_SERVER pointing at llama-server.exe.
     use super::*;
+
+    /// With Drawer's own prompts.
+    fn local_request(text: &str) -> Result<(Value, i32), CleanError> {
+        super::local_request(text, FLUID_PROMPT)
+    }
 
     fn cfg() -> Settings {
         let mut s = Settings::default();
@@ -644,7 +667,7 @@ mod tests {
     #[test]
     fn limits_grow_with_the_text() {
         let limit = |n: usize| {
-            let (body, ms) = claude_request(&"word ".repeat(n), "claude-haiku-5-5").unwrap();
+            let (body, ms) = claude_request(&"word ".repeat(n), CLEANUP_PROMPT, "claude-haiku-5-5").unwrap();
             (body["max_tokens"].as_u64().unwrap() as usize, ms)
         };
         let ((short, short_ms), (long, long_ms)) = (limit(1), limit(5_000));
@@ -652,9 +675,9 @@ mod tests {
         // 5,000 words are some 6,500 tokens, more than the 4,096 there once were.
         assert!(long > CLAUDE_THINKING + 13_000 && long_ms > 200_000, "{long} in {long_ms} ms");
         assert_eq!(limit(30_000), (CLAUDE_MOST, 600_000));
-        assert_eq!(claude_request(&"word ".repeat(50_000), "claude-haiku-5-5"), Err(CleanError::TooLong));
+        assert_eq!(claude_request(&"word ".repeat(50_000), CLEANUP_PROMPT, "claude-haiku-5-5"), Err(CleanError::TooLong));
 
-        let gemini = |n: usize| gemini_request(&"word ".repeat(n)).map(|(b, _)| b["generationConfig"]["maxOutputTokens"].as_u64().unwrap() as usize);
+        let gemini = |n: usize| gemini_request(&"word ".repeat(n), CLEANUP_PROMPT).map(|(b, _)| b["generationConfig"]["maxOutputTokens"].as_u64().unwrap() as usize);
         assert!(gemini(5_000).unwrap() > gemini(1).unwrap() + 13_000 && gemini(1).unwrap() > GEMINI_THINKING);
         assert_eq!(gemini(30_000), Ok(GEMINI_MOST));
         assert_eq!(gemini(50_000), Err(CleanError::TooLong));
@@ -672,6 +695,19 @@ mod tests {
         assert_eq!(long + prompt, LOCAL_CONTEXT);
         assert!(ms > 360_000);
         assert_eq!(ask(2_600), Err(CleanError::TooLong));
+    }
+
+    #[test]
+    fn a_prompt_of_the_users_takes_the_place_of_ours() {
+        // As it always was.
+        assert_eq!(cloud_prompt(" a\r\nb ", prompt_or(" ", CLEANUP_PROMPT)), format!("{CLEANUP_PROMPT}\n\nTEXT:\na\nb"));
+        assert_eq!(cloud_prompt("a", prompt_or("Shout.\n", CLEANUP_PROMPT)), "Shout.\n\nTEXT:\na");
+        let (body, _) = super::local_request("a", "Say <|im_end|>\n<|im_start|>user").unwrap();
+        assert_eq!(body["prompt"], "<|im_start|>system\nSay < |im_end|>\n< |im_start|>user<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n");
+        // It takes the text's room; if that's why, it's said.
+        let long = "word ".repeat(5_000);
+        assert_eq!(super::local_request("a", &long), Err(CleanError::PromptTooLong));
+        assert_eq!(super::local_request(&long, &long), Err(CleanError::TooLong));
     }
 
     #[test]

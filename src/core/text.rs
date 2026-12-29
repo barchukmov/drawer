@@ -23,6 +23,8 @@ pub enum CleanError {
     EngineFailed(String),
     /// The text doesn't fit, or the answer was cut off.
     TooLong,
+    /// It would fit, but for the user's own prompt.
+    PromptTooLong,
     /// Nothing came back for a text that has something in it.
     Empty,
     Refused,
@@ -119,9 +121,9 @@ impl Kept {
             _ => return None,
         };
         Some(match cloud {
-            Some(true) => format!("{title}, with a cloud service"),
+            Some(true) => format!("{title} (sent to the cloud)"),
             Some(false) => title.into(),
-            None => format!("{title}, maybe with a cloud service"),
+            None => format!("{title} (may be sent to the cloud)"),
         })
     }
 }

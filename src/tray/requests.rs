@@ -1,13 +1,13 @@
 //! What the tray is asked for: by other processes (`ToTray`), and by its own
 //! toasts and menu. It's checked first, and done from the window's own queue, so
-//! nobody who asks is kept waiting. What uses the clipboard waits there until no
-//! job does (`exclusive`).
+//! nobody who asks is kept waiting. What uses the clipboard takes its turn
+//! (`core::desk`).
 
-use super::{exclusive, hotkeys};
+use super::hotkeys;
 use crate::base::messages::{Recorder, ToTray, MAX_TOLD, MAX_WAITING};
 use crate::base::notices::HeldId;
 use crate::core::commands::Ctx;
-use crate::core::held;
+use crate::core::{desk, held, work};
 use crate::core::registry::Registry;
 use crate::{actions, calibrate, clip, clipboard, converting, dictation, jobs, log, patterns, settings, spotlight, ui};
 use std::cell::RefCell;
@@ -111,10 +111,10 @@ fn do_asked(hwnd: HWND, asked: Asked) {
             // It's for the window the bar was over. A launch is told which;
             // a job acts on the one in front, so that one goes there first.
             let ctx = Ctx { hwnd, target, vk: VK_RETURN as u32 };
-            exclusive::run_command(asked.command, &ctx, true, asked.picked);
+            jobs::run_command(asked.command, &ctx, true, asked.picked);
         }
         Asked::Calibrate { interactive } => {
-            exclusive::run_if_free(hwnd, || calibrate::run(hwnd, interactive));
+            desk::take_soon(hwnd, "calibrate", move || calibrate::run(hwnd, interactive));
         }
         Asked::PauseHotkeys(recorder) => hotkeys::pause_hotkeys(hwnd, recorder),
         Asked::ReloadSettings => {
@@ -124,7 +124,7 @@ fn do_asked(hwnd: HWND, asked: Asked) {
         Asked::OpenSettings => ui::open_settings(),
         Asked::Tell(text) => {
             ui::notify(text, ui::Kind::Error);
-            dictation::session::interrupted(hwnd, exclusive::busy());
+            dictation::session::interrupted(hwnd, desk::busy());
         }
     }
 }
@@ -157,21 +157,19 @@ pub fn reload_settings(hwnd: HWND) -> bool {
 }
 
 /// WM_CLIPBOARD_ASKED: what the History said of what its list was asked for,
-/// and the next of what needs the clipboard. That waits while another job runs:
-/// `exclusive` asks again after it.
+/// and the next of what needs the clipboard. That waits while another has the
+/// turn: [`on_turn_over`] asks again after it.
 pub fn on_clipboard(hwnd: HWND) {
     if clipboard::show_news() {
-        dictation::session::interrupted(hwnd, exclusive::busy());
+        dictation::session::interrupted(hwnd, desk::busy());
     }
-    if exclusive::busy() {
+    if desk::busy() {
         return;
     }
     let Some(waiting) = clipboard::next_request() else { return };
-    exclusive::run(hwnd, "clipboard", || {
+    desk::take(hwnd, "clipboard", move || {
         let what = waiting.request.what.clone();
-        let result = clipboard::run(hwnd, waiting);
-        ui::set_busy(None);
-        if let Err(e) = result {
+        if let Err(e) = clipboard::run(hwnd, waiting) {
             log!("clipboard: {what:?} failed"); // `e` may name a file
             ui::notify(e, ui::Kind::Error);
         }
@@ -181,22 +179,38 @@ pub fn on_clipboard(hwnd: HWND) {
 /// WM_TASK, or the timer if that got lost. A recording shows again after it.
 pub fn on_task_news(hwnd: HWND) {
     if ui::show_task_news() {
-        dictation::session::interrupted(hwnd, exclusive::busy());
+        dictation::session::interrupted(hwnd, desk::busy());
     }
 }
 
 /// WM_LAUNCH_FAILED.
 pub fn on_launch_failed(hwnd: HWND) {
     if jobs::show_failures() {
-        dictation::session::interrupted(hwnd, exclusive::busy());
+        dictation::session::interrupted(hwnd, desk::busy());
     }
 }
 
-/// WM_DICTATION. A text waits while another job runs: `exclusive` asks again
-/// after it.
+/// WM_TURN: the next one, and whatever else waited for this one to end.
+pub fn on_turn_over(hwnd: HWND) {
+    desk::next(hwnd);
+    if !desk::busy() {
+        clipboard::resume(hwnd);
+        dictation::session::turn_over(hwnd);
+    }
+}
+
+/// WM_WORK.
+pub fn on_work(hwnd: HWND) {
+    let before = work::count();
+    work::on_news();
+    dictation::session::work_news(hwnd, desk::busy(), work::count() < before);
+}
+
+/// WM_DICTATION. A text waits while another has the turn: [`on_turn_over`] asks
+/// again after it.
 pub fn on_dictation(hwnd: HWND) {
-    if dictation::session::on_events(hwnd, exclusive::busy()) && !exclusive::busy() {
-        exclusive::run(hwnd, "dictation", || dictation::session::deliver(hwnd));
+    if dictation::session::on_events(hwnd, desk::busy()) && !desk::busy() {
+        desk::take(hwnd, "dictation", move || dictation::session::deliver(hwnd));
     }
 }
 
@@ -214,7 +228,7 @@ pub fn on_held(hwnd: HWND) {
         unsafe { SetTimer(hwnd, TIMER_HELD, 50, None) };
         return;
     }
-    let copy = || {
+    let copy = move || {
         while let Some((id, since)) = HELD_ASKED.with_borrow_mut(|q| q.pop_front()) {
             match held::copy(hwnd, id, since) {
                 Ok(what) => ui::notify(format!("Copied\n{what}"), ui::Kind::Info),
@@ -222,10 +236,10 @@ pub fn on_held(hwnd: HWND) {
             }
         }
     };
-    if exclusive::busy() {
-        copy(); // a job that takes long, but isn't using the clipboard
+    if desk::busy() {
+        copy(); // the user is picking an area: that isn't using the clipboard
     } else if HELD_ASKED.with_borrow(|q| !q.is_empty()) {
-        exclusive::run(hwnd, "copy held", copy);
+        desk::take(hwnd, "copy held", copy);
     }
 }
 
@@ -355,19 +369,19 @@ mod tests {
         let class = platform::wide("STATIC");
         let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
         assert!(!hwnd.is_null());
-        let says_something = || {
+        let says_something = move || {
             // Another test's thread may take it first.
             while toast::kind() != Some(Kind::Info) {
                 clipboard::tell(hwnd, "Copied".into(), Kind::Info);
                 on_clipboard(hwnd);
             }
         };
-        let status_timer = || {
+        let status_timer = move || {
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             while !(msg.message == WM_TIMER && msg.wParam == session::TIMER_STATUS) {
                 assert!(unsafe { GetMessageW(&mut msg, hwnd, 0, 0) } > 0);
             }
-            session::on_timer(hwnd, session::TIMER_STATUS, exclusive::busy());
+            session::on_timer(hwnd, session::TIMER_STATUS, desk::busy());
         };
         ui::shows();
         session::pretend_to_listen();
@@ -396,12 +410,13 @@ mod tests {
         status_timer();
         assert_eq!(toast::kind(), Some(Kind::Listening));
 
-        // While a job has the toast, it's the job's end that brings it back.
-        assert!(exclusive::run_if_free(hwnd, || {
+        // While a turn has the toast, it's its end that brings it back.
+        desk::take(hwnd, "test", move || {
             says_something();
             status_timer();
             assert_eq!(toast::kind(), Some(Kind::Info));
-        }));
+        });
+        on_turn_over(hwnd);
         status_timer();
         assert_eq!(toast::kind(), Some(Kind::Listening));
         unsafe { DestroyWindow(hwnd) };
@@ -459,7 +474,7 @@ mod tests {
         let ids: Vec<_> = listed().into_iter().map(|e| e.0).collect();
         let spoken = dictated();
         fake::copies(OTHER, "mine");
-        assert!(exclusive::run_if_free(here, || {
+        desk::tests::during_a_turn(|| {
             copy(C::Copy, &ids[0]);
             copy(C::Remove, &ids[1]);
             assert_eq!(listed(), [(ids[0].clone(), false), (ids[2].clone(), false)]);
@@ -479,12 +494,12 @@ mod tests {
             on_dictation(here);
             assert!(dictation::session::busy());
             assert_eq!(fake::text().as_deref(), Some("mine"));
-        }));
+        });
         // Then it's their turn.
         let waiting = clipboard::next_request().unwrap();
         assert_eq!((waiting.request.what, waiting.request.id), (C::Copy, ids[0].clone()));
         assert!(clipboard::next_request().is_none());
-        assert!(exclusive::run_if_free(here, || dictation::session::deliver(TRAY)));
+        desk::take(here, "dictation", || dictation::session::deliver(TRAY));
         assert_eq!(fake::text().as_deref(), Some("second"));
         assert!(!dictation::session::busy());
     }

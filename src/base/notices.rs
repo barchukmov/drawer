@@ -83,7 +83,7 @@ impl fmt::Display for Problem {
         let page = match self.button {
             Some(Button::Settings(Page::Programs)) => "Settings → Programs",
             Some(Button::Settings(Page::Ocr)) => "Settings → OCR",
-            Some(Button::Settings(Page::Refinement)) => "Settings → Text refinement",
+            Some(Button::Settings(Page::Refinement)) => "Settings → Text cleanup",
             Some(Button::Settings(Page::Shortcuts)) => "Settings → Shortcuts",
             Some(Button::Settings(_)) => "Settings",
             Some(Button::Windows("ms-settings:sound")) => "Windows Settings → Sound",

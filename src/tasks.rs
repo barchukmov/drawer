@@ -158,6 +158,11 @@ impl Registry {
         true
     }
 
+    /// Whether one is at it, or its end wasn't said yet.
+    fn has(&self, key: &str) -> bool {
+        self.active.iter().any(|r| r.key == key) || self.pending.iter().any(|w| w.key == key)
+    }
+
     fn finish(&mut self, id: TaskId, result: Result<Finished, Problem>) {
         let Some(at) = self.active.iter().position(|r| r.latest.id == id) else { return };
         let r = self.active.remove(at);
@@ -232,6 +237,17 @@ pub fn take_news() -> Vec<News> {
 /// Both Cancel buttons revalidate the original ID. A menu can outlive its task.
 pub fn cancel(id: TaskId) {
     registry().cancel(id);
+}
+
+/// Like [`cancel`], for one known by its key. Whether it was running.
+pub fn cancel_key(key: &str) -> bool {
+    let mut all = registry();
+    let id = all.active.iter().find(|r| r.key == key && !r.canceled()).map(|r| r.latest.id);
+    id.is_some_and(|id| all.cancel(id))
+}
+
+pub fn has(key: &str) -> bool {
+    registry().has(key)
 }
 
 /// Request a task or bring back its progress. Only the static kind may be logged.

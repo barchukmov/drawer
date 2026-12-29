@@ -227,7 +227,7 @@ pub fn add_tray(hwnd: HWND) {
     let tip = match &busy {
         Some(t) => format!("Drawer — {t}"),
         None => match crate::bindings::of(&s.bindings, crate::actions::LAYOUT_SWAP) {
-            Some(b) => format!("Drawer — {} swaps the language", settings::describe(b.hotkey)),
+            Some(b) => format!("Drawer — {} fixes text typed in the wrong language", settings::describe(b.hotkey)),
             None => "Drawer".into(),
         },
     };
@@ -347,9 +347,9 @@ enum Row {
 fn menu_rows(tasks: Vec<Snapshot>, held: Vec<(HeldId, String)>) -> Vec<Row> {
     let mut rows: Vec<Row> = tasks.iter().map(|task| Row::Item(cancel_label(task.text()), Pick::Action(task.cancel_button()))).collect();
     if let Some((newest, what)) = held.first() {
-        rows.push(Row::Item(format!("Copy last result: {what}"), Pick::CopyHeld(*newest)));
+        rows.push(Row::Item(format!("Copy last uncopied result: {what}"), Pick::CopyHeld(*newest)));
         let mut all: Vec<Row> = held.iter().map(|(id, what)| Row::Item(format!("Copy: {what}"), Pick::CopyHeld(*id))).collect();
-        all.extend([Row::Line, Row::Item("Forget these results".into(), Pick::ForgetHeld(held.iter().map(|h| h.0).collect()))]);
+        all.extend([Row::Line, Row::Item("Discard these results".into(), Pick::ForgetHeld(held.iter().map(|h| h.0).collect()))]);
         rows.push(Row::Menu("Results not copied yet".into(), all));
     }
     if !rows.is_empty() {
@@ -446,12 +446,12 @@ mod menu_tests {
         let (first, second) = (Some(Pick::CopyHeld(HeldId(2))), Some(Pick::CopyHeld(HeldId(1))));
         assert_eq!(shown(&rows), [
             ("Cancel: Converting".to_string(), Some(Pick::Action(Button::CancelTask(TaskId(7))))),
-            ("Copy last result: Dictation, just now".into(), first.clone()),
+            ("Copy last uncopied result: Dictation, just now".into(), first.clone()),
             ("Results not copied yet".into(), None),
             ("> Copy: Dictation, just now".into(), first.clone()),
             ("> Copy: Cleaned text, 3 min ago".into(), second),
             ("> -".into(), None),
-            ("> Forget these results".into(), Some(Pick::ForgetHeld(vec![HeldId(2), HeldId(1)]))),
+            ("> Discard these results".into(), Some(Pick::ForgetHeld(vec![HeldId(2), HeldId(1)]))),
             ("-".into(), None),
             ("Settings…".into(), Some(Pick::Settings)),
             ("-".into(), None),

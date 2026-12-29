@@ -1,9 +1,12 @@
 //! The files in the window, and how far each is. What the tray says of a batch
 //! comes in here.
 
-use super::functions::{what, What};
+use super::functions::{what, Function, What};
+use super::SaveTo;
 use crate::base::messages::{BatchNews, Converting};
 use crate::base::redact;
+use crate::convert::Job;
+use crate::converting::Request;
 use crate::media::Info;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -49,10 +52,25 @@ pub enum Known {
     Unreadable(String),
 }
 
+/// What Start asks for one file. A row keeps it, whatever is chosen after that.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub function: Function,
+    /// For this file alone, but for PDFs that are combined.
+    pub what: Request,
+    pub save: SaveTo,
+}
+
+impl Asked {
+    pub fn job(&self) -> Option<&Job> {
+        if let Request::Files(jobs) = &self.what { jobs.first() } else { None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Ready,
-    /// In percent, once it's begun.
+    /// In percent, once its turn has come.
     Running(Option<u32>),
     Done(PathBuf),
     Failed(String),
@@ -64,8 +82,9 @@ pub struct File {
     pub modified: Option<SystemTime>,
     pub known: Known,
     pub state: State,
-    /// Its crop or trim changed after it was sent.
-    outdated: bool,
+    /// What it was last sent for, and in which batch.
+    asked: Option<Asked>,
+    batch: u64,
 }
 
 impl File {
@@ -82,6 +101,24 @@ impl File {
         self.info()?.video.as_ref().map(|v| v.fps).filter(|f| *f > 0.)
     }
 
+    /// What its state is about. None: it wasn't sent, or didn't get to its turn.
+    pub fn asked(&self) -> Option<&Asked> {
+        self.asked.as_ref().filter(|_| self.state != State::Ready)
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, State::Running(_))
+    }
+
+    /// Whether Start is for it: not if it's being made, or just that was made.
+    pub fn wants(&self, next: &Asked) -> bool {
+        match self.state {
+            State::Ready | State::Failed(_) => true,
+            State::Running(_) => false,
+            State::Done(_) => self.asked.as_ref() != Some(next),
+        }
+    }
+
     pub fn name(&self) -> String {
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -94,6 +131,9 @@ struct Batch {
     files: Vec<PathBuf>,
     /// They're one job.
     joined: bool,
+    /// The tray has it.
+    accepted: bool,
+    stopping: bool,
 }
 
 #[derive(Default)]
@@ -110,7 +150,7 @@ impl List {
         let before = self.files.len();
         for f in found {
             if !self.files.iter().any(|g| same(&g.path, &f.path)) {
-                self.files.push(File { path: f.path, size: f.size, modified: f.modified, known: Known::Not, state: State::Ready, outdated: false });
+                self.files.push(File { path: f.path, size: f.size, modified: f.modified, known: Known::Not, state: State::Ready, asked: None, batch: 0 });
             }
         }
         if self.selected.is_none() {
@@ -121,6 +161,11 @@ impl List {
 
     pub fn is_running(&self) -> bool {
         !self.batches.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn running(&self) -> Vec<u64> {
+        self.batches.iter().map(|b| b.id).collect()
     }
 
     pub fn get(&self, path: &Path) -> Option<&File> {
@@ -154,7 +199,7 @@ impl List {
     /// selected then.
     pub fn remove(&mut self) -> Option<PathBuf> {
         let at = self.index()?;
-        if self.batches.iter().any(|b| b.files.contains(&self.files[at].path)) {
+        if self.files[at].is_running() {
             return None;
         }
         let gone = self.files.remove(at).path;
@@ -162,10 +207,14 @@ impl List {
         Some(gone)
     }
 
-    pub fn clear(&mut self) {
-        if !self.is_running() {
-            (self.files, self.selected) = (Vec::new(), None);
+    /// Takes all out but those that are being converted.
+    pub fn clear(&mut self) -> Vec<PathBuf> {
+        let (kept, gone) = std::mem::take(&mut self.files).into_iter().partition(File::is_running);
+        self.files = kept;
+        if self.selected().is_none() {
+            self.selected = self.files.first().map(|f| f.path.clone());
         }
+        gone.into_iter().map(|f: File| f.path).collect()
     }
 
     /// Puts a file where another one is.
@@ -176,67 +225,61 @@ impl List {
         }
     }
 
-    /// The settings changed: what was made isn't what they say.
-    pub fn renew(&mut self) {
-        for f in &mut self.files {
-            if matches!(f.state, State::Done(_) | State::Failed(_)) {
-                f.state = State::Ready;
+    /// They're on their way to the tray.
+    pub fn sent(&mut self, id: u64, files: Vec<(PathBuf, Asked)>, joined: bool) {
+        let mut paths = Vec::new();
+        for (path, asked) in files {
+            if let Some(f) = self.get_mut(&path) {
+                (f.state, f.asked, f.batch) = (State::Running(None), Some(asked), id);
             }
+            paths.push(path);
         }
+        self.batches.push(Batch { id, files: paths, joined, accepted: false, stopping: false });
     }
 
-    /// Another part of this file is to be kept.
-    pub fn renew_one(&mut self, path: &Path) {
-        if let Some(f) = self.get_mut(path) {
-            match f.state {
-                State::Running(_) => f.outdated = true,
-                _ => f.state = State::Ready,
-            }
-        }
+    /// The tray took it. Whether it's to be stopped already.
+    pub fn accepted(&mut self, id: u64) -> bool {
+        let batch = self.batches.iter_mut().find(|b| b.id == id);
+        batch.is_some_and(|b| {
+            b.accepted = true;
+            b.stopping
+        })
     }
 
-    /// They're the tray's now.
-    pub fn sent(&mut self, id: u64, files: Vec<PathBuf>, joined: bool) {
-        for f in self.files.iter_mut().filter(|f| files.contains(&f.path)) {
-            (f.state, f.outdated) = (State::Running(None), false);
-        }
-        self.batches.push(Batch { id, files, joined });
+    /// Stops them all. Those the tray is to be told of now; it doesn't know the
+    /// others yet.
+    pub fn stop(&mut self) -> Vec<u64> {
+        let tell = self.batches.iter().filter(|b| b.accepted && !b.stopping).map(|b| b.id).collect();
+        self.batches.iter_mut().for_each(|b| b.stopping = true);
+        tell
     }
 
-    pub fn running(&self) -> Vec<u64> {
-        self.batches.iter().map(|b| b.id).collect()
+    pub fn can_stop(&self) -> bool {
+        self.batches.iter().any(|b| !b.stopping)
     }
 
     /// The batch is over, or the tray doesn't have it: what isn't finished can be
     /// started again.
     pub fn over(&mut self, id: u64) {
-        let Some(at) = self.batches.iter().position(|b| b.id == id) else { return };
-        let batch = self.batches.remove(at);
-        for f in self.files.iter_mut().filter(|f| batch.files.contains(&f.path) && matches!(f.state, State::Running(_))) {
+        self.batches.retain(|b| b.id != id);
+        for f in self.files.iter_mut().filter(|f| f.batch == id && f.is_running()) {
             f.state = State::Ready;
         }
     }
 
-    /// Whether it's of one of ours that still runs.
-    pub fn heard(&mut self, news: &BatchNews) -> bool {
-        let Some(batch) = self.batches.iter().find(|b| b.id == news.id) else { return false };
+    pub fn heard(&mut self, news: &BatchNews) {
+        let Some(batch) = self.batches.iter().find(|b| b.id == news.id) else { return };
         let (file, state) = match &news.what {
-            Converting::Ended { .. } => {
-                self.over(news.id);
-                return true;
-            }
+            Converting::Ended { .. } => return self.over(news.id),
             Converting::At { file, percent } => (*file, State::Running(Some((*percent).min(100)))),
             Converting::Made { file, path } => (*file, State::Done(path.clone())),
             Converting::Failed { file, why } => (*file, State::Failed(redact::text(why))),
         };
         let of: &[PathBuf] = if batch.joined { &batch.files } else { batch.files.get(file..file + 1).unwrap_or_default() };
-        for f in self.files.iter_mut().filter(|f| of.contains(&f.path)) {
-            f.state = match &state {
-                State::Done(_) if f.outdated => State::Ready,
-                s => s.clone(),
-            };
+        // It may be in a later batch by now.
+        for f in self.files.iter_mut().filter(|f| f.batch == news.id && of.contains(&f.path)) {
+            f.state = state.clone();
         }
-        true
     }
 
     /// How many are done, and failed.
@@ -253,6 +296,7 @@ impl List {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::{Format::H264, Goal, Size, Sound};
 
     fn found(names: &[&str]) -> Vec<Found> {
         names.iter().map(|n| Found { path: n.into(), size: 1, modified: None }).collect()
@@ -270,6 +314,15 @@ mod tests {
 
     fn news(id: u64, what: Converting) -> BatchNews {
         BatchNews { id, what }
+    }
+
+    fn asked(file: &str, level: u32) -> (PathBuf, Asked) {
+        let job = Job { file: file.into(), format: H264, goal: Goal::Level(level), size: Size::Same, crop: None, trim: None, fps: None, sound: Sound::Keep, audio_rate: None };
+        (file.into(), Asked { function: Function::To(H264), what: Request::Files(vec![job]), save: SaveTo::Beside })
+    }
+
+    fn send(l: &mut List, id: u64, files: &[&str], joined: bool) {
+        l.sent(id, files.iter().map(|f| asked(f, 18)).collect(), joined);
     }
 
     fn states(l: &List) -> Vec<State> {
@@ -309,16 +362,16 @@ mod tests {
     #[test]
     fn news_of_a_batch_are_its_files_states() {
         let mut l = list(&["a", "b", "c", "d"]);
-        l.sent(7, vec!["b".into(), "c".into(), "d".into()], false);
+        send(&mut l, 7, &["b", "c", "d"], false);
         assert_eq!(states(&l), [Ready, Running(None), Running(None), Running(None)]);
         // Reordered meanwhile: a job is its file, not its row.
         l.move_to(Path::new("d"), Path::new("a"));
-        assert!(l.heard(&news(7, Converting::At { file: 0, percent: 43 })));
-        assert!(l.heard(&news(7, Converting::Failed { file: 1, why: "No".into() })));
-        assert!(l.heard(&news(7, Converting::At { file: 9, percent: 1 })));
+        l.heard(&news(7, Converting::At { file: 0, percent: 43 }));
+        l.heard(&news(7, Converting::Failed { file: 1, why: "No".into() }));
+        l.heard(&news(7, Converting::At { file: 9, percent: 1 }));
         assert_eq!((names(&l).concat(), states(&l)), ("dabc".into(), vec![Running(None), Ready, Running(Some(43)), Failed("No".into())]));
-        assert!(l.heard(&news(7, Converting::Made { file: 0, path: "b2".into() })));
-        assert!(l.heard(&news(7, Converting::Ended { canceled: true })));
+        l.heard(&news(7, Converting::Made { file: 0, path: "b2".into() }));
+        l.heard(&news(7, Converting::Ended { canceled: true }));
         assert_eq!(states(&l), [Ready, Ready, Done("b2".into()), Failed("No".into())]);
         assert_eq!((l.is_running(), l.ends()), (false, (1, 1)));
     }
@@ -326,10 +379,11 @@ mod tests {
     #[test]
     fn news_of_another_batch_or_a_late_one_change_nothing() {
         let mut l = list(&["a"]);
-        l.sent(1, vec!["a".into()], false);
-        assert!(!l.heard(&news(2, Converting::Made { file: 0, path: "x".into() })));
+        send(&mut l, 1, &["a"], false);
+        l.heard(&news(2, Converting::Made { file: 0, path: "x".into() }));
+        assert_eq!(states(&l), [Running(None)]);
         l.over(1); // refused
-        assert!(!l.heard(&news(1, Converting::At { file: 0, percent: 5 })));
+        l.heard(&news(1, Converting::At { file: 0, percent: 5 }));
         l.over(1);
         assert_eq!((states(&l), l.is_running()), (vec![Ready], false));
     }
@@ -337,35 +391,67 @@ mod tests {
     #[test]
     fn a_combined_file_is_all_of_its_parts() {
         let mut l = list(&["a.pdf", "b.pdf", "c.png"]);
-        l.sent(1, vec!["a.pdf".into(), "b.pdf".into()], true);
+        send(&mut l, 1, &["a.pdf", "b.pdf"], true);
         l.heard(&news(1, Converting::Made { file: 0, path: "a 2.pdf".into() }));
         assert_eq!(states(&l), [Done("a 2.pdf".into()), Done("a 2.pdf".into()), Ready]);
     }
 
+    /// A file that's done goes into a second batch while the first still runs.
     #[test]
-    fn what_is_done_is_ready_again_once_something_changes() {
+    fn two_batches_keep_to_their_own_files() {
         let mut l = list(&["a", "b", "c"]);
-        l.sent(1, vec!["a".into(), "b".into(), "c".into()], false);
-        l.renew_one(Path::new("a"));
+        send(&mut l, 1, &["a", "b"], false);
         l.heard(&news(1, Converting::Made { file: 0, path: "a2".into() }));
+        l.sent(2, vec![asked("a", 30), asked("c", 30)], false);
+        assert_eq!(states(&l), [Running(None), Running(None), Running(None)]);
+        l.heard(&news(1, Converting::At { file: 0, percent: 99 }));
         l.heard(&news(1, Converting::Made { file: 1, path: "b2".into() }));
-        l.heard(&news(1, Converting::Failed { file: 2, why: "No".into() }));
-        assert_eq!(states(&l), [Ready, Done("b2".into()), Failed("No".into())]);
-        l.over(1);
-        l.renew();
-        assert_eq!(states(&l), [Ready, Ready, Ready]);
+        l.heard(&news(1, Converting::Ended { canceled: false }));
+        assert_eq!((states(&l), l.is_running()), (vec![Running(None), Done("b2".into()), Running(None)], true));
+        l.heard(&news(2, Converting::At { file: 0, percent: 5 }));
+        assert_eq!(l.files[0].state, Running(Some(5)));
+    }
+
+    #[test]
+    fn a_done_file_wants_only_something_else() {
+        let mut l = list(&["a"]);
+        let (same, other) = (asked("a", 18).1, asked("a", 30).1);
+        assert!(l.files[0].wants(&same) && l.files[0].asked().is_none());
+        send(&mut l, 1, &["a"], false);
+        assert!(!l.files[0].wants(&other));
+        l.heard(&news(1, Converting::Made { file: 0, path: "a2".into() }));
+        assert!(!l.files[0].wants(&same) && l.files[0].wants(&other));
+        assert_eq!(l.files[0].asked(), Some(&same));
+        l.files[0].state = Failed("No".into());
+        assert!(l.files[0].wants(&same));
+    }
+
+    /// One that isn't with the tray yet is stopped once it is.
+    #[test]
+    fn stopping_reaches_every_batch_once() {
+        let mut l = list(&["a", "b", "c"]);
+        send(&mut l, 1, &["a"], false);
+        assert!(!l.accepted(1));
+        send(&mut l, 2, &["b"], false);
+        assert_eq!((l.stop(), l.can_stop()), (vec![1], false));
+        assert!(l.accepted(2));
+        send(&mut l, 3, &["c"], false);
+        assert!(l.can_stop() && !l.accepted(3));
+        assert_eq!(l.stop(), [3]);
     }
 
     /// The tray has them: they stay in the list.
     #[test]
     fn running_files_are_not_removed() {
         let mut l = list(&["a", "b"]);
-        l.sent(1, vec!["a".into()], false);
-        l.clear();
-        assert_eq!((l.remove(), l.files.len()), (None, 2));
+        send(&mut l, 1, &["b"], false);
+        l.select(Path::new("b"));
+        assert_eq!(l.remove(), None);
+        l.select(Path::new("a"));
+        assert_eq!((l.clear(), names(&l), l.index()), (vec!["a".into()], vec!["b".to_string()], Some(0)));
         l.over(1);
         l.clear();
-        assert!(l.files.is_empty());
+        assert!(l.files.is_empty() && l.selected().is_none());
     }
 
     #[test]

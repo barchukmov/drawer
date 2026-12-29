@@ -263,7 +263,7 @@ fn exchange(kind: usize, build: impl FnOnce(u32) -> Vec<u8>) -> Result<Asked, St
         return Ok(Asked::NotRunning); // gone
     }
     if accepted == 0 {
-        return Err("Everything refused the search. Is IPC turned off in its options?".into());
+        return Err("Everything refused the search. Check that IPC is turned on in its options.".into());
     }
     let start = Instant::now();
     loop {

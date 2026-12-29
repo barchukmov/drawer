@@ -17,10 +17,8 @@ use crate::base::redact;
 use crate::cleanup;
 use crate::features::layout;
 use crate::log;
-use crate::platform::wait::pump_until;
 use crate::settings::Hotkey;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, VK_E};
@@ -41,13 +39,13 @@ static STEPS: LazyLock<Vec<TextStep>> = LazyLock::new(|| {
 
 const COPY_CLEANED: Kept = Kept {
     name: "copy-cleaned",
-    title: "Copy cleaned text",
-    short: "Copy cleaned",
-    subtitle: "Its mistakes corrected; what it's from stays as it is",
+    title: "Copy cleaned-up text",
+    short: "Copy cleaned up",
+    subtitle: "Fixes mistakes in the copy; the original stays as it is",
     keywords: "fix correct spelling clean ai",
     icon: "sparkles",
     key: Some(Hotkey { mods: MOD_CONTROL, vk: VK_E as u32 }),
-    on_image: "Read and clean up",
+    on_image: "Copy cleaned-up text from image",
     uses_cloud,
 };
 
@@ -91,28 +89,10 @@ pub fn register(to: &Registry, list: &str) {
     }
 }
 
-/// Runs `f`, which does a step, on a worker, and waits while servicing
-/// messages. What it says of its progress goes to `say`, here.
-pub fn on_worker<T: Send + 'static>(say: &dyn Fn(Stage), f: impl FnOnce(&StepContext<'_>) -> Result<T, Problem> + Send + 'static) -> Result<T, Problem> {
-    let (stage, stages) = channel();
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let progress = |s| {
-            let _ = stage.send(s);
-        };
-        let _ = tx.send(f(&StepContext { progress: &progress, cancel: &Cancel::default(), keyboard: None }));
-    });
-    let mut result = None;
-    pump_until(u64::MAX / 4, || {
-        let done = rx.try_recv();
-        stages.try_iter().for_each(say);
-        match done {
-            Err(TryRecvError::Empty) => return false,
-            done => result = done.ok(),
-        }
-        true
-    });
-    result.unwrap_or_else(|| Err("It stopped unexpectedly".into()))
+/// Does a step, on a worker of `core::work` or another that tells `say` how far
+/// it is.
+pub fn run_on<T>(say: &dyn Fn(Stage), f: impl FnOnce(&StepContext<'_>) -> Result<T, Problem>) -> Result<T, Problem> {
+    f(&StepContext { progress: say, cancel: &Cancel::default(), keyboard: None })
 }
 
 /// A step that has an action of its own, which describes it.
@@ -172,12 +152,13 @@ pub fn uses_cloud(start: &str, whole: bool, cfg: &CleanConfig) -> Option<bool> {
 
 fn problem(e: CleanError) -> Problem {
     match e {
-        CleanError::NoKey => Problem { text: "No cloud cleanup key. Set a Gemini or Anthropic one.".into(), button: Some(Button::Settings(Page::Refinement)) },
+        CleanError::NoKey => Problem { text: "Cloud cleanup needs a Gemini or Anthropic API key.".into(), button: Some(Button::Settings(Page::Refinement)) },
         CleanError::EngineFailed(why) => why.into(),
         CleanError::TooLong => "The text is too long to clean up".into(),
+        CleanError::PromptTooLong => Problem::new("Your prompt for the local model is too long for this text. Make it shorter.", Button::Settings(Page::Refinement)),
         CleanError::Empty => "Cleanup returned nothing".into(),
         CleanError::Refused => "The cleanup service declined this text".into(),
-        CleanError::Cancelled => "The clean-up was cancelled".into(),
+        CleanError::Cancelled => "The cleanup was canceled".into(),
     }
 }
 
@@ -228,13 +209,11 @@ pub mod tests {
     pub const CUT_OFF: &str = "The text is too long to clean up";
 
     #[test]
-    fn progress_is_told_on_the_thread_that_waits() {
+    fn progress_is_told() {
         let said = std::cell::RefCell::new(Vec::new());
         let step = cleans_to("Hi.");
-        let r = on_worker(&|s| said.borrow_mut().push(s), move |c| (step.run)("hi", c));
+        let r = run_on(&|s| said.borrow_mut().push(s), |c| (step.run)("hi", c));
         assert_eq!((r, said.take()), (Ok(Change::Changed("Hi.".into())), vec![Stage::CleaningLocal]));
-        let died = on_worker(&|_| {}, |_| -> Result<(), Problem> { std::panic::resume_unwind(Box::new(())) });
-        assert!(died.is_err());
     }
 
     #[test]
@@ -282,7 +261,7 @@ pub mod tests {
         let progress = |s| stages.lock().unwrap().push(s);
         let cancel = Cancel::default();
         cancel.store(true, Ordering::Relaxed);
-        assert_eq!(clean("hi", &cloud, &progress, &cancel).unwrap_err().text, "The clean-up was cancelled");
+        assert_eq!(clean("hi", &cloud, &progress, &cancel).unwrap_err().text, "The cleanup was canceled");
         assert!(stages.lock().unwrap().is_empty());
         let e = clean("hi", &cloud, &progress, &Cancel::default()).unwrap_err();
         assert_eq!(e.button, Some(Button::Settings(Page::Refinement)));

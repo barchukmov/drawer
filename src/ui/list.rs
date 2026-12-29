@@ -279,7 +279,8 @@ pub trait Owner: Sized + 'static {
                     cx.stop_propagation();
                 }),
             );
-        self.row(ix, row, cx)
+        // As wide as the list, whatever is in it.
+        div().w_full().child(self.row(ix, row, cx)).into_any_element()
     }
 
     fn select(&mut self, id: &String, cx: &mut Context<Self>) -> bool {

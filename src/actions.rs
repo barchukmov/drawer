@@ -77,9 +77,9 @@ const CTRL_SHIFT: u32 = MOD_CONTROL | MOD_SHIFT;
 static BUILT_IN: [Action; 16] = [
     Action {
         id: "layout-swap",
-        title: "Swap keyboard language",
-        subtitle: "Retype the selection on the other layout (Hebrew \u{21c4} English)",
-        keywords: "hebrew english layout retype language",
+        title: "Fix text typed in the wrong language",
+        subtitle: "Retype the selection in the other keyboard layout (Hebrew \u{21c4} English)",
+        keywords: "swap keyboard language hebrew english layout retype",
         icon: "languages",
         how: How::Selection,
         key: Some(hk(CTRL_SHIFT, VK_F10 as u32)),
@@ -89,9 +89,9 @@ static BUILT_IN: [Action; 16] = [
     },
     Action {
         id: "caps-swap",
-        title: "Flip Caps Lock on the selection",
+        title: "Fix text typed with Caps Lock on",
         subtitle: "Retype the selection with Caps Lock flipped",
-        keywords: "caps lock case upper lower retype",
+        keywords: "caps lock flip case upper lower retype",
         icon: "case-sensitive",
         how: How::Selection,
         key: Some(hk(CTRL_SHIFT, VK_F11 as u32)),
@@ -114,7 +114,7 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "ocr",
         title: "Copy text from the screen",
-        subtitle: "Snip a region; its text goes to the clipboard (OCR)",
+        subtitle: "Select an area; its text goes to the clipboard (OCR)",
         keywords: "ocr snip screenshot read text",
         icon: "scan-text",
         how: How::Exclusive,
@@ -126,7 +126,7 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "ocr-clean",
         title: "Copy and clean up text from the screen",
-        subtitle: "Snip, read and clean up the text (OCR + cleanup)",
+        subtitle: "Select an area; its text is cleaned up and goes to the clipboard (OCR)",
         keywords: "ocr snip screenshot read text cleanup",
         icon: "wand-sparkles",
         how: How::Exclusive,
@@ -137,8 +137,8 @@ static BUILT_IN: [Action; 16] = [
     },
     Action {
         id: "screenshot",
-        title: "Capture the screen",
-        subtitle: "Drag a rectangle, or Ctrl+click a window; the picture goes to the clipboard",
+        title: "Take a screenshot",
+        subtitle: "Select an area, or Ctrl+click a window; the picture goes to the clipboard",
         keywords: "screenshot screen capture snip picture image window print",
         icon: "camera",
         how: How::Exclusive,
@@ -161,8 +161,8 @@ static BUILT_IN: [Action; 16] = [
     },
     Action {
         id: "dictations",
-        title: "Dictations in History",
-        subtitle: "What was dictated: copy it, play it, or transcribe it again",
+        title: "Show dictations",
+        subtitle: "What you dictated, in History: copy it, play it, or transcribe it again",
         keywords: "history dictation dictated voice speech recordings transcripts",
         icon: "mic",
         how: How::Instant,
@@ -173,9 +173,9 @@ static BUILT_IN: [Action; 16] = [
     },
     Action {
         id: "terminal",
-        title: "Open Terminal here",
-        subtitle: "Windows Terminal in the active Explorer folder",
-        keywords: "terminal shell console cmd powershell wt",
+        title: "Open in Terminal",
+        subtitle: "Opens the folder shown in Explorer",
+        keywords: "terminal windows shell console cmd powershell wt here folder",
         icon: "square-terminal",
         how: How::Launch,
         key: Some(hk(CTRL_ALT, 'T' as u32)),
@@ -197,9 +197,9 @@ static BUILT_IN: [Action; 16] = [
     },
     Action {
         id: "zed",
-        title: "Open Zed here",
-        subtitle: "Zed in the active Explorer folder, or with the selected files",
-        keywords: "zed editor code",
+        title: "Open in Zed",
+        subtitle: "Opens the files selected in Explorer, or its folder",
+        keywords: "zed editor code here folder",
         icon: "code",
         how: How::Launch,
         key: Some(hk(CTRL_ALT, 'Z' as u32)),
@@ -222,7 +222,7 @@ static BUILT_IN: [Action; 16] = [
     Action {
         id: "convert",
         title: "Convert files",
-        subtitle: "Videos, images and sound to other formats and sizes; combine and separate PDFs",
+        subtitle: "Videos, images and audio to other formats and sizes; combine and separate PDFs",
         keywords: "convert transcode compress resize crop trim video image audio sound mp4 mp3 webm webp gif prores wav png jpg pdf combine merge separate split",
         icon: "refresh-cw",
         how: How::Instant,
@@ -304,7 +304,7 @@ pub fn meta(id: &str) -> Option<Arc<Meta>> {
 /// launch ends, so it counts the pick, once something opened: `picked` is the
 /// search the command was found with.
 pub fn ask_tray(command: &Meta, picked: Option<&str>) -> Result<(), String> {
-    to_tray(&ToTray::Run { command: command.id.clone(), picked: picked.map(String::from) }).or_refused(format!("Drawer didn't take \"{}\".", command.title))
+    to_tray(&ToTray::Run { command: command.id.clone(), picked: picked.map(String::from) }).or_refused(format!("Drawer could not start \"{}\".", command.title))
 }
 
 /// A command the bar asks the tray for.

@@ -124,8 +124,9 @@ unsafe impl Send for Ctx {}
 /// How a global command shares the tray with the others.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum How {
-    /// Uses the clipboard, the keyboard or the screen, on the UI thread: one
-    /// at a time, and refused while another runs.
+    /// Uses the clipboard, the keyboard or the screen, on the UI thread: in a
+    /// turn of its own (`core::desk`). What takes long in it doesn't belong
+    /// there, but in `core::work`.
     Exclusive,
     /// Exclusive, and acts on the selection in a specific window.
     Selection,

@@ -20,14 +20,15 @@ use crate::collections::{is_id, Change, Outcome, Owned, Policy as _, Refusal, Re
 use crate::core::content::{web_address, Body, Content, Origin};
 use crate::core::delivery::{self, deliver, Baseline, Record, To, Why};
 use crate::core::formats::Formats;
-use crate::core::steps;
-use crate::core::text::{Stage, TextStep};
+use crate::core::text::{StepContext, TextStep, Words};
+use crate::core::{desk, steps, work};
 use crate::platform::wait::{background, receive};
 use crate::saved_texts::{self, SavedId, SavedItem};
 use crate::{features::read_text, settings};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::Instant;
 use store::{Copied, Copies, Edit, Store};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -48,13 +49,18 @@ thread_local! {
 pub fn start() {
     capture::start(capture::Keeper {
         open: || open_store().inspect_err(|why| crate::log!("could not open the copies: {why:?}")).is_ok(),
-        wants: || settings::get().clip_history,
+        wants: |exe| wants(&settings::get(), exe),
         keep: |copied, ours, app| {
             if let Err(why) = record(copied, ours, app) {
                 crate::log!("could not save clipboard entry: {why:?}");
             }
         },
     });
+}
+
+/// Whether the History keeps what this program copies.
+fn wants(cfg: &settings::Settings, exe: &str) -> bool {
+    cfg.clip_history && !cfg.skips_copies_of(exe)
 }
 
 /// Waits until it's open. If it can't be, what's asked of it later says why.
@@ -113,7 +119,7 @@ pub struct Waiting {
 
 /// Acceptance only. A committed edit triggers a refresh; errors are shown by the tray.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work; the copy may be gone already.")
+    to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work; the copied item may be gone already.")
 }
 
 /// The synchronous message only queues a request. What uses the clipboard waits
@@ -197,10 +203,9 @@ pub fn next_request() -> Option<Waiting> {
     REQUESTS.with_borrow_mut(VecDeque::pop_front)
 }
 
-/// In the tray: does what waited here. It uses the clipboard, so one at a time
-/// with the other jobs that do.
+/// In the tray: does what waited here, in a turn of its own (`core::desk`). What
+/// takes long only begins in it.
 pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting) -> Result<(), Problem> {
-    let say = |stage: Stage| show::progress(stage.says());
     let notice = match what {
         Do::Pin | Do::Unpin | Do::Remove | Do::Clear => return Err("That can't be done now.".into()), // it never waits here
         Do::Copy | Do::CopyPlain | Do::ReadImage => copy(hwnd, what, id, since)?,
@@ -212,10 +217,14 @@ pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting
             Some(copy_saved(hwnd, &item, since)?)
         }
         Do::Step(step) => {
-            let content = look(move |s| Ok(s.get(&id).ok_or("That copy is gone.")?.content.clone()))?;
-            step_on(hwnd, step_of(&step)?, content, false, since, &say)?
+            let content = look(move |s| Ok(s.get(&id).ok_or("That copied item is gone.")?.content.clone()))?;
+            step_on(hwnd, step_of(&step)?, content, false, since)?;
+            None
         }
-        Do::StepSaved(step) => step_on(hwnd, step_of(&step)?, saved(&id)?.content(), true, since, &say)?,
+        Do::StepSaved(step) => {
+            step_on(hwnd, step_of(&step)?, saved(&id)?.content(), true, since)?;
+            None
+        }
     };
     if let Some((notice, kind)) = notice {
         show::notify(notice, kind);
@@ -227,7 +236,7 @@ pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting
 fn copy(hwnd: HWND, what: Do, id: String, since: Baseline) -> Result<Option<(Problem, Toast)>, Problem> {
     enum Output { Formats(Formats), Ocr(Vec<u8>) }
     let (formats, id) = look(move |s| {
-        let entry = s.get(&id).ok_or("That copy is gone.")?;
+        let entry = s.get(&id).ok_or("That copied item is gone.")?;
         // Plain text for images is OCR. Read the file on the store worker,
         // then release the worker before waiting for the network.
         match &entry.content.body {
@@ -242,9 +251,12 @@ fn copy(hwnd: HWND, what: Do, id: String, since: Baseline) -> Result<Option<(Pro
     })?;
     let formats = match formats {
         Output::Formats(formats) => formats,
-        Output::Ocr(png) => return read_text::ocr_png(hwnd, png, None, since, Record::History).map(|()| None),
+        Output::Ocr(png) => {
+            read_text::ocr_png(hwnd, png, None, since, Record::History);
+            return Ok(None);
+        }
     };
-    let notice = unless_copied(delivery::copy(hwnd, "Clipboard entry", formats, true, since, Record::Kept));
+    let notice = unless_copied(delivery::copy(hwnd, "Copied item", formats, true, since, Record::Kept));
     if notice.is_none() {
         change(move |s| s.touch(&id))?;
     }
@@ -285,25 +297,37 @@ fn copy_saved(hwnd: HWND, t: &SavedItem, since: Baseline) -> Result<(Problem, To
 
 /// Copies what a step makes of something kept, which stays as it is. Nothing
 /// is copied if the step fails, but for a picture: then the text as it was read
-/// is. `private`: the result is, too. Returns what's left to say.
-fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: Baseline, say: &dyn Fn(Stage)) -> Result<Option<(Problem, Toast)>, Problem> {
+/// is. `private`: the result is, too. Returns once it has begun.
+fn step_on(hwnd: HWND, step: &TextStep, content: Content, private: bool, since: Baseline) -> Result<(), Problem> {
     if let Body::Image(i) = &content.body {
         let png = i.png.clone();
         let png = background(move || std::fs::read(png)).map_err(|e| format!("Could not read the image: {e}"))?;
         let history = if private { Record::Private } else { Record::History };
-        return read_text::ocr_png(hwnd, png, Some(step), since, history).map(|()| None);
+        read_text::ocr_png(hwnd, png, Some(step.clone()), since, history);
+        return Ok(());
     }
-    let run = step.clone();
-    let content = Content { origin: Origin::Unknown, ..content }; // tells a changed one
-    let content = steps::on_worker(say, move |x| run.on(&content, x))?;
+    const WHAT: &str = "step on a copied item";
+    let (run, words, started) = (step.clone(), step.words, Instant::now());
+    work::start(hwnd, WHAT.into(), "Working on the text…", move |say| steps::run_on(say, |x| stepped(&run, content, x)), move |done| {
+        desk::take(hwnd, WHAT, move || work::tell(WHAT, started, done.map(|new| copy_stepped(hwnd, words, new, private, since))));
+    });
+    Ok(())
+}
+
+fn stepped(step: &TextStep, content: Content, x: &StepContext<'_>) -> Result<Content, Problem> {
+    step.on(&Content { origin: Origin::Unknown, ..content }, x) // tells a changed one
+}
+
+/// Returns what to say.
+fn copy_stepped(hwnd: HWND, words: Words, content: Content, private: bool, since: Baseline) -> (Problem, Toast) {
     let changed = content.origin == Origin::Cleaned;
     let history = match (private, changed) {
         (true, _) => Record::Private,
         (false, true) => Record::History,
         (false, false) => Record::Kept, // the history has it
     };
-    let done = if changed { step.words.done } else { step.words.unchanged };
-    Ok(Some(deliver(hwnd, delivery::Request { what: step.words.result, content, to: To::Copy, since, history }).notice(format!("Text copied\n{done}"))))
+    let done = if changed { words.done } else { words.unchanged };
+    deliver(hwnd, delivery::Request { what: words.result, content, to: To::Copy, since, history }).notice(format!("Text copied\n{done}"))
 }
 
 /// As the tray begins to quit: from here on nothing that's copied is kept.
@@ -350,6 +374,18 @@ mod tests {
     }
 
     #[test]
+    fn the_copies_of_an_excluded_program_are_not_kept() {
+        let cfg = settings::read_with("clipboard_skip=KeePass.exe\nclipboard_skip=b c.exe\n", &crate::core::registry::Registry::default());
+        for (exe, kept) in [(r"C:\Program Files\KeePass\keepass.EXE", false), (r"D:\b c.exe", false), (r"C:\KeePass.exe\other.exe", true), ("", true)] {
+            assert_eq!(wants(&cfg, exe), kept, "{exe}");
+        }
+        // They're still there once it's saved.
+        let again = settings::read_with(&settings::to_text(&cfg), &crate::core::registry::Registry::default());
+        assert_eq!(again.clip_skip, ["KeePass.exe", "b c.exe"]);
+        assert!(!wants(&settings::Settings { clip_history: false, ..Default::default() }, ""));
+    }
+
+    #[test]
     fn an_unreadable_limit_trims_nothing() {
         let dir = std::env::temp_dir().join(format!("drawer-test-clip-unread-limit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -387,7 +423,7 @@ mod tests {
         };
         let held = std::fs::File::options().read(true).share_mode(1).open(t.0.join("history.jsonl")).unwrap();
         for what in [Edit::Pin, Edit::Remove] {
-            assert!(ask(what).unwrap().starts_with("Could not save the copies"));
+            assert!(ask(what).unwrap().starts_with("Could not save the copied items"));
         }
         w.read(|_| Ok(())).wait().whole().unwrap();
         assert!(told.try_recv().is_err() && store::read(&t.0).unwrap() == before);
@@ -411,6 +447,11 @@ mod tests {
     }
 
     // What a command on an entry or a saved item leaves on the clipboard.
+
+    fn step_now(step: &TextStep, content: Content, private: bool, since: Baseline) -> Result<(Problem, Toast), Problem> {
+        let new = steps::run_on(&|_| {}, |x| stepped(step, content, x))?;
+        Ok(copy_stepped(TRAY, step.words, new, private, since))
+    }
 
     fn is_private() -> bool {
         fake::has(clip::register("ExcludeClipboardContentFromMonitorProcessing")) && clip::restored() == clip::seq()
@@ -440,10 +481,10 @@ mod tests {
             fake::copies(OTHER, "mine");
             // get, clean, deliver
             let content = store.get(&id).unwrap().content.clone();
-            let done = step_on(TRAY, &step, content, false, Baseline::now(), &|_| {});
+            let done = step_now(&step, content, false, Baseline::now());
             match result {
                 Ok((copied, says)) => {
-                    assert_eq!(done, Ok(Some((says.into(), Toast::Info))));
+                    assert_eq!(done, Ok((says.into(), Toast::Info)));
                     assert!(fake::text() == Some(copied) && !is_private());
                     // Without the formatting, which is the other text's.
                     assert!(!fake::has(clip::register("HTML Format")));
@@ -463,7 +504,7 @@ mod tests {
     fn a_step_s_result_waits_for_its_button_after_a_newer_copy() {
         let since = Baseline::now();
         fake::copies(OTHER, "newer");
-        let (notice, _) = step_on(TRAY, step_of("test-shout").unwrap(), Content::plain("one".into(), Origin::Unknown), false, since, &|_| {}).unwrap().unwrap();
+        let (notice, _) = step_now(step_of("test-shout").unwrap(), Content::plain("one".into(), Origin::Unknown), false, since).unwrap();
         assert_eq!(fake::text().as_deref(), Some("newer"));
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
         assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Shouted text"));
@@ -477,11 +518,11 @@ mod tests {
         assert_eq!(copy_saved(TRAY, &item, Baseline::now()).unwrap().0.text, "Copied\nKey");
         assert!(fake::text().as_deref() == Some("um one") && is_private());
         for (answer, copied) in [("um one", "um one"), ("One.", "One.")] {
-            step_on(TRAY, &cleans_to(answer), item.content(), true, Baseline::now(), &|_| {}).unwrap();
+            step_now(&cleans_to(answer), item.content(), true, Baseline::now()).unwrap();
             assert!(fake::text().as_deref() == Some(copied) && is_private(), "{copied}");
         }
         fake::copies(OTHER, "mine");
-        assert_eq!(step_on(TRAY, &cut_off(), item.content(), true, Baseline::now(), &|_| {}), Err(CUT_OFF.into()));
+        assert_eq!(step_now(&cut_off(), item.content(), true, Baseline::now()), Err(CUT_OFF.into()));
         assert_eq!(fake::text().as_deref(), Some("mine"));
         // Also after it had to wait.
         let since = Baseline::now();
@@ -533,7 +574,7 @@ mod tests {
             let (_t, c) = kept(&text.len().to_string(), Copied::Text { text: text.clone(), html: Some(b"<b>".to_vec()), rtf: None });
             let (all, plain) = (c.formats(false).unwrap(), c.formats(true).unwrap());
             assert_eq!((text_of(&all), text_of(&plain)), (text.clone(), text.clone()));
-            assert_eq!(unless_copied(delivery::copy(TRAY, "Clipboard entry", all.clone(), true, Baseline::now(), Record::Kept)), None);
+            assert_eq!(unless_copied(delivery::copy(TRAY, "Copied item", all.clone(), true, Baseline::now(), Record::Kept)), None);
             assert!(fake::text() == Some(text) && fake::has(clip::register("HTML Format")));
             assert_eq!((&all[1..], plain.len()), (&[(clip::register("HTML Format"), b"<b>".to_vec())][..], 1));
         }

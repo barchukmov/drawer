@@ -85,12 +85,12 @@ fn update(path: &Path, edit: impl FnOnce(&mut Counts)) -> Result<(), String> {
     storage::edit(path, |old| {
         let (mut c, damaged) = parse(old.unwrap_or_default());
         if let Some(line) = damaged {
-            return Err(format!("Line {line} of drawer-history.tsv is damaged, so the search ranks stay as they are. Reset all ranks to start over."));
+            return Err(format!("Line {line} of drawer-history.tsv is damaged, so the search ranking stays as it is. Reset all rankings to start over."));
         }
         edit(&mut c);
         Ok(serialize(&mut c))
     })
-    .map_err(|e| e.about("the search ranks"))?;
+    .map_err(|e| e.about("the search ranking"))?;
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     Ok(())
 }
@@ -183,7 +183,7 @@ pub fn reset_all() -> Result<Option<PathBuf>, String> {
 }
 
 fn reset_at(path: &Path) -> Result<Option<PathBuf>, String> {
-    let backup = storage::reset(path, |text| parse(text).1.is_some()).map_err(|e| e.about("the search ranks"))?;
+    let backup = storage::reset(path, |text| parse(text).1.is_some()).map_err(|e| e.about("the search ranking"))?;
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     Ok(backup)
 }

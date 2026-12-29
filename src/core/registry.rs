@@ -134,6 +134,10 @@ impl crate::settings::Commands for Registry {
     fn late(&self, place: Place) -> Vec<Binding> {
         Registry::late(self, place)
     }
+
+    fn title(&self, id: &str) -> Option<String> {
+        self.find(id).filter(|c| c.meta.id == id).map(|c| c.meta.title.clone())
+    }
 }
 
 fn bindings(commands: Vec<Command>) -> Vec<Binding> {
@@ -142,7 +146,7 @@ fn bindings(commands: Vec<Command>) -> Vec<Binding> {
 
 /// What to say when something that points at a missing command is used.
 pub fn missing(item: &ItemRef) -> Problem {
-    format!("\"{}\" isn't in this Drawer. Its shortcut is kept for when it is.", item.title).into()
+    format!("This version of Drawer doesn't have \"{}\". Its shortcut is saved in case it returns.", item.title).into()
 }
 
 #[cfg(test)]

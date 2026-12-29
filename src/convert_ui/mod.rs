@@ -24,7 +24,7 @@ use functions::{what, Choice, Function, Preset, What, PRESETS};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::Theme;
 use gpui_kit::*;
-use list::{Known, List, State};
+use list::{Asked, Known, List};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,10 +90,8 @@ pub fn closed(id: WindowId, cx: &mut App) {
 pub fn heard(news: &BatchNews, cx: &mut App) {
     let Some(converter) = cx.try_global::<Panel>().map(|p| p.0.clone()) else { return };
     converter.update(cx, |c, cx| {
-        if c.list.heard(news) {
-            c.canceling &= c.list.is_running();
-            cx.notify();
-        }
+        c.list.heard(news);
+        cx.notify();
     });
 }
 
@@ -169,7 +167,7 @@ impl Typed {
 }
 
 /// What Start would ask for: each request with its files.
-struct Plan(Vec<(Request, Vec<PathBuf>)>);
+struct Plan(Vec<(Request, Vec<(PathBuf, Asked)>)>);
 
 impl Plan {
     fn files(&self) -> usize {
@@ -178,48 +176,51 @@ impl Plan {
 }
 
 /// `Err("")` if there's just nothing to do. `edit`: a file's crop and trim.
-fn plan(list: &List, function: Function, choice: &Choice, edit: impl Fn(&PathBuf) -> Edit) -> Result<Plan, String> {
-    let fitting = || list.files.iter().filter(|f| function.takes(&f.path));
-    let mut ready: Vec<_> = fitting().filter(|f| matches!(f.state, State::Ready | State::Failed(_))).collect();
-    if ready.is_empty() {
+fn plan(list: &List, function: Function, choice: &Choice, save: &SaveTo, edit: impl Fn(&PathBuf) -> Edit) -> Result<Plan, String> {
+    let mut free: Vec<_> = list.files.iter().filter(|f| function.takes(&f.path) && !f.is_running()).collect();
+    if free.is_empty() {
         return Err(String::new());
     }
-    match function {
-        Function::Combine => {
-            let all: Vec<PathBuf> = fitting().map(|f| f.path.clone()).collect();
-            if all.len() < 2 {
-                return Err("Combine needs 2 PDFs".into());
-            }
-            return Ok(Plan(vec![(Request::Combine(all.clone()), all)]));
+    if function == Function::Trim {
+        free.retain(|f| edit(&f.path).trim.is_some());
+        if free.is_empty() {
+            return Err("No trim set".into());
         }
-        Function::Split => {
-            let pages = choice.pages.trim();
-            let split = |f: &&list::File| {
-                if !choice.ranges {
-                    return Ok((Request::Separate(f.path.clone(), None), vec![f.path.clone()]));
-                }
-                let count = if let Known::Pages(n) = f.known { n } else { usize::MAX };
-                if pdf::ranges(pages, count).is_none() {
-                    return Err(if count == usize::MAX { "Pages as 1-3, 5".to_string() } else { format!("Pages as 1-3, 5, within 1-{count}") });
-                }
-                Ok((Request::Separate(f.path.clone(), Some(pages.into())), vec![f.path.clone()]))
-            };
-            return ready.iter().map(split).collect::<Result<_, _>>().map(Plan);
-        }
-        Function::Trim => {
-            ready.retain(|f| edit(&f.path).trim.is_some());
-            if ready.is_empty() {
-                return Err("No trim set".into());
-            }
-        }
-        _ => {}
     }
-    let jobs = ready.iter().map(|f| {
-        let edit = edit(&f.path);
-        choice.job(function, &f.path, edit.crop(), edit.trim)
-    });
-    let jobs = jobs.collect::<Result<Vec<_>, _>>()?;
-    Ok(Plan(vec![(Request::Files(jobs), ready.iter().map(|f| f.path.clone()).collect())]))
+    if function == Function::Combine && free.len() < 2 {
+        return Err("Combine needs 2 PDFs".into());
+    }
+    let what = |f: &list::File| match function {
+        Function::Combine => Ok(Request::Combine(free.iter().map(|f| f.path.clone()).collect())),
+        Function::Split if !choice.ranges => Ok(Request::Separate(f.path.clone(), None)),
+        Function::Split => {
+            let (pages, count) = (choice.pages.trim(), if let Known::Pages(n) = f.known { n } else { usize::MAX });
+            match pdf::ranges(pages, count) {
+                Some(_) => Ok(Request::Separate(f.path.clone(), Some(pages.into()))),
+                None if count == usize::MAX => Err("Pages as 1-3, 5".to_string()),
+                None => Err(format!("Pages as 1-3, 5, within 1-{count}")),
+            }
+        }
+        _ => {
+            let edit = edit(&f.path);
+            choice.job(function, &f.path, edit.crop(), edit.trim).map(|job| Request::Files(vec![job]))
+        }
+    };
+    let mut asked = Vec::new();
+    for f in &free {
+        asked.push((*f, Asked { function, what: what(f)?, save: save.clone() }));
+    }
+    // A new PDF among them, and they're all combined again.
+    if function != Function::Combine || !asked.iter().any(|(f, a)| f.wants(a)) {
+        asked.retain(|(f, a)| f.wants(a));
+    }
+    let Some(first) = asked.first().map(|a| a.1.what.clone()) else { return Err(String::new()) };
+    let files: Vec<_> = asked.into_iter().map(|(f, a)| (f.path.clone(), a)).collect();
+    Ok(Plan(match function {
+        Function::Combine => vec![(first, files)],
+        Function::Split => files.into_iter().map(|f| (f.1.what.clone(), vec![f])).collect(),
+        _ => vec![(Request::Files(files.iter().filter_map(|f| f.1.job().cloned()).collect()), files)],
+    }))
 }
 
 /// Not 0, and no other window's either.
@@ -246,7 +247,6 @@ struct Converter {
     reading: usize,
     /// How many files were sent since nothing ran.
     sent: usize,
-    canceling: bool,
     /// Files are dragged over the window.
     dropping: bool,
     /// What happened last, and whether it's bad.
@@ -300,7 +300,6 @@ impl Converter {
             looking: None,
             reading: 0,
             sent: 0,
-            canceling: false,
             dropping: false,
             note: None,
             focus,
@@ -330,7 +329,7 @@ impl Converter {
             let _ = this.update_in(cx, |this, window, cx| {
                 let had = this.list.files.iter().any(|f| this.function.takes(&f.path));
                 let added = this.list.add(found);
-                if added > 0 && !had && !this.list.is_running() {
+                if added > 0 && !had {
                     let files: Vec<PathBuf> = this.list.files.iter().map(|f| f.path.clone()).collect();
                     let function = this.memory.function(&files, this.function, this.chosen);
                     this.use_function(function, window, cx);
@@ -410,13 +409,9 @@ impl Converter {
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.list.is_running() {
-            return;
+        for gone in self.list.clear() {
+            self.watch.update(cx, |w, _| w.forget_edit(&gone));
         }
-        for f in &self.list.files {
-            self.watch.update(cx, |w, _| w.forget_edit(&f.path));
-        }
-        self.list.clear();
         self.note = None;
         self.look(cx);
         cx.notify();
@@ -467,9 +462,6 @@ impl Converter {
         if now == self.seen {
             return;
         }
-        if let (Some(file), true) = (&now.0, now.0 == self.seen.0 && now.1 != self.seen.1) {
-            self.list.renew_one(file);
-        }
         self.seen = now;
         cx.notify();
     }
@@ -488,10 +480,7 @@ impl Converter {
 
     /// Goes to a function, with the settings it had last.
     fn use_function(&mut self, function: Function, window: &mut Window, cx: &mut Context<Self>) {
-        if function != self.function {
-            self.function = function;
-            self.list.renew();
-        }
+        self.function = function;
         self.fill(window, cx);
         cx.notify();
     }
@@ -510,9 +499,6 @@ impl Converter {
     }
 
     fn choose(&mut self, function: Function, window: &mut Window, cx: &mut Context<Self>) {
-        if self.list.is_running() {
-            return;
-        }
         self.use_function(function, window, cx);
         self.chosen = true;
         self.note = None;
@@ -523,11 +509,8 @@ impl Converter {
         let before = self.choice();
         let mut choice = before.clone();
         f(&mut choice);
-        if choice == before || self.list.is_running() {
+        if choice == before {
             return;
-        }
-        if !choice.is_like(self.function, &before) {
-            self.list.renew();
         }
         self.memory.choices.insert(self.function, choice);
         self.note = None;
@@ -550,12 +533,6 @@ impl Converter {
     }
 
     fn use_preset(&mut self, preset: &Preset, window: &mut Window, cx: &mut Context<Self>) {
-        if self.list.is_running() {
-            return;
-        }
-        if !self.choice().is_like(preset.function, &preset.choice()) {
-            self.list.renew();
-        }
         self.memory.choices.insert(preset.function, preset.choice());
         self.choose(preset.function, window, cx);
     }
@@ -597,19 +574,15 @@ impl Converter {
 
     fn plan(&self, cx: &App) -> Result<Plan, String> {
         let watch = self.watch.read(cx);
-        plan(&self.list, self.function, &self.choice(), |f| watch.edit_of(f))
+        plan(&self.list, self.function, &self.choice(), &self.memory.save, |f| watch.edit_of(f))
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        if self.list.is_running() {
-            return;
-        }
-        let plan = match self.plan(cx) {
-            Ok(plan) => plan,
-            Err(_) => return, // it's in the status already
-        };
+        // Why not is in the status already.
+        let Ok(plan) = self.plan(cx) else { return };
         self.remember();
-        (self.note, self.sent, self.canceling) = (None, plan.files(), false);
+        self.note = None;
+        self.sent = if self.list.is_running() { self.sent } else { 0 } + plan.files();
         let mut asks = Vec::new();
         for (request, files) in plan.0 {
             let id = next_id();
@@ -619,7 +592,7 @@ impl Converter {
         cx.notify();
         let save = self.memory.save.clone();
         // The tray may take a while to answer.
-        let refused = cx.background_executor().spawn(async move {
+        let answers = cx.background_executor().spawn(async move {
             let folder = match save {
                 SaveTo::Beside => Ok(None),
                 SaveTo::Folder(f) => Ok(Some(f)),
@@ -627,20 +600,29 @@ impl Converter {
             };
             let ask = |(id, request)| {
                 let sent = folder.clone().map_err(String::from).and_then(|folder| ask_tray(id, folder, &request));
-                sent.err().map(|why| (id, redact::text(&why)))
+                (id, sent.map_err(|why| redact::text(&why)))
             };
-            asks.into_iter().filter_map(ask).collect::<Vec<_>>()
+            asks.into_iter().map(ask).collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
-            let refused = refused.await;
-            let Some(why) = refused.first().map(|r| r.1.clone()) else { return };
+            let answers = answers.await;
+            let why = answers.iter().find_map(|a| a.1.clone().err());
             let told = this.update(cx, |this, cx| {
-                for (id, _) in &refused {
-                    this.list.over(*id);
+                let mut stop = Vec::new();
+                for (id, answer) in answers {
+                    if answer.is_err() {
+                        this.list.over(id);
+                    } else if this.list.accepted(id) {
+                        stop.push(id);
+                    }
                 }
-                this.note = Some((why.clone(), true));
+                this.stop(stop, cx);
+                if let Some(why) = &why {
+                    this.note = Some((why.clone(), true));
+                }
                 cx.notify();
             });
+            let Some(why) = why else { return };
             if told.is_err() {
                 edits::tell(&why); // the window closed meanwhile
             }
@@ -648,12 +630,17 @@ impl Converter {
         .detach();
     }
 
+    /// All that runs and waits.
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        let ids = self.list.running();
-        if ids.is_empty() || std::mem::replace(&mut self.canceling, true) {
+        let ids = self.list.stop();
+        self.stop(ids, cx);
+        cx.notify();
+    }
+
+    fn stop(&self, ids: Vec<u64>, cx: &mut Context<Self>) {
+        if ids.is_empty() {
             return;
         }
-        cx.notify();
         let unknown = cx.background_executor().spawn(async move { ids.into_iter().filter(|id| to_tray(&ToTray::StopConverting(*id)) != SendResult::Accepted).collect::<Vec<_>>() });
         cx.spawn(async move |this, cx| {
             let unknown = unknown.await;
@@ -662,7 +649,6 @@ impl Converter {
                 for id in unknown {
                     this.list.over(id);
                 }
-                this.canceling &= this.list.is_running();
                 cx.notify();
             });
         })
@@ -697,8 +683,10 @@ mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::functions::{Choice, Function, What};
     use super::list::{Found, Known, List, State};
-    use super::{next_id, plan, Memory, Request};
+    use super::{next_id, Memory, Plan, Request, SaveTo};
+    use crate::base::messages::{BatchNews, Converting};
     use crate::convert::Format::{Mp3, ProRes, WebP, H264};
+    use crate::convert::Goal;
     use crate::spotlight::watch::Edit;
     use std::path::PathBuf;
 
@@ -708,6 +696,24 @@ mod tests {
         l
     }
 
+    fn plan(l: &List, f: Function, c: &Choice, edit: impl Fn(&PathBuf) -> Edit) -> Result<Plan, String> {
+        super::plan(l, f, c, &SaveTo::Beside, edit)
+    }
+
+    fn paths(p: &Plan) -> Vec<PathBuf> {
+        p.0.iter().flat_map(|p| &p.1).map(|f| f.0.clone()).collect()
+    }
+
+    /// Sends it, and the first `done` files get done.
+    fn run(l: &mut List, id: u64, p: Plan, done: usize) {
+        for (request, files) in p.0 {
+            l.sent(id, files, matches!(request, Request::Combine(_)));
+        }
+        for file in 0..done {
+            l.heard(&BatchNews { id, what: Converting::Made { file, path: "made".into() } });
+        }
+    }
+
     fn whole(_: &PathBuf) -> Edit {
         Edit::default()
     }
@@ -715,16 +721,48 @@ mod tests {
     #[test]
     fn start_is_for_the_fitting_files_that_are_not_done() {
         let mut l = list(&["a.mp4", "b.png", "c.mp4", "d.mp4"]);
-        l.files[0].state = State::Done("x".into());
-        l.files[2].state = State::Failed("No".into());
         let f = Function::To(H264);
-        let p = plan(&l, f, &Choice::new(f), whole).unwrap();
-        assert_eq!((p.files(), p.0.len(), &p.0[0].1), (2, 1, &vec![PathBuf::from(r"C:\c.mp4"), r"C:\d.mp4".into()]));
+        let c = Choice::new(f);
+        let p = plan(&l, f, &c, whole).unwrap();
         let Request::Files(jobs) = &p.0[0].0 else { panic!() };
-        assert_eq!(jobs.iter().map(|j| &j.file).collect::<Vec<_>>(), p.0[0].1.iter().collect::<Vec<_>>());
+        assert_eq!((p.files(), p.0.len(), jobs.iter().map(|j| j.file.clone()).collect::<Vec<_>>()), (3, 1, paths(&p)));
+        run(&mut l, 1, p, 1);
+        l.over(1);
+        l.files[2].state = State::Failed("No".into());
+        assert_eq!(paths(&plan(&l, f, &c, whole).unwrap()), [PathBuf::from(r"C:\c.mp4"), r"C:\d.mp4".into()]);
         let why = |l: &List, f, c: &Choice| plan(l, f, c, whole).err();
-        assert_eq!(why(&list(&["b.png"]), f, &Choice::new(f)), Some(String::new()));
-        assert_eq!(why(&l, f, &Choice { level: "99".into(), ..Choice::new(f) }), Some("CRF: 0-51".into()));
+        assert_eq!(why(&list(&["b.png"]), f, &c), Some(String::new()));
+        assert_eq!(why(&l, f, &Choice { level: "99".into(), ..c }), Some("CRF: 0-51".into()));
+    }
+
+    #[test]
+    fn a_row_keeps_the_settings_it_was_started_with() {
+        let mut l = list(&["a.mp4", "b.mp4"]);
+        let f = Function::To(H264);
+        let (first, other) = (Choice::new(f), Choice { level: "30".into(), ..Choice::new(f) });
+        let p = plan(&l, f, &first, whole).unwrap();
+        run(&mut l, 1, p, 1);
+        // b still runs: only a is made again, and only with something else.
+        assert_eq!(plan(&l, f, &first, whole).err(), Some(String::new()));
+        let p = plan(&l, f, &other, whole).unwrap();
+        assert_eq!(paths(&p), [PathBuf::from(r"C:\a.mp4")]);
+        assert!(super::plan(&l, f, &first, &SaveTo::Downloads, whole).is_ok());
+        run(&mut l, 2, p, 0);
+        let goals = [0, 1].map(|i| l.files[i].asked().unwrap().job().unwrap().goal);
+        assert_eq!(goals, [Goal::Level(30), Goal::Level(18)]);
+        assert_eq!(plan(&l, f, &other, whole).err(), Some(String::new()));
+    }
+
+    #[test]
+    fn a_new_pdf_is_combined_with_those_that_were() {
+        let mut l = list(&["a.pdf", "b.pdf"]);
+        let c = Choice::new(Function::Combine);
+        let p = plan(&l, Function::Combine, &c, whole).unwrap();
+        run(&mut l, 1, p, 1);
+        l.over(1);
+        assert_eq!(plan(&l, Function::Combine, &c, whole).err(), Some(String::new()));
+        l.add(vec![Found { path: r"C:\c.pdf".into(), size: 1, modified: None }]);
+        assert_eq!(plan(&l, Function::Combine, &c, whole).unwrap().files(), 3);
     }
 
     #[test]
@@ -738,7 +776,7 @@ mod tests {
             e
         };
         let p = plan(&l, Function::Trim, &c, edit).unwrap();
-        assert_eq!(p.0[0].1, [PathBuf::from(r"C:\b.mp4")]);
+        assert_eq!(paths(&p), [PathBuf::from(r"C:\b.mp4")]);
     }
 
     #[test]

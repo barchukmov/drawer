@@ -1,5 +1,5 @@
-//! Drawer's on-screen status card: a small toast in the bottom-right corner
-//! of the monitor under the mouse, light or dark as Windows is. It never
+//! Drawer's on-screen status card: a small toast in a corner (the bottom right one,
+//! unless the user chose another) of the monitor under the mouse, light or dark as Windows is. It never
 //! takes focus (so a paste into the user's app is unaffected) and is drawn by
 //! us, so it shows even when Windows notifications are muted.
 //!
@@ -10,6 +10,7 @@
 //! which gives it smooth corners and a shadow.
 
 use crate::platform::wide;
+use crate::settings::{Corner, MessageTime};
 pub use crate::base::notices::Kind;
 use crate::base::notices::{Button, Notice, Problem};
 use gpui_kit::AssetSource as _;
@@ -582,7 +583,8 @@ fn show_card(notice: Notice, since: Instant) {
         windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(mon, windows_sys::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         let mut card = draw(kind, &title, &detail, place, dpi.max(96), light_mode());
         let gap = ((EDGE - SHADOW) * card.dpi) as i32;
-        card.at = (mi.rcWork.right - card.still.w - gap, mi.rcWork.bottom - card.still.h - gap);
+        let cfg = crate::settings::get();
+        card.at = place_in(mi.rcWork, (card.still.w, card.still.h), gap, cfg.message_corner);
         let visible = IsWindowVisible(hwnd) != 0;
         CARD.set(Some(card));
         // The next step of a task, under the same mouse: still on its button.
@@ -603,7 +605,22 @@ fn show_card(notice: Notice, since: Instant) {
             Kind::News => NEWS_MS,
             Kind::Error => ERROR_MS,
         };
-        SetTimer(hwnd, TIMER_HIDE, stays, None);
+        SetTimer(hwnd, TIMER_HIDE, for_time(stays, cfg.message_time), None);
+    }
+}
+
+/// Where a picture of this size goes, `gap` from the edges of `area`.
+fn place_in(area: RECT, (w, h): (i32, i32), gap: i32, corner: Corner) -> (i32, i32) {
+    let x = if matches!(corner, Corner::BottomLeft | Corner::TopLeft) { area.left + gap } else { area.right - w - gap };
+    let y = if matches!(corner, Corner::TopLeft | Corner::TopRight) { area.top + gap } else { area.bottom - h - gap };
+    (x, y)
+}
+
+fn for_time(ms: u32, time: MessageTime) -> u32 {
+    match time {
+        MessageTime::Short => ms * 6 / 10,
+        MessageTime::Normal => ms,
+        MessageTime::Long => ms * 2,
     }
 }
 
@@ -640,6 +657,12 @@ pub fn hide() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_keeps_the_same_distance_in_every_corner() {
+        let at = |corner| place_in(RECT { left: -100, top: 0, right: 900, bottom: 500 }, (200, 50), -2, corner);
+        assert_eq!([Corner::BottomRight, Corner::BottomLeft, Corner::TopRight, Corner::TopLeft].map(at), [(702, 452), (-102, 452), (702, -2), (-102, -2)]);
+    }
 
     #[test]
     fn messages_have_a_title_and_a_detail() {
@@ -733,8 +756,8 @@ mod tests {
             (Kind::Listening, "Listening\nCtrl+Alt+D to finish, Esc to cancel", None),
             (Kind::Task, "Downloading video 43%\nBig Buck Bunny 60fps 4K - Official Blender Foundation Short Film", None),
             (Kind::Info, "Dictated\nSo the thing we want here is a toast that looks like it belongs, not a big line of text across the corner of the screen.", None),
-            (Kind::Info, "Captured\nCopied", None),
-            (Kind::Hint, "Copied\nThe window changed meanwhile", None),
+            (Kind::Info, "Screenshot copied", None),
+            (Kind::Hint, "Copied, not pasted\nYou switched to another window", None),
             (Kind::Hint, "No sound detected.", Some(Button::Windows("ms-settings:privacy-microphone"))),
             (Kind::Error, r"Speech engine not found: C:\Program Files\FluidVoice\parakeet.dll.", Some(Button::Settings(crate::base::messages::Page::Programs))),
         ];

@@ -71,6 +71,9 @@ fn draws_converting() {
                 act(cx, &|c, window, cx| c.use_preset(&PRESETS[0], window, cx));
                 wait(500).await;
                 shot(h, full, &to("3-whatsapp"));
+                let least = place(LEAST);
+                wait(500).await;
+                shot(h, least, &to("3-whatsapp-least"));
 
                 // Cropped, trimmed, and at a size of its own.
                 act(cx, &|c, window, cx| {
@@ -96,12 +99,20 @@ fn draws_converting() {
                     c.list.heard(&BatchNews { id, what: Converting::At { file: 1, percent: 43 } });
                     cx.notify();
                 });
+                // Other settings meanwhile, and a second batch with them.
+                act(cx, &|c, window, cx| {
+                    c.choose(Function::To(Format::Mp3), window, cx);
+                    c.start(cx);
+                    c.choose(Function::To(Format::H265), window, cx);
+                });
                 wait(500).await;
                 shot(h, full, &to("5-running"));
                 act(cx, &|c, _, cx| {
                     let id = c.list.running()[0];
                     c.list.heard(&BatchNews { id, what: Converting::Failed { file: 1, why: "It can't be made that small".into() } });
-                    c.list.heard(&BatchNews { id, what: Converting::Ended { canceled: false } });
+                    for id in c.list.running() {
+                        c.list.heard(&BatchNews { id, what: Converting::Ended { canceled: false } });
+                    }
                     cx.notify();
                 });
                 let middle = point(px(300.), px(300.));

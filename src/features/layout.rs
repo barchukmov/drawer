@@ -8,23 +8,28 @@
 use crate::core::commands::Ctx;
 use crate::base::notices::Problem;
 use crate::core::content::{Content, Origin};
-use crate::core::delivery::{self, Baseline, Outcome, Record, Request, To};
+use crate::core::delivery::{self, Baseline, Outcome, Record, Request, To, Why};
 use crate::core::selection;
 use crate::core::steps;
 use crate::core::text::{Cancel, Change, Keyboard, StepContext};
+use crate::core::timing::{self, Seen, Waits};
 use crate::actions;
 use crate::platform::wait::pump_for;
 use crate::platform::window::{pid_of, process_name};
+use crate::settings::{self, Settings};
 use crate::{keys, log};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, GUITHREADINFO, WM_INPUTLANGCHANGEREQUEST};
 
 pub type Hkl = HKL;
+
+/// For a program that didn't answer Ctrl+C at first.
+const PATIENCE_MS: u64 = if cfg!(test) { 20 } else { 1000 };
 
 pub const LANG_ENGLISH: u16 = 0x09;
 pub const LANG_HEBREW: u16 = 0x0D;
@@ -163,6 +168,18 @@ pub fn installed() -> Vec<Hkl> {
     }
 }
 
+/// What the layouts of Windows mean for [`Mode::Lang`], for the user.
+pub fn says_pair() -> String {
+    let has = |l| installed().iter().any(|&h| lang(h) == l);
+    let missing = match (has(LANG_ENGLISH), has(LANG_HEBREW)) {
+        (true, true) => return "Both keyboards are in Windows. With more than one for a language, it's the one you used last.".into(),
+        (true, false) => "Hebrew isn't",
+        (false, true) => "English isn't",
+        (false, false) => "Neither is",
+    };
+    format!("{missing} among the keyboards in Windows, so there's nothing to swap to. Add it in Windows Settings, under Language.")
+}
+
 // ----------------------------------------------- the wrong keyboard ----
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -273,6 +290,33 @@ fn focus_in(window: HWND, thread: u32) -> HWND {
     }
 }
 
+/// The last swap, to tell whether it's asked for again because nothing came of it.
+struct Last {
+    window: isize,
+    app: String,
+    mode: Mode,
+    keyboard: Keyboard,
+    to: Destination,
+    text: String,
+    new: String,
+    waits: Waits,
+    at: Instant,
+}
+
+/// So long after, the same text is more likely typed anew.
+const AGAIN: Duration = Duration::from_secs(15);
+
+thread_local! {
+    static LAST_SWAP: RefCell<Option<Last>> = const { RefCell::new(None) };
+}
+
+/// The last swap, if this text shows that it didn't land.
+fn not_landed(window: HWND, mode: Mode, text: &str) -> Option<Last> {
+    let last = LAST_SWAP.take()?;
+    let same = last.window == window as isize && last.mode == mode && last.at.elapsed() < AGAIN;
+    (same && text.contains(last.text.trim()) && !text.contains(last.new.trim())).then_some(last)
+}
+
 fn run(c: &Ctx, mode: Mode) -> Result<(), Problem> {
     let since = Baseline::now();
     selection::wait_for_target(c)?;
@@ -286,10 +330,7 @@ fn run(c: &Ctx, mode: Mode) -> Result<(), Problem> {
         return Ok(());
     };
     log!("{app}: {mode:?} src {:08X} caps={} -> dst {:08X} caps={}", k.source, k.caps, to.layout, to.caps);
-    let (follow, trouble) = retype_selection(c, &k, &to, mode, since)?;
-    if !follow {
-        return Ok(());
-    }
+    let Some((to, trouble)) = retype_selection(c, &app, &k, &to, mode, since)? else { return Ok(()) };
     if k.caps != to.caps {
         keys::toggle_caps();
     }
@@ -300,36 +341,82 @@ fn run(c: &Ctx, mode: Mode) -> Result<(), Problem> {
     trouble.map_or(Ok(()), Err)
 }
 
-/// Whether the keyboard should follow: the text is as it should be now. Once
-/// it was pasted that's so, whatever happened after; that comes with it.
-fn retype_selection(c: &Ctx, k: &Keyboard, to: &Destination, mode: Mode, since: Baseline) -> Result<(bool, Option<Problem>), Problem> {
-    let mut got = selection::copy(c)?;
+/// The selection, or the line without one. None: there's no text in it.
+fn read(c: &Ctx, wait: u64, seen: &mut Seen) -> Result<Option<String>, Problem> {
+    let mut copy = |wait| {
+        let t = Instant::now();
+        let got = selection::copy_timed(c, wait)?;
+        if got.is_some() {
+            seen.answers.push(t.elapsed().as_millis() as u64);
+        }
+        Ok::<_, Problem>(got)
+    };
+    let mut got = copy(wait)?;
     if got.as_ref().is_none_or(|(text, line)| text.is_empty() || *line) {
         if !keys::select_line(c.target) {
             return Err("Could not select the line in the original window".into());
         }
         pump_for(30);
-        got = selection::copy(c)?;
+        got = copy(wait)?;
+        if got.is_none() {
+            // Not even that: it may only be slow today.
+            got = copy((wait * 3).max(PATIENCE_MS))?;
+        }
+        if got.is_none() {
+            return Err("Nothing to retype\nThe app didn't copy any text".into());
+        }
     }
-    let Some((text, _)) = got.filter(|(t, _)| !t.is_empty()) else {
-        return Ok((false, None));
-    };
+    Ok(got.map(|(text, _)| text).filter(|t| !t.is_empty()))
+}
+
+/// Where the keyboard should go: the text is as it should be now. Once it was
+/// pasted that's so, whatever happened after; that comes with it. None: it stays.
+fn retype_selection(c: &Ctx, app: &str, k: &Keyboard, to: &Destination, mode: Mode, since: Baseline) -> Result<Option<(Destination, Option<Problem>)>, Problem> {
+    let cfg = settings::get();
+    let (mut waits, mut check) = timing::waits(app, &cfg);
+    let mut seen = Seen::default();
+    let Some(text) = read(c, waits.copy, &mut seen)? else { return Ok(None) };
+    let (mut k, mut to) = (k.clone(), *to);
+    if let Some(last) = not_landed(c.target, mode, &text) {
+        // The keyboard followed it, so by that this would go the wrong way.
+        (k, to) = (last.keyboard, last.to);
+        timing::failed(&last.app, last.waits, &Seen::default(), "The paste didn't land, it was asked for again");
+        (waits, check) = timing::waits(app, &cfg);
+    }
     let step = steps::find(mode.step()).ok_or("There's no such command")?;
-    let context = StepContext { progress: &|_| {}, cancel: &Cancel::default(), keyboard: Some(k) };
+    let context = StepContext { progress: &|_| {}, cancel: &Cancel::default(), keyboard: Some(&k) };
     let Change::Changed(new) = (step.run)(&text, &context)? else {
         selection::require_target(c.target)?;
-        return Ok((true, None));
+        return Ok(Some((to, None)));
     };
-    let outcome = delivery::deliver(c.hwnd, Request {
-        what: step.words.result,
-        content: Content::plain(new, Origin::Unknown),
-        to: To::Swap(c.into(), to.layout as u32 & 0xFFFF),
-        since,
-        history: Record::History,
-    });
+    let paste = |waits: Waits| {
+        let request = Request {
+            what: step.words.result,
+            content: Content::plain(new.clone(), Origin::Unknown),
+            to: To::Swap(c.into(), to.layout as u32 & 0xFFFF),
+            since,
+            history: Record::History,
+        };
+        delivery::deliver_with(c.hwnd, request, &Settings { ready_ms: waits.before, post_ms: waits.after, ..cfg.clone() })
+    };
+    let mut outcome = paste(waits);
+    // Copying again tells: what was pasted isn't selected any more.
+    let still_selected = || matches!(selection::copy_timed(c, waits.copy), Ok(Some((t, _))) if t == text);
+    if outcome == (Outcome::Pasted { on_clipboard: false }) && check && still_selected() {
+        timing::failed(app, waits, &seen, "The paste didn't land");
+        seen = Seen::default();
+        waits = timing::waits(app, &cfg).0;
+        outcome = paste(waits);
+    }
+    if outcome.pasted() {
+        timing::landed(app, waits, &seen);
+        LAST_SWAP.set(Some(Last { window: c.target as isize, app: app.into(), mode, keyboard: k, to, text, new: new.clone(), waits, at: Instant::now() }));
+    } else if matches!(outcome, Outcome::Held(_, Why::NotRead)) {
+        timing::failed(app, waits, &seen, Why::NotRead.says());
+    }
     match outcome {
-        Outcome::Pasted { .. } => Ok((true, None)),
-        other if other.pasted() => Ok((true, Some(other.notice("Retyped").0))),
+        Outcome::Pasted { .. } => Ok(Some((to, None))),
+        other if other.pasted() => Ok(Some((to, Some(other.notice("Retyped").0)))),
         other => Err(other.notice("").0),
     }
 }
@@ -429,12 +516,18 @@ mod tests {
 
     /// Retypes what `selected` answers to each Ctrl+C, with Caps Lock flipped.
     fn flip(selected: impl Fn() + 'static) -> Result<(bool, Option<Problem>), Problem> {
-        let en = unsafe { LoadKeyboardLayoutW(crate::platform::wide("00000409").as_ptr(), KLF_NOTELLSHELL) } as isize;
-        let k = Keyboard { source: en, caps: true, others: vec![en] };
+        let k = caps_on_english();
         fake::copies(OTHER, "mine");
-        fake::answer_copy(selected);
+        // What was pasted over isn't selected any more.
+        let before = fake::pasted().len();
+        fake::answer_copy(move || if fake::pasted().len() == before { selected() });
+        LAST_SWAP.set(None);
+        flip_again(&k).map(|to| to.map_or((false, None), |(_, trouble)| (true, trouble)))
+    }
+
+    fn flip_again(k: &Keyboard) -> Result<Option<(Destination, Option<Problem>)>, Problem> {
         let c = Ctx { hwnd: TRAY, target: EDITOR, vk: 0 };
-        retype_selection(&c, &k, &destination(&k, Mode::Caps).unwrap(), Mode::Caps, Baseline::now())
+        retype_selection(&c, "test.exe", k, &destination(k, Mode::Caps).unwrap(), Mode::Caps, Baseline::now())
     }
 
     #[test]
@@ -459,12 +552,55 @@ mod tests {
         assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("mine")));
     }
 
+    fn caps_on_english() -> Keyboard {
+        let en = unsafe { LoadKeyboardLayoutW(crate::platform::wide("00000409").as_ptr(), KLF_NOTELLSHELL) } as isize;
+        Keyboard { source: en, caps: true, others: vec![en] }
+    }
+
+    #[test]
+    fn a_paste_that_does_not_land_is_done_again_with_longer_waits() {
+        fake::copies(OTHER, "mine");
+        // The first Ctrl+V is lost: the text stays selected.
+        fake::answer_copy(|| if fake::pasted().len() < 2 { fake::copies(EDITOR, "hELLO") });
+        let before = timing::waits("test.exe", &settings::get()).0;
+        assert!(matches!(flip_again(&caps_on_english()), Ok(Some((_, None)))));
+        assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("Hello".into()); 2], Some("mine")));
+        // Longer at first, then shorter again as that one landed.
+        assert!(timing::waits("test.exe", &settings::get()).0.before > before.before);
+    }
+
+    /// The keyboard went along with a paste that didn't land. Asked for again,
+    /// it's the same text that's wanted, not that one swapped the other way.
+    #[test]
+    fn asked_again_for_the_same_text_it_goes_the_same_way() {
+        assert_eq!(flip(|| fake::copies(EDITOR, "hELLO")), Ok((true, None)));
+        let now = Keyboard { caps: false, ..caps_on_english() };
+        let n = fake::pasted().len();
+        fake::answer_copy(move || if fake::pasted().len() == n { fake::copies(EDITOR, "hELLO") });
+        let (to, _) = flip_again(&now).unwrap().unwrap();
+        assert!(!to.caps);
+        assert_eq!(fake::pasted(), vec![Some("Hello".into()); 2]);
+        // But what did land can be swapped back.
+        let n = fake::pasted().len();
+        fake::answer_copy(move || if fake::pasted().len() == n { fake::copies(EDITOR, "Hello") });
+        assert!(flip_again(&now).unwrap().unwrap().0.caps);
+        assert_eq!(fake::pasted().last().unwrap().as_deref(), Some("hELLO"));
+    }
+
+    #[test]
+    fn a_program_that_copies_nothing_is_told() {
+        fake::copies(OTHER, "mine");
+        fake::answer_copy(|| {});
+        assert!(flip_again(&caps_on_english()).unwrap_err().text.contains("didn't copy any text"));
+        assert_eq!((fake::pasted().len(), fake::text().as_deref()), (0, Some("mine")));
+    }
+
     #[test]
     fn the_keyboard_follows_only_what_was_pasted() {
         // Pasted, though the clipboard can't be given back then. Said so.
         fake::at(When::Pasted, || fake::lock(true));
         let (follow, trouble) = flip(|| fake::copies(EDITOR, "hELLO")).unwrap();
-        assert!(follow && trouble.unwrap().text.contains("couldn't be put back"));
+        assert!(follow && trouble.unwrap().text.contains("Could not restore your clipboard"));
         fake::lock(false);
         assert_eq!(fake::pasted().len(), 1);
 

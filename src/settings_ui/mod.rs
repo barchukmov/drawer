@@ -4,9 +4,9 @@
 //! the tray is told to reload it, so it applies immediately. While a shortcut
 //! box is recording, the tray's shortcuts are paused so the keys reach us.
 //!
-//! One page per tool (`tools`), plus `shortcuts` and `search`. Every text in
-//! the window is a title, or the label or value of a control: nothing here
-//! explains. A control that needs explaining needs a better label.
+//! One page per tool (`tools`), plus `shortcuts` and `search`. A
+//! control says what it does in its label. What Drawer does by itself, with no
+//! control for it, is said in a short note (`fields::note`).
 
 mod fields;
 mod picker;
@@ -121,7 +121,7 @@ pub fn tell(message: &ToTray) -> SendResult {
 fn unconfirmed(answer: SendResult) -> Option<String> {
     match answer {
         SendResult::Accepted => None,
-        SendResult::Refused | SendResult::NotRunning => Some("Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into()),
+        SendResult::Refused | SendResult::NotRunning => Some("Saved. Restart Drawer to apply the change.".into()),
     }
 }
 
@@ -208,13 +208,13 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         shortcuts::frame_starts(cx);
         // In the order of `Page`.
-        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::programs(), tools::drawer()];
+        let pages = [shortcuts::page(cx), search::page(cx), tools::history(cx), tools::dictation(), tools::language(), tools::cleanup(), tools::ocr(), tools::open_here(), tools::zip(), tools::downloads(), tools::programs(), tools::drawer()];
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .child(title_bar::title_bar("Settings", window, cx))
             .children(cx.global::<Current>().warning.clone().into_iter().chain(texts::problems(cx)).map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
-            .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(200.)).pages(pages)))
+            .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(210.)).sidebar_size_range(px(210.)..px(360.)).pages(pages)))
             // Last, so it paints once every row has been drawn.
             .child(shortcuts::watch_recording())
     }
@@ -240,7 +240,7 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
         cx.set_global(match read {
             Ok(s) => Current::new(s, None),
-            Err(e) => Current::new(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing defaults. Recording state unknown."))),
+            Err(e) => Current::new(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing default settings. Clipboard history may be on or off."))),
         });
         let keys = shortcuts::init(window.window_handle().window_id(), cx);
         search::init(cx);
@@ -311,7 +311,7 @@ mod tests {
         use crate::base::messages::SendResult;
         assert_eq!(super::unconfirmed(SendResult::Accepted), None);
         for answer in [SendResult::Refused, SendResult::NotRunning] {
-            assert!(super::unconfirmed(answer).is_some_and(|w| w.contains("could not be confirmed")), "{answer:?}");
+            assert!(super::unconfirmed(answer).is_some_and(|w| w.contains("Restart Drawer")), "{answer:?}");
         }
     }
 
@@ -413,7 +413,7 @@ mod tests {
                 cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(Page::Refinement), cx)));
                 wait(1500).await;
                 shot("tool.png");
-                for (page, name) in [(Page::History, "texts.png"), (Page::Drawer, "drawer.png")] {
+                for (page, name) in [(Page::History, "texts.png"), (Page::Drawer, "drawer.png"), (Page::Dictation, "dictation.png"), (Page::Language, "language.png"), (Page::Ocr, "ocr.png"), (Page::OpenHere, "open-here.png"), (Page::Zip, "zip.png"), (Page::Downloads, "downloads.png")] {
                     cx.update(|cx| panel.update(cx, |s, cx| s.set_selected_index(at(page), cx)));
                     wait(1500).await;
                     shot(name);
