@@ -262,8 +262,15 @@ path to use another. A path that's gone is an error, never quietly replaced. The
 
 Drawer copies the selection, maps each character through the keyboard layouts,
 pastes the result, and then restores your clipboard. Text cleanup leaves its result there instead. Some apps are slow to copy or
-paste; the timings in Settings control how long Drawer waits. **Calibrate timings…**
-in Settings measures them for the app you're using.
+paste. Fixing a text in the wrong language learns how long each app needs: the waits get shorter while the text
+lands, a paste that didn't land is done again with longer ones, and pressing the shortcut again after a failure
+does the same swap once more, not the reverse. **Settings → Keyboard layout** shows what it learned, and the waits
+it begins with; **Calibrate timings…** finds good ones to begin with. The notes are in `drawer-timing.json`: app
+names and times, never your text.
+
+Nothing in Drawer waits for something slow. Converting, downloading, dictating, reading an image and cleaning up run
+side by side, and only the copying and pasting itself takes turns. If you select something else while a text is
+cleaned up, the result is copied and your new selection is left alone.
 
 Settings are saved to `drawer.ini` next to the exe. Drawer writes diagnostics to `drawer.log`. Older versions logged
 selected text during layout and Caps Lock conversions. Quit Drawer and delete the old

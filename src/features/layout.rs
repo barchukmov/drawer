@@ -310,10 +310,11 @@ thread_local! {
     static LAST_SWAP: RefCell<Option<Last>> = const { RefCell::new(None) };
 }
 
-/// The last swap, if this text shows that it didn't land.
-fn not_landed(window: HWND, mode: Mode, text: &str) -> Option<Last> {
+/// The last swap, if this text shows that it didn't land: it's still as it was,
+/// though the keyboard went along. Typed anew, it would be on the old one.
+fn not_landed(window: HWND, mode: Mode, k: &Keyboard, text: &str) -> Option<Last> {
     let last = LAST_SWAP.take()?;
-    let same = last.window == window as isize && last.mode == mode && last.at.elapsed() < AGAIN;
+    let same = last.window == window as isize && last.mode == mode && last.at.elapsed() < AGAIN && (k.source, k.caps) == (last.to.layout, last.to.caps);
     (same && text.contains(last.text.trim()) && !text.contains(last.new.trim())).then_some(last)
 }
 
@@ -377,7 +378,7 @@ fn retype_selection(c: &Ctx, app: &str, k: &Keyboard, to: &Destination, mode: Mo
     let mut seen = Seen::default();
     let Some(text) = read(c, waits.copy, &mut seen)? else { return Ok(None) };
     let (mut k, mut to) = (k.clone(), *to);
-    if let Some(last) = not_landed(c.target, mode, &text) {
+    if let Some(last) = not_landed(c.target, mode, &k, &text) {
         // The keyboard followed it, so by that this would go the wrong way.
         (k, to) = (last.keyboard, last.to);
         timing::failed(&last.app, last.waits, &Seen::default(), "The paste didn't land, it was asked for again");
@@ -580,7 +581,13 @@ mod tests {
         let (to, _) = flip_again(&now).unwrap().unwrap();
         assert!(!to.caps);
         assert_eq!(fake::pasted(), vec![Some("Hello".into()); 2]);
-        // But what did land can be swapped back.
+        // The same text typed anew isn't that: it's on the old keyboard.
+        let waits = || timing::waits("test.exe", &settings::get()).0.before;
+        let (n, before) = (fake::pasted().len(), waits());
+        fake::answer_copy(move || if fake::pasted().len() == n { fake::copies(EDITOR, "hELLO") });
+        assert!(!flip_again(&caps_on_english()).unwrap().unwrap().0.caps);
+        assert!(waits() < before);
+        // And what did land can be swapped back.
         let n = fake::pasted().len();
         fake::answer_copy(move || if fake::pasted().len() == n { fake::copies(EDITOR, "Hello") });
         assert!(flip_again(&now).unwrap().unwrap().0.caps);

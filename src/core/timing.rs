@@ -13,8 +13,12 @@ use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The longest wait it goes up to, in ms, as all numbers here.
-const MOST: u64 = 2000;
+/// The longest it waits for a copy and for a paste, in ms, as all numbers here.
+const MOST_COPY: u64 = 2000;
+const MOST: u64 = 1000;
+/// Waits this long before and after pasting are enough for most programs: if it
+/// fails with them, it's hardly for want of time.
+const PLENTY: (u64, u64) = (400, 300);
 /// The clipboard goes back to the user after this long at the least. Too soon,
 /// and the program pastes what they had copied instead.
 const LEAST_AFTER: u64 = 150;
@@ -64,7 +68,7 @@ type Notes = BTreeMap<String, App>;
 impl App {
     fn waits(&self, s: &Settings) -> Waits {
         let copy = match self.copied_after.iter().max() {
-            Some(slowest) if self.copied_after.len() >= ENOUGH => (slowest * 3 + 50).clamp(LEAST_COPY, MOST),
+            Some(slowest) if self.copied_after.len() >= ENOUGH => (slowest * 3 + 50).clamp(LEAST_COPY, MOST_COPY),
             Some(slowest) => s.copy_ms.max(slowest * 2),
             None => s.copy_ms,
         };
@@ -87,9 +91,9 @@ impl App {
         self.failed += 1;
         self.in_a_row = 0;
         self.last_failure = format!("{why} ({} ms before pasting, {} ms after)", used.before, used.after);
-        let least = |ms: u64| (ms * 5 / 4 + 10).min(MOST);
-        let longer = |ms: u64| (ms * 2).clamp(100, MOST);
-        (self.least_before, self.least_after) = (least(used.before), least(used.after));
+        let least = |ms: u64, plenty: u64| (ms * 5 / 4 + 10).min(plenty);
+        let longer = |ms: u64| (ms * 3 / 2).clamp(100, MOST);
+        (self.least_before, self.least_after) = (least(used.before, PLENTY.0), least(used.after, PLENTY.1));
         (self.before, self.after) = (Some(longer(used.before)), Some(longer(used.after)));
     }
 
@@ -208,7 +212,7 @@ mod tests {
     fn waits_get_shorter_until_one_fails() {
         let start = now();
         assert_eq!(start, Waits { copy: 400, before: 400, after: 300 });
-        for _ in 0..5 {
+        for _ in 0..6 {
             landed(APP, now(), &Seen { answers: vec![40] });
         }
         let quick = now();
@@ -236,8 +240,13 @@ mod tests {
         for _ in 0..20 {
             failed(APP, now(), &Seen { answers: vec![1900] }, "The paste didn't land");
         }
-        assert_eq!(now(), Waits { copy: MOST, before: MOST, after: MOST });
+        assert_eq!(now(), Waits { copy: MOST_COPY, before: MOST, after: MOST });
         assert!(says().starts_with("chrome.exe: copy 2000 ms") && says().contains("20 failed"));
+        // And they come back down soon.
+        for _ in 0..6 {
+            landed(APP, now(), &Seen::default());
+        }
+        assert_eq!((now().before, now().after), PLENTY);
     }
 
     #[test]

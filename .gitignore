@@ -3,6 +3,7 @@
 drawer.ini
 drawer.ini.lock
 drawer.ini.tmp
+drawer-timing.*
 drawer-history.tsv
 drawer-history.tmp
 drawer-history.lock
