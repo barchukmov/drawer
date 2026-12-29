@@ -429,6 +429,7 @@ pub fn run(show: Option<Mode>) {
             while let Some(request) = asked.next().await {
                 let Some((shell, handle)) = cx.update(|cx| cx.try_global::<Current>().and_then(|c| Some((c.0.upgrade()?, c.1)))) else { continue };
                 match request {
+                    ToWindow::Convert(_) | ToWindow::Converting(_) => {}
                     ToWindow::Settings(page) => cx.update(|cx| crate::settings_ui::open(page, cx)).await,
                     ToWindow::Changed(list) => {
                         let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.changed(list, window, cx)));

@@ -2,7 +2,7 @@
 //! the tray, as one task for all of them: it goes on when the window closes,
 //! and its toast can cancel it.
 
-use crate::base::messages::{to_tray, Conversion, ToTray};
+use crate::base::messages::{to_tray, Batch, Conversion, ToTray};
 use crate::convert::{self, Job};
 use crate::pdf::{self, Split};
 use crate::core::content::size_text;
@@ -50,12 +50,12 @@ impl Request {
 
 /// From the search window's process.
 pub fn ask_tray(r: &Request) -> Result<(), String> {
-    to_tray(&ToTray::Convert(r.to_message())).or_refused("Drawer didn't take the files")
+    to_tray(&ToTray::Convert(Batch { id: 0, folder: None, what: r.to_message() })).or_refused("Drawer didn't take the files")
 }
 
 /// In the tray: starts what's asked for.
-pub fn asked(tray: HWND, asked: Conversion) -> bool {
-    let Some(r) = Request::checked(asked) else { return false };
+pub fn asked(tray: HWND, asked: Batch) -> bool {
+    let Some(r) = Request::checked(asked.what) else { return false };
     let title = match r {
         Request::Files(_) => "Converting",
         Request::Combine(_) => "Combining",
@@ -63,6 +63,11 @@ pub fn asked(tray: HWND, asked: Conversion) -> bool {
     };
     tasks::start(tray, r.key(), title, title, move |task| run(&r, task));
     true
+}
+
+/// In the tray: stops a batch.
+pub fn stop(_id: u64) -> bool {
+    false
 }
 
 fn name(f: &Path) -> String {
@@ -172,9 +177,9 @@ mod tests {
 
     /// What the tray makes of it.
     fn crossed(r: &Request) -> Option<Request> {
-        let sent = serde_json::to_string(&ToTray::Convert(r.to_message())).unwrap();
+        let sent = serde_json::to_string(&ToTray::Convert(Batch { id: 0, folder: None, what: r.to_message() })).unwrap();
         let ToTray::Convert(c) = serde_json::from_str(&sent).unwrap() else { panic!() };
-        Request::checked(c)
+        Request::checked(c.what)
     }
 
     /// As the window asks for it, all the way to files on the disk.
@@ -192,7 +197,7 @@ mod tests {
         };
         let clip = make(&["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=4", "-f", "lavfi", "-i", "sine=d=4", "-preset", "ultrafast"], "קליפ 1.mp4");
         let photo = make(&["-f", "lavfi", "-i", "testsrc2=s=900x1200", "-frames:v", "1"], "photo.png");
-        let job = |file: &PathBuf, format, goal, size, crop, trim| Job { file: file.clone(), format, goal, size, crop, trim };
+        let job = |file: &PathBuf, format, goal, size, crop, trim| Job { file: file.clone(), format, goal, size, crop, trim, fps: None, sound: crate::convert::Sound::Keep };
         let jobs = vec![
             job(&clip, Format::H264, Goal::Bytes(400_000), Size::Short(480), Some([0.25, 0., 0.5, 1.]), Some((1., 3.))),
             job(&clip, Format::WebM, Goal::Small, Size::Exact(320, 0), None, None),
@@ -276,7 +281,7 @@ mod tests {
     fn cancel_ends_ffmpeg_and_keeps_what_was_done_before() {
         let dir = Folder::new("batch");
         let tool = Arc::new(Tool::new("batch", "convert::tests::fake_ffmpeg"));
-        let jobs: Vec<Job> = ["a.mkv", "b.mkv", "c.mkv"].map(|n| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None }).into();
+        let jobs: Vec<Job> = ["a.mkv", "b.mkv", "c.mkv"].map(|n| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep }).into();
         dir.file("b.mp4", "mine");
         tool.hang_at(2);
         let owner = Arc::new(Owner::new());
@@ -299,7 +304,7 @@ mod tests {
     #[test]
     fn canceled_after_the_last_file_it_is_done() {
         let dir = Folder::new("late");
-        let job = |n: &str| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None };
+        let job = |n: &str| Job { file: dir.file(n, n), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep };
         for (name, jobs, end) in [("late one", vec![job("a.mkv")], Ok("a.mp4")), ("late two", vec![job("b.mkv"), job("c.mkv")], Err("Canceled"))] {
             let (_, ended) = as_task(name, move |task, cancel| {
                 each_file(&jobs, task, &|job, _| {
@@ -319,7 +324,7 @@ mod tests {
     fn cancel_ends_ffprobe_and_nothing_is_converted() {
         let dir = Folder::new("probe");
         let tool = Arc::new(Tool::new("batch-probe", "convert::tests::fake_ffmpeg"));
-        let job = Job { file: dir.file("a.mkv", "a"), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None };
+        let job = Job { file: dir.file("a.mkv", "a"), format: Format::H264, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep };
         tool.hang_at(1);
         let ffprobe = tool.exe();
         let (id, ended) = as_task("probe", move |task, _| {
@@ -369,8 +374,8 @@ mod tests {
 
     #[test]
     fn requests_cross_to_the_tray() {
-        let job = Job { file: r"C:\שלום\a 'b' [1].mov".into(), format: Format::WebM, goal: Goal::Bytes(10_000_000), size: Size::Exact(1280, 720), crop: Some([0.25, 0., 0.5, 1.]), trim: Some((1.5, 9.25)) };
-        let plain = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None };
+        let job = Job { file: r"C:\שלום\a 'b' [1].mov".into(), format: Format::WebM, goal: Goal::Bytes(10_000_000), size: Size::Exact(1280, 720), crop: Some([0.25, 0., 0.5, 1.]), trim: Some((1.5, 9.25)), fps: Some(25.), sound: crate::convert::Sound::From(r"C:\b.wav".into()) };
+        let plain = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep };
         for r in [Request::Files(vec![job.clone(), plain.clone()]), Request::Combine(vec!["a.pdf".into(), "b.pdf".into()]), Request::Separate("a.pdf".into(), Some("1-3, 5".into())), Request::Separate("a.pdf".into(), None)] {
             assert_eq!(crossed(&r), Some(r));
         }
@@ -378,13 +383,13 @@ mod tests {
         let (good, mut relative) = (plain.to_json(), plain.to_json());
         relative["file"] = json!("b.png");
         for bad in [Conversion::Files(vec![]), Conversion::Files(vec![json!({ "file": "a" })]), Conversion::Files(vec![good, relative]), Conversion::Combine(vec!["a.pdf".into()]), Conversion::Separate("".into(), None)] {
-            assert!(!asked(std::ptr::null_mut(), bad.clone()), "{bad:?}");
+            assert!(!asked(std::ptr::null_mut(), Batch { id: 0, folder: None, what: bad.clone() }), "{bad:?}");
         }
     }
 
     #[test]
     fn only_the_same_work_has_the_same_key() {
-        let job = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None };
+        let job = Job { file: r"C:\b.png".into(), format: Format::WebP, goal: Goal::High, size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep };
         let other = Job { goal: Goal::Small, ..job.clone() };
         let all = [
             Request::Files(vec![job.clone()]),

@@ -86,7 +86,7 @@ fn now_or_when_ready<C>(
 fn request(mode: Option<ToWindow>) -> Result<(), String> {
     let there = STARTING.with_borrow_mut(|starting| {
         let runs = |child: &mut std::process::Child| child.try_wait().map(|ended| ended.is_none()).map_err(|e| e.to_string());
-        now_or_when_ready(starting, mode, runs, || !find().is_null(), || {
+        now_or_when_ready(starting, mode.clone(), runs, || !find().is_null(), || {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             std::process::Command::new(exe).arg("--spotlight").spawn().map_err(|e| format!("Could not start the interface: {e}"))
         })
@@ -563,17 +563,17 @@ mod tests {
         assert_eq!(ask(&mut starting, None, true, false), Ok(false));
         assert_eq!(starting, Some((7, None)));
         // The window being up doesn't make it ready. The latest counts.
-        assert_eq!(ask(&mut starting, Some(search), true, false), Ok(false));
-        assert_eq!(ask(&mut starting, Some(settings), true, true), Ok(false));
+        assert_eq!(ask(&mut starting, Some(search.clone()), true, false), Ok(false));
+        assert_eq!(ask(&mut starting, Some(settings.clone()), true, true), Ok(false));
         assert_eq!(ask(&mut starting, None, true, true), Ok(false));
         // `ready` takes it, and from then on it's asked directly.
-        assert_eq!(starting.take(), Some((7, Some(settings))));
-        assert_eq!(ask(&mut starting, Some(search), true, true), Ok(true));
+        assert_eq!(starting.take(), Some((7, Some(settings.clone()))));
+        assert_eq!(ask(&mut starting, Some(search.clone()), true, true), Ok(true));
         assert_eq!(starting, None);
         // One that ended before it was ready is started again.
         let mut starting = Some((3, None));
-        assert_eq!(ask(&mut starting, Some(search), false, false), Ok(false));
-        assert_eq!(starting, Some((7, Some(search))));
+        assert_eq!(ask(&mut starting, Some(search.clone()), false, false), Ok(false));
+        assert_eq!(starting, Some((7, Some(search.clone()))));
     }
 
     /// What was done to a window, in order. It gets there in four frames, and is

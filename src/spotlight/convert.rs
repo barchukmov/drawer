@@ -777,7 +777,7 @@ impl Convert {
         let jobs = files.into_iter().map(|file| {
             let edit = watch.edit_of(&file);
             let seen = c.format.makes() != Kind::Sound;
-            Job { format: c.format, goal: c.goal, size: if seen { c.size } else { Size::Same }, crop: edit.crop().filter(|_| seen), trim: edit.trim, file }
+            Job { format: c.format, goal: c.goal, size: if seen { c.size } else { Size::Same }, crop: edit.crop().filter(|_| seen), trim: edit.trim, fps: None, sound: crate::convert::Sound::Keep, file }
         });
         Ok(Request::Files(jobs.collect()))
     }

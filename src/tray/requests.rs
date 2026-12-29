@@ -50,7 +50,8 @@ pub fn accept(hwnd: HWND, commands: &Registry, message: ToTray) -> bool {
     ask_self(hwnd, match message {
         ToTray::Clipboard(request) => return clipboard::asked(hwnd, request),
         ToTray::Dictation(request) => return dictation::asked(hwnd, request),
-        ToTray::Convert(what) => return converting::asked(hwnd, what),
+        ToTray::Convert(batch) => return converting::asked(hwnd, batch),
+        ToTray::StopConverting(id) => return converting::stop(id),
         ToTray::Pattern { id, text } => return patterns::asked(commands, hwnd, &id, &text),
         // Settings waits to hear that this process, which records the copies,
         // follows the switch: so not from the queue.
@@ -252,7 +253,7 @@ mod tests {
         register_commands(&commands);
         let accept = |hwnd, message| accept(hwnd, &commands, message);
         let run = |command: &str, picked: Option<&str>| ToTray::Run { command: command.into(), picked: picked.map(String::from) };
-        use base::messages::{ClipboardVerb, Conversion, DictationVerb, Request};
+        use base::messages::{Batch, ClipboardVerb, Conversion, DictationVerb, Request};
         for refused in [
             run("nope", None),
             run("", Some("zed")),
@@ -263,8 +264,8 @@ mod tests {
             ToTray::Clipboard(Request { what: ClipboardVerb::CopySaved, id: "No such item".into() }),
             ToTray::Dictation(Request { what: DictationVerb::Again, id: String::new() }),
             ToTray::Dictation(Request { what: DictationVerb::Clear, id: "1-1".into() }),
-            ToTray::Convert(Conversion::Files(vec![])),
-            ToTray::Convert(Conversion::Combine(vec!["a.pdf".into()])),
+            ToTray::Convert(Batch { id: 0, folder: None, what: Conversion::Files(vec![]) }),
+            ToTray::Convert(Batch { id: 0, folder: None, what: Conversion::Combine(vec!["a.pdf".into()]) }),
             ToTray::Pattern { id: "pattern:youtube-video".into(), text: "calc.exe".into() },
             ToTray::Tell(" \n".into()),
             ToTray::Tell("x".repeat(MAX_TOLD + 1)),

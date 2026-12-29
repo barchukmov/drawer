@@ -140,6 +140,19 @@ pub struct Job {
     pub crop: Option<[f32; 4]>,
     /// Seconds, from and to.
     pub trim: Option<(f64, f64)>,
+    /// A video's frames a second. None: as it is.
+    pub fps: Option<f64>,
+    /// Of a video.
+    pub sound: Sound,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Sound {
+    #[default]
+    Keep,
+    Remove,
+    /// With this file's, from its start.
+    From(PathBuf),
 }
 
 /// WebP's limit; the others' are above it.
@@ -164,13 +177,19 @@ impl Job {
             },
             "crop": self.crop,
             "trim": self.trim.map(|t| [t.0, t.1]),
+            "fps": self.fps,
+            "sound": match &self.sound {
+                Sound::Keep => json!("keep"),
+                Sound::Remove => json!("remove"),
+                Sound::From(file) => json!({ "from": file.to_string_lossy() }),
+            },
         })
     }
 
     /// None if anything is missing, unknown or out of range.
     pub fn from_json(j: &Value) -> Option<Job> {
         let keys = j.as_object()?;
-        if keys.len() != 6 {
+        if keys.len() != 8 {
             return None;
         }
         let one = |v: &Value, key: &str| v.as_object().filter(|o| o.len() == 1)?.get(key).cloned();
@@ -210,8 +229,19 @@ impl Job {
             Value::Null => None,
             v => numbers(v, 2).map(|n| (n[0], n[1])).filter(forward).map(Some)?,
         };
-        let file = PathBuf::from(keys.get("file")?.as_str()?);
-        file.is_absolute().then_some(Job { file, format, goal, size, crop, trim })
+        let fps = match keys.get("fps")? {
+            Value::Null => None,
+            v => v.as_f64().filter(|f| (1. ..=240.).contains(f)).map(Some)?,
+        };
+        let path = |v: &Value| v.as_str().map(PathBuf::from).filter(|p| p.is_absolute());
+        let sound = keys.get("sound")?;
+        let sound = match sound.as_str() {
+            Some("keep") => Sound::Keep,
+            Some("remove") => Sound::Remove,
+            Some(_) => return None,
+            None => Sound::From(path(&one(sound, "from")?)?),
+        };
+        Some(Job { file: path(keys.get("file")?)?, format, goal, size, crop, trim, fps, sound })
     }
 }
 
@@ -1267,7 +1297,7 @@ mod tests {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     fn job(file: &Path, format: Format, goal: Goal) -> Job {
-        Job { file: file.into(), format, goal, size: Size::Same, crop: None, trim: None }
+        Job { file: file.into(), format, goal, size: Size::Same, crop: None, trim: None, fps: None, sound: Sound::Keep }
     }
 
     #[test]

@@ -65,7 +65,9 @@ pub enum ToTray {
     },
     Clipboard(Request<ClipboardVerb>),
     Dictation(Request<DictationVerb>),
-    Convert(Conversion),
+    Convert(Batch),
+    /// Stop the batch with this id. What it finished is kept.
+    StopConverting(u64),
     /// Run a command for texts (`patterns`) on a text of its form.
     Pattern { id: String, text: String },
     /// `interactive`: explains and asks first. Otherwise it saves the result.
@@ -103,7 +105,7 @@ impl ToTray {
     fn lends_foreground(&self) -> bool {
         match self {
             ToTray::Run { .. } | ToTray::Clipboard(_) | ToTray::Dictation(_) | ToTray::Convert(_) | ToTray::Pattern { .. } => true,
-            ToTray::Calibrate { .. } | ToTray::PauseHotkeys(_) | ToTray::SettingsChanged { .. } | ToTray::Quit | ToTray::WindowReady | ToTray::OpenSettings | ToTray::Tell(_) => false,
+            ToTray::Calibrate { .. } | ToTray::PauseHotkeys(_) | ToTray::SettingsChanged { .. } | ToTray::Quit | ToTray::WindowReady | ToTray::OpenSettings | ToTray::Tell(_) | ToTray::StopConverting(_) => false,
         }
     }
 
@@ -182,6 +184,34 @@ pub enum DictationVerb {
     Clear,
 }
 
+/// What one press of Start asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    /// The window's own, which the news of it has.
+    pub id: u64,
+    /// Where the new files go. None: beside each original.
+    pub folder: Option<PathBuf>,
+    pub what: Conversion,
+}
+
+/// News of a batch, for the window that asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchNews {
+    pub id: u64,
+    pub what: Converting,
+}
+
+/// `file` is the job's place in the batch. PDFs are one job, 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Converting {
+    /// In percent.
+    At { file: usize, percent: u32 },
+    Made { file: usize, path: PathBuf },
+    Failed { file: usize, why: String },
+    /// Always last, also after a cancel. Files without news weren't started.
+    Ended { canceled: bool },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Conversion {
     /// Each is a `convert::Job` as JSON, which checks it.
@@ -200,7 +230,7 @@ pub enum Recorder {
 }
 
 /// To the GPUI process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToWindow {
     /// Show the search window in this mode, or hide it if it shows that.
     Toggle(Mode),
@@ -208,6 +238,9 @@ pub enum ToWindow {
     Settings(Option<Page>),
     /// Read it again, if it shows. Hearing it once too often does no harm.
     Changed(List),
+    /// Show the convert window, with these files added to its list.
+    Convert(Vec<PathBuf>),
+    Converting(BatchNews),
 }
 
 /// The lists that the tray writes and the windows show.
@@ -227,8 +260,8 @@ impl ToWindow {
     /// to show itself needs that. News of a change shows nothing.
     fn lends_foreground(&self) -> bool {
         match self {
-            ToWindow::Toggle(_) | ToWindow::Settings(_) => true,
-            ToWindow::Changed(_) => false,
+            ToWindow::Toggle(_) | ToWindow::Settings(_) | ToWindow::Convert(_) => true,
+            ToWindow::Changed(_) | ToWindow::Converting(_) => false,
         }
     }
 }
@@ -435,10 +468,11 @@ mod tests {
         let mut all = vec![
             ToTray::Run { command: "action:zed".into(), picked: None },
             ToTray::Run { command: "action:zed".into(), picked: Some("open שלום\t\"x\"".into()) },
-            ToTray::Convert(Conversion::Files(vec![serde_json::json!({ "file": r"C:\שלום\a 'b'.mov", "crop": [0.25, 0.0, 0.5, 1.0], "trim": null })])),
-            ToTray::Convert(Conversion::Combine(vec![r"C:\b.pdf".into(), r"C:\a.pdf".into()])),
-            ToTray::Convert(Conversion::Separate("a.pdf".into(), Some("1-3, 5".into()))),
-            ToTray::Convert(Conversion::Separate("a.pdf".into(), None)),
+            ToTray::Convert(Batch { id: 7, folder: Some("C:/out".into()), what: Conversion::Files(vec![serde_json::json!({ "file": r"C:\שלום\a 'b'.mov", "crop": [0.25, 0.0, 0.5, 1.0], "trim": null })]) }),
+            ToTray::Convert(Batch { id: 7, folder: Some("C:/out".into()), what: Conversion::Combine(vec![r"C:\b.pdf".into(), r"C:\a.pdf".into()]) }),
+            ToTray::Convert(Batch { id: 7, folder: Some("C:/out".into()), what: Conversion::Separate("a.pdf".into(), Some("1-3, 5".into())) }),
+            ToTray::Convert(Batch { id: 7, folder: Some("C:/out".into()), what: Conversion::Separate("a.pdf".into(), None) }),
+            ToTray::StopConverting(7),
             ToTray::Pattern { id: "pattern:youtube-video".into(), text: "https://youtu.be/x\ty\nz".into() },
             ToTray::Quit,
             ToTray::WindowReady,
@@ -458,6 +492,9 @@ mod tests {
     fn every_to_window() -> Vec<ToWindow> {
         let mut all = vec![ToWindow::Settings(None)];
         all.extend(List::ALL.map(ToWindow::Changed));
+        all.push(ToWindow::Convert(vec![r"C:\שלום\a.mov".into()]));
+        let news = [Converting::At { file: 1, percent: 50 }, Converting::Made { file: 0, path: r"C:\a.mp4".into() }, Converting::Failed { file: 2, why: "No".into() }, Converting::Ended { canceled: true }];
+        all.extend(news.map(|what| ToWindow::Converting(BatchNews { id: 7, what })));
         all.extend(Mode::ALL.map(ToWindow::Toggle));
         all.extend(Page::ALL.map(|p| ToWindow::Settings(Some(p))));
         all

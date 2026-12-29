@@ -73,7 +73,7 @@ mod tests {
         let (tx, mut rx) = unbounded();
         *ASKED.lock().unwrap() = Some(tx);
         for m in [ToWindow::Toggle(Mode::Convert), ToWindow::Settings(Some(Page::Zip)), ToWindow::Changed(List::Dictations)] {
-            assert!(pass_on(m));
+            assert!(pass_on(m.clone()));
             assert_eq!(rx.try_recv().ok(), Some(m));
         }
         drop(rx); // GPUI is gone
