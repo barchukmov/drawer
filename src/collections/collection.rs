@@ -24,7 +24,10 @@ pub enum Removal {
 pub trait Policy: Sized + Send + 'static {
     type Record: Record;
 
+    /// Also for the log and the thread, which keep it.
     const NAMES: Names;
+    /// What the user reads.
+    const SHOWN: Names = Self::NAMES;
     /// The list's file, a `.jsonl`: `storage` gives those a temporary file
     /// that no other writer opens.
     const LIST: &'static str = "history.jsonl";
@@ -36,7 +39,7 @@ pub trait Policy: Sized + Send + 'static {
 
     /// Why something wasn't done, for the user.
     fn says(why: &Refusal) -> String {
-        why.about(&Self::NAMES)
+        why.about(&Self::SHOWN)
     }
 
     /// Whether the user wants it kept: it's not trimmed, nor cleared.

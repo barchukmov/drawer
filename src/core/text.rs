@@ -119,9 +119,9 @@ impl Kept {
             _ => return None,
         };
         Some(match cloud {
-            Some(true) => format!("{title}, with a cloud service"),
+            Some(true) => format!("{title} (sent to the cloud)"),
             Some(false) => title.into(),
-            None => format!("{title}, maybe with a cloud service"),
+            None => format!("{title} (may be sent to the cloud)"),
         })
     }
 }

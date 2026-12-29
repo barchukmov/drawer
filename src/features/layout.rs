@@ -464,7 +464,7 @@ mod tests {
         // Pasted, though the clipboard can't be given back then. Said so.
         fake::at(When::Pasted, || fake::lock(true));
         let (follow, trouble) = flip(|| fake::copies(EDITOR, "hELLO")).unwrap();
-        assert!(follow && trouble.unwrap().text.contains("couldn't be put back"));
+        assert!(follow && trouble.unwrap().text.contains("Could not restore your clipboard"));
         fake::lock(false);
         assert_eq!(fake::pasted().len(), 1);
 

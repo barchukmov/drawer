@@ -253,12 +253,12 @@ mod tests {
         let (local, cloud) = (Settings::default(), Settings { engine: Engine::Cloud, gemini_key: Secret("k".into()), ..Settings::default() });
         let now = now_with(&[("Key", "um one"), ("site", "https://a.b")]);
         let (text, link) = (now.items.first(), now.items.get(1));
-        assert_eq!(same_step(text, clean, "Copy cleaned text", &local), Ok(()));
-        assert_eq!(same_step(text, clean, "Copy cleaned text, with a cloud service", &cloud), Ok(()));
+        assert_eq!(same_step(text, clean, "Copy cleaned-up text", &local), Ok(()));
+        assert_eq!(same_step(text, clean, "Copy cleaned-up text (sent to the cloud)", &cloud), Ok(()));
         let changed = Err("Key has changed. Search again.".to_string());
-        assert_eq!(same_step(text, clean, "Copy cleaned text", &cloud), changed);
-        assert!(same_step(link, clean, "Copy cleaned text", &local).is_err()); // it's a link by now
-        assert_eq!(same_step(None, clean, "Copy cleaned text", &local), Err("That saved item is gone.".into()));
+        assert_eq!(same_step(text, clean, "Copy cleaned-up text", &cloud), changed);
+        assert!(same_step(link, clean, "Copy cleaned-up text", &local).is_err()); // it's a link by now
+        assert_eq!(same_step(None, clean, "Copy cleaned-up text", &local), Err("That saved item is gone.".into()));
     }
 
     /// Not the same as having none.

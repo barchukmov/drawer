@@ -822,7 +822,7 @@ impl Bar {
         } else {
             // Only what this result has.
             let offers = self.list.current().map_or(Vec::new(), |i| self.offers(&self.target(i.item.clone())));
-            [(OPEN, "Open"), (REVEAL, "Show in folder"), (ADMIN, "As admin"), (offers::PIN, "Pin"), (offers::NICKNAME, "Nickname")]
+            [(OPEN, "Open"), (REVEAL, "Show in folder"), (ADMIN, "As admin"), (offers::PIN, "Pin"), (offers::NICKNAME, "Alias")]
                 .into_iter()
                 .filter(|(id, _)| offers.iter().any(|o| o.meta.id == *id))
                 .filter_map(|(c, what)| key_hint(c, what, cx))
@@ -955,7 +955,7 @@ impl Render for Bar {
         let chip = |text: String, bg: Hsla| div().flex_shrink_0().max_w(px(220.)).truncate().px_2().py_0p5().rounded(px(6.)).bg(bg).text_sm().child(text).into_any_element();
         let (icon, extras) = match (&self.recording, &self.naming) {
             (Some(Recording { item, .. }), _) => ("keyboard", vec![chip(format!("Shortcut for {}", item.title), theme.primary.opacity(0.18))]),
-            (None, Some(name)) => ("tag", vec![chip(format!("Nickname for {}", name.item().title), theme.secondary)]),
+            (None, Some(name)) => ("tag", vec![chip(format!("Alias for {}", name.item().title), theme.secondary)]),
             _ => ("search", vec![]),
         };
         chrome::frame(cx)

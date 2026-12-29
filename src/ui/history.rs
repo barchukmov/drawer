@@ -167,7 +167,7 @@ pub const FILTERS: [(Filter, &str); 8] = [
     (Filter::Images, "Images"),
     (Filter::Dictations, "Dictations"),
     (Filter::ScreenText, "Screen text"),
-    (Filter::Kept, "Kept"),
+    (Filter::Kept, "Pinned"),
 ];
 
 impl Filter {
@@ -197,7 +197,7 @@ impl Filter {
             Filter::Images => "No images copied yet",
             Filter::Dictations => return dictate.map_or("Nothing dictated yet".into(), |keys| format!("Nothing dictated yet. Press {keys} to dictate.")),
             Filter::ScreenText => "No text read from the screen yet",
-            Filter::Kept => "Nothing kept yet",
+            Filter::Kept => "Nothing pinned yet",
         };
         nothing.into()
     }

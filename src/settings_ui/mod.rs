@@ -121,7 +121,7 @@ pub fn tell(message: &ToTray) -> SendResult {
 fn unconfirmed(answer: SendResult) -> Option<String> {
     match answer {
         SendResult::Accepted => None,
-        SendResult::Refused | SendResult::NotRunning => Some("Saved, but clipboard recording could not be confirmed. Restart Drawer to apply the change.".into()),
+        SendResult::Refused | SendResult::NotRunning => Some("Saved. Restart Drawer to apply the change.".into()),
     }
 }
 
@@ -240,7 +240,7 @@ pub fn open(page: Option<Page>, cx: &mut App) -> Task<()> {
         window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx)).detach();
         cx.set_global(match read {
             Ok(s) => Current::new(s, None),
-            Err(e) => Current::new(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing defaults. Recording state unknown."))),
+            Err(e) => Current::new(Settings { clip_history: false, ..Settings::default() }, Some(format!("{e} Showing default settings. Clipboard history may be on or off."))),
         });
         let keys = shortcuts::init(window.window_handle().window_id(), cx);
         search::init(cx);
@@ -311,7 +311,7 @@ mod tests {
         use crate::base::messages::SendResult;
         assert_eq!(super::unconfirmed(SendResult::Accepted), None);
         for answer in [SendResult::Refused, SendResult::NotRunning] {
-            assert!(super::unconfirmed(answer).is_some_and(|w| w.contains("could not be confirmed")), "{answer:?}");
+            assert!(super::unconfirmed(answer).is_some_and(|w| w.contains("Restart Drawer")), "{answer:?}");
         }
     }
 

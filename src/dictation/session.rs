@@ -281,7 +281,7 @@ pub fn on_escape(hwnd: HWND, busy: bool) {
         if give(Job::Cancelled { mic: live.mic, app }).is_err() {
             log!("dictation: could not queue canceled recording");
         }
-        show::notify("Dictation cancelled", Kind::Hint);
+        show::notify("Dictation canceled", Kind::Hint);
         settle(hwnd, busy);
         wake(hwnd);
     }
@@ -788,7 +788,7 @@ mod tests {
         // is to say.
         fake::set_front(OTHER);
         let (_, (notice, kind)) = dictate("um hi", Some(&cut_off()), since);
-        assert_eq!((notice.text, kind), (format!("Ready to copy\nThe window changed meanwhile. Not cleaned up: {CUT_OFF}"), Kind::Error));
+        assert_eq!((notice.text, kind), (format!("Not copied yet\nYou switched to another window. Not cleaned up: {CUT_OFF}"), Kind::Error));
         assert_eq!((fake::pasted().len(), fake::text().as_deref()), (1, Some("newer")));
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
         assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Dictation"));
@@ -801,7 +801,7 @@ mod tests {
         let note = Problem::new("Not cleaned up: No key.", Button::Settings(crate::base::messages::Page::Refinement));
         let heard = || Heard { text: "um hi".into(), saved: true, target: THERE, since: Baseline::now(), note: Some(note.clone()) };
         let (notice, _) = paste(TRAY, heard());
-        assert_eq!((notice.text.as_str(), notice.button), ("Copied\nThe window changed meanwhile. Not cleaned up: No key.", note.button.clone()));
+        assert_eq!((notice.text.as_str(), notice.button), ("Copied, not pasted\nYou switched to another window. Not cleaned up: No key.", note.button.clone()));
         fake::set_front(EDITOR);
         assert_eq!(paste(TRAY, heard()).0, note);
     }

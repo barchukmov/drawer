@@ -190,7 +190,7 @@ pub fn only_opens(how: Activation) -> Result<(), String> {
     let what = match how {
         Activation::Open => return Ok(()),
         Activation::Reveal => "Show in folder",
-        Activation::Admin => "Open as administrator",
+        Activation::Admin => "Run as administrator",
     };
     Err(format!("\"{what}\" can't be done here."))
 }

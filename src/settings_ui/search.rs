@@ -200,8 +200,8 @@ fn pinned_group(b: &Bias) -> SettingGroup {
 }
 
 fn buried_items_group(b: &Bias) -> SettingGroup {
-    const TITLE: &str = "Pushed-down items";
-    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.buried_items, ("x", "Bring back"), None, |b| &mut b.buried_items)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
+    const TITLE: &str = "Items ranked lower";
+    SettingGroup::new().title(TITLE).items(item_rows(TITLE, &b.buried_items, ("x", "Stop ranking lower"), None, |b| &mut b.buried_items)).item(add_row(TITLE, "Add item", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
             change(w, cx, move |b| b.set_buried(item, true))
         });
@@ -306,7 +306,7 @@ fn icon_button(n: &Nick, cx: &App) -> impl IntoElement {
     })
 }
 
-const NICKS: &str = "Nicknames";
+const NICKS: &str = "Aliases";
 
 fn move_nick(from: usize, to: usize, w: &mut Window, cx: &mut App) {
     let Some(nick) = lists(cx).and_then(|b| Some(b.nicks.get(from)?.nick.clone())) else { return };
@@ -329,7 +329,7 @@ fn nick_row(i: usize, n: &Nick) -> SettingItem {
     SettingItem::render(move |_, window, cx| {
         let (name, before, back, gone) = (Typing::new(list_box(&n)), n.nick.clone(), n.nick.clone(), n.clone());
         let input = name_input(
-            "Nickname",
+            "Alias",
             // With the item: the box stays the one of the item it was made for.
             format!("nick-input-{}-{}", n.nick, n.item.id),
             &n.nick,
@@ -347,7 +347,7 @@ fn nick_row(i: usize, n: &Nick) -> SettingItem {
             window,
             cx,
         );
-        let remove = tool("remove", "x", "Remove nickname").on_click(move |_, w, cx| remove_nick(&gone.item, &gone.nick, w, cx));
+        let remove = tool("remove", "x", "Remove alias").on_click(move |_, w, cx| remove_nick(&gone.item, &gone.nick, w, cx));
         let content = h_flex().flex_1().min_w_0().gap_2().items_center().child(icon_button(&n, cx)).child(input).child(titled(&n.item.title, &n.item.id, [remove]));
         row(NICKS, Some(i), &n.nick, move_nick, content, cx)
     })
@@ -369,7 +369,7 @@ fn new_nick_row(item: &ItemRef) -> SettingItem {
     SettingItem::render(move |_, window, cx| {
         let (saved, name) = (item.clone(), Typing::new(new_box(&item)));
         let input = name_input(
-            "Nickname",
+            "Alias",
             format!("new-nick-{}", item.id),
             "",
             true,
@@ -401,7 +401,7 @@ fn new_nick_row(item: &ItemRef) -> SettingItem {
 
 fn nicknames_group(b: &Bias, cx: &App) -> SettingGroup {
     let rows = b.nicks.iter().enumerate().map(|(i, n)| nick_row(i, n));
-    SettingGroup::new().title(NICKS).items(rows).items(cx.global::<NewNick>().0.iter().map(new_nick_row)).item(add_row(NICKS, "Add nickname", "plus", |window, cx| {
+    SettingGroup::new().title(NICKS).items(rows).items(cx.global::<NewNick>().0.iter().map(new_nick_row)).item(add_row(NICKS, "Add alias", "plus", |window, cx| {
         picker::pick_item(|_| true, window, cx, |item, w, cx| {
             cx.set_global(NewNick(Some(item)));
             w.refresh();
@@ -431,7 +431,7 @@ fn folder_rows(list: &'static str, folders: &[String], of: fn(&mut Bias) -> &mut
 }
 
 fn favorites_group(b: &Bias) -> SettingGroup {
-    const TITLE: &str = "Favorite folders";
+    const TITLE: &str = "Folders ranked higher";
     SettingGroup::new().title(TITLE).items(folder_rows(TITLE, &b.favorite_folders, |b| &mut b.favorite_folders)).item(add_row(TITLE, "Add folder…", "folder-plus", |window, cx| {
         pick_path(true, window, cx, |p, w, cx| {
             change(w, cx, move |b| b.set_favorite_folder(&p, true))
@@ -440,7 +440,7 @@ fn favorites_group(b: &Bias) -> SettingGroup {
 }
 
 fn buried_folders_group(b: &Bias) -> SettingGroup {
-    const TITLE: &str = "Pushed-down folders";
+    const TITLE: &str = "Folders ranked lower";
     let add = SettingItem::render(|_, window, cx| {
         let input = window
             .use_keyed_state("bury-pattern", cx, |window, cx| cx.new(|cx| InputState::new(window, cx).placeholder("node_modules or %TEMP%")))
@@ -480,7 +480,7 @@ pub fn page(cx: &App) -> SettingPage {
     let b = shown.map(|l| saved::titled(&l.bias, super::texts::now(cx))).unwrap_or_default();
     // Always a group, if an empty one, which doesn't show: the others keep
     // their places, and with them what's being typed.
-    let problem = SettingGroup::new().items(problem_row("Pins and nicknames", cx));
+    let problem = SettingGroup::new().items(problem_row("Pins and aliases", cx));
     // With nothing to show of the file, only what's wrong: not empty lists. Nor
     // before it was read.
     let unknown = shown.is_none_or(|l| l.problem.is_some() && b.is_unset());

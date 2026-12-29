@@ -102,7 +102,7 @@ pub fn by_item_id(commands: &Registry, id: &str) -> Option<(Command, String)> {
 
 /// From the search window's process.
 pub fn ask_tray(command: &Meta, text: &str) -> Result<(), String> {
-    to_tray(&ToTray::Pattern { id: command.id.clone(), text: text.into() }).or_refused(format!("Drawer didn't take \"{}\".", command.title))
+    to_tray(&ToTray::Pattern { id: command.id.clone(), text: text.into() }).or_refused(format!("Drawer could not start \"{}\".", command.title))
 }
 
 /// In the tray: starts what's asked for, if the text is of the command's form.

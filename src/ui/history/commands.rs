@@ -120,7 +120,7 @@ pub fn by_key(commands: &Registry, row: Option<&Row>, what: &Meta, now: Now) -> 
 pub fn by_label(commands: &Registry, rows: &[Row], was: &Row, shown: &Offer, now: Now) -> Result<Chosen, Problem> {
     let Some(row) = rows.iter().find(|r| r.id() == was.id()) else {
         let gone = match was.source() {
-            Source::Clipboard => "That copy is gone.",
+            Source::Clipboard => "That copied item is gone.",
             Source::Dictation => "That dictation is gone.",
         };
         return Err(gone.into());
@@ -259,7 +259,7 @@ mod tests {
             let to_said = to_dictations(if kept { DictationVerb::Unkeep } else { DictationVerb::Keep });
             for (row, id, asks) in [(Row::from(copy), copies::PIN, to_copy), (Row::from(said), said::KEEP, to_said)] {
                 let offer = shown(&row, id, now);
-                assert_eq!(offer.label(), if kept { "Unkeep" } else { "Keep" });
+                assert_eq!(offer.label(), if kept { "Unpin" } else { "Pin" });
                 assert_eq!(sent(by_key(&r, Some(&row), &offer.meta, now).unwrap(), now), asks);
                 // Kept or let go meanwhile: it does what it said.
                 let mut other = row.clone();
@@ -291,7 +291,7 @@ mod tests {
         }
 
         // The other list's isn't it.
-        assert_eq!(why(choose(&rows[1..], &copy, copies::COPY)), "That copy is gone.");
+        assert_eq!(why(choose(&rows[1..], &copy, copies::COPY)), "That copied item is gone.");
         assert_eq!(why(choose(&rows[..1], &said, said::REMOVE)), "That dictation is gone.");
 
         // It says something else now.
@@ -313,7 +313,7 @@ mod tests {
 
         // It says the same, but can't have that done now.
         let working = [dictations::Entry { state: State::Working, ..dictation("2-1", 1, "One.") }.into()];
-        assert_eq!(why(choose(&working, &said, said::REMOVE)), "\"Remove\" can't be done here.");
+        assert_eq!(why(choose(&working, &said, said::REMOVE)), "\"Delete\" can't be done here.");
         assert_eq!(why(by_key(&r, Some(&said), &r.find(copies::COPY).unwrap().meta, now)), "\"Copy\" can't be done here.");
         assert!(asked().is_empty());
     }

@@ -277,7 +277,7 @@ pub fn convert(ffmpeg: &Path, info: &Info, job: &Job, canceled: &dyn Fn() -> boo
     }
     let kind = job.format.makes();
     if kind == Kind::Sound && info.audio.is_none() {
-        return Err("There's no sound in it".into());
+        return Err("There's no audio in it".into());
     }
     if kind != Kind::Sound && info.video.is_none() {
         return Err("There's no picture in it".into());
@@ -1891,7 +1891,7 @@ mod tests {
                 assert_eq!((&stream(&j, "video")["width"], &stream(&j, "video")["sample_aspect_ratio"]), (&json!(160), &json!("4:3")));
             });
         });
-        assert_eq!(try_run(&job(odd, Mp3, Goal::High)), Err("There's no sound in it".into()));
+        assert_eq!(try_run(&job(odd, Mp3, Goal::High)), Err("There's no audio in it".into()));
         assert!(d.leftovers().is_empty());
     }
 

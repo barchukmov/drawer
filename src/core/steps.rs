@@ -41,13 +41,13 @@ static STEPS: LazyLock<Vec<TextStep>> = LazyLock::new(|| {
 
 const COPY_CLEANED: Kept = Kept {
     name: "copy-cleaned",
-    title: "Copy cleaned text",
-    short: "Copy cleaned",
-    subtitle: "Its mistakes corrected; what it's from stays as it is",
+    title: "Copy cleaned-up text",
+    short: "Copy cleaned up",
+    subtitle: "Fixes mistakes in the copy; the original stays as it is",
     keywords: "fix correct spelling clean ai",
     icon: "sparkles",
     key: Some(Hotkey { mods: MOD_CONTROL, vk: VK_E as u32 }),
-    on_image: "Read and clean up",
+    on_image: "Copy cleaned-up text from image",
     uses_cloud,
 };
 
@@ -172,12 +172,12 @@ pub fn uses_cloud(start: &str, whole: bool, cfg: &CleanConfig) -> Option<bool> {
 
 fn problem(e: CleanError) -> Problem {
     match e {
-        CleanError::NoKey => Problem { text: "No cloud cleanup key. Set a Gemini or Anthropic one.".into(), button: Some(Button::Settings(Page::Refinement)) },
+        CleanError::NoKey => Problem { text: "Cloud cleanup needs a Gemini or Anthropic API key.".into(), button: Some(Button::Settings(Page::Refinement)) },
         CleanError::EngineFailed(why) => why.into(),
         CleanError::TooLong => "The text is too long to clean up".into(),
         CleanError::Empty => "Cleanup returned nothing".into(),
         CleanError::Refused => "The cleanup service declined this text".into(),
-        CleanError::Cancelled => "The clean-up was cancelled".into(),
+        CleanError::Cancelled => "The cleanup was canceled".into(),
     }
 }
 
@@ -282,7 +282,7 @@ pub mod tests {
         let progress = |s| stages.lock().unwrap().push(s);
         let cancel = Cancel::default();
         cancel.store(true, Ordering::Relaxed);
-        assert_eq!(clean("hi", &cloud, &progress, &cancel).unwrap_err().text, "The clean-up was cancelled");
+        assert_eq!(clean("hi", &cloud, &progress, &cancel).unwrap_err().text, "The cleanup was canceled");
         assert!(stages.lock().unwrap().is_empty());
         let e = clean("hi", &cloud, &progress, &Cancel::default()).unwrap_err();
         assert_eq!(e.button, Some(Button::Settings(Page::Refinement)));

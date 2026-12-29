@@ -22,7 +22,7 @@ const ADMIN: &str = "admin";
 const STARTUP: &str = "startup";
 
 /// What Clear does, said before it does.
-const CLEARS: &str = "What you kept stays. All other copies, dictations and their recordings are deleted, and can't be brought back.";
+const CLEARS: &str = "Pinned items stay. All other copied items, dictations and their recordings are deleted, and can't be brought back.";
 
 /// Asks the tray, then closes this window, also if the tray is gone.
 fn ask_and_close(message: &ToTray, window: &mut Window) {
@@ -40,7 +40,7 @@ pub fn history(cx: &App) -> SettingPage {
     let clear = SettingItem::render(|_, _, _| {
         button_row(Button::new("clear-history").outline().label("Clear history…").on_click(|_, window, cx| {
             window.open_alert_dialog(cx, |dialog, _, _| {
-                dialog.confirm().title("Clear the History?").description(CLEARS).ok_text("Clear").on_ok(|_, window, cx| {
+                dialog.confirm().title("Clear history?").description(CLEARS).ok_text("Clear").on_ok(|_, window, cx| {
                     let asked = cx.background_executor().spawn(async { clear_history() });
                     window
                         .spawn(cx, async move |cx| {
@@ -60,8 +60,8 @@ pub fn history(cx: &App) -> SettingPage {
         }))
     });
     let entries = SettingGroup::new().items([
-        SettingItem::new("Remember what's copied", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, move |s| s.clip_history = v))),
-        number_field("Copies to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
+        SettingItem::new("Save clipboard history", SettingField::switch(|cx| cfg(cx).clip_history, |v, cx| update(cx, move |s| s.clip_history = v))),
+        number_field("Copied items to keep", 5000., |s| s.clip_keep as u64, |s, v| s.clip_keep = v as u32),
         number_field("Dictations to keep", 5000., |s| s.dictation_keep as u64, |s, v| s.dictation_keep = v as u32),
         clear.keywords(["Clear history", "clipboard", "dictations", "recordings"]),
     ]);
@@ -79,10 +79,10 @@ pub fn dictation() -> SettingPage {
 }
 
 pub fn language() -> SettingPage {
-    SettingPage::new("Reverse language").icon(icon("languages")).groups([SettingGroup::new().title("Timing").items([
+    SettingPage::new("Keyboard layout").icon(icon("languages")).groups([SettingGroup::new().title("Copy and paste timing").items([
         number_field("Copy timeout (ms)", 5000., |s| s.copy_ms, |s, v| s.copy_ms = v),
-        number_field("Wait for app before paste, max (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
-        number_field("Wait after paste if read early (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
+        number_field("Longest wait before pasting (ms)", 5000., |s| s.ready_ms, |s, v| s.ready_ms = v),
+        number_field("Wait after pasting (ms)", 5000., |s| s.post_ms, |s, v| s.post_ms = v),
         // The tray runs it against the app that gets focus next.
         SettingItem::render(|_, _, _| {
             button_row(Button::new("calibrate").outline().label("Calibrate timings…").on_click(|_, window, _| ask_and_close(&ToTray::Calibrate { interactive: true }, window)))
@@ -92,9 +92,9 @@ pub fn language() -> SettingPage {
 }
 
 pub fn cleanup() -> SettingPage {
-    SettingPage::new("Text refinement").icon(icon("sparkles")).groups([
+    SettingPage::new("Text cleanup").icon(icon("sparkles")).groups([
         SettingGroup::new().items([SettingItem::new(
-            "Engine",
+            "Model to use",
             SettingField::dropdown(
                 // Which texts leave the PC has to show in the choice itself.
                 vec![("auto".into(), "Auto (cloud for Hebrew)".into()), ("fluid".into(), "Local model only".into()), ("cloud".into(), "Cloud only".into())],
@@ -105,7 +105,7 @@ pub fn cleanup() -> SettingPage {
         SettingGroup::new().title("Local model").items([
             program_field(&programs::LLAMA_SERVER),
             program_field(&programs::CLEANUP_MODEL),
-            number_field("Unload after (minutes, 0 = never)", 1440., |s| s.fluid_idle_min as u64, |s, v| s.fluid_idle_min = v as u32),
+            number_field("Unload the model when idle (minutes, 0 = never)", 1440., |s| s.fluid_idle_min as u64, |s, v| s.fluid_idle_min = v as u32),
         ]),
         SettingGroup::new().title("Cloud").items([
             secret_field("Gemini API key", |s| &s.gemini_key, |s, v| s.gemini_key = Secret(v)),
@@ -119,8 +119,8 @@ pub fn cleanup() -> SettingPage {
 pub fn ocr() -> SettingPage {
     SettingPage::new("OCR").icon(icon("scan-text")).groups([SettingGroup::new().title("Google Cloud Vision").items([
         secret_field("API key", |s| &s.vision_key, |s, v| s.vision_key = Secret(v)),
-        text_field("Languages", "Detected automatically", |s| s.vision_langs.clone(), |s, v| s.vision_langs = v),
-        number_field("Monthly limit", 1_000_000., |s| s.vision_limit as u64, |s, v| s.vision_limit = v as u32),
+        text_field("Language codes (en, iw)", "Detected automatically", |s| s.vision_langs.clone(), |s, v| s.vision_langs = v),
+        number_field("Monthly limit (images)", 1_000_000., |s| s.vision_limit as u64, |s, v| s.vision_limit = v as u32),
         SettingItem::new("Used this month", SettingField::render(|_, _, cx| {
             div().text_sm().child(match looked("vision", || crate::ocr::used_this_month().ok(), cx) {
                 Some(Some(n)) => format!("{n} / {}", cfg(cx).vision_limit),
@@ -175,7 +175,7 @@ fn confirm_admin_setup(window: &mut Window, cx: &mut App) {
 
 pub fn open_here() -> SettingPage {
     use crate::elevate::Status;
-    SettingPage::new("Open program here").icon(icon("square-terminal")).groups([SettingGroup::new().items([
+    SettingPage::new("Zed and Terminal").icon(icon("square-terminal")).groups([SettingGroup::new().items([
         program_field(&programs::ZED),
         // Its buttons say whether it's set up.
         SettingItem::new(
@@ -195,7 +195,7 @@ pub fn open_here() -> SettingPage {
 }
 
 pub fn zip() -> SettingPage {
-    SettingPage::new("Zip and unzip").icon(icon("file-archive")).groups([SettingGroup::new().item(program_field(&programs::SEVEN_ZIP))])
+    SettingPage::new("Zip or unzip").icon(icon("file-archive")).groups([SettingGroup::new().item(program_field(&programs::SEVEN_ZIP))])
 }
 
 /// Every program Drawer uses, also those on their tool's page.

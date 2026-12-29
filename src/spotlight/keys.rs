@@ -167,7 +167,7 @@ impl Asks {
         });
         let (tell, told) = futures::channel::oneshot::channel();
         let _ = line.send(Box::new(move || _ = tell.send(what())));
-        async move { told.await.map_err(|_| "Could not ask for it.".into()) }
+        async move { told.await.map_err(|_| "Something went wrong in Drawer. Try again.".into()) }
     }
 }
 

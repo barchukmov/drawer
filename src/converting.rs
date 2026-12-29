@@ -50,7 +50,7 @@ impl Request {
 
 /// From the search window's process.
 pub fn ask_tray(r: &Request) -> Result<(), String> {
-    to_tray(&ToTray::Convert(Batch { id: 0, folder: None, what: r.to_message() })).or_refused("Drawer didn't take the files")
+    to_tray(&ToTray::Convert(Batch { id: 0, folder: None, what: r.to_message() })).or_refused("Drawer could not start converting")
 }
 
 /// In the tray: starts what's asked for.

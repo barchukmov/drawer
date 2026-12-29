@@ -51,18 +51,18 @@ impl Refusal {
         match self {
             Refusal::Missing => format!("That {one} is gone."),
             Refusal::Busy => format!("That {one} is still being worked on."),
-            Refusal::InUse => format!("Another program is using that {one}'s file, so it wasn't removed."),
-            Refusal::SomeInUse(1) => "One wasn't removed, as another program is using its file.".into(),
-            Refusal::SomeInUse(n) => format!("{n} weren't removed, as other programs are using their files."),
+            Refusal::InUse => format!("Another program is using that {one}'s file, so it wasn't deleted."),
+            Refusal::SomeInUse(1) => "One wasn't deleted, as another program is using its file.".into(),
+            Refusal::SomeInUse(n) => format!("{n} weren't deleted, as other programs are using their files."),
             Refusal::Rule(why) => why.clone(),
             Refusal::Lost => format!("The list of {all} is gone, so nothing was changed. Put it back, or restart Drawer to begin a new one."),
             Refusal::Damaged(line) => format!("Could not read {all}: line {line} is damaged. The files were left as they are."),
-            Refusal::Unreadable => format!("Could not save {all}: it couldn't be read back. The files were left as they are."),
+            Refusal::Unreadable => format!("Could not save {all}. Your existing files were not changed."),
             Refusal::List(e) => e.about(all),
             Refusal::File(e) => format!("Could not save or read a file of {all}: {e}"),
             Refusal::Request => "That can't be done now.".into(),
             Refusal::Unavailable(why) => why.clone(),
-            Refusal::Stopped => format!("Drawer stopped working on {all}. Look whether it's done before trying again."),
+            Refusal::Stopped => format!("Drawer was interrupted. Check {all} before trying again."),
         }
     }
 }
@@ -189,9 +189,9 @@ impl Change<Cleared> {
     pub fn told(self) -> Change<()> {
         let why = match &self.outcome {
             Outcome::Unchanged(Cleared { kept: 0, busy: 0, .. }) => None,
-            Outcome::Unchanged(Cleared { busy: 0, .. }) => Some("Nothing was cleared: everything there is kept."),
-            Outcome::Unchanged(Cleared { kept: 0, .. }) => Some("Nothing was cleared: everything there is still being worked on."),
-            Outcome::Unchanged(_) => Some("Nothing was cleared: everything there is kept or still being worked on."),
+            Outcome::Unchanged(Cleared { busy: 0, .. }) => Some("Nothing to clear: everything left is pinned."),
+            Outcome::Unchanged(Cleared { kept: 0, .. }) => Some("Nothing to clear: everything left is in progress."),
+            Outcome::Unchanged(_) => Some("Nothing to clear: everything left is pinned or in progress."),
             _ => None,
         };
         match why {

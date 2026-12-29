@@ -32,11 +32,11 @@ pub enum NameError {
 impl fmt::Display for NameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NameError::Empty => f.write_str("A nickname can't be empty."),
-            NameError::Invalid => f.write_str("A nickname can't have control characters."),
-            NameError::Taken { by } => write!(f, "That's already the nickname of {}.", by.title),
-            NameError::TakenByRemoved { by } => write!(f, "That's still the nickname of {}, which was removed. You can remove the nickname in Settings → Search.", by.title),
-            NameError::Gone => f.write_str("That nickname has changed meanwhile."),
+            NameError::Empty => f.write_str("An alias can't be empty."),
+            NameError::Invalid => f.write_str("An alias can't have control characters."),
+            NameError::Taken { by } => write!(f, "That's already the alias of {}.", by.title),
+            NameError::TakenByRemoved { by } => write!(f, "That's still the alias of {}, which was deleted. You can remove the alias in Settings → Search.", by.title),
+            NameError::Gone => f.write_str("That alias has changed meanwhile."),
             NameError::File(why) => f.write_str(why),
         }
     }
@@ -286,7 +286,7 @@ pub(crate) mod tests {
     fn a_removed_items_nickname_is_said_to_be_that() {
         let old = item("mail");
         let said = taken(&old, |_| None).to_string();
-        assert!(said.contains("MAIL, which was removed") && said.contains("Settings → Search"), "{said}");
+        assert!(said.contains("MAIL, which was deleted") && said.contains("Settings → Search"), "{said}");
         // One that's there goes by its name now.
         assert_eq!(taken(&old, |_| Some(item("post"))), NameError::Taken { by: item("post") });
     }
