@@ -354,10 +354,10 @@ mod tests {
         let class = platform::wide("STATIC");
         let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
         assert!(!hwnd.is_null());
-        let import_ends = || {
+        let says_something = || {
             // Another test's thread may take it first.
             while toast::kind() != Some(Kind::Info) {
-                clipboard::tell(hwnd, "Brought over 3 copies from CopyQ".into(), Kind::Info);
+                clipboard::tell(hwnd, "Copied".into(), Kind::Info);
                 on_clipboard(hwnd);
             }
         };
@@ -371,7 +371,7 @@ mod tests {
         ui::shows();
         session::pretend_to_listen();
         assert_eq!(toast::kind(), Some(Kind::Listening));
-        import_ends();
+        says_something();
         status_timer();
         assert_eq!(toast::kind(), Some(Kind::Listening));
 
@@ -397,7 +397,7 @@ mod tests {
 
         // While a job has the toast, it's the job's end that brings it back.
         assert!(exclusive::run_if_free(hwnd, || {
-            import_ends();
+            says_something();
             status_timer();
             assert_eq!(toast::kind(), Some(Kind::Info));
         }));

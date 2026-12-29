@@ -254,8 +254,7 @@ pastes the result, and then restores your clipboard. Text cleanup leaves its res
 paste; the timings in Settings control how long Drawer waits. **Calibrate timings…**
 in Settings measures them for the app you're using.
 
-Settings are saved to `drawer.ini` next to the exe (an existing `langswap.ini` is read
-the first time). Drawer writes diagnostics to `drawer.log`. Older versions logged
+Settings are saved to `drawer.ini` next to the exe. Drawer writes diagnostics to `drawer.log`. Older versions logged
 selected text during layout and Caps Lock conversions. Quit Drawer and delete the old
 `drawer.log` beside the executable to remove those records.
 

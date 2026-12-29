@@ -58,7 +58,7 @@
 //! couldn't be read back is refused rather than saved.
 //!
 //! Left to a feature's policy: finding duplicates and the hash for it, the
-//! images' share of the disk, importing, what's recovered after a crash
+//! images' share of the disk, what's recovered after a crash
 //! (adopting recordings, `Working` to `Failed`), and their wording.
 //!
 //! Nothing here logs what's in an entry, nor its id: only counts and outcomes.

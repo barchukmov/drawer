@@ -101,7 +101,7 @@ fn on_timer(hwnd: HWND, id: usize) -> bool {
             // Restarting would lose what's being said, or cut off a job: this
             // timer runs inside one while it waits (a screen capture, say).
             // So would a result nobody has copied yet.
-            if !exclusive::busy() && !dictation::session::busy() && !clipboard::importing() && !tasks::busy() && !held::any() {
+            if !exclusive::busy() && !dictation::session::busy() && !tasks::busy() && !held::any() {
                 update::check(hwnd);
             }
         }
@@ -150,9 +150,6 @@ pub fn run(start: Start) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    }
-    if !clipboard::finish_imports() {
-        log!("an import was cut off");
     }
     ui::remove_tray(hwnd); // a job that ended meanwhile may have put it back
     unsafe { DestroyWindow(hwnd) };

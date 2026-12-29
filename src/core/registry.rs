@@ -10,8 +10,8 @@
 //! - A missing global command's key isn't registered with Windows, so other
 //!   programs get it ([`Registry::is_missing`]). In our own windows the key
 //!   says [`missing`].
-//! - A retired built-in command is just missing. One that became another is in
-//!   [`RENAMED`], and what pointed at it follows ([`Registry::upgrade`]).
+//! - A retired built-in command is just missing. An id never changes, nor what it
+//!   means: files have it.
 //!
 //! **Default keys.** Settings are read below this layer, so they are handed the
 //! default keys by a hook (`settings::commands_from`). A file from before a
@@ -28,28 +28,11 @@ use crate::base::notices::Problem;
 use crate::bindings::Binding;
 use crate::core::commands::{Command, Does, Global};
 use crate::core::refs::{ItemRef, Place};
-use crate::settings::{Hotkey, Rekeyed};
+use crate::settings::Hotkey;
 use std::sync::RwLock;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, VK_K, VK_P};
 
 /// Ids that start so are for plugins, whenever there are any.
 pub const RESERVED: &str = "plugin:";
-
-/// Ids that changed: old, new. `action:everything` isn't here, as it became a
-/// program (`bindings::OLD_EVERYTHING`).
-pub const RENAMED: &[(&str, &str)] = &[
-    // From when the History could paste.
-    ("clipboard:paste", "clipboard:copy"),
-    ("clipboard:paste-plain", "clipboard:copy-plain"),
-];
-
-/// Commands whose default key changed, and the one they had. One that has it in
-/// a file from before gets the new one, in this order; whatever else the user
-/// gave it stays. In the History, Ctrl+P keeps a row of either kind.
-const REKEYED: &[(&str, Hotkey)] = &[
-    ("dictation:play", Hotkey { mods: MOD_CONTROL, vk: VK_P as u32 }),
-    ("dictation:keep", Hotkey { mods: MOD_CONTROL, vk: VK_K as u32 }),
-];
 
 #[derive(Default)]
 pub struct Registry(RwLock<Vec<Command>>);
@@ -140,32 +123,6 @@ impl Registry {
     pub fn late(&self, place: Place) -> Vec<Binding> {
         bindings(self.of(place).into_iter().filter(|c| c.late).collect())
     }
-
-    /// Saved keys, with those of commands that were [renamed](RENAMED) now for
-    /// the new ones, and each command by the title it has now. What isn't known
-    /// stays as it is.
-    pub fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
-        let has_paste = list.iter().any(|b| b.item.id == "clipboard:paste");
-        list.into_iter()
-            // The old Copy, which Enter's takes over, if that's there to do it.
-            .filter(|b| !has_paste || b.item.id != "clipboard:copy")
-            .map(|mut b| {
-                if let Some(new) = renamed(&b.item.id) {
-                    b.item.id = new.into();
-                }
-                // Not of one for texts with its text: that's titled by it.
-                if let Some(c) = self.find(&b.item.id).filter(|c| c.meta.id == b.item.id) {
-                    b.item.title = c.meta.title.clone();
-                }
-                b
-            })
-            .collect()
-    }
-}
-
-/// An id's new one, if it's one of [`RENAMED`].
-fn renamed(id: &str) -> Option<&'static str> {
-    RENAMED.iter().find(|(old, _)| *old == id).map(|(_, new)| *new)
 }
 
 /// What the settings file is read by.
@@ -176,19 +133,6 @@ impl crate::settings::Commands for Registry {
 
     fn late(&self, place: Place) -> Vec<Binding> {
         Registry::late(self, place)
-    }
-
-    fn upgrade(&self, list: Vec<Binding>) -> Vec<Binding> {
-        Registry::upgrade(self, list)
-    }
-
-    fn renamed(&self, id: &str) -> Option<&'static str> {
-        renamed(id)
-    }
-
-    fn rekeyed(&self) -> Vec<Rekeyed> {
-        let new = |id| self.find(id)?.meta.default_key;
-        REKEYED.iter().filter_map(|&(id, old)| Some(Rekeyed { id, old, new: new(id)? })).collect()
     }
 }
 
@@ -275,19 +219,5 @@ mod tests {
         assert_eq!(pressed(Place::Clipboard, 1), Some(Ok("clipboard:copy".into())));
         assert_eq!(pressed(Place::Clipboard, 2), Some(Err(said)));
         assert_eq!((pressed(Place::Clipboard, 3), pressed(Place::Search, 1)), (None, None));
-    }
-
-    #[test]
-    fn renamed_ones_follow_and_unknown_ones_stay() {
-        let key = |id: &str, vk| Binding { hotkey: Hotkey { mods: 2, vk }, item: ItemRef { source: "clipboard".into(), id: id.into(), title: "old".into() } };
-        let new = some().upgrade(vec![key("clipboard:paste", 1), key("clipboard:copy", 2), key("clipboard:gone", 3)]);
-        let got: Vec<_> = new.iter().map(|b| (b.item.id.as_str(), b.item.title.as_str(), b.hotkey.vk)).collect();
-        assert_eq!(got, [("clipboard:copy", "Copy", 1), ("clipboard:gone", "old", 3)]);
-        // With only the plain one to rename, Copy keeps the key it has.
-        let new = some().upgrade(vec![key("clipboard:paste-plain", 1), key("clipboard:copy", 2)]);
-        assert_eq!(new.iter().map(|b| (b.item.id.as_str(), b.hotkey.vk)).collect::<Vec<_>>(), [("clipboard:copy-plain", 1), ("clipboard:copy", 2)]);
-        // Each goes by the title it has now, as far as that's known.
-        let same = some().upgrade(vec![key("clipboard:copy", 2), key("clipboard:gone", 3)]);
-        assert_eq!(same.iter().map(|b| (b.item.title.as_str(), b.hotkey.vk)).collect::<Vec<_>>(), [("Copy", 2), ("old", 3)]);
     }
 }

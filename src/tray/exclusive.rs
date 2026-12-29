@@ -1,9 +1,9 @@
 //! One job at a time has the clipboard, the keyboard and the screen. Whether
 //! one does, and what waits for it to end, is decided here and nowhere else.
 //!
-//! What only changes a list (a copy removed, kept or cleared, CopyQ's history
-//! brought over) needs none of these, and never comes through here: the list's
-//! own thread does it, whatever job is running.
+//! What only changes a list (a copy removed, kept or cleared) needs none of
+//! these, and never comes through here: the list's own thread does it, whatever
+//! job is running.
 
 use crate::core::commands::{Ctx, Global, How};
 use crate::platform::window::in_front;

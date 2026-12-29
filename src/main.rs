@@ -96,13 +96,6 @@ fn main() {
         spotlight::run(spotlight::control::Mode::ALL.into_iter().find(|m| has(m.flag())));
         return;
     }
-    if has("--import-copyq") {
-        if clipboard::ask(clipboard::Do::ImportCopyq, "").is_err() {
-            log!("--import-copyq: Drawer isn't running, or didn't take it");
-            std::process::exit(1);
-        }
-        return;
-    }
     if has("--quit") {
         ask_running(ToTray::Quit);
         return;

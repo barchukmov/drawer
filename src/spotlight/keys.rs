@@ -248,8 +248,7 @@ pub(crate) mod tests {
         assert_eq!((hint_in(&list, "search:pin").as_deref(), hint_in(&list, "search:convert")), (Some("F7"), None));
     }
 
-    /// They're in the users' files: a default that changes takes a line in
-    /// `core::registry`'s `REKEYED`.
+    /// They're in the users' files: who has them there won't get another default.
     #[test]
     fn the_ids_and_keys_are_the_ones_people_have() {
         let r = commands();

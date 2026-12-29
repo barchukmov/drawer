@@ -2,7 +2,7 @@
 //!
 //! The commands are under the ids they always had (`clipboard:*` for a copy,
 //! `dictation:*` for a dictation), so whatever the user set or removed in
-//! drawer.ini still holds, and an older Drawer reads it too.
+//! drawer.ini still holds.
 //!
 //! **Keys go by the row.** What can be done with a row of either kind has the
 //! same keys on both ([`TWINS`]): Ctrl+P keeps a copy and a dictation. Settings
@@ -478,54 +478,6 @@ mod tests {
         for ids in [["clipboard:copy", "dictation:copy"], ["clipboard:pin", "dictation:keep"], ["clipboard:copy-plain", "dictation:copy-raw"], ["clipboard:remove", "dictation:remove"]] {
             let both = ids.map(|id| Binding { hotkey: key(CTRL, VK_J), item: item(id) });
             assert!(conflicts(&r, &both[..1], &both[1..]).is_empty(), "{ids:?}");
-        }
-    }
-
-    /// Ctrl+P played a dictation once, and Ctrl+K kept it: a file from then has
-    /// that written down, whether or not the user ever looked at it.
-    #[test]
-    fn the_old_keys_of_a_dictation_become_the_new_ones_once() {
-        let r = commands();
-        let (p, k, space, g) = (key(CTRL, VK_P), key(CTRL, VK_K), key(CTRL, VK_SPACE), key(CTRL, VK_G));
-        let line = |h: Hotkey, id: &str| format!("dictation_shortcut={},{}\tdictation\tdictation:{id}\tX\n", h.mods, h.vk);
-        let file = |keys: &[(Hotkey, &str)], more: &str| format!("shortcuts_saved=1\nshortcuts_known=dictation:keep\ndictation_shortcuts_saved=1\n{more}{}", keys.iter().map(|(h, id)| line(*h, id)).collect::<String>());
-        let has = |s: &Settings| (s.shortcut_of(said::PLAY), s.shortcut_of(said::KEEP));
-        let everywhere = |h: Hotkey| format!("shortcut={},{}\tapps\tx\tX\n", h.mods, h.vk);
-        for (what, keys, more, then) in [
-            ("as they came", vec![(p, "play"), (k, "keep")], String::new(), (Some(space), Some(p))),
-            ("Keep changed", vec![(p, "play"), (g, "keep")], String::new(), (Some(space), Some(g))),
-            ("Keep removed", vec![(p, "play")], String::new(), (Some(space), None)),
-            ("Play changed", vec![(g, "play"), (k, "keep")], String::new(), (Some(g), Some(p))),
-            ("Play removed", vec![(k, "keep")], String::new(), (None, Some(p))),
-            ("both changed", vec![(k, "play"), (g, "keep")], String::new(), (Some(k), Some(g))),
-            // The user gave the new keys to something else, which has them still.
-            ("Ctrl+Space used", vec![(p, "play"), (k, "keep"), (space, "again")], String::new(), (None, Some(p))),
-            ("Ctrl+Space used anywhere", vec![(p, "play"), (k, "keep")], everywhere(space), (None, Some(p))),
-            ("Ctrl+P used", vec![(p, "again"), (k, "keep")], String::new(), (None, Some(k))),
-            ("Ctrl+P used anywhere", vec![(k, "keep")], everywhere(p), (None, Some(k))),
-        ] {
-            let s = read_with(&file(&keys, &more), &r);
-            assert_eq!(has(&s), then, "{what}");
-            let others = |list: &[Binding]| list.iter().filter(|b| ![said::PLAY, said::KEEP].contains(&b.item.id.as_str())).map(|b| b.hotkey).collect::<Vec<_>>();
-            assert_eq!(others(&s.dictation_bindings), keys.iter().filter(|(_, id)| *id == "again").map(|(h, _)| *h).collect::<Vec<_>>(), "{what}");
-            // Saved, it stays so.
-            assert_eq!(has(&read_with(&to_text(&s), &r)), then, "{what}");
-        }
-        // From before there was a Keep.
-        let s = read_with(&file(&[(p, "play")], "").replace("shortcuts_known=dictation:keep\n", ""), &r);
-        assert_eq!(has(&s), (Some(space), Some(p)));
-
-        // What the user chooses from now on is a choice, also the old keys, in a
-        // file that was there and in a new one. An older Drawer saving it
-        // meanwhile doesn't change that.
-        for start in [file(&[(p, "play"), (k, "keep")], ""), String::new()] {
-            let mut s = read_with(&start, &r);
-            s.bind(p, r.find(said::PLAY).unwrap().item()).unwrap();
-            s.bind(k, r.find(said::KEEP).unwrap().item()).unwrap();
-            let older = read_with(&to_text(&s), &Registry::default());
-            for s in [read_with(&to_text(&s), &r), read_with(&to_text(&older), &r)] {
-                assert_eq!(has(&s), (Some(p), Some(k)));
-            }
         }
     }
 

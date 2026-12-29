@@ -36,13 +36,6 @@ fn this_month() -> String {
     format!("{:04}-{:02}", t.wYear, t.wMonth)
 }
 
-/// The counter langswap (drawer's old name) kept, for as long as there's no
-/// drawer-usage.ini; empty if there's none either.
-fn legacy_usage(path: &std::path::Path) -> Result<String, String> {
-    let old = crate::base::storage::read(&path.with_file_name("langswap-usage.ini")).map_err(|e| e.to_string())?;
-    Ok(old.unwrap_or_default())
-}
-
 /// Check the whole file before trusting any count. Even a line without
 /// an equals sign could have been this month's counter.
 fn calls_in(text: &str, month: &str) -> Result<u32, String> {
@@ -77,11 +70,8 @@ pub fn used_this_month() -> Result<u32, String> {
 }
 
 fn used_at(path: &std::path::Path, month: &str) -> Result<u32, String> {
-    let text = match crate::base::storage::read(path).map_err(|e| e.about("the count of Vision calls"))? {
-        Some(text) => text,
-        None => legacy_usage(path)?,
-    };
-    calls_in(&text, month)
+    let text = crate::base::storage::read(path).map_err(|e| e.about("the count of Vision calls"))?;
+    calls_in(&text.unwrap_or_default(), month)
 }
 
 /// Counts one Vision call against the monthly cap, or refuses past it. A
@@ -93,9 +83,9 @@ fn reserve_call(limit: u32) -> Result<u32, Problem> {
 fn reserve_at(path: &std::path::Path, month: &str, limit: u32) -> Result<u32, Problem> {
     let mut n = 0;
     let mut button = None;
-    crate::base::storage::edit(path, |own| {
-        let old = own.map_or_else(|| legacy_usage(path), |t| Ok(t.to_string()))?;
-        let used = calls_in(&old, month)?;
+    crate::base::storage::edit(path, |old| {
+        let old = old.unwrap_or_default();
+        let used = calls_in(old, month)?;
         if used >= limit {
             button = Some(Button::Settings(Page::Ocr));
             return Err(format!("Monthly Vision limit reached ({used}/{limit})."));
@@ -176,7 +166,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drawer-usage-damaged-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("drawer-usage.ini");
-        let legacy = dir.join("langswap-usage.ini");
         let month = "2026-12";
         assert_eq!(used_at(&path, month), Ok(0));
         assert_eq!(calls_in(" ; comment\r\n\r\n 2026-12 = 12 \r\n", month), Ok(12));
@@ -185,14 +174,10 @@ mod tests {
             "2026-12=1\n2026-11=x", "2026-13=1", "2026-00=0", "2026-1=1", "x026-01=1",
             "2026-12=", "2026-12=+1", "2026-12=4294967296", "2026-12=1=2",
         ] {
-            for file in [&legacy, &path] {
-                fs::write(file, bad).unwrap();
-                assert!(used_at(&path, month).is_err());
-                assert!(reserve_at(&path, month, 1000).unwrap_err().text.contains("damaged"));
-                assert_eq!(fs::read_to_string(file).unwrap(), bad);
-                fs::remove_file(file).unwrap();
-                assert!(!path.exists());
-            }
+            fs::write(&path, bad).unwrap();
+            assert!(used_at(&path, month).is_err());
+            assert!(reserve_at(&path, month, 1000).unwrap_err().text.contains("damaged"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -204,14 +189,10 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("drawer-usage.ini");
         let text = || fs::read_to_string(&path).unwrap();
-        // langswap's count goes on, unless it can't be read
-        let legacy = dir.join("langswap-usage.ini");
-        fs::write(&legacy, [0xff]).unwrap();
-        assert!(reserve_at(&path, "2026-12", 9).is_err() && !path.exists());
-        fs::write(&legacy, "; calls\n2026-11=70\n2026-12=4\n").unwrap();
+        fs::write(&path, "; calls\n2026-11=70\n2026-12=4\n").unwrap();
         assert_eq!(reserve_at(&path, "2026-12", 9), Ok(5));
         assert_eq!(text(), "; calls\n2026-11=70\n2026-12=5\n");
-        // from here on it's ours that counts; each call once, to the limit
+        // each call once, to the limit
         let done: Vec<_> = std::thread::scope(|s| {
             let calls: Vec<_> = (0..6).map(|_| s.spawn(|| reserve_at(&path, "2026-12", 9))).collect();
             calls.into_iter().map(|c| c.join().unwrap()).collect()
@@ -220,7 +201,7 @@ mod tests {
         assert!(done.iter().flat_map(|r| r.as_ref().err()).all(|e| e.button == Some(Button::Settings(Page::Ocr)) && e.text.contains("limit reached (9/9)")));
         assert_eq!(text(), "; calls\n2026-11=70\n2026-12=9\n");
         assert_eq!(reserve_at(&path, "2027-01", 9), Ok(1));
-        // one that can't be read isn't 0, nor langswap's
+        // one that can't be read isn't 0
         for bad in [&b"2026-12=8\n\xff"[..], b"2026-12=8x\n"] {
             fs::write(&path, bad).unwrap();
             assert!(reserve_at(&path, "2026-12", 9).is_err());
