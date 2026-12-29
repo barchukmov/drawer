@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{SetLastError, HANDLE};
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_SYNCHRONIZE};
 
 /// The most a run can go past its deadline or cancellation, waiting for
 /// Windows to finish ending the job. Normally takes a few milliseconds.
