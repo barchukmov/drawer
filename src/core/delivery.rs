@@ -168,11 +168,12 @@ impl Outcome {
 
 /// Delivers it. Services messages while it waits for the program.
 pub fn deliver(hwnd: HWND, r: Request) -> Outcome {
-    deliver_with(hwnd, r, &settings::get())
+    deliver_with(hwnd, r, &settings::get(), &|| {})
 }
 
-/// [`deliver`] with the waits of these settings.
-pub fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
+/// [`deliver`] with the waits of these settings. `sent` is called as soon as
+/// Ctrl+V is on its way, before the wait for what comes of it.
+pub fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings, sent: &dyn Fn()) -> Outcome {
     let formats = match formats(&r.content) {
         Ok(f) => f,
         Err(e) => return Outcome::Failed(e.into()),
@@ -193,7 +194,7 @@ pub fn deliver_with(hwnd: HWND, r: Request, cfg: &Settings) -> Outcome {
         Err(Why::KeyHeld)
     } else {
         // Without a newer copy the text is there to stay, and nothing is owed.
-        paste(hwnd, window, &text, lcid, (!swap).then_some(r.since), cfg, &mut loan)
+        paste(hwnd, window, &text, lcid, (!swap).then_some(r.since), cfg, sent, &mut loan)
     };
     let outcome = settle(hwnd, r.what, formats, record, landed, loan, swap, r.since);
     log!("{}: {} characters, {}", r.what, text.chars().count(), logged(&outcome));
@@ -259,7 +260,7 @@ fn logged(outcome: &Outcome) -> String {
 
 /// Borrows the clipboard and sends one Ctrl+V. `loan` is what was borrowed, if
 /// it came to that, also after an error.
-fn paste(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option<Baseline>, cfg: &Settings, loan: &mut Option<Loan>) -> Result<(), Why> {
+fn paste(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option<Baseline>, cfg: &Settings, sent: &dyn Fn(), loan: &mut Option<Loan>) -> Result<(), Why> {
     if !in_front(target) {
         return Err(Why::FocusMoved);
     }
@@ -275,6 +276,7 @@ fn paste(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option<Baseline
     if !keys::paste() {
         return Err(Why::PasteRefused);
     }
+    sent();
     // The paste reads the clipboard asynchronously. While our text is still
     // unrendered, that read is the signal that it's done. If someone already
     // fetched it (a clipboard listener caching it ahead of time), the paste
@@ -295,7 +297,7 @@ fn paste(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option<Baseline
 /// comes with it (see `clip::finish`).
 pub fn paste_only(hwnd: HWND, target: HWND, text: &str, lcid: u32, cfg: &Settings) -> Result<(), (String, Option<Saved>)> {
     let mut loan = None;
-    let landed = paste(hwnd, target, text, lcid, None, cfg, &mut loan);
+    let landed = paste(hwnd, target, text, lcid, None, cfg, &|| {}, &mut loan);
     let back = loan.map_or(Ok(Written::Yes), |l| clip::finish(hwnd, l));
     let e = match landed {
         Err(why) => why.says(),
@@ -327,7 +329,7 @@ mod tests {
 
     fn run(to: To, since: Baseline) -> Outcome {
         let cfg = Settings { ready_ms: 5, post_ms: 5, ..Settings::default() };
-        let outcome = deliver_with(TRAY, request(to, since), &cfg);
+        let outcome = deliver_with(TRAY, request(to, since), &cfg, &|| {});
         assert!(!clip::borrowed());
         outcome
     }
@@ -647,7 +649,7 @@ mod tests {
     fn a_private_text_is_never_offered_to_anyone_to_keep() {
         let private = |to, since| Request { history: Record::Private, ..request(to, since) };
         for to in [To::Copy, To::Replace(THERE)] {
-            deliver_with(TRAY, private(to, Baseline::now()), &Settings { ready_ms: 0, post_ms: 0, ..Settings::default() });
+            deliver_with(TRAY, private(to, Baseline::now()), &Settings { ready_ms: 0, post_ms: 0, ..Settings::default() }, &|| {});
             assert!(fake::has(clip::register(PRIVATE)) && clip::restored() == clip::seq(), "{to:?}");
         }
         // Nor after it was held.

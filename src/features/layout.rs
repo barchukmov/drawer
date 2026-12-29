@@ -331,13 +331,23 @@ fn run(c: &Ctx, mode: Mode) -> Result<(), Problem> {
         return Ok(());
     };
     log!("{app}: {mode:?} src {:08X} caps={} -> dst {:08X} caps={}", k.source, k.caps, to.layout, to.caps);
-    let Some((to, trouble)) = retype_selection(c, &app, &k, &to, mode, since)? else { return Ok(()) };
-    if k.caps != to.caps {
-        keys::toggle_caps();
+    // As soon as it's pasted, as the user may type on; back if nothing came of it.
+    let now = Cell::new(Destination { layout: k.source, caps: k.caps });
+    let follow = |to: Destination| {
+        let before = now.replace(to);
+        if before.caps != to.caps {
+            keys::toggle_caps();
+        }
+        if before.layout != to.layout {
+            unsafe { PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, to.layout) };
+        }
+    };
+    let swapped = retype_selection(c, &app, &k, &to, mode, since, &follow);
+    match &swapped {
+        Ok(Some((to, _))) => follow(*to),
+        _ => follow(Destination { layout: k.source, caps: k.caps }),
     }
-    if to.layout != k.source {
-        unsafe { PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, to.layout) };
-    }
+    let Some((_, trouble)) = swapped? else { return Ok(()) };
     log!("{app}: done in {} ms", t0.elapsed().as_millis());
     trouble.map_or(Ok(()), Err)
 }
@@ -372,7 +382,8 @@ fn read(c: &Ctx, wait: u64, seen: &mut Seen) -> Result<Option<String>, Problem> 
 
 /// Where the keyboard should go: the text is as it should be now. Once it was
 /// pasted that's so, whatever happened after; that comes with it. None: it stays.
-fn retype_selection(c: &Ctx, app: &str, k: &Keyboard, to: &Destination, mode: Mode, since: Baseline) -> Result<Option<(Destination, Option<Problem>)>, Problem> {
+/// `follow` is told where as soon as the paste is on its way.
+fn retype_selection(c: &Ctx, app: &str, k: &Keyboard, to: &Destination, mode: Mode, since: Baseline, follow: &dyn Fn(Destination)) -> Result<Option<(Destination, Option<Problem>)>, Problem> {
     let cfg = settings::get();
     let (mut waits, mut check) = timing::waits(app, &cfg);
     let mut seen = Seen::default();
@@ -398,11 +409,12 @@ fn retype_selection(c: &Ctx, app: &str, k: &Keyboard, to: &Destination, mode: Mo
             since,
             history: Record::History,
         };
-        delivery::deliver_with(c.hwnd, request, &Settings { ready_ms: waits.before, post_ms: waits.after, ..cfg.clone() })
+        delivery::deliver_with(c.hwnd, request, &Settings { ready_ms: waits.before, post_ms: waits.after, ..cfg.clone() }, &|| follow(to))
     };
     let mut outcome = paste(waits);
-    // Copying again tells: what was pasted isn't selected any more.
-    let still_selected = || matches!(selection::copy_timed(c, waits.copy), Ok(Some((t, _))) if t == text);
+    // Copying again tells: what was pasted isn't selected any more. Not while the
+    // user types on, whose keys would mix with it.
+    let still_selected = || !keys::any_held(c.vk) && matches!(selection::copy_timed(c, waits.copy), Ok(Some((t, _))) if t == text);
     if outcome == (Outcome::Pasted { on_clipboard: false }) && check && still_selected() {
         timing::failed(app, waits, &seen, "The paste didn't land");
         seen = Seen::default();
@@ -528,7 +540,7 @@ mod tests {
 
     fn flip_again(k: &Keyboard) -> Result<Option<(Destination, Option<Problem>)>, Problem> {
         let c = Ctx { hwnd: TRAY, target: EDITOR, vk: 0 };
-        retype_selection(&c, "test.exe", k, &destination(k, Mode::Caps).unwrap(), Mode::Caps, Baseline::now())
+        retype_selection(&c, "test.exe", k, &destination(k, Mode::Caps).unwrap(), Mode::Caps, Baseline::now(), &|_| {})
     }
 
     #[test]
