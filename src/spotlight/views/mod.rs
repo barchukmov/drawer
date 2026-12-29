@@ -2,7 +2,7 @@
 //! has it. The window draws the frame (selection, hover). An item says all there
 //! is to its row (`search::item`), so any source's looks right.
 
-mod file;
+pub(crate) mod file;
 
 pub(crate) use crate::core::content::size_text;
 pub(crate) use crate::icons::icon;

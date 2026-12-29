@@ -15,7 +15,7 @@ mod rows;
 mod search;
 mod shortcuts;
 mod texts;
-mod title_bar;
+pub(crate) mod title_bar;
 mod tools;
 
 use crate::base::messages::{find_tray, to_tray, SendResult, ToTray, NOT_APPLIED};
@@ -212,7 +212,7 @@ impl Render for SettingsView {
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .child(title_bar::title_bar(window, cx))
+            .child(title_bar::title_bar("Settings", window, cx))
             .children(cx.global::<Current>().warning.clone().into_iter().chain(texts::problems(cx)).map(|e| div().px_3().py_2().text_color(cx.theme().danger).child(crate::base::redact::text(&e))))
             .child(div().flex_1().min_h_0().child(SettingsPanel::new("drawer-settings").state(&self.panel).sidebar_width(px(210.)).sidebar_size_range(px(210.)..px(360.)).pages(pages)))
             // Last, so it paints once every row has been drawn.
@@ -400,7 +400,7 @@ mod tests {
                 let k = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h) } as f32 / 96.;
                 let size = ((920. * k) as i32, (640. * k) as i32);
                 unsafe { SetWindowPos(h, std::ptr::null_mut(), -3000, 100, size.0, size.1, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER) };
-                let shot = |name: &str| crate::spotlight::convert::tests::shot(h, size, &dir.join(name));
+                let shot = |name: &str| crate::platform::shot::shot(h, size, &dir.join(name));
                 wait(2000).await;
                 shot("wrong.png");
                 // As if changed on the tool's own page.

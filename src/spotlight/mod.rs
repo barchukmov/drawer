@@ -2,11 +2,11 @@
 //!
 //! What finds and orders the results is `crate::search`; the sources it has are
 //! listed in `sources`. Here is what's seen of it: `views` draws a result's row.
-//! `bar` is the Search mode of the search window (`shell`), whose others are the
-//! History (`ui::history`) and Convert; `chrome` is the look they share. What the
-//! bar needs of the disk is in `edits`.
+//! `bar` is the Search mode of the search window (`shell`), whose other is the
+//! History (`ui::history`); `chrome` is the look they share. What the bar needs
+//! of the disk is in `edits`.
 //!
-//! Search and Settings share one GPUI process
+//! Search, Settings and the convert window share one GPUI process
 //! (`drawer.exe --spotlight`), so GPUI never shares a thread with the tray's
 //! clipboard and hotkey pumping. The tray starts it hidden at launch and asks
 //! it to show a mode, or hide, on the shortcuts (`control`); it hides itself
@@ -16,10 +16,8 @@ mod bar;
 pub(crate) mod bias;
 pub(crate) mod chrome;
 pub(crate) mod control;
-pub mod convert;
 mod documents;
 pub(crate) mod edits;
-mod watch;
 pub(crate) mod fuzzy;
 pub(crate) mod history;
 pub(crate) mod keys;
@@ -31,6 +29,7 @@ pub(crate) mod recent;
 pub(crate) mod shell;
 pub(crate) mod sources;
 pub(crate) mod views;
+pub(crate) mod watch;
 
 pub use shell::{run, session};
 
@@ -179,6 +178,11 @@ unsafe fn top_window() -> HWND {
 
 pub fn settings(page: Option<control::Page>) -> Result<(), String> {
     request(Some(ToWindow::Settings(page)))
+}
+
+/// Shows the convert window.
+pub fn convert() -> Result<(), String> {
+    request(Some(ToWindow::Convert(Vec::new())))
 }
 
 /// In the tray: the window the bar was last opened over, if it's still there.

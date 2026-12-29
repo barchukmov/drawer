@@ -22,7 +22,7 @@ pub enum Kind {
     Sound,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
     H264,
     H265,
@@ -158,8 +158,6 @@ macro_rules! full_from {
 }
 
 /// What the encoder is told beside the choices of a [`Job`].
-// The window's to show.
-#[allow(dead_code)]
 pub fn facts(format: Format) -> &'static str {
     match format {
         H264 => concat!("libx264, preset ", x26_preset!(), ", yuv420p, AAC"),
@@ -181,9 +179,6 @@ pub fn facts(format: Format) -> &'static str {
 pub enum Goal {
     /// The encoder's own number, see [`Format::levels`].
     Level(u32),
-    High,
-    Medium,
-    Small,
     /// The file's size at most.
     Bytes(u64),
     /// kbit/s: a video's with its sound, or a sound's. Not for images.
@@ -236,9 +231,6 @@ impl Job {
             "file": self.file.to_string_lossy(),
             "format": self.format.id(),
             "goal": match self.goal {
-                Goal::High => json!("high"),
-                Goal::Medium => json!("medium"),
-                Goal::Small => json!("small"),
                 Goal::Level(n) => json!({ "level": n }),
                 Goal::Bytes(n) => json!({ "bytes": n }),
                 Goal::Rate(k) => json!({ "rate": k }),
@@ -271,18 +263,12 @@ impl Job {
         let numbers = |v: &Value, n: usize| -> Option<Vec<f64>> { v.as_array().filter(|a| a.len() == n)?.iter().map(Value::as_f64).collect() };
         let format = Format::from_id(keys.get("format")?.as_str()?)?;
         let goal = keys.get("goal")?;
-        let goal = match goal.as_str() {
-            Some("high") => Goal::High,
-            Some("medium") => Goal::Medium,
-            Some("small") => Goal::Small,
-            Some(_) => return None,
-            None => match (one(goal, "bytes"), one(goal, "rate"), one(goal, "level")) {
-                (Some(n), ..) => Goal::Bytes(n.as_u64().filter(|n| *n > 0)?),
-                // Those that have nothing to choose take any, and don't use it.
-                (.., Some(n)) => Goal::Level(n.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| format.levels().map_or(!format.lossy(), |(all, _)| all.contains(n)))?),
-                (_, Some(k), _) if format.makes() != Kind::Image => Goal::Rate(k.as_u64().filter(|k| (1..=1_000_000).contains(k))? as u32),
-                _ => return None,
-            },
+        let goal = match (one(goal, "bytes"), one(goal, "rate"), one(goal, "level")) {
+            (Some(n), ..) => Goal::Bytes(n.as_u64().filter(|n| *n > 0)?),
+            // Those that have nothing to choose take any, and don't use it.
+            (.., Some(n)) => Goal::Level(n.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| format.levels().map_or(!format.lossy(), |(all, _)| all.contains(n)))?),
+            (_, Some(k), _) if format.makes() != Kind::Image => Goal::Rate(k.as_u64().filter(|k| (1..=1_000_000).contains(k))? as u32),
+            _ => return None,
         };
         let size = keys.get("size")?;
         let size = match size.as_str() {
@@ -843,8 +829,8 @@ impl Work<'_> {
         });
         match (format, rate) {
             (Wav, _) => args!(a, "-c:a", if self.info.deep_audio { "pcm_s24le" } else { "pcm_s16le" }, "-rf64", "auto", "-f", "wav"),
-            (Mp3, None) => args!(a, "-c:a", "libmp3lame", "-q:a", ["0", "2", "5"][step(goal)]),
-            (_, None) => args!(a, "-c:a", "aac", "-b:a", ["256k", "160k", "96k"][step(goal)]),
+            (Mp3, None) => args!(a, "-c:a", "libmp3lame", "-b:a", "256k"),
+            (_, None) => args!(a, "-c:a", "aac", "-b:a", "256k"),
             (_, Some(k)) => sound_rate(&mut a, format, k, matches!(goal, Goal::Bytes(_))),
         }
         match format {
@@ -1399,26 +1385,9 @@ const LAYOUTS: &str = ",aformat=channel_layouts=mono|stereo|5.1|7.1";
 const WIDE_LAYOUTS: &str = ",aformat=channel_layouts=stereo|5.1|7.1";
 const PLAIN: &str = "format=rgb24|rgba|rgb48le|rgba64le|gray|gray16le|ya8";
 
-fn step(goal: Goal) -> usize {
-    match goal {
-        Goal::Medium => 1,
-        Goal::Small => 2,
-        _ => 0,
-    }
-}
-
-/// The encoder's number.
+/// The encoder's number: the one asked for, or the usual.
 fn level(format: Format, goal: Goal) -> u32 {
-    let usual = format.levels().map_or(0, |l| l.1);
-    let steps = match format {
-        H264 => [usual, 23, 28],
-        H265 => [usual, 25, 30],
-        WebM => [usual, 31, 38],
-        ProRes => [usual, 2, 0],
-        Jpg | WebP => [usual, 80, 60],
-        _ => [usual; 3],
-    };
-    if let Goal::Level(n) = goal { n } else { steps[step(goal)] }
+    if let Goal::Level(n) = goal { n } else { format.levels().map_or(0, |l| l.1) }
 }
 
 fn ext_of(file: &Path) -> String {
@@ -1659,11 +1628,25 @@ mod tests {
         Job { file: file.into(), format, goal, size: Size::Same, crop: None, trim: None, fps: None, sound: Sound::Keep, audio_rate: None }
     }
 
+    fn usual(f: Format) -> Goal {
+        if matches!(f, Mp3 | M4a) { Goal::Rate(256) } else { Goal::Level(level(f, Goal::Bytes(1))) }
+    }
+
+    /// Smaller and worse.
+    fn rough(f: Format) -> Goal {
+        match f {
+            Mp3 | M4a => Goal::Rate(96),
+            Jpg | WebP => Goal::Level(60),
+            ProRes => Goal::Level(0),
+            _ => Goal::Level(30),
+        }
+    }
+
     #[test]
     fn jobs_as_json() {
         let file = Path::new(r"C:\א ב\100% 'x' [1].mov");
-        let mut all = vec![job(file, WebP, Goal::Small)];
-        for goal in [Goal::High, Goal::Medium, Goal::Bytes(10_000_000_000), Goal::Rate(900), Goal::Level(51)] {
+        let mut all = vec![job(file, WebP, rough(WebP))];
+        for goal in [Goal::Bytes(10_000_000_000), Goal::Rate(900), Goal::Level(51)] {
             for size in [Size::Same, Size::Short(720), Size::Exact(33, 44), Size::Exact(0, 44), Size::Exact(0, 0)] {
                 all.push(Job { size, crop: Some([0.1, 0.2, 0.7, 0.8]), trim: Some((0.1, 7.25)), ..job(file, H264, goal) });
             }
@@ -1673,7 +1656,7 @@ mod tests {
             let text = j.to_json().to_string();
             assert_eq!(Job::from_json(&serde_json::from_str(&text).unwrap()), Some(j), "{text}");
         }
-        let good = job(file, Jpg, Goal::High).to_json();
+        let good = job(file, Jpg, usual(Jpg)).to_json();
         for (key, bad) in [
             ("format", json!("bmp")),
             ("goal", json!("best")),
@@ -1798,7 +1781,7 @@ mod tests {
 
     fn picture(hdr: bool, side: u32, length: f64) -> Info {
         let video = Video { width: side, height: side, fps: 30., codec: "H.264".into(), id: "h264".into(), hdr, deep: false, alpha: false, rgb: false };
-        Info { length, video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false }
+        Info { length, video: Some(video), audio: None, deep_audio: false, cover: None, tiles: false, rates: Default::default() }
     }
 
     /// The names of a conversion's own files say where its folder is.
@@ -1814,10 +1797,10 @@ mod tests {
         let sized = Goal::Bytes(500_000);
         // Which run is stopped, and what's beside the source then.
         let stages = [
-            ("only", &plain, Goal::High, 1, 1),
-            ("length", &endless, Goal::High, 1, 1),
-            ("filters", &hdr, Goal::High, 1, 1),
-            ("after-filters", &hdr, Goal::High, 2, 1),
+            ("only", &plain, usual(H264), 1, 1),
+            ("length", &endless, usual(H264), 1, 1),
+            ("filters", &hdr, usual(H264), 1, 1),
+            ("after-filters", &hdr, usual(H264), 2, 1),
             // After one that got too big.
             ("first-pass", &plain, sized, 2, 1),
             ("second-pass", &plain, sized, 3, 1),
@@ -1861,7 +1844,7 @@ mod tests {
         let (d, tool) = (Dir::new("early"), fake_ffmpeg_in("early"));
         let source = d.0.join("c.mkv");
         fs::write(&source, "source").unwrap();
-        let made = convert(&tool.exe(), &picture(true, 1000, 4.), &job(&source, H264, Goal::High), None, &|| true, &|_| panic!("started"), &mut |_| {});
+        let made = convert(&tool.exe(), &picture(true, 1000, 4.), &job(&source, H264, usual(H264)), None, &|| true, &|_| panic!("started"), &mut |_| {});
         assert_eq!(made, Err(CANCELED.into()));
         assert!(tool.runs().is_empty() && d.names() == ["c.mkv"], "{:?}", d.names());
     }
@@ -1885,7 +1868,7 @@ mod tests {
         let source = d.0.join("c.mkv");
         fs::write(&source, "source").unwrap();
         fs::write(to.0.join("c.mp4"), "mine").unwrap();
-        let (info, job) = (picture(false, 64, 4.), job(&source, H264, Goal::High));
+        let (info, job) = (picture(false, 64, 4.), job(&source, H264, usual(H264)));
         let ask = |folder: &Path, canceled: &dyn Fn() -> bool| convert(&tool.exe(), &info, &job, Some(folder), canceled, &|_| {}, &mut |_| {});
         assert_eq!(ask(&to.0, &|| false), Ok(to.0.join("c 2.mp4")));
         assert_eq!(fs::read(to.0.join("c.mp4")).unwrap(), b"mine");
@@ -1904,7 +1887,7 @@ mod tests {
         let d = Dir::new("no-ffmpeg");
         let source = d.0.join("c.mkv");
         fs::write(&source, "source").unwrap();
-        let made = convert(&d.0.join("ffmpeg.exe"), &picture(false, 64, 4.), &job(&source, H264, Goal::High), None, &|| false, &|_| {}, &mut |_| {});
+        let made = convert(&d.0.join("ffmpeg.exe"), &picture(false, 64, 4.), &job(&source, H264, usual(H264)), None, &|| false, &|_| {}, &mut |_| {});
         assert!(made.as_ref().is_err_and(|e| e.starts_with("Could not start ffmpeg: ")), "{made:?}");
         assert_eq!(d.names(), ["c.mkv"]);
     }
@@ -2081,7 +2064,7 @@ mod tests {
             for f in Format::ALL.into_iter().filter(|f| *f != Cut) {
                 let source = if f.makes() == Kind::Image { &photo } else { &clip };
                 s.spawn(move || {
-                    let sizes = [Goal::High, Goal::Medium, Goal::Small].map(|g| {
+                    let sizes = [usual(f), rough(f)].map(|g| {
                         let made = run(job(source, f, g));
                         let j = probe(&made);
                         let (v, a) = (stream(&j, "video"), stream(&j, "audio"));
@@ -2109,7 +2092,7 @@ mod tests {
                             H264 | WebM => assert_eq!(v["pix_fmt"], "yuv420p"),
                             H265 => assert_eq!((&v["pix_fmt"], &v["codec_tag_string"]), (&json!("yuv420p"), &json!("hvc1"))),
                             ProRes => assert_eq!(v["pix_fmt"], "yuv422p10le"),
-                            Jpg => assert_eq!(v["pix_fmt"], if g == Goal::High { "yuvj444p" } else { "yuvj420p" }),
+                            Jpg => assert_eq!(v["pix_fmt"], if g == usual(f) { "yuvj444p" } else { "yuvj420p" }),
                             _ => {}
                         }
                         if f.makes() == Kind::Image {
@@ -2125,7 +2108,7 @@ mod tests {
                         fs::metadata(made).unwrap().len()
                     });
                     println!("{f:?} {sizes:?}");
-                    assert!(if f.lossy() || f == ProRes { sizes[0] > sizes[1] && sizes[1] > sizes[2] } else { sizes[0] == sizes[2] }, "{f:?} {sizes:?}");
+                    assert!(if f.lossy() || f == ProRes { sizes[0] > sizes[1] } else { sizes[0] == sizes[1] }, "{f:?} {sizes:?}");
                 });
             }
         });
@@ -2230,12 +2213,12 @@ mod tests {
         std::thread::scope(|s| {
             for f in [H264, H265, WebM, ProRes, Gif] {
                 s.spawn(move || {
-                    let plain = run(job(turned, f, Goal::High));
+                    let plain = run(job(turned, f, usual(f)));
                     assert_eq!(wh(&plain), (200, 320));
                     corners(&plain, [BLUE, RED, WHITE, GREEN]);
                     assert!(!probe(&plain).to_string().contains("rotation"));
                     // The lower right only.
-                    let part = Job { crop: Some([0.5, 0.5, 0.5, 0.5]), ..job(turned, f, Goal::High) };
+                    let part = Job { crop: Some([0.5, 0.5, 0.5, 0.5]), ..job(turned, f, usual(f)) };
                     let made = run(part.clone());
                     assert_eq!(wh(&made), (100, 160));
                     corners(&made, [GREEN; 4]);
@@ -2268,7 +2251,7 @@ mod tests {
                     s.spawn(move || {
                         for crop in [None, Some([0.33, 0.1, 0.333, 0.705])] {
                             for size in [Size::Same, Size::Short(45), Size::Short(720), Size::Exact(0, 77), Size::Exact(99, 0), Size::Exact(51, 33)] {
-                                let made = wh(&run(Job { crop, size, ..job(source, f, Goal::High) }));
+                                let made = wh(&run(Job { crop, size, ..job(source, f, usual(f)) }));
                                 let said = out_size(size, crop, *w, *h, f);
                                 assert_eq!(made, (said.0 as u64, said.1 as u64), "{f:?} {w}x{h} {crop:?} {size:?}");
                             }
@@ -2290,7 +2273,7 @@ mod tests {
             assert!(v["profile"].as_str().unwrap().contains(name) && v["pix_fmt"].as_str().unwrap().starts_with(&pixels[..7]), "{n} {} {}", v["profile"], v["pix_fmt"]);
         }
         for f in [H264, WebM, ProRes, Gif] {
-            let j = probe(&run(Job { fps: Some(23.976), ..job(&clip, f, Goal::High) }));
+            let j = probe(&run(Job { fps: Some(23.976), ..job(&clip, f, usual(f)) }));
             let frames: f64 = stream(&j, "video")["nb_read_frames"].as_str().unwrap().parse().unwrap();
             assert!((frames - 48.).abs() <= 1. && (secs(&j["format"]) - 2.).abs() < 0.07, "{f:?} {frames} {}", j["format"]);
             if matches!(f, H264 | ProRes) {
@@ -2298,7 +2281,7 @@ mod tests {
             }
         }
         // One channel at more than Opus gives one; and the whole keeps to its rate.
-        for (f, goal, rate) in [(WebM, Goal::High, 512), (H264, Goal::High, 96), (H264, Goal::Rate(800), 64)] {
+        for (f, goal, rate) in [(WebM, usual(WebM), 512), (H264, usual(H264), 96), (H264, Goal::Rate(800), 64)] {
             let made = run(Job { audio_rate: Some(rate), ..job(&clip, f, goal) });
             assert!((secs(&probe(&made)["format"]) - 2.).abs() < 0.07);
         }
@@ -2387,7 +2370,7 @@ mod tests {
         let clip = &clip;
         std::thread::scope(|s| {
             for f in [H264, H265, WebM, ProRes] {
-                for (sound, goal) in [(&longer, Goal::High), (&shorter, Goal::High), (&longer, Goal::Rate(300))] {
+                for (sound, goal) in [(&longer, usual(f)), (&shorter, usual(f)), (&longer, Goal::Rate(300))] {
                     s.spawn(move || {
                         for (trim, want) in [(None, 3.), (Some((1., 2.5)), 1.5)] {
                             let made = run(Job { trim, sound: Sound::From(sound.clone()), ..job(clip, f, goal) });
@@ -2396,7 +2379,7 @@ mod tests {
                         }
                     });
                 }
-                s.spawn(move || assert!(probed(&run(Job { sound: Sound::Remove, ..job(clip, f, Goal::High) })).unwrap().audio.is_none()));
+                s.spawn(move || assert!(probed(&run(Job { sound: Sound::Remove, ..job(clip, f, usual(f)) })).unwrap().audio.is_none()));
             }
         });
     }
@@ -2412,18 +2395,18 @@ mod tests {
         std::thread::scope(|s| {
             for f in [H264, H265, WebM, ProRes, Gif] {
                 s.spawn(move || {
-                    assert_eq!(wh(&run(job(odd, f, Goal::Medium))), if f == Gif { (101, 75) } else { (100, 74) });
-                    let made = run(Job { crop: Some([0.33, 0.33, 0.333, 0.333]), ..job(odd, f, Goal::Medium) });
+                    assert_eq!(wh(&run(job(odd, f, rough(f)))), if f == Gif { (101, 75) } else { (100, 74) });
+                    let made = run(Job { crop: Some([0.33, 0.33, 0.333, 0.333]), ..job(odd, f, rough(f)) });
                     assert_eq!(wh(&made), if f == Gif { (34, 25) } else { (34, 24) });
-                    assert_eq!(wh(&run(Job { size: Size::Short(45), ..job(wide, f, Goal::Medium) })), if f == Gif { (107, 45) } else { (106, 46) });
+                    assert_eq!(wh(&run(Job { size: Size::Short(45), ..job(wide, f, rough(f)) })), if f == Gif { (107, 45) } else { (106, 46) });
                 });
             }
             s.spawn(move || {
-                let j = probe(&run(job(wide, H264, Goal::Medium)));
+                let j = probe(&run(job(wide, H264, rough(H264))));
                 assert_eq!((&stream(&j, "video")["width"], &stream(&j, "video")["sample_aspect_ratio"]), (&json!(160), &json!("4:3")));
             });
         });
-        assert_eq!(try_run(&job(odd, Mp3, Goal::High)), Err("There's no audio in it".into()));
+        assert_eq!(try_run(&job(odd, Mp3, usual(Mp3))), Err("There's no audio in it".into()));
         assert!(d.leftovers().is_empty());
     }
 
@@ -2463,7 +2446,7 @@ mod tests {
             for clip in &clips {
                 s.spawn(move || {
                     for f in [H264, H265, WebM, ProRes] {
-                        let made = run(Job { trim: Some((0.7, 2.2)), ..job(clip, f, Goal::High) });
+                        let made = run(Job { trim: Some((0.7, 2.2)), ..job(clip, f, usual(f)) });
                         let (picture, sound, j) = (turns(&made), onset(&made), probe(&made));
                         println!("{f:?} of {:?}: white at {picture:.3}, sound at {sound:.3}, {} s", clip.extension().unwrap(), j["format"]["duration"]);
                         // The .ts begins with its sound, and the picture 21 ms on.
@@ -2474,7 +2457,7 @@ mod tests {
                             continue;
                         }
                         // Whole, the sound is as long as it was.
-                        let made = run(job(clip, f, Goal::Small));
+                        let made = run(job(clip, f, rough(f)));
                         assert!((turns(&made) - 1.5 - late).abs() < 0.034 && (onset(&made) - 1.5 - late).abs() < 0.02 && (secs(&probe(&made)["format"]) - 3.).abs() < 0.06, "{f:?} {clip:?} {} {}", turns(&made), onset(&made));
                     }
                 });
@@ -2482,7 +2465,7 @@ mod tests {
             for source in clips.iter().chain(&sounds) {
                 s.spawn(move || {
                     for f in [Mp3, M4a, Wav] {
-                        let made = run(Job { trim: Some((0.7, 2.2)), ..job(source, f, Goal::High) });
+                        let made = run(Job { trim: Some((0.7, 2.2)), ..job(source, f, usual(f)) });
                         let sound = onset(&made);
                         assert!((sound - 0.8).abs() < 0.03, "{f:?} {source:?} {sound}");
                         assert!((secs(&probe(&made)["format"]) - 1.5).abs() < 0.06, "{f:?} {source:?}");
@@ -2491,12 +2474,12 @@ mod tests {
             }
         });
         // From a .ts, cut after decoding: in two passes, and as a GIF.
-        for (f, goal) in [(H264, Goal::Rate(300)), (H265, Goal::Bytes(40_000)), (Gif, Goal::High)] {
+        for (f, goal) in [(H264, Goal::Rate(300)), (H265, Goal::Bytes(40_000)), (Gif, usual(Gif))] {
             let made = run(Job { trim: Some((0.7, 2.2)), ..job(&clips[1], f, goal) });
             let (picture, long) = (turns(&made), secs(&probe(&made)["format"]));
             assert!((picture - 0.82).abs() < 0.07 && (long - 1.5).abs() < 0.08, "{f:?} {picture} {long}");
         }
-        assert_eq!(try_run(&Job { trim: Some((8., 9.)), ..job(&clips[0], H264, Goal::High) }), Err(NOTHING.into()));
+        assert_eq!(try_run(&Job { trim: Some((8., 9.)), ..job(&clips[0], H264, usual(H264)) }), Err(NOTHING.into()));
         assert!(d.leftovers().is_empty());
     }
 
@@ -2512,7 +2495,7 @@ mod tests {
         };
         let was = times(&src);
         assert_eq!(was.len(), 12);
-        for (f, goal) in [(H264, Goal::High), (H264, Goal::Rate(400)), (H265, Goal::High), (H265, Goal::Rate(400)), (WebM, Goal::High), (ProRes, Goal::High)] {
+        for (f, goal) in [(H264, usual(H264)), (H264, Goal::Rate(400)), (H265, usual(H265)), (H265, Goal::Rate(400)), (WebM, usual(WebM)), (ProRes, usual(ProRes))] {
             let made = run(job(&src, f, goal));
             let is = times(&made);
             assert!(is.len() == 12 && was.iter().zip(&is).all(|(a, b)| (a - b).abs() < 0.003), "{f:?} {was:?} {is:?}");
@@ -2532,22 +2515,22 @@ mod tests {
         let art = d.make("art.jpg", &format!("-f lavfi -i {QUARTERS} -frames:v 1"));
         let song = d.make("song.mp3", &format!("-f lavfi -i sine=d=2 -i {} -map 0 -map 1 -c:v copy -disposition:v attached_pic -metadata artist=Someone", art.display()));
         assert!(probed(&song).unwrap().video.is_none());
-        assert_eq!(try_run(&job(&song, H264, Goal::High)), Err("There's no picture in it".into()));
-        for (f, goal) in [(M4a, Goal::High), (Mp3, Goal::Medium), (Wav, Goal::High), (M4a, Goal::Bytes(20_000)), (Mp3, Goal::Rate(96))] {
+        assert_eq!(try_run(&job(&song, H264, usual(H264))), Err("There's no picture in it".into()));
+        for (f, goal) in [(M4a, usual(M4a)), (Mp3, rough(Mp3)), (Wav, usual(Wav)), (M4a, Goal::Bytes(20_000)), (Mp3, Goal::Rate(96))] {
             let j = probe(&run(job(&song, f, goal)));
             assert_eq!(stream(&j, "video")["disposition"]["attached_pic"] == 1, f != Wav && !matches!(goal, Goal::Bytes(_)), "{f:?} {goal:?}");
             assert!(j["format"]["tags"].to_string().contains("Someone"));
             assert!((secs(stream(&j, "audio")) - 2.).abs() < 0.08);
         }
         let deep = d.make("deep.flac", "-f lavfi -i sine=d=1:r=96000 -c:a flac -sample_fmt s32 -ac 6");
-        let j = probe(&run(job(&deep, Wav, Goal::High)));
+        let j = probe(&run(job(&deep, Wav, usual(Wav))));
         assert_eq!(stream(&j, "audio")["codec_name"], "pcm_s24le");
         for f in [Mp3, M4a] {
-            run(job(&deep, f, Goal::High));
+            run(job(&deep, f, usual(f)));
         }
         let around = d.make("around.mkv", "-f lavfi -i testsrc2=s=64x64:d=1 -f lavfi -i sine=d=1:r=48000,aformat=channel_layouts=5.1(side) -c:v libx264 -c:a ac3");
         for f in [WebM, H264, Mp3] {
-            run(job(&around, f, Goal::High));
+            run(job(&around, f, usual(f)));
             run(job(&around, f, Goal::Bytes(30_000)));
         }
     }
@@ -2561,7 +2544,7 @@ mod tests {
         let v = probed(&hdr).unwrap().video.unwrap();
         assert!(v.hdr && v.deep);
         for f in [H265, H264, WebM, Gif, Jpg, ProRes] {
-            let made = run(Job { size: Size::Short(101), ..job(&hdr, f, Goal::High) });
+            let made = run(Job { size: Size::Short(101), ..job(&hdr, f, usual(f)) });
             let j = probe(&made);
             let v = stream(&j, "video");
             println!("{f:?} {} {} {}", v["pix_fmt"], v["color_transfer"], v["side_data_list"]);
@@ -2577,8 +2560,8 @@ mod tests {
         }
         // 10 bits without HDR stay so.
         let deep = d.make("deep.mkv", "-f lavfi -i testsrc2=s=160x120:d=0.5 -c:v libx264 -pix_fmt yuv420p10le");
-        assert_eq!(stream(&probe(&run(job(&deep, H265, Goal::Medium))), "video")["pix_fmt"], "yuv420p10le");
-        assert_eq!(stream(&probe(&run(job(&deep, H264, Goal::Medium))), "video")["pix_fmt"], "yuv420p");
+        assert_eq!(stream(&probe(&run(job(&deep, H265, rough(H265)))), "video")["pix_fmt"], "yuv420p10le");
+        assert_eq!(stream(&probe(&run(job(&deep, H264, rough(H264)))), "video")["pix_fmt"], "yuv420p");
     }
 
     fn decode_info(file: &Path) -> Vec<u8> {
@@ -2593,10 +2576,10 @@ mod tests {
         let look = "color=red:s=160x120:d=1:r=10,format=rgba,colorchannelmixer=aa=0,drawbox=x=80:y=0:w=80:h=120:c=blue@1:t=fill:replace=1";
         let mov = d.make("a.mov", &format!("-f lavfi -i {look} -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le"));
         let png = d.make("a.png", &format!("-f lavfi -i {look} -frames:v 1"));
-        let webm = run(job(&mov, WebM, Goal::High));
+        let webm = run(job(&mov, WebM, usual(WebM)));
         assert!(probed(&webm).unwrap().video.unwrap().alpha);
         for source in [&mov, &webm] {
-            for (f, goal) in [(WebM, Goal::High), (WebM, Goal::Bytes(20_000)), (ProRes, Goal::High), (Gif, Goal::High), (H264, Goal::High), (H265, Goal::Small)] {
+            for (f, goal) in [(WebM, usual(WebM)), (WebM, Goal::Bytes(20_000)), (ProRes, usual(ProRes)), (Gif, usual(Gif)), (H264, usual(H264)), (H265, rough(H265))] {
                 let made = run(job(source, f, goal));
                 let (left, right) = (pixel(&made, 0.25, 0.5), pixel(&made, 0.75, 0.5));
                 assert!(near(right, BLUE) && right[3] > 240, "{f:?} {right:?}");
@@ -2607,7 +2590,7 @@ mod tests {
             }
         }
         for f in [Jpg, Png, WebP] {
-            let made = run(job(&png, f, Goal::High));
+            let made = run(job(&png, f, usual(f)));
             let (left, right) = (pixel(&made, 0.25, 0.5), pixel(&made, 0.75, 0.5));
             assert!(near(right, BLUE), "{f:?} {right:?}");
             assert!(if f == Jpg { near(left, WHITE) } else { left[3] < 15 }, "{f:?} {left:?}");
@@ -2626,7 +2609,7 @@ mod tests {
             fs::write(&photo, [&bytes[..2], &exif_part(way), &bytes[2..]].concat()).unwrap();
             let size = if way < 5 { (320, 200) } else { (200, 320) };
             assert_eq!(probed(&photo).unwrap().video.map(|v| (v.width as u64, v.height as u64)), Some(size));
-            for (f, goal) in [(Jpg, Goal::High), (Jpg, Goal::Bytes(6000)), (Png, Goal::High), (WebP, Goal::Medium)] {
+            for (f, goal) in [(Jpg, usual(Jpg)), (Jpg, Goal::Bytes(6000)), (Png, usual(Png)), (WebP, rough(WebP))] {
                 let made = run(job(&photo, f, goal));
                 assert_eq!(wh(&made), size);
                 corners(&made, want);
@@ -2638,14 +2621,14 @@ mod tests {
                 }
             }
             // The upper left, from an odd pixel, bigger.
-            let made = run(Job { crop: Some([0.01, 0.01, 0.4, 0.4]), size: Size::Exact(333, 0), ..job(&photo, Jpg, Goal::High) });
+            let made = run(Job { crop: Some([0.01, 0.01, 0.4, 0.4]), size: Size::Exact(333, 0), ..job(&photo, Jpg, usual(Jpg)) });
             assert_eq!(wh(&made).0, 333);
             corners(&made, [want[0]; 4]);
         }
-        let made = run(Job { crop: Some([0.5, 0., 0.5, 0.25]), ..job(&flat, Png, Goal::High) });
+        let made = run(Job { crop: Some([0.5, 0., 0.5, 0.25]), ..job(&flat, Png, usual(Png)) });
         assert_eq!(wh(&made), (160, 50));
         corners(&made, [GREEN; 4]);
-        assert_eq!([(80, 0), (0, 33), (0, 0)].map(|(w, h)| wh(&run(Job { size: Size::Exact(w, h), ..job(&flat, WebP, Goal::High) }))), [(80, 50), (53, 33), (320, 200)]);
+        assert_eq!([(80, 0), (0, 33), (0, 0)].map(|(w, h)| wh(&run(Job { size: Size::Exact(w, h), ..job(&flat, WebP, usual(WebP)) }))), [(80, 50), (53, 33), (320, 200)]);
     }
 
     #[test]
@@ -2654,13 +2637,13 @@ mod tests {
         let d = Dir::new("gif");
         let gif = d.make("a.gif", "-f lavfi -i testsrc2=s=120x90:d=1:r=10");
         let count = |f: &Path| fs::read(f).unwrap().windows(4).filter(|w| w == b"ANMF").count();
-        assert_eq!(count(&run(job(&gif, WebP, Goal::Medium))), 10);
+        assert_eq!(count(&run(job(&gif, WebP, rough(WebP)))), 10);
         assert_eq!(count(&fits(&gif, WebP, 25_000, 0.8)), 10);
-        assert_eq!(wh(&run(job(&gif, Jpg, Goal::Medium))), (120, 90));
-        assert_eq!(probe(&run(job(&gif, Gif, Goal::Medium)))["streams"][0]["nb_read_frames"], "10");
-        run(job(&gif, H264, Goal::Medium));
+        assert_eq!(wh(&run(job(&gif, Jpg, rough(Jpg)))), (120, 90));
+        assert_eq!(probe(&run(job(&gif, Gif, rough(Gif))))["streams"][0]["nb_read_frames"], "10");
+        run(job(&gif, H264, rough(H264)));
         let big = d.make("big.mkv", "-f lavfi -i testsrc2=s=1280x720:d=0.5:r=60 -c:v libx264 -preset ultrafast");
-        assert_eq!(wh(&run(job(&big, Gif, Goal::High))), (640, 360));
+        assert_eq!(wh(&run(job(&big, Gif, usual(Gif)))), (640, 360));
     }
 
     #[test]
@@ -2676,9 +2659,9 @@ mod tests {
             fs::copy(&png, &p).unwrap();
             fs::copy(&clip, &c).unwrap();
             for f in [Jpg, WebP] {
-                assert_eq!(run(job(&p, f, Goal::Medium)), odd.0.join(format!("{stem}.{}", f.ext())));
+                assert_eq!(run(job(&p, f, rough(f))), odd.0.join(format!("{stem}.{}", f.ext())));
             }
-            for (f, goal) in [(WebM, Goal::Rate(100)), (H265, Goal::Bytes(20_000)), (Gif, Goal::High), (Mp3, Goal::High)] {
+            for (f, goal) in [(WebM, Goal::Rate(100)), (H265, Goal::Bytes(20_000)), (Gif, usual(Gif)), (Mp3, usual(Mp3))] {
                 run(job(&c, f, goal));
             }
             assert_eq!(fs::read(&c).unwrap(), fs::read(&clip).unwrap());
@@ -2688,24 +2671,24 @@ mod tests {
         // The source itself, then one that's there.
         let before = fs::read(&clip).unwrap();
         fs::write(d.0.join("c 3.mp4"), "mine").unwrap();
-        assert_eq!(run(job(&clip, H264, Goal::Small)), d.0.join("c 2.mp4"));
-        assert_eq!(run(job(&clip, H264, Goal::Small)), d.0.join("c 4.mp4"));
+        assert_eq!(run(job(&clip, H264, rough(H264))), d.0.join("c 2.mp4"));
+        assert_eq!(run(job(&clip, H264, rough(H264))), d.0.join("c 4.mp4"));
         assert_eq!(fs::read(&clip).unwrap(), before);
         assert_eq!(fs::read(d.0.join("c 3.mp4")).unwrap(), b"mine");
         // Many at once each get their own.
         std::thread::scope(|s| {
             for _ in 0..8 {
-                s.spawn(|| run(job(&clip, Wav, Goal::High)));
+                s.spawn(|| run(job(&clip, Wav, usual(Wav))));
             }
         });
         assert_eq!(d.names().iter().filter(|n| n.ends_with(".wav")).count(), 8);
 
         let info = probed(&clip).unwrap();
-        let gone = convert(&tool("ffmpeg.exe"), &info, &job(&d.0.join("gone.mp4"), Mp3, Goal::High), None, &|| false, &|_| {}, &mut |_| {});
+        let gone = convert(&tool("ffmpeg.exe"), &info, &job(&d.0.join("gone.mp4"), Mp3, usual(Mp3)), None, &|| false, &|_| {}, &mut |_| {});
         assert_eq!(gone, Err("The file isn't there any more".into()));
         let junk = d.0.join("junk.mp4");
         fs::write(&junk, vec![7; 5000]).unwrap();
-        let bad = convert(&tool("ffmpeg.exe"), &info, &job(&junk, H264, Goal::High), None, &|| false, &|_| {}, &mut |_| {});
+        let bad = convert(&tool("ffmpeg.exe"), &info, &job(&junk, H264, usual(H264)), None, &|| false, &|_| {}, &mut |_| {});
         println!("{bad:?}");
         assert!(bad.unwrap_err().contains("damaged"));
         assert!(d.leftovers().is_empty(), "{:?}", d.names());

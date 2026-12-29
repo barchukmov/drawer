@@ -50,7 +50,7 @@ Start with Windows** turns starting at sign-in on or off.
 | `Alt+Space` | Search bar: apps, files, folders and Drawer's actions |
 | `Ctrl+Alt+V` | Search bar, on [History](#history): what you copied and dictated |
 
-Search, History (what you copied and what you dictated) and converting are the three modes of one window, with a
+Search and the History (what you copied and what you dictated) are the two modes of one window, with a
 preview of the selected item beside the list; in search that's for texts, images, PDFs, Photoshop,
 Illustrator and Blender files, Word, PowerPoint and Excel (what they say), and videos and sounds,
 which play when you click them.
@@ -92,8 +92,7 @@ Enter off.
 
 Files come from Everything, so it has to be running. While it isn't, the search says so beside the results of
 the other sources and offers **Start Everything**, which starts it and searches again (Enter does that
-too, if there's no result to open). It's the same in the picker in Settings and in
-[Convert files](#convert-files).
+too, if there's no result to open). It's the same in the picker in Settings.
 
 **Settings → Search** has separate controls for search history. **Clear recent searches**
 erases Up-arrow recall from `drawer-searches.txt`, which keeps the last 100 unless you change that (0 keeps none). **Show ranking…** lists what you
@@ -116,20 +115,25 @@ are only pointed to, where they are.
 
 ## Convert files
 
-Search for *Convert files*, or pick **Convert** in a file's menu. Tick one or more files (Ctrl+Space, or
-Shift+click for a range), choose, and press Enter:
+Search for *Convert files*, or pick **Convert** in a file's menu. It's a window of its own, which stays open
+until you close it. Drop files or folders anywhere on it, or use **Add files**; drag the rows to reorder them,
+Delete takes one out. Then choose what to convert to and press **Start** (Ctrl+Enter). Only the files it's for are
+converted; the others stay in the list.
 
-- **Videos, images and audio** become MP4 (H.264 or H.265), WebM, ProRes, GIF, MP3, M4A, WAV, JPG, PNG or
-  WebP, at a quality, a file size or a bitrate, and at a resolution or exact pixels. Give only a width or
-  a height to keep the proportions. Crop on the picture and trim on the line below it; those are each
-  file's own, the rest is for all the ticked ones. A video can become audio.
-- **PDFs**: tick several to combine them in the order you ticked them; with one, separate its pages, all of
-  them or as `1-3, 5`.
+- **Presets** for videos, also on the keys 1 to 4: H.264 of at most 170 MB for WhatsApp, the audio as MP3 at
+  320 kbit/s, H.264 at 12,000 and at 5,000 kbit/s. Each only fills in the settings below it.
+- **Video**: H.264, H.265, VP9 by CRF, bitrate or file size; ProRes by profile; GIF. **Audio**: MP3, AAC by bitrate or
+  file size; WAV. **Image**: JPG, WebP by quality or file size; PNG. With the resolution in pixels, the frame rate and
+  the audio bitrate. Crop on the picture and trim on the line below it; those are each file's own.
+- **No re-encode**: trim, or replace the audio of a video, with the streams copied.
+- **PDF**: combine them in the order of the list, or split one, every page or as `1-3, 5`.
 
-The new file goes next to the original, which is never changed. It needs
-[FFmpeg](https://ffmpeg.org/) (PDFs don't). The message in the corner shows how far it is, and cancels it.
-If something else has taken its place, right-click the tray icon to cancel it, or ask for the same again to
-bring it back.
+You can go on while it converts: add files, change the settings and press Start again. That batch waits for the one
+before it, and each file keeps the settings it was started with. **Cancel** stops them all.
+
+The new files go next to the originals, which are never changed, or to the folder under **Save to**. It needs
+[FFmpeg](https://ffmpeg.org/) (PDFs don't). The work goes on if you close the window; the message in the corner shows
+how far it is, and cancels it.
 
 ## OCR (Google Cloud Vision)
 

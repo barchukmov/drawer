@@ -457,11 +457,10 @@ pub enum Mode {
     History,
     /// The History, on the dictations.
     Dictations,
-    Convert,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Search, Mode::History, Mode::Dictations, Mode::Convert];
+    pub const ALL: [Mode; 3] = [Mode::Search, Mode::History, Mode::Dictations];
 }
 
 #[cfg(test)]

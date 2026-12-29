@@ -3,8 +3,8 @@
 //! does what, however busy the computer is.
 
 use super::engine::{Answers, Progress, Runner, Search};
-use super::item::{Item, Kinds, Query};
-use super::source::{Activation, Answer, Preview, Source, Unanswered, Weight, ADMIN, COPY_URL, OPEN, REVEAL};
+use super::item::{Item, Query};
+use super::source::{Activation, Answer, Source, Unanswered, Weight, ADMIN, COPY_URL, OPEN, REVEAL};
 use crate::core::commands::{Command, Does, Meta};
 use crate::core::refs::Place;
 use crate::core::registry::Registry;
@@ -132,8 +132,6 @@ pub struct Fake {
     first: Option<(u64, Option<Vec<Item>>)>,
     takes: u64,
     answer: Answer,
-    /// What it finds are files, by their titles.
-    browses: bool,
     /// What can be brought back by its id: only these, in place of all it finds.
     there: Option<Vec<String>>,
     /// Each time that was asked of it.
@@ -142,7 +140,7 @@ pub struct Fake {
 
 impl Fake {
     pub fn new(name: &str) -> Fake {
-        Fake { name: name.into(), weight: Weight::Ordinary, clock: Clock::default(), provisional: None, first: None, takes: 0, answer: Ok(Vec::new()), browses: false, there: None, looked_up: Arc::default() }
+        Fake { name: name.into(), weight: Weight::Ordinary, clock: Clock::default(), provisional: None, first: None, takes: 0, answer: Ok(Vec::new()), there: None, looked_up: Arc::default() }
     }
 
     pub fn on(self, clock: &Clock) -> Fake {
@@ -177,11 +175,6 @@ impl Fake {
     /// Makes it a slow one.
     pub fn first(self, ms: u64, titles: Option<&[&str]>) -> Fake {
         Fake { first: Some((ms, titles.map(|t| items(&self.name, t)))), ..self }
-    }
-
-    /// They're files, and it lists them. One without an extension is a folder.
-    pub fn browses(self) -> Fake {
-        Fake { browses: true, ..self }
     }
 
     /// Only these are still there.
@@ -226,17 +219,6 @@ impl Source for Fake {
         let (takes, found) = self.first.as_ref()?;
         self.clock.work(format!("{} first", self.name), *takes);
         found.as_ref().map(|all| Fake::best(all, query))
-    }
-
-    fn browse(&self, query: &Query, _: &Kinds, _: &AtomicBool) -> Option<Answer> {
-        self.browses.then(|| {
-            self.clock.work(format!("{} browse", self.name), self.takes);
-            self.answer.clone().map(|all| Fake::best(&all, query))
-        })
-    }
-
-    fn preview(&self, item: &Item) -> Option<Preview> {
-        self.browses.then(|| Preview { path: item.title.clone().into(), is_dir: !item.title.contains('.'), modified: None, size: None })
     }
 
     fn quick(&self) -> bool {

@@ -12,7 +12,7 @@ use crate::base::notices::Problem;
 use crate::core::commands::{Act, After, Meta, Offer};
 use crate::core::refs::Place;
 use crate::core::registry;
-use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, STILL_PAUSED};
+use crate::base::messages::{mark_recording, to_tray, Recorder, ToTray, ToWindow, STILL_PAUSED};
 use crate::bindings::{self, Binding, Recorded, Where};
 use crate::settings::{describe, Hotkey};
 use super::edits::{self, Bound, NotBound, Ready};
@@ -508,7 +508,8 @@ impl Bar {
         self.select(&row, cx);
         if id == offers::CONVERT {
             if let Some(file) = target.file {
-                super::shell::convert_files(vec![file.path], window, cx);
+                // It opens in front, and so this window hides.
+                super::control::pass_on(ToWindow::Convert(vec![file.path]));
             }
             return;
         }

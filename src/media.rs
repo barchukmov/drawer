@@ -35,6 +35,19 @@ pub struct Info {
     pub cover: Option<u32>,
     /// A picture in tiles (HEIC), of which the video is only the first.
     pub tiles: bool,
+    pub rates: Rates,
+}
+
+/// As far as the file says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rates {
+    /// Bits a second: of the whole file, the picture and the sound.
+    pub total: Option<u64>,
+    pub video: Option<u64>,
+    pub audio: Option<u64>,
+    /// The sound's samples a second, and its channels.
+    pub samples: Option<u32>,
+    pub channels: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,7 +122,7 @@ pub fn probe(file: &Path, canceled: &dyn Fn() -> bool) -> Result<Info, Problem> 
 
 /// `spawned` gets ffprobe as it starts.
 pub(crate) fn probe_with(ffprobe: &Path, file: &Path, time: Duration, canceled: &dyn Fn() -> bool, spawned: &dyn Fn(&Child)) -> Result<Info, String> {
-    let what = "format=duration,nb_stream_groups:stream=index,codec_type,codec_name,width,height,avg_frame_rate,pix_fmt,color_transfer,bits_per_raw_sample:stream_disposition=attached_pic:stream_tags=alpha_mode:stream_side_data=rotation:frame=media_type:frame_side_data=rotation";
+    let what = "format=duration,bit_rate,nb_stream_groups:stream=index,codec_type,codec_name,bit_rate,sample_rate,channels,width,height,avg_frame_rate,pix_fmt,color_transfer,bits_per_raw_sample:stream_disposition=attached_pic:stream_tags=alpha_mode:stream_side_data=rotation:frame=media_type:frame_side_data=rotation";
     let mut run = Command::new(ffprobe);
     run.args(["-v", "error"])
         .args(plain_name(file))
@@ -195,7 +208,15 @@ fn parse(json: &[u8]) -> Option<Info> {
     let cover = streams.iter().find(|s| s["disposition"]["attached_pic"] == 1 && matches!(s["codec_name"].as_str(), Some("mjpeg" | "png"))).and_then(|s| s["index"].as_u64()).map(|i| i as u32);
     let tiles = j["format"]["nb_stream_groups"].as_u64().unwrap_or(0) > 0 && streams.iter().filter(|s| s["codec_type"] == "video").count() > 1;
     let length = j["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.);
-    (video.is_some() || audio.is_some()).then_some(Info { length, video, audio, deep_audio, cover, tiles })
+    let rate = |s: &serde_json::Value| s["bit_rate"].as_str().and_then(|r| r.parse().ok()).filter(|r| *r > 0);
+    let rates = Rates {
+        total: rate(&j["format"]),
+        video: of("video").and_then(rate),
+        audio: sound.and_then(rate),
+        samples: sound.and_then(|s| s["sample_rate"].as_str()?.parse().ok()),
+        channels: sound.and_then(|s| s["channels"].as_u64()).map(|n| n as u32),
+    };
+    (video.is_some() || audio.is_some()).then_some(Info { length, video, audio, deep_audio, cover, tiles, rates })
 }
 
 #[cfg(test)]
@@ -274,8 +295,9 @@ mod tests {
     fn reads_what_ffprobe_says() {
         let j = br#"{"streams":[{"codec_name":"mjpeg","codec_type":"video","width":9,"height":9,"avg_frame_rate":"0/0","disposition":{"attached_pic":1}},
             {"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"60000/1001","disposition":{"attached_pic":0},"side_data_list":[{"rotation":-90}]},
-            {"codec_name":"pcm_s16le","codec_type":"audio","avg_frame_rate":"0/0","disposition":{"attached_pic":0}}],"format":{"duration":"65.500000"}}"#;
+            {"codec_name":"pcm_s16le","codec_type":"audio","bit_rate":"1536000","sample_rate":"48000","channels":2,"avg_frame_rate":"0/0","disposition":{"attached_pic":0}}],"format":{"duration":"65.500000","bit_rate":"9000000"}}"#;
         assert_eq!(parse(j).unwrap().line(), "1:05 · 1080 × 1920 · 59.94 fps · H.264 · PCM");
+        assert_eq!(parse(j).unwrap().rates, Rates { total: Some(9_000_000), video: None, audio: Some(1_536_000), samples: Some(48_000), channels: Some(2) });
         assert_eq!(parse(b"{}"), None);
         assert_eq!(clock(3723.9), "1:02:03");
     }

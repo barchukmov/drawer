@@ -1,6 +1,5 @@
-//! The search window: one window with three panes. Search finds apps, files and
-//! actions; History is what was copied and what was dictated; Convert makes
-//! other files of files. They're drawn with the same parts (`chrome`); the shell
+//! The search window: one window with two panes. Search finds apps, files and
+//! actions; History is what was copied and what was dictated. They're drawn with the same parts (`chrome`); the shell
 //! holds them, shows one, gives it the keys and tells it when the window opens
 //! and closes ([`Pane`]).
 //!
@@ -13,7 +12,6 @@
 use super::bar::{self, Bar};
 use super::chrome::{HEIGHT, WIDTH};
 use super::control::{self, Mode};
-use super::convert::{self, Convert};
 use crate::base::messages::{to_tray, List, SendResult, ToTray, ToWindow};
 use crate::ui::history::pane::History;
 use crate::ui::history::{Filter, Source};
@@ -86,24 +84,6 @@ impl Pane for Bar {
     }
 }
 
-impl Pane for Convert {
-    fn opened(&mut self, _: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        Convert::opened(self, window, cx);
-    }
-
-    fn closed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        Convert::closed(self, cx);
-    }
-
-    fn on_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        Convert::on_key(self, ks, window, cx);
-    }
-
-    fn size(&self) -> (f32, f32) {
-        (WIDTH, convert::HEIGHT)
-    }
-}
-
 /// A [`Pane`], whichever it is.
 trait AnyPane {
     fn opened(&self, mode: Mode, window: &mut Window, cx: &mut App);
@@ -140,7 +120,7 @@ impl<P: Pane> AnyPane for Entity<P> {
 fn is_shown(on: Mode, filter: Filter, mode: Mode) -> bool {
     match on {
         Mode::History | Mode::Dictations => filter.shows(mode),
-        Mode::Search | Mode::Convert => on == mode,
+        Mode::Search => on == mode,
     }
 }
 
@@ -149,7 +129,6 @@ pub struct Shell {
     mode: Mode,
     search: Entity<Bar>,
     history: Entity<History>,
-    convert: Entity<Convert>,
     /// The change of size under way.
     fitting: Option<((f32, f32), Task<()>)>,
     _subs: Vec<Subscription>,
@@ -173,28 +152,11 @@ pub fn leave(cx: &mut App) {
     let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.left(window, cx)));
 }
 
-/// The Convert command, on files: shows Convert with these ticked, in this order.
-/// Deferred as [`switch_to`], whatever shows now.
-pub fn convert_files(files: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut App) {
-    let Some(shell) = cx.try_global::<Current>().and_then(|c| c.0.upgrade()) else { return };
-    window.defer(cx, move |window, cx| {
-        shell.update(cx, |s, cx| {
-            s.convert.update(cx, |c, _| c.give(files));
-            if s.mode == Mode::Convert && window.is_window_active() {
-                s.opened(window, cx); // it shows, so there's nothing to switch
-            } else {
-                s.switch(Mode::Convert, window, cx);
-            }
-        });
-    });
-}
-
 impl Shell {
     fn new(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.set_global(Current(cx.weak_entity(), window.window_handle()));
         let search = cx.new(|cx| Bar::new(window, cx));
         let history = cx.new(|cx| History::new(window, cx));
-        let convert = cx.new(|cx| Convert::new(window, cx));
         let id = window.window_handle().window_id();
         let shell = cx.weak_entity();
         let subs = vec![
@@ -227,7 +189,7 @@ impl Shell {
         // Apply a launcher's initial hidden state to the popup now, before
         // Windows can apply it to the first Settings window instead.
         super::hide();
-        Shell { mode, search, history, convert, fitting: None, _subs: subs }
+        Shell { mode, search, history, fitting: None, _subs: subs }
     }
 
     /// The one that shows.
@@ -235,7 +197,6 @@ impl Shell {
         match self.mode {
             Mode::Search => Box::new(self.search.clone()),
             Mode::History | Mode::Dictations => Box::new(self.history.clone()),
-            Mode::Convert => Box::new(self.convert.clone()),
         }
     }
 
@@ -345,8 +306,8 @@ async fn say_ready<P: std::future::Future<Output = ()>>(mut tell: impl FnMut() -
 
 /// `drawer.exe --spotlight [--show | --show-history | --show-dictations | --show-convert]`:
 /// runs the search window, hidden unless a flag says which mode to show, until the tray
-/// closes it.
-pub fn run(show: Option<Mode>) {
+/// closes it. `convert`: with the convert window open.
+pub fn run(show: Option<Mode>, convert: bool) {
     if !super::find().is_null() {
         return; // already running
     }
@@ -362,6 +323,7 @@ pub fn run(show: Option<Mode>) {
                 super::edits::quit(cx);
             } else {
                 crate::settings_ui::closed(id, cx);
+                crate::convert_ui::closed(id, cx);
             }
         }).detach();
         let mut asked = control::listen();
@@ -369,7 +331,6 @@ pub fn run(show: Option<Mode>) {
         let (w, h) = match mode {
             Mode::Search => (bar::WIDTH, bar::height(0, false)),
             Mode::History | Mode::Dictations => (WIDTH, HEIGHT),
-            Mode::Convert => (WIDTH, convert::HEIGHT),
         };
         let start = size(px(w), px(h));
         let options = WindowOptions {
@@ -424,12 +385,16 @@ pub fn run(show: Option<Mode>) {
             cx.background_executor().spawn(async move {
                 say_ready(|| to_tray(&ToTray::WindowReady), || timer.timer(Duration::from_secs(1))).await;
             }).await;
+            if convert {
+                cx.update(|cx| crate::convert_ui::open(Vec::new(), cx)).await;
+            }
             // The tray's shortcuts. The window shows after the mode switched,
             // outside the update: GPUI draws it as it shows.
             while let Some(request) = asked.next().await {
                 let Some((shell, handle)) = cx.update(|cx| cx.try_global::<Current>().and_then(|c| Some((c.0.upgrade()?, c.1)))) else { continue };
                 match request {
-                    ToWindow::Convert(_) | ToWindow::Converting(_) => {}
+                    ToWindow::Convert(files) => cx.update(|cx| crate::convert_ui::open(files, cx)).await,
+                    ToWindow::Converting(news) => cx.update(|cx| crate::convert_ui::heard(&news, cx)),
                     ToWindow::Settings(page) => cx.update(|cx| crate::settings_ui::open(page, cx)).await,
                     ToWindow::Changed(list) => {
                         let _ = handle.update(cx, |_, window, cx| shell.update(cx, |s, cx| s.changed(list, window, cx)));
@@ -459,7 +424,6 @@ mod tests {
         use Mode::*;
         for (on, filter, hides) in [
             (Search, Filter::All, vec![Search]),
-            (Convert, Filter::Dictations, vec![Convert]),
             // As they open.
             (History, Filter::All, vec![History]),
             (Dictations, Filter::Dictations, vec![Dictations]),

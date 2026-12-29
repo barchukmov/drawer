@@ -61,8 +61,8 @@ const LAYERS: &[(Layer, &str)] = &[
     (Features, "core::steps spotlight::sources spotlight::sources::patterns"),
     // `command_tests` tests the commands with the files that name them.
     (Tray, "tray::** main jobs command_tests"),
-    (Ui, "ui::** settings_ui::** drag icons toast spotlight spotlight::bar spotlight::chrome spotlight::control"),
-    (Ui, "spotlight::edits spotlight::convert spotlight::keys spotlight::offers spotlight::preview spotlight::shell"),
+    (Ui, "ui::** settings_ui::** convert_ui::** drag icons toast spotlight spotlight::bar spotlight::chrome spotlight::control"),
+    (Ui, "spotlight::edits spotlight::keys spotlight::offers spotlight::preview spotlight::shell"),
     (Ui, "spotlight::views::** spotlight::watch"),
 ];
 
