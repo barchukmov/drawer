@@ -20,7 +20,7 @@ impl<P: Policy> Owned<P> {
     /// Once ([`Worker::start`]). The reply needn't be waited for: if it can't be
     /// opened, everything asked of it later says why.
     pub fn open(&self, dir: PathBuf, policy: P, changed: impl Fn() + Send + 'static) -> Result<Reply<()>, Refusal> {
-        let again = || Refusal::Rule(format!("Drawer has {} open already.", P::NAMES.all));
+        let again = || Refusal::Rule(format!("Drawer has {} open already.", P::SHOWN.all));
         if self.0.get().is_some() {
             return Err(again());
         }
@@ -30,7 +30,7 @@ impl<P: Policy> Owned<P> {
     }
 
     pub fn worker(&self) -> Result<&Worker<P>, Refusal> {
-        self.0.get().ok_or_else(|| Refusal::Unavailable(format!("Drawer can't use {} now.", P::NAMES.all)))
+        self.0.get().ok_or_else(|| Refusal::Unavailable(format!("Drawer can't use {} now.", P::SHOWN.all)))
     }
 }
 

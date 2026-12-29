@@ -253,7 +253,7 @@ pub fn run(hwnd: HWND, interactive: bool) {
         }
     };
     if owed.and_then(held::hold_clipboard).is_some() || cx.held {
-        result = Err(format!("{}: right-click the tray icon to copy it", held::NOT_PUT_BACK));
+        result = Err(format!("{}. Right-click the tray icon to copy it", held::NOT_PUT_BACK));
     }
     let secs = t0.elapsed().as_secs();
 
@@ -268,7 +268,7 @@ pub fn run(hwnd: HWND, interactive: bool) {
         }
     };
     let summary = format!(
-        "Copy timeout: {} ms (was {})\nWait for app before paste, max: {} ms (was {})\nWait after paste if read early: {} ms (was {})",
+        "Copy timeout: {} ms (was {})\nLongest wait before pasting: {} ms (was {})\nWait after pasting: {} ms (was {})",
         new.copy_ms, base.copy_ms, new.ready_ms, base.ready_ms, new.post_ms, base.post_ms
     );
     log!("calibrate: {app}: {} trials, {secs}s: {}", cx.trials, summary.replace('\n', "; "));

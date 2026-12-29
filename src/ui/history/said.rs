@@ -27,7 +27,7 @@ pub fn title(e: &Entry) -> (String, bool) {
     match best(e).lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(line) => (line.chars().take(200).collect(), true),
         None if e.state == State::Working => ("Transcribing…".into(), false),
-        None if e.state == State::Cancelled => ("Cancelled".into(), false),
+        None if e.state == State::Cancelled => ("Canceled".into(), false),
         None => ("No text".into(), false),
     }
 }
@@ -59,18 +59,18 @@ fn sections(e: &Entry) -> (Vec<Section<'_>>, Option<String>) {
     let (text, raw) = (e.text.trim(), e.raw.trim());
     let mut shown = Vec::new();
     if !text.is_empty() {
-        shown.push(Section { label: "Corrected", text, copy: Do::Copy });
+        shown.push(Section { label: "Cleaned up", text, copy: Do::Copy });
     }
     // The same twice says nothing: once is enough.
     let same = !text.is_empty() && text == raw;
     if !raw.is_empty() && !same {
-        shown.push(Section { label: "Raw", text: raw, copy: Do::CopyRaw });
+        shown.push(Section { label: "Original", text: raw, copy: Do::CopyRaw });
     }
     let note = match &e.state {
         State::Working => Some("Transcribing…".into()),
         State::Failed(why) => Some(crate::base::redact::text(why)),
-        State::Cancelled => Some("Cancelled".into()),
-        State::Done if same => Some("Nothing to correct".into()),
+        State::Cancelled => Some("Canceled".into()),
+        State::Done if same => Some("Already clean".into()),
         State::Done if shown.is_empty() => Some("No text".into()),
         State::Done => None,
     };
@@ -115,7 +115,7 @@ pub static ROWS: [Row<Target>; 6] = [
     Row {
         id: COPY,
         title: "Copy",
-        subtitle: "The corrected text, or the raw one if there's none",
+        subtitle: "The cleaned-up text, or the original if there's none",
         keywords: "use again",
         icon: "copy",
         key: key(0, VK_RETURN),
@@ -124,9 +124,9 @@ pub static ROWS: [Row<Target>; 6] = [
     },
     Row {
         id: COPY_RAW,
-        title: "Copy the raw text",
-        subtitle: "As it was heard, before it was corrected",
-        keywords: "original uncorrected",
+        title: "Copy the original text",
+        subtitle: "As it was heard, before it was cleaned up",
+        keywords: "raw uncorrected",
         icon: "file-text",
         key: key(MOD_SHIFT, VK_RETURN),
         late: false,
@@ -154,22 +154,22 @@ pub static ROWS: [Row<Target>; 6] = [
     },
     Row {
         id: KEEP,
-        title: "Keep",
+        title: "Pin",
         subtitle: "Never cleared, however many come after it",
-        keywords: "unkeep pin favorite save hold",
+        keywords: "keep unkeep unpin favorite save hold",
         icon: "pin",
         key: key(MOD_CONTROL, VK_P),
         late: true,
         offer: |t| {
-            let (what, label) = if t.entry.kept { (Do::Unkeep, "Unkeep") } else { (Do::Keep, "Keep") };
+            let (what, label) = if t.entry.kept { (Do::Unkeep, "Unpin") } else { (Do::Keep, "Pin") };
             Some(t.asks(what, After::Changed).called(label))
         },
     },
     Row {
         id: REMOVE,
-        title: "Remove",
+        title: "Delete",
         subtitle: "The text and its recording",
-        keywords: "delete forget",
+        keywords: "remove forget",
         icon: "x",
         key: key(0, VK_DELETE),
         late: false,
@@ -275,7 +275,7 @@ mod tests {
         let play = |playing| offered(&entry("a", "", "", State::Done), playing).into_iter().find(|o| o.meta.id == "dictation:play").unwrap().label().to_string();
         assert_eq!((play(false), play(true)), ("Play the recording".into(), "Stop".into()));
         let keep = |kept| offered(&Entry { kept, ..entry("a", "", "", State::Done) }, false).into_iter().find(|o| o.meta.id == super::KEEP).unwrap().label().to_string();
-        assert_eq!((keep(false), keep(true)), ("Keep".into(), "Unkeep".into()));
+        assert_eq!((keep(false), keep(true)), ("Pin".into(), "Unpin".into()));
     }
 
     #[test]
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(title(&entry("raw words", " ", "", State::Working)), ("raw words".into(), true));
         assert_eq!(title(&entry("", "", "", State::Working)), ("Transcribing…".into(), false));
         assert_eq!(title(&entry("", "", "", State::Failed("no".into()))), ("No text".into(), false));
-        assert_eq!(title(&entry("", "", "", State::Cancelled)), ("Cancelled".into(), false));
+        assert_eq!(title(&entry("", "", "", State::Cancelled)), ("Canceled".into(), false));
     }
 
     #[test]
@@ -300,13 +300,13 @@ mod tests {
             let (texts, note) = sections(&e);
             (texts.iter().map(|s| (s.label, s.copy)).collect::<Vec<_>>(), note)
         };
-        let both = vec![("Corrected", Do::Copy), ("Raw", Do::CopyRaw)];
-        let raw = vec![("Raw", Do::CopyRaw)];
+        let both = vec![("Cleaned up", Do::Copy), ("Original", Do::CopyRaw)];
+        let raw = vec![("Original", Do::CopyRaw)];
         assert_eq!(shown("um yes", "Yes.", State::Done), (both, None));
-        assert_eq!(shown("Yes.", "Yes. ", State::Done), (vec![("Corrected", Do::Copy)], Some("Nothing to correct".into())));
+        assert_eq!(shown("Yes.", "Yes. ", State::Done), (vec![("Cleaned up", Do::Copy)], Some("Already clean".into())));
         assert_eq!(shown("yes", "", State::Done), (raw.clone(), None));
         assert_eq!(shown("yes", "", State::Failed("No key.".into())), (raw, Some("No key.".into())));
         assert_eq!(shown("", "", State::Working), (vec![], Some("Transcribing…".into())));
-        assert_eq!(shown("", "", State::Cancelled), (vec![], Some("Cancelled".into())));
+        assert_eq!(shown("", "", State::Cancelled), (vec![], Some("Canceled".into())));
     }
 }

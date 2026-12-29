@@ -113,7 +113,7 @@ pub struct Waiting {
 
 /// Acceptance only. A committed edit triggers a refresh; errors are shown by the tray.
 pub fn ask(what: Do, id: &str) -> Result<(), String> {
-    to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work; the copy may be gone already.")
+    to_tray(&ToTray::Clipboard(Request { what, id: id.into() })).or_refused("That didn't work; the copied item may be gone already.")
 }
 
 /// The synchronous message only queues a request. What uses the clipboard waits
@@ -212,7 +212,7 @@ pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting
             Some(copy_saved(hwnd, &item, since)?)
         }
         Do::Step(step) => {
-            let content = look(move |s| Ok(s.get(&id).ok_or("That copy is gone.")?.content.clone()))?;
+            let content = look(move |s| Ok(s.get(&id).ok_or("That copied item is gone.")?.content.clone()))?;
             step_on(hwnd, step_of(&step)?, content, false, since, &say)?
         }
         Do::StepSaved(step) => step_on(hwnd, step_of(&step)?, saved(&id)?.content(), true, since, &say)?,
@@ -227,7 +227,7 @@ pub fn run(hwnd: HWND, Waiting { request: Request { what, id }, since }: Waiting
 fn copy(hwnd: HWND, what: Do, id: String, since: Baseline) -> Result<Option<(Problem, Toast)>, Problem> {
     enum Output { Formats(Formats), Ocr(Vec<u8>) }
     let (formats, id) = look(move |s| {
-        let entry = s.get(&id).ok_or("That copy is gone.")?;
+        let entry = s.get(&id).ok_or("That copied item is gone.")?;
         // Plain text for images is OCR. Read the file on the store worker,
         // then release the worker before waiting for the network.
         match &entry.content.body {
@@ -244,7 +244,7 @@ fn copy(hwnd: HWND, what: Do, id: String, since: Baseline) -> Result<Option<(Pro
         Output::Formats(formats) => formats,
         Output::Ocr(png) => return read_text::ocr_png(hwnd, png, None, since, Record::History).map(|()| None),
     };
-    let notice = unless_copied(delivery::copy(hwnd, "Clipboard entry", formats, true, since, Record::Kept));
+    let notice = unless_copied(delivery::copy(hwnd, "Copied item", formats, true, since, Record::Kept));
     if notice.is_none() {
         change(move |s| s.touch(&id))?;
     }
@@ -387,7 +387,7 @@ mod tests {
         };
         let held = std::fs::File::options().read(true).share_mode(1).open(t.0.join("history.jsonl")).unwrap();
         for what in [Edit::Pin, Edit::Remove] {
-            assert!(ask(what).unwrap().starts_with("Could not save the copies"));
+            assert!(ask(what).unwrap().starts_with("Could not save the copied items"));
         }
         w.read(|_| Ok(())).wait().whole().unwrap();
         assert!(told.try_recv().is_err() && store::read(&t.0).unwrap() == before);
@@ -533,7 +533,7 @@ mod tests {
             let (_t, c) = kept(&text.len().to_string(), Copied::Text { text: text.clone(), html: Some(b"<b>".to_vec()), rtf: None });
             let (all, plain) = (c.formats(false).unwrap(), c.formats(true).unwrap());
             assert_eq!((text_of(&all), text_of(&plain)), (text.clone(), text.clone()));
-            assert_eq!(unless_copied(delivery::copy(TRAY, "Clipboard entry", all.clone(), true, Baseline::now(), Record::Kept)), None);
+            assert_eq!(unless_copied(delivery::copy(TRAY, "Copied item", all.clone(), true, Baseline::now(), Record::Kept)), None);
             assert!(fake::text() == Some(text) && fake::has(clip::register("HTML Format")));
             assert_eq!((&all[1..], plain.len()), (&[(clip::register("HTML Format"), b"<b>".to_vec())][..], 1));
         }

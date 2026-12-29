@@ -413,7 +413,7 @@ mod tests {
             let b = moved.await.result.unwrap();
             assert!(b.nicks_of("a").eq(["one"]) && b.pin_index("b") == Some(0) && b.pin_index("a") == Some(1));
             // Why is for the user, and the file is as it was.
-            assert!(refused.await.result.unwrap_err().contains("nickname of A"));
+            assert!(refused.await.result.unwrap_err().contains("alias of A"));
             assert!(dir.load() == b);
         });
     }

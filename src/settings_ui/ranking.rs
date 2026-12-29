@@ -32,7 +32,7 @@ struct Entry {
 /// end of its id, if that says anything.
 fn gone(id: &str) -> Item {
     let title = match SavedId::of_ref(id) {
-        Some(_) => "Removed saved item",
+        Some(_) => "Deleted saved item",
         None => id.rsplit(['\\', ':']).find(|p| !p.is_empty()).unwrap_or(id),
     };
     Item::new("", id.into(), title.into(), "Not found".into(), 0, Arc::new(()))
@@ -66,7 +66,7 @@ pub fn show(window: &mut Window, cx: &mut App) {
                 popup.replace(Some(picker.downgrade()));
                 if damaged {
                     picker.update(cx, |p, cx| {
-                        p.list.warn("Could not read the ranks. Reset all ranks to back up the file and start over.");
+                        p.list.warn("Could not read the ranking. Reset all rankings to back up the file and start over.");
                         cx.notify();
                     });
                 }
@@ -76,7 +76,7 @@ pub fn show(window: &mut Window, cx: &mut App) {
 }
 
 fn reset_all(popup: Popup) -> Button {
-    Button::new("reset-ranks").outline().icon(icon("rotate-ccw")).label("Reset all ranks").on_click(move |_, window, cx| {
+    Button::new("reset-ranks").outline().icon(icon("rotate-ccw")).label("Reset all rankings").on_click(move |_, window, cx| {
         let popup = popup.clone();
         after(edits::reset_ranks(), window, cx, move |done, window, cx| {
             let Some(backup) = done else { return };
@@ -85,7 +85,7 @@ fn reset_all(popup: Popup) -> Button {
                 window.close_dialog(cx);
             }
             if let Some(path) = backup {
-                window.push_notification(Notification::success(crate::base::redact::text(&format!("Ranks reset. Original file saved at {}", path.display()))), cx);
+                window.push_notification(Notification::success(crate::base::redact::text(&format!("Rankings reset. Original file saved at {}", path.display()))), cx);
             }
         });
     })
@@ -128,7 +128,7 @@ impl Choices for Ranking {
 
     fn row(&self, e: &Entry, row: Stateful<Div>, cx: &mut Context<Picker<Self>>) -> AnyElement {
         let (muted, id) = (cx.theme().muted_foreground, e.picked.id.clone());
-        let reset = tool("reset", "rotate-ccw", "Reset its rank").on_click(cx.listener(move |_, _, window, cx| {
+        let reset = tool("reset", "rotate-ccw", "Reset its ranking").on_click(cx.listener(move |_, _, window, cx| {
             cx.stop_propagation();
             let (this, id) = (cx.weak_entity(), id.clone());
             after(edits::reset_rank(id.clone()), window, cx, move |done, _, cx| {

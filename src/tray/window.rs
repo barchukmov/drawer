@@ -136,7 +136,7 @@ pub fn run(start: Start) {
         toast::show("Drawer updated", toast::Kind::News);
     } else if start.background {
         // At sign-in; started by hand, Settings opens instead.
-        toast::show("Drawer Available", toast::Kind::News);
+        toast::show("Drawer is running", toast::Kind::News);
     }
     if start.open_settings {
         ui::open_settings();

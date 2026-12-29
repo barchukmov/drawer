@@ -201,7 +201,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let held = fs::File::options().read(true).share_mode(1).open(store::recording(&t.0, &playing)).unwrap();
         let (went, shown) = tray.ask(Do::Clear, "").unwrap();
-        assert!(went.unwrap_err().starts_with("One wasn't removed") && shown);
+        assert!(went.unwrap_err().starts_with("One wasn't deleted") && shown);
         drop(held);
         // Another Drawer took it out.
         Store::open(t.0.clone(), Dictations).unwrap().remove(&playing).outcome.whole().unwrap();
@@ -225,13 +225,13 @@ mod tests {
             assert_eq!(store::read(&t.0).unwrap()[0].kept, kept);
         }
         tray.ask(Do::Keep, &id);
-        let nothing = |why: &str| Some((Err(format!("Nothing was cleared: everything there is {why}.")), false));
-        assert_eq!(tray.ask(Do::Clear, ""), nothing("kept"));
+        let nothing = |why: &str| Some((Err(format!("Nothing to clear: everything left is {why}.")), false));
+        assert_eq!(tray.ask(Do::Clear, ""), nothing("pinned"));
         let working = tray.worker.change(|s| Change::none(add(s, State::Working, None))).wait().whole().unwrap();
-        assert_eq!(tray.ask(Do::Clear, ""), nothing("kept or still being worked on"));
+        assert_eq!(tray.ask(Do::Clear, ""), nothing("pinned or in progress"));
         tray.ask(Do::Unkeep, &id);
         assert_eq!(tray.ask(Do::Clear, ""), Some((Ok(()), true))); // that one stays is no problem
-        assert_eq!(tray.ask(Do::Clear, ""), nothing("still being worked on"));
+        assert_eq!(tray.ask(Do::Clear, ""), nothing("in progress"));
         tray.worker.change(move |s| s.update(&working, |e| e.state = State::Done)).wait().whole().unwrap();
         assert_eq!(tray.ask(Do::Clear, ""), Some((Ok(()), true)));
         let id = tray.worker.change(|s| Change::none(add(s, State::Done, None))).wait().whole().unwrap();

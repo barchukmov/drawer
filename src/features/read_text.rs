@@ -42,10 +42,10 @@ fn copy_read(hwnd: HWND, read: impl FnOnce() -> Result<String, Problem> + Send +
 /// The text as it was read went out instead: like this.
 fn raw_fallback(error: Problem, raw: Outcome) -> Problem {
     match raw {
-        Outcome::Copied(Why::CopyRequested) => error.followed_by("The raw text was copied."),
+        Outcome::Copied(Why::CopyRequested) => error.followed_by("The original text was copied."),
         // One button only: the error's own becomes words.
-        Outcome::Held(id, _) => Problem::new(error.to_string(), Button::CopyHeld(id)).followed_by("The raw text is ready to copy."),
-        _ => error.followed_by("Failed to copy the raw text."),
+        Outcome::Held(id, _) => Problem::new(error.to_string(), Button::CopyHeld(id)).followed_by("The original text is not copied yet."),
+        _ => error.followed_by("Could not copy the original text."),
     }
 }
 
@@ -91,13 +91,13 @@ mod tests {
     fn a_read_text_that_cannot_be_cleaned_is_copied_raw() {
         mine();
         let e = read("um one", Some(&cut_off()), Baseline::now()).unwrap_err();
-        assert_eq!(e.text, format!("{CUT_OFF}. The raw text was copied."));
+        assert_eq!(e.text, format!("{CUT_OFF}. The original text was copied."));
         assert_eq!(fake::text().as_deref(), Some("um one"));
         // Something else was copied meanwhile: then it's kept for its button.
         let since = Baseline::now();
         let had = mine();
         let e = read("um one", Some(&cut_off()), since).unwrap_err();
-        assert!(e.text.ends_with("The raw text is ready to copy."), "{e}");
+        assert!(e.text.ends_with("The original text is not copied yet."), "{e}");
         assert_eq!(fake::on_clipboard(), had);
         let Some(Button::CopyHeld(id)) = e.button else { panic!() };
         held::copy(TRAY, id, Baseline::now()).unwrap();

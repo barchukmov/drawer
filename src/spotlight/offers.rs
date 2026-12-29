@@ -70,9 +70,9 @@ static ROWS: [Row<Target>; 11] = [
     },
     Row {
         id: ADMIN,
-        title: "Open as administrator",
+        title: "Run as administrator",
         subtitle: "A program or a script, after Windows asks",
-        keywords: "elevated run uac",
+        keywords: "elevated open uac",
         icon: "shield",
         key: key(MOD_CONTROL | MOD_SHIFT, VK_RETURN),
         late: false,
@@ -81,7 +81,7 @@ static ROWS: [Row<Target>; 11] = [
     Row {
         id: CONVERT,
         title: "Convert",
-        subtitle: "A video, an image, a sound or a PDF into something else",
+        subtitle: "A video, an image, an audio file or a PDF into something else",
         keywords: "format compress resize trim",
         icon: "refresh-cw",
         key: None,
@@ -110,13 +110,13 @@ static ROWS: [Row<Target>; 11] = [
     },
     Row {
         id: NICKNAME,
-        title: "Nickname",
+        title: "Alias",
         subtitle: "A short name that finds it",
-        keywords: "alias name tag",
+        keywords: "nickname name tag",
         icon: "tag",
         key: key(MOD_CONTROL, VK_N),
         late: false,
-        offer: |t| Some(Can::host().called(if t.shown.nicks_of(&t.item.id).next().is_some() { "Change nickname" } else { "Give a nickname" })),
+        offer: |t| Some(Can::host().called(if t.shown.nicks_of(&t.item.id).next().is_some() { "Change alias" } else { "Add alias" })),
     },
     Row {
         id: SHORTCUT,
@@ -130,36 +130,36 @@ static ROWS: [Row<Target>; 11] = [
     },
     Row {
         id: FAVORITE,
-        title: "Favorite folder",
-        subtitle: "Everything in its folder comes higher",
-        keywords: "favor boost directory",
+        title: "Rank its folder higher",
+        subtitle: "Everything in that folder comes higher in the results",
+        keywords: "favorite favor boost directory",
         icon: "folder-heart",
         key: key(MOD_CONTROL, VK_F),
         late: false,
         offer: |t| {
             let folder = folder_of(t)?;
-            Some(Can::host().called(if t.shown.is_favorite_folder(&folder) { "Stop favoring its folder" } else { "Favor its folder" }))
+            Some(Can::host().called(if t.shown.is_favorite_folder(&folder) { "Stop ranking its folder higher" } else { "Rank its folder higher" }))
         },
     },
     Row {
         id: PUSH_DOWN,
-        title: "Push down",
-        subtitle: "To the back of the results",
-        keywords: "bury hide lower",
+        title: "Rank lower",
+        subtitle: "It comes further down in the results",
+        keywords: "push down back bury hide",
         icon: "arrow-down",
         key: key(MOD_CONTROL, VK_B),
         late: false,
-        offer: |t| Some(Can::host().called(if t.shown.is_buried(&t.item.id) { "Stop pushing down" } else { "Push to the back" })),
+        offer: |t| Some(Can::host().called(if t.shown.is_buried(&t.item.id) { "Stop ranking lower" } else { "Rank lower" })),
     },
     Row {
         id: RESET,
-        title: "Reset rank",
-        subtitle: "Forget how often it was picked",
+        title: "Reset ranking",
+        subtitle: "Forget how often you picked it",
         keywords: "history clear picks",
         icon: "rotate-ccw",
         key: key(MOD_CONTROL, VK_R),
         late: false,
-        offer: |t| t.picked.then(|| Can::host().called("Reset its rank")),
+        offer: |t| t.picked.then(|| Can::host().called("Reset its ranking")),
     },
 ];
 
@@ -345,13 +345,13 @@ mod tests {
         let r = commands();
         let mut t = target(file(r"C:\a\b.txt", false));
         let said = |t: &Target| -> Vec<String> { offers(&r, &Sources::default(), t, "").iter().map(|o| o.label().to_string()).collect() };
-        assert_eq!(said(&t), ["Pin to the top", "Give a nickname", "Set a shortcut", "Favor its folder", "Push to the back"]);
+        assert_eq!(said(&t), ["Pin to the top", "Add alias", "Set a shortcut", "Rank its folder higher", "Rank lower"]);
         let mut b = Bias::default();
         b.set_buried(saved(&t.item), true);
         super::super::names::add_in(&mut b, &saved(&t.item), "n").unwrap();
         b.set_favorite_folder(r"C:\a", true);
         (t.shown, t.picked) = (Arc::new(b.clone()), true);
-        assert_eq!(said(&t), ["Pin to the top", "Change nickname", "Set a shortcut", "Stop favoring its folder", "Stop pushing down", "Reset its rank"]);
+        assert_eq!(said(&t), ["Pin to the top", "Change alias", "Set a shortcut", "Stop ranking its folder higher", "Stop ranking lower", "Reset its ranking"]);
         b.set_pinned(saved(&t.item), true);
         t.shown = Arc::new(b);
         assert_eq!(said(&t)[0], "Unpin");
@@ -400,7 +400,7 @@ mod tests {
         let shown = now_with(&[("m", "x"), ("gone", "y")]);
         let (renamed, removed) = (shown.items[0].item_ref(), shown.items[1].item_ref());
         assert_eq!(still_there(&renamed, list), Ok(()));
-        assert!(still_there(&removed, list).unwrap_err().contains("was removed"));
+        assert!(still_there(&removed, list).unwrap_err().contains("was deleted"));
         // Unreadable isn't "there", nor "gone".
         assert_eq!(still_there(&renamed, || Err("unreadable".into())), Err("unreadable".into()));
         // Others don't ask.

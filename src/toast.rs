@@ -733,8 +733,8 @@ mod tests {
             (Kind::Listening, "Listening\nCtrl+Alt+D to finish, Esc to cancel", None),
             (Kind::Task, "Downloading video 43%\nBig Buck Bunny 60fps 4K - Official Blender Foundation Short Film", None),
             (Kind::Info, "Dictated\nSo the thing we want here is a toast that looks like it belongs, not a big line of text across the corner of the screen.", None),
-            (Kind::Info, "Captured\nCopied", None),
-            (Kind::Hint, "Copied\nThe window changed meanwhile", None),
+            (Kind::Info, "Screenshot copied", None),
+            (Kind::Hint, "Copied, not pasted\nYou switched to another window", None),
             (Kind::Hint, "No sound detected.", Some(Button::Windows("ms-settings:privacy-microphone"))),
             (Kind::Error, r"Speech engine not found: C:\Program Files\FluidVoice\parakeet.dll.", Some(Button::Settings(crate::base::messages::Page::Programs))),
         ];

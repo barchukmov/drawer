@@ -34,7 +34,7 @@ pub fn run(hwnd: HWND, what: &str, job: impl FnOnce()) {
     if !run_if_free(hwnd, job) {
         // Say so rather than dropping the press silently.
         log!("{what} ignored: busy");
-        ui::notify("Still working\nPrevious action isn't done yet", ui::Kind::Hint);
+        ui::notify("Drawer is busy\nWait for the last action to finish", ui::Kind::Hint);
     }
 }
 

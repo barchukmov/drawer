@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn a_clipboard_that_cannot_be_put_back_is_held() {
         // The copy went well, or failed itself.
-        for (front, error) in [(EDITOR, "Your clipboard couldn't be put back"), (OTHER, "The target window lost focus. Your clipboard couldn't be put back")] {
+        for (front, error) in [(EDITOR, "Could not restore your clipboard"), (OTHER, "The target window lost focus. Could not restore your clipboard")] {
             let had = before();
             fake::answer_copy(|| fake::copies(EDITOR, "selected"));
             fake::at(fake::next_close(2), move || {

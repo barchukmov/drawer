@@ -102,9 +102,9 @@ static ROWS: [Row<Target>; 8] = [
     },
     Row {
         id: SAVE,
-        title: "Save",
-        subtitle: "Under a name, among the saved items",
-        keywords: "keep snippet bookmark name",
+        title: "Add to saved items",
+        subtitle: "Under a name, to find it in search",
+        keywords: "save keep snippet bookmark name",
         icon: "bookmark",
         key: key(MOD_CONTROL, VK_S),
         late: true,
@@ -112,22 +112,22 @@ static ROWS: [Row<Target>; 8] = [
     },
     Row {
         id: PIN,
-        title: "Keep",
+        title: "Pin",
         subtitle: "Never cleared, however many come after it",
-        keywords: "pin unkeep unpin favorite hold",
+        keywords: "keep unkeep unpin favorite hold",
         icon: "pin",
         key: key(MOD_CONTROL, VK_P),
         late: false,
         offer: |t| {
-            let (what, label) = if t.entry.as_ref()?.pinned { (Do::Unpin, "Unkeep") } else { (Do::Pin, "Keep") };
+            let (what, label) = if t.entry.as_ref()?.pinned { (Do::Unpin, "Unpin") } else { (Do::Pin, "Pin") };
             Some(t.asks(what, After::Changed)?.called(label))
         },
     },
     Row {
         id: REMOVE,
-        title: "Remove",
-        subtitle: "From the history",
-        keywords: "delete forget",
+        title: "Delete",
+        subtitle: "From history",
+        keywords: "remove forget",
         icon: "x",
         key: key(0, VK_DELETE),
         late: false,
@@ -136,7 +136,7 @@ static ROWS: [Row<Target>; 8] = [
     Row {
         id: NEXT_TYPE,
         title: "Next type",
-        subtitle: "All, text, links, files, images, dictations, screen text, kept",
+        subtitle: "All, text, links, files, images, dictations, screen text, pinned",
         keywords: "filter kind tab",
         icon: "chevron-right",
         key: key(0, VK_TAB),
@@ -171,7 +171,7 @@ pub fn offers(commands: &Registry, target: &Target) -> Vec<Offer> {
 pub fn from(origin: &Origin) -> String {
     let made = match origin {
         Origin::Screen => "screen text",
-        Origin::Cleaned => "cleaned text",
+        Origin::Cleaned => "cleaned-up text",
         Origin::Dictation => "dictation",
         Origin::App(_) | Origin::Unknown => return origin.name().into(),
     };
@@ -282,18 +282,18 @@ mod tests {
         let clean_up = |c: &Content, cfg: &Settings| steps::for_kept().next().unwrap().1.label(c, cfg);
         let is = |label: &str| Some(label.to_string());
         let local = Settings::default();
-        assert_eq!([0, 1, 2, 3].map(|i: usize| clean_up(&all[i].content, &local)), [is("Copy cleaned text"), is("Read and clean up"), None, None]);
+        assert_eq!([0, 1, 2, 3].map(|i: usize| clean_up(&all[i].content, &local)), [is("Copy cleaned-up text"), is("Copy cleaned-up text from image"), None, None]);
         let text = |t: &str| Content::plain(t.into(), Origin::Unknown);
         assert_eq!([" \n", "#fa0"].map(|t| clean_up(&text(t), &local)), [None, None]);
         let auto = Settings { gemini_key: Secret("k".into()), ..Settings::default() };
-        assert_eq!([" hi", "שלום"].map(|t| clean_up(&text(t), &auto)), [is("Copy cleaned text"), is("Copy cleaned text, with a cloud service")]);
-        assert_eq!(clean_up(&text("hi"), &Settings { engine: Engine::Cloud, ..auto.clone() }), is("Copy cleaned text, with a cloud service"));
+        assert_eq!([" hi", "שלום"].map(|t| clean_up(&text(t), &auto)), [is("Copy cleaned-up text"), is("Copy cleaned-up text (sent to the cloud)")]);
+        assert_eq!(clean_up(&text("hi"), &Settings { engine: Engine::Cloud, ..auto.clone() }), is("Copy cleaned-up text (sent to the cloud)"));
         // Only the start of a long one is known here.
         let mut long = text("hi");
         if let super::Body::Text(t) = &mut long.body {
             t.full = Some("x.txt".into());
         }
-        assert_eq!((clean_up(&long, &auto), clean_up(&long, &local)), (is("Copy cleaned text, maybe with a cloud service"), is("Copy cleaned text")));
+        assert_eq!((clean_up(&long, &auto), clean_up(&long, &local)), (is("Copy cleaned-up text (may be sent to the cloud)"), is("Copy cleaned-up text")));
     }
 
     fn offered(e: Option<&Entry>) -> Vec<Offer> {
@@ -319,7 +319,7 @@ mod tests {
         }
         let label = |i: usize, id: &str| offered(Some(&all[i])).into_iter().find(|o| o.meta.id == id).unwrap().label().to_string();
         assert_eq!((label(2, "clipboard:open"), label(3, "clipboard:open")), ("Show in folder".into(), "Open link".into()));
-        assert_eq!((label(0, "clipboard:pin"), label(3, "clipboard:pin")), ("Keep".into(), "Unkeep".into()));
-        assert_eq!(label(0, "clipboard:copy-cleaned"), "Copy cleaned text");
+        assert_eq!((label(0, "clipboard:pin"), label(3, "clipboard:pin")), ("Pin".into(), "Unpin".into()));
+        assert_eq!(label(0, "clipboard:copy-cleaned"), "Copy cleaned-up text");
     }
 }

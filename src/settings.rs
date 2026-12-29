@@ -730,13 +730,15 @@ pub(crate) fn to_text(s: &Settings) -> String {
     text
 }
 
-/// "Pin", or "Pin, Keep and Play the recording". Each name once: Keep is one
-/// thing to the user, and two commands.
+/// "Alias", or "Pin, Pin (History) and Play the recording". Each name once: Pin
+/// in the History is one thing to the user, and two commands.
 pub fn titles(items: &[ItemRef]) -> String {
     let mut names: Vec<&str> = Vec::new();
     for i in items {
-        if !names.contains(&i.title.as_str()) {
-            names.push(&i.title);
+        // The search has a Pin too.
+        let name = if matches!(i.id.as_str(), "clipboard:pin" | "dictation:keep") { "Pin (History)" } else { &i.title };
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
     let last = names.pop().unwrap_or_default();

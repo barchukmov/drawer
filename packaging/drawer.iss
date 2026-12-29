@@ -147,7 +147,7 @@ begin
   AppDir := WizardDirValue;
   SetItem(IDX_EVERYTHING, 'Everything (voidtools) and its command-line tool - instant file search; used by Ctrl+Alt+F and the search bar', InstalledEverything and InstalledEsCli, True);
   SetItem(IDX_7ZIP, '7-Zip - used by the Ctrl+Alt+X extract / zip shortcut', Installed7Zip, True);
-  SetItem(IDX_TERMINAL, 'Windows Terminal - used by the Ctrl+Alt+T "terminal here" shortcut', InstalledTerminal, True);
+  SetItem(IDX_TERMINAL, 'Windows Terminal - used by the Ctrl+Alt+T "Open in Terminal" shortcut', InstalledTerminal, True);
   SetItem(IDX_LLAMA, 'llama.cpp - runs a local model for offline text cleanup', InstalledLlama(AppDir), True);
   SetItem(IDX_MODEL, 'Local cleanup model: Qwen2.5 1.5B Instruct (about 1.1 GB download, Apache-2.0)',
     FileExists(ModelPath(AppDir)) or FileExists(ExpandConstant('{localappdata}\FluidVoice\FluidIntelligence\Models\fluid-1.1-pico-q4_k_m.gguf')), False);

@@ -114,9 +114,9 @@ impl Why {
     fn says(self) -> &'static str {
         match self {
             Why::CopyRequested => "",
-            Why::FocusMoved => "The window changed meanwhile",
-            Why::PasteRefused => "The program didn't take it",
-            Why::NotRead => "The program didn't read it in time",
+            Why::FocusMoved => "You switched to another window",
+            Why::PasteRefused => "The app didn't accept the paste",
+            Why::NotRead => "The app was too slow to paste",
             Why::KeyHeld => "A key was held down",
             Why::NewerCopy => "You copied something else meanwhile",
             Why::ClipboardBusy => "The clipboard was in use",
@@ -149,8 +149,8 @@ impl Outcome {
     pub fn notice(self, done: impl Into<Problem>) -> (Problem, Kind) {
         match self {
             Outcome::Pasted { .. } | Outcome::Copied(Why::CopyRequested) => (done.into(), Kind::Info),
-            Outcome::Copied(why) => (format!("Copied\n{}", why.says()).into(), Kind::Hint),
-            Outcome::Held(id, why) => (Problem::new(format!("Ready to copy\n{}", why.says()), Button::CopyHeld(id)), Kind::Hint),
+            Outcome::Copied(why) => (format!("Copied, not pasted\n{}", why.says()).into(), Kind::Hint),
+            Outcome::Held(id, why) => (Problem::new(format!("Not copied yet\n{}", why.says()), Button::CopyHeld(id)), Kind::Hint),
             Outcome::Failed(e) => (e, Kind::Error),
             Outcome::Owing(id, rest) if rest.pasted() => {
                 let done = done.into().text;
@@ -160,7 +160,7 @@ impl Outcome {
             // The button is for the result; the tray's menu has both.
             Outcome::Owing(_, rest) => {
                 let (p, _) = rest.notice(done);
-                (Problem { text: format!("{}. {}: it's in the tray menu", p.text, held::NOT_PUT_BACK), ..p }, Kind::Error)
+                (Problem { text: format!("{}. {}. Right-click the tray icon to copy it", p.text, held::NOT_PUT_BACK), ..p }, Kind::Error)
             }
         }
     }
@@ -419,7 +419,7 @@ mod tests {
             assert!(fake::pasted().is_empty());
             assert_eq!(fake::text().as_deref(), Some("result"));
             assert!(!fake::has(clip::register(PRIVATE)) && clip::restored() != clip::seq());
-            assert_eq!(outcome.notice("").0.text, "Copied\nThe window changed meanwhile");
+            assert_eq!(outcome.notice("").0.text, "Copied, not pasted\nYou switched to another window");
         }
     }
 
@@ -682,7 +682,7 @@ mod tests {
             fake::lock(false);
             assert!(outcome.pasted());
             let (notice, kind) = outcome.notice("Done\nCopied");
-            assert_eq!((notice.text.as_str(), kind), ("Done\nYour clipboard couldn't be put back", Kind::Error));
+            assert_eq!((notice.text.as_str(), kind), ("Done\nCould not restore your clipboard", Kind::Error));
             let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
             assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Your clipboard"));
             let there = fake::on_clipboard();
@@ -702,7 +702,7 @@ mod tests {
         fake::lock(false);
         assert!(!outcome.pasted() && fake::pasted().is_empty());
         let (notice, _) = outcome.notice("");
-        assert!(notice.text.starts_with("Ready to copy") && notice.text.contains(held::NOT_PUT_BACK), "{notice}");
+        assert!(notice.text.starts_with("Not copied yet") && notice.text.contains(held::NOT_PUT_BACK), "{notice}");
         let Some(Button::CopyHeld(id)) = notice.button else { panic!() };
         assert_eq!(held::copy(TRAY, id, Baseline::now()), Ok("Test"));
         assert_eq!(held::copy(TRAY, held::list()[0].0, Baseline::now()), Ok("Your clipboard"));

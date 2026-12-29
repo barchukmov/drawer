@@ -170,10 +170,10 @@ pub fn snip_text_clean(c: &Ctx) -> Result<(), Problem> {
 /// A rectangle or a window of the screen, as a picture on the clipboard.
 pub fn screenshot(c: &Ctx) -> Result<(), Problem> {
     let since = Baseline::now();
-    let Some(shot) = snip("Drag a region, or Ctrl+click a window…")? else { return Ok(()) };
+    let Some(shot) = snip("Select an area, or Ctrl+click a window…")? else { return Ok(()) };
     let formats = vec![(clip::register("PNG"), shot.png()?), (CF_DIB, shot.dib())];
     log!("captured {} × {}", shot.w, shot.h);
-    let (notice, kind) = delivery::copy(c.hwnd, "Screenshot", formats, true, since, Record::History).notice("Captured\nCopied");
+    let (notice, kind) = delivery::copy(c.hwnd, "Screenshot", formats, true, since, Record::History).notice("Screenshot copied");
     ui::notify(notice, kind);
     Ok(())
 }
@@ -243,7 +243,7 @@ fn snip(busy: &str) -> Result<Option<crate::snip::Snip>, String> {
 fn snip_ocr(hwnd: HWND, clean: Option<&TextStep>) -> Result<(), Problem> {
     let since = Baseline::now();
     ocr::require_key(&settings::get())?;
-    let Some(shot) = snip("Select a region…")? else { return Ok(()) };
+    let Some(shot) = snip("Select an area…")? else { return Ok(()) };
     read_text::ocr_png(hwnd, shot.png()?, clean, since, Record::History)
 }
 

@@ -8,7 +8,7 @@ Typed `akuo` when you meant `שלום`? Select it and press the shortcut — Dra
 retypes it on the other layout (Hebrew ⇄ English). A second shortcut flips text
 typed with Caps Lock on by mistake.
 
-It also does OCR (snip any part of the screen, get the text on the clipboard),
+It also does OCR (select any part of the screen, get the text on the clipboard),
 cleans up messy text with a local or cloud LLM, and opens Terminal, Zed, 7-Zip or any
 program, file or folder with a shortcut.
 
@@ -22,46 +22,46 @@ Download from [Releases](https://github.com/barchukmov/drawer/releases):
 - **`Drawer-<version>-setup.exe`** — installs for your user only (no admin prompt),
   adds a Start menu entry and, if you like, starts Drawer when you sign in. It can
   also install the optional helpers for you with winget: [Everything](https://www.voidtools.com/)
-  (`Ctrl+Alt+F` and the spotlight search), [7-Zip](https://www.7-zip.org/) (`Ctrl+Alt+X`),
+  (`Ctrl+Alt+F` and the search bar), [7-Zip](https://www.7-zip.org/) (`Ctrl+Alt+X`),
   [Windows Terminal](https://aka.ms/terminal) (`Ctrl+Alt+T`), [llama.cpp](https://github.com/ggml-org/llama.cpp)
   and a small local model (Qwen2.5 1.5B, about 1.1 GB) for offline text cleanup.
 - **`Drawer-<version>-portable.zip`** — just `drawer.exe`; unzip anywhere and run it.
   Settings are saved next to the exe.
 
 Running Drawer yourself opens Settings; at sign-in it starts in the tray
-(`drawer.exe --background`) and says **Drawer Available** in the corner. **Settings → Drawer →
+(`drawer.exe --background`) and says **Drawer is running** in the corner. **Settings → Drawer →
 Start with Windows** turns starting at sign-in on or off.
 
 ## Shortcuts
 
 | Shortcut | Does |
 | --- | --- |
-| `Ctrl+Shift+F10` | Swap the selected text to the other language's layout |
-| `Ctrl+Shift+F11` | Swap the selected text's Caps Lock state |
+| `Ctrl+Shift+F10` | Fix text typed in the wrong language: retype the selection in the other keyboard layout |
+| `Ctrl+Shift+F11` | Fix text typed with Caps Lock on |
 | `Ctrl+Alt+C` | Clean up the selected text in place (fillers, typos, punctuation) |
-| `Ctrl+Alt+O` | Snip a screen region → OCR → text on the clipboard |
+| `Ctrl+Alt+O` | Select an area of the screen → OCR → text on the clipboard |
 | `Ctrl+Alt+P` | Same, then clean the text up |
-| `Ctrl+Alt+S` | Capture the screen: drag a rectangle, or Ctrl+click a window → picture on the clipboard |
+| `Ctrl+Alt+S` | Take a screenshot: select an area, or Ctrl+click a window → picture on the clipboard |
 | `Ctrl+Alt+D` | [Dictate](#dictation): press, talk, press again (or hold it while you talk) → text pasted and copied |
-| `Ctrl+Alt+T` | Windows Terminal in the active Explorer folder (off in After Effects, which has its own `Ctrl+Alt+T`) |
-| `Ctrl+Alt+Z` | [Zed](https://zed.dev/) with the files selected in Explorer, or its folder |
+| `Ctrl+Alt+T` | Open the folder shown in Explorer in Windows Terminal (off in After Effects, which has its own `Ctrl+Alt+T`) |
+| `Ctrl+Alt+Z` | Open the files selected in Explorer, or its folder, in [Zed](https://zed.dev/) |
 | `Ctrl+Alt+F` | Open [Everything](https://www.voidtools.com/) (an ordinary program shortcut) |
 | `Ctrl+Alt+X` | 7-Zip: extract the selected archives in Explorer into `<name>\`, or zip selected folders to `<name>.zip` |
-| `Alt+Space` | Search window: apps, files, folders and Drawer's actions |
-| `Ctrl+Alt+V` | Search window, on the [History](#history): what you copied and dictated |
+| `Alt+Space` | Search bar: apps, files, folders and Drawer's actions |
+| `Ctrl+Alt+V` | Search bar, on [History](#history): what you copied and dictated |
 
-Search, the History (what you copied and what you dictated) and converting are the three modes of one window, with a
+Search, History (what you copied and what you dictated) and converting are the three modes of one window, with a
 preview of the selected item beside the list; in search that's for texts, images, PDFs, Photoshop,
 Illustrator and Blender files, Word, PowerPoint and Excel (what they say), and videos and sounds,
 which play when you click them.
 A click opens a search result; the arrow keys, or the mouse over them, preview without opening.
 Each shortcut opens its mode, switches to it if another is showing, and closes the window if it
-shows that already. Searching for *History* gets you there too, and *Dictations in History* opens it on
+shows that already. Searching for *History* gets you there too, and *Show dictations* opens it on
 the dictations (that has no shortcut until you give it one). The window closes the Start menu
 if that's open, and is gone as soon as another window has the focus. Each mode's own keys (Enter opens
-or copies, Ctrl+P keeps what's selected in the History, and so on) work only while it shows.
+or copies, Ctrl+P pins what's selected in History, and so on) work only while it shows.
 
-Drag a file or folder out of the results, or files and images out of the History, into
+Drag a file or folder out of the results, or files and images out of History, into
 Explorer, a web page or any other app. It's a copy or a link: the original stays where it is.
 `Ctrl+Shift+C` copies the web address of the selected result, if it has one: a saved link, a YouTube
 link or an internet shortcut.
@@ -104,9 +104,9 @@ Use both controls to clear both records.
 For what you copy again and again: an address, a link, a reply, a logo. Type a name (*notes*, say)
 and the text in the empty row of **Settings → History → Saved items**; Shift+Enter starts a new line.
 For an image or files, paste or drop them where the text goes. It's saved as you type, and
-another empty row comes below it. In the History, `Ctrl+S` saves the selected copy, a text
+another empty row comes below it. In History, `Ctrl+S` adds the selected copied item, a text
 with its formatting (until you edit it). Then search for the name and press Enter: it's on the
-clipboard. The tag button adds nicknames, other names to find it by. A saved item can also have a
+clipboard. The tag button adds aliases, other names to find it by. A saved item can also have a
 shortcut or a pin, like anything the search finds. `Ctrl+E` copies its text
 cleaned up (see *Text cleanup*); the saved one stays as it is.
 They're kept in `clipboard\saved\`, unencrypted, so keep that folder private if one holds a key. Files
@@ -117,10 +117,10 @@ are only pointed to, where they are.
 Search for *Convert files*, or pick **Convert** in a file's menu. Tick one or more files (Ctrl+Space, or
 Shift+click for a range), choose, and press Enter:
 
-- **Videos, images and sound** become MP4 (H.264 or H.265), WebM, ProRes, GIF, MP3, M4A, WAV, JPG, PNG or
+- **Videos, images and audio** become MP4 (H.264 or H.265), WebM, ProRes, GIF, MP3, M4A, WAV, JPG, PNG or
   WebP, at a quality, a file size or a bitrate, and at a resolution or exact pixels. Give only a width or
   a height to keep the proportions. Crop on the picture and trim on the line below it; those are each
-  file's own, the rest is for all the ticked ones. A video can become sound.
+  file's own, the rest is for all the ticked ones. A video can become audio.
 - **PDFs**: tick several to combine them in the order you ticked them; with one, separate its pages, all of
   them or as `1-3, 5`.
 
@@ -164,7 +164,7 @@ Cleanup runs locally by default, with no internet and no cost:
   key from [Google AI Studio](https://aistudio.google.com/apikey) or the
   [Anthropic Console](https://console.anthropic.com/).
 
-*Cleanup engine* **auto** uses the local model, except text containing Hebrew goes to the
+*Model to use* **auto** uses the local model, except text containing Hebrew goes to the
 cloud when a cloud key is set (the small local model barely edits Hebrew). **local
 model only** / **cloud only** force one.
 
@@ -179,38 +179,38 @@ never written to the log; keep the ini private.
 
 What you copied and what you dictated are in one list, newest first; `Ctrl+Alt+V` opens it. The filters
 above it, or Tab, show one kind: text, links, files, images, dictations, text read from the screen, or what
-you kept. Typing searches in the one that's chosen.
+you pinned. Typing searches in the one that's chosen.
 
 | Key | Does |
 | --- | --- |
 | Enter | Copies it |
 | `Shift+Enter` | Copies it as plain text (of an image, the text in it, read with OCR); of a dictation, the text as it was heard |
-| `Ctrl+P` | Keeps it, or lets it go again: what's kept stays, whatever the limit and also when you clear the History |
+| `Ctrl+P` | Pins it, or unpins it: what's pinned stays, whatever the limit and also when you clear History |
 | `Ctrl+Space` | Plays a dictation's recording, or stops it |
 | `Ctrl+R` | Transcribes a dictation again |
 | `Ctrl+E` | Copies a text, or the text in an image, cleaned up |
 | `Ctrl+T` | Copies the text in an image |
 | `Ctrl+Enter` | Opens a copied link, or the folder of copied files |
-| `Ctrl+S` | Saves a copy under a name (see [Saved items](#saved-items)) |
-| Delete | Removes it |
+| `Ctrl+S` | Adds a copied item to the [saved items](#saved-items), under a name |
+| Delete | Deletes it |
 
 If you changed a shortcut it stays as you made it.
 
-**Settings → History** turns off remembering what you copy, sets how many copies (500) and dictations (200)
-to keep, and clears it, all but what you kept. If part of it can't be read the window says so, and goes on
+**Settings → History** turns saving clipboard history on or off, sets how many copied items (500) and dictations (200)
+to keep, and clears it, all but what you pinned. If part of it can't be read the window says so, and goes on
 with the rest. It stays on this PC, **unencrypted**, in `clipboard\` and `dictation\` next to `drawer.exe`.
 
 ### What you copied
 
 Drawer keeps what you copy: text (with its formatting), links, colours, files and images. `Ctrl+E` copies a text
-cleaned up (see *Text cleanup*) and leaves the entry as it is; if it goes to a cloud service, the window says so first. It never
+cleaned up (see *Text cleanup*) and leaves the entry as it is; if it goes to the cloud, the window says so first. It never
 pastes: that's Ctrl+V, where you want it.
 It doesn't keep what password managers mark as private, nor the text Drawer itself
 borrows the clipboard for. Images take up to 1 GB in all.
 
 ### What you dictated
 
-Each [dictation](#dictation) has its raw and its cleaned-up text and its recording, to copy, play or
+Each [dictation](#dictation) has its original and its cleaned-up text and its recording, to copy, play or
 transcribe again.
 
 ## Dictation
@@ -219,9 +219,9 @@ Press `Ctrl+Alt+D`, talk, and press it again; or hold it while you talk and let 
 cancels: nothing is pasted, but the recording is in the [History](#history), where *Transcribe again*
 turns it into text. The recording is turned into text on this PC, cleaned up like any other text
 (see *Text cleanup*), pasted into the window you're in when you stop, and left on the
-clipboard. In the History it's there once, as a dictation; only if that couldn't be saved is it there as a copy. If you've gone to another window
+clipboard. In History it's there once, as a dictation; only if that couldn't be saved is it there as a copied item. If you've gone to another window
 by the time it's ready, it's only copied; and if you copied something else after you stopped talking, that stays on the
-clipboard. If the clean-up fails you get the text as it was heard.
+clipboard. If the cleanup fails you get the text as it was heard.
 A dictation can be up to 10 minutes long.
 
 **What it needs:** [FluidVoice](https://github.com/altic-dev/FluidVoice) installed, with its
@@ -235,11 +235,11 @@ after the same idle time as the cleanup model.
 **Languages:** English and other European languages. **Not Hebrew**: the model has no Hebrew letters at all,
 so Hebrew speech comes out as nothing or as nonsense in another alphabet.
 
-**Sound** never leaves the PC; but if the cleanup engine is
+**Sound** never leaves the PC; but if *Model to use* is
 set to the cloud, the *text* is sent to Gemini or Claude like any text you clean up. Turn off *Clean up
 dictated text*, or choose *Local model only*, to keep that here too.
 
-## Opening programs, zip and unzip
+## Opening programs, zip or unzip
 
 Terminal needs [Windows Terminal](https://aka.ms/terminal); the archive shortcut needs
 [7-Zip](https://www.7-zip.org/).
@@ -265,14 +265,14 @@ an earlier clipboard snapshot. Clipboard checks are always on.
 
 A result never replaces something you copied after asking for it. If it couldn't be pasted either, it isn't lost: the message has a
 **Copy** button, and right-clicking the tray icon offers the last five such results until you copy or
-forget them. They're kept in memory only, and Drawer doesn't restart for an update while there are any.
+discard them. They're kept in memory only, and Drawer doesn't restart for an update while there are any.
 
-If the copies cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
+If the copied items cannot be read, Drawer leaves the files in `clipboard\` intact for recovery.
 Back up the folder before repairing a damaged `history.jsonl`. Unreferenced attachments
 can remain after an interrupted write. The dictations work the same way: a damaged
 `dictation\history.jsonl` is left alone, with its recordings, until you repair or move it. If it
 goes missing while Drawer runs, nothing more is kept until you put it back or restart Drawer, which
-then lists the recordings again, without their texts and all marked as kept, so none is deleted.
+then lists the recordings again, without their texts and all marked as pinned, so none is deleted.
 
 Pressing the OCR shortcut freezes the screen and dims it; drag over the text to read.
 Esc, a right click, or pressing another Drawer shortcut cancels (and runs that one). Drawer reads the

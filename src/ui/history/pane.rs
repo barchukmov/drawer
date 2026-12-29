@@ -70,7 +70,7 @@ struct Naming {
 impl History {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
-            list: List::new(Policy::Stay, Row::id, "Search the history", window, cx),
+            list: List::new(Policy::Stay, Row::id, "Search history", window, cx),
             snapshot: Snapshot::default(),
             filter: Filter::All,
             opening: Opening::default(),
@@ -561,7 +561,7 @@ fn failed(what: &str, why: String) -> String {
 /// That a copy wasn't saved: to show in the window, if it's still the one the
 /// user asked in (`seen`), or else for the tray to say.
 fn unsaved(why: String, seen: bool) -> Result<String, ToTray> {
-    if seen { Ok(why) } else { Err(ToTray::tell(&format!("The copy wasn't saved\n{}", crate::base::redact::text(&why)))) }
+    if seen { Ok(why) } else { Err(ToTray::tell(&format!("The copied item wasn't saved\n{}", crate::base::redact::text(&why)))) }
 }
 
 fn tell(toast: &ToTray) {
@@ -574,26 +574,26 @@ fn tell(toast: &ToTray) {
 fn hints(offers: &[Offer]) -> Vec<(String, String)> {
     let copy = [(copies::COPY, "Copy"), (copies::COPY_PLAIN, "Copy as plain text")];
     let other = [
-        (copies::PIN, "Keep"),
-        (copies::REMOVE, "Remove"),
+        (copies::PIN, "Pin"),
+        (copies::REMOVE, "Delete"),
         (said::COPY, "Copy"),
-        (said::COPY_RAW, "Copy raw"),
+        (said::COPY_RAW, "Copy original"),
         (said::AGAIN, "Transcribe"),
         (said::PLAY, "Play"),
-        (said::KEEP, "Keep"),
-        (said::REMOVE, "Remove"),
+        (said::KEEP, "Pin"),
+        (said::REMOVE, "Delete"),
     ];
     let step = |(_, k): (_, &Kept)| {
         let id = steps::command_id(CLIPBOARD, k);
         // On a picture its label is another.
         let rest = offers.iter().find(|o| o.meta.id == id)?.label().strip_prefix(k.title)?;
         // It says so before a text leaves this PC.
-        Some((id, format!("{}{}", k.short, if rest.is_empty() { "" } else { " (cloud)" })))
+        (!rest.starts_with(" from")).then(|| (id, format!("{}{}", k.short, if rest.is_empty() { "" } else { " (cloud)" })))
     };
     let hint = |(id, what): (&'static str, &'static str)| {
         let offer = offers.iter().find(|o| o.meta.id == id)?;
         let what = match (id, offer.label()) {
-            (copies::PIN | said::KEEP, "Unkeep") => "Unkeep",
+            (copies::PIN | said::KEEP, now) => now,
             (said::PLAY, "Stop") => "Stop",
             _ => what,
         };
@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(asked(), []);
         tell(&unsaved(why(), false).unwrap_err());
         let [ToTray::Tell(said)] = &asked()[..] else { panic!() };
-        assert_eq!(said.split_once('\n'), Some(("The copy wasn't saved", why().as_str())));
+        assert_eq!(said.split_once('\n'), Some(("The copied item wasn't saved", why().as_str())));
     }
 
     #[test]
