@@ -13,7 +13,7 @@ use crate::programs;
 use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
 
@@ -81,8 +81,10 @@ fn start(tray: HWND, asked: Batch, tell: impl Fn(BatchNews) + Send + 'static) ->
         Request::Separate(..) => "Splitting",
     };
     let news = News::new(id, tell);
+    let place = (id != 0 && matches!(r, Request::Files(_))).then(|| Place::take(id));
     tasks::start(tray, key, title, title, move |task| {
-        let end = run(&r, folder.as_deref(), task, &news);
+        let end = run(&r, folder.as_deref(), place.as_ref(), task, &news);
+        drop(place); // the next one can begin
         news.canceled.set(end.is_err() && task.canceled());
         end
     });
@@ -159,9 +161,9 @@ fn pdf_progress<'a>(task: &'a Task, news: &'a News, what: &'static str, detail: 
     }
 }
 
-fn run(r: &Request, folder: Option<&Path>, task: &Task, news: &News) -> Result<Finished, Problem> {
+fn run(r: &Request, folder: Option<&Path>, place: Option<&Place>, task: &Task, news: &News) -> Result<Finished, Problem> {
     let (title, made) = match r {
-        Request::Files(jobs) => return files(jobs, folder, task, news),
+        Request::Files(jobs) => return files(jobs, folder, place, task, news),
         Request::Combine(files) => {
             let mut progress = pdf_progress(task, news, "Combining", format!("{} PDFs", files.len()));
             ("Could not combine them".to_string(), pdf::combine(files, folder, &mut progress).map(|made| (format!("{} PDFs combined", files.len()), made)))
@@ -192,20 +194,42 @@ fn run(r: &Request, folder: Option<&Path>, task: &Task, news: &News) -> Result<F
 /// After "Canceled", if some of the files were done by then.
 const KEPT: &str = "The files converted before that are kept";
 
-/// Batches of the window go one after another: ffmpeg takes the whole PC.
-static TURN: Mutex<()> = Mutex::new(());
+/// Batches of the window go one after another, as they were started: ffmpeg
+/// takes the whole PC.
+static LINE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-fn files(jobs: &[Job], folder: Option<&Path>, task: &Task, news: &News) -> Result<Finished, Problem> {
+/// A batch's place in the line, until it's dropped.
+struct Place(u64);
+
+impl Place {
+    fn line() -> MutexGuard<'static, Vec<u64>> {
+        LINE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take(id: u64) -> Place {
+        Place::line().push(id);
+        Place(id)
+    }
+
+    fn is_first(&self) -> bool {
+        Place::line().first() == Some(&self.0)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        Place::line().retain(|id| *id != self.0);
+    }
+}
+
+fn files(jobs: &[Job], folder: Option<&Path>, place: Option<&Place>, task: &Task, news: &News) -> Result<Finished, Problem> {
     let canceled = || task.canceled();
-    let _turn = loop {
-        match TURN.try_lock() {
-            _ if news.id == 0 => break None,
-            Ok(turn) => break Some(turn),
-            Err(TryLockError::Poisoned(turn)) => break Some(turn.into_inner()),
-            Err(TryLockError::WouldBlock) if canceled() => return Err("Canceled".into()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+    while place.is_some_and(|p| !p.is_first()) {
+        if canceled() {
+            return Err("Canceled".into());
         }
-    };
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let ffmpeg = programs::FFMPEG.locate().inspect_err(|e| news.failed(0, &e.text))?;
     each_file(jobs, folder, task, news, &|job, say| {
         let info = media::probe(&job.file, &canceled)?;
@@ -328,15 +352,22 @@ mod tests {
         let file = dir.file("a.mkv", "a");
         let job = Job { file, format: Format::H264, goal: Goal::Level(18), size: Size::Same, crop: None, trim: None, fps: None, sound: crate::convert::Sound::Keep, audio_rate: None };
         // It waits for its turn.
-        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let before = Place::take(9009);
         let told = batch(9010, None, &Request::Files(vec![job.clone()]));
         let again = Batch { id: 9010, folder: None, what: Request::Files(vec![job]).to_message() };
         assert!(!start(std::ptr::null_mut(), again, |_| panic!("told of a batch that didn't start")));
         assert!(stop(9010));
         assert_eq!(all(&told), [Converting::Ended { canceled: true }]);
         assert!(!stop(9010));
-        drop(turn);
         assert_eq!(dir.names(), ["a.mkv"]);
+        // The others keep their places when one before them goes.
+        let (second, third) = (Place::take(9011), Place::take(9012));
+        assert!(!second.is_first() && !third.is_first());
+        drop(before);
+        drop(second);
+        while !third.is_first() {
+            std::thread::sleep(Duration::from_millis(5)); // another test's batch
+        }
     }
 
     /// What the tray makes of it.
@@ -369,7 +400,7 @@ mod tests {
             job(&photo, Format::WebP, Goal::Level(80), Size::Same, Some([0., 0.125, 1., 0.75]), None),
             job(&dir.join("gone.mp4"), Format::Mp3, Goal::Rate(256), Size::Same, None, None),
         ];
-        let end = run(&crossed(&Request::Files(jobs)).unwrap(), None, &Task::alone(), &nobody()).unwrap();
+        let end = run(&crossed(&Request::Files(jobs)).unwrap(), None, None, &Task::alone(), &nobody()).unwrap();
         println!("{}", end.text);
         assert!(end.text.starts_with("4 converted, 1 not\ngone.mp4: "), "{}", end.text);
         let is = |name: &str| media::probe(&dir.join(name), &|| false).unwrap();
@@ -389,7 +420,7 @@ mod tests {
             std::fs::write(dir.join(name), s + "trailer<</Root 1 0 R>>\n%%EOF").unwrap();
             dir.join(name)
         };
-        let ask = |r: Request| run(&crossed(&r).unwrap(), None, &Task::alone(), &nobody());
+        let ask = |r: Request| run(&crossed(&r).unwrap(), None, None, &Task::alone(), &nobody());
         let end = ask(Request::Combine(vec![pdf("b.pdf", 2), pdf("a.pdf", 1)])).unwrap();
         assert_eq!(end.text, "2 PDFs combined\nb combined.pdf");
         let whole = dir.join("b combined.pdf");

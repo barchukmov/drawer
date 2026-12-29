@@ -335,7 +335,7 @@ impl Choice {
     }
 
     /// What the settings come to for this file, as far as that's plain
-    /// arithmetic: "= 11,808 kbit/s video, 63 MB".
+    /// arithmetic: "+ 192 kbit/s audio = 12,192 kbit/s, 63 MB".
     pub fn comes_to(&self, function: Function, info: &Info, trim: Option<(f64, f64)>) -> Option<String> {
         let seconds = trim.map_or(info.length, |t| t.1 - t.0);
         if seconds <= 0. {
@@ -351,8 +351,9 @@ impl Choice {
             (To(Mp3 | M4a), Control::Rate) => Some(format!("= {}", mb(self.kbits()? as f64))),
             (To(Mp3 | M4a), Control::Bytes) => Some(format!("max {} kbit/s", grouped(((self.bytes()? as f64 * 8. / seconds / 1000.) as u64).min(320)))),
             (To(H264 | H265 | WebM), Control::Rate) => {
-                let total = self.kbits()?;
-                Some(format!("= {} kbit/s video, {}", grouped((total as u64).saturating_sub(self.sound_rate(info))), mb(total as f64)))
+                let (video, audio) = (self.kbits()? as u64, self.sound_rate(info));
+                let size = mb((video + audio) as f64);
+                Some(if audio == 0 { format!("= {size}") } else { format!("+ {audio} kbit/s audio = {} kbit/s, {size}", grouped(video + audio)) })
             }
             (To(H264 | H265 | WebM), Control::Bytes) => {
                 let total = self.bytes()? as f64 * 8. / seconds / 1000.;
@@ -580,9 +581,9 @@ mod tests {
         let new = Choice::new;
         assert_eq!(of(To(H264), new(To(H264)), true), None); // CRF: nobody knows
         let rate = PRESETS[2].choice();
-        assert_eq!(of(To(H264), rate.clone(), true).unwrap(), "= 11,808 kbit/s video, 143 MB");
-        assert_eq!(of(To(H264), rate.clone(), false).unwrap(), "= 12,000 kbit/s video, 143 MB");
-        assert_eq!(rate.comes_to(To(H264), &info(100., true), Some((0., 10.))).unwrap(), "= 11,808 kbit/s video, 14 MB");
+        assert_eq!(of(To(H264), rate.clone(), true).unwrap(), "+ 192 kbit/s audio = 12,192 kbit/s, 145 MB");
+        assert_eq!(of(To(H264), rate.clone(), false).unwrap(), "= 143 MB");
+        assert_eq!(rate.comes_to(To(H264), &info(100., true), Some((0., 10.))).unwrap(), "+ 192 kbit/s audio = 12,192 kbit/s, 15 MB");
         assert_eq!(of(To(H264), PRESETS[0].choice(), true).unwrap(), "CRF 18. If over 170 MB: 2-pass, max 13,472 kbit/s");
         assert_eq!(of(To(Mp3), new(To(Mp3)), true).unwrap(), "= 3.8 MB");
         assert_eq!(of(To(Wav), new(To(Wav)), true).unwrap(), "= 18 MB");

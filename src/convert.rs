@@ -181,7 +181,8 @@ pub enum Goal {
     Level(u32),
     /// The file's size at most.
     Bytes(u64),
-    /// kbit/s: a video's with its sound, or a sound's. Not for images.
+    /// kbit/s: of a video's picture, beside its sound, or of a sound. Not for
+    /// images.
     Rate(u32),
 }
 
@@ -985,11 +986,8 @@ impl Work<'_> {
             g if !self.job.format.lossy() => Press::Level(level(self.job.format, g)),
             Goal::Bytes(n) => return self.video_to(n),
             Goal::Rate(k) => {
-                let (v, a) = self.shares(k as f64);
-                if a >= k as f64 {
-                    return Err(SOUND_ALONE.into());
-                }
-                Press::Rate(v, a)
+                let sound = self.job.audio_rate.map_or_else(|| self.shares(k as f64).1, |a| a as f64);
+                Press::Rate(k as f64, if self.has_sound() { sound } else { 0. })
             }
             g => Press::Level(level(self.job.format, g)),
         };
@@ -998,8 +996,8 @@ impl Work<'_> {
         }
         self.video_run(press, 2, Fit::Asked, 1., None)?;
         // Short ones can miss it by a lot.
-        if let (Goal::Rate(k), Press::Rate(v, a)) = (self.job.goal, press) {
-            let over = self.size()? as f64 * 8. / self.length.max(0.001) / 1000. / k as f64;
+        if let Press::Rate(v, a) = press {
+            let over = self.size()? as f64 * 8. / self.length.max(0.001) / 1000. / (v + a);
             if self.length > 0. && over > 1.08 {
                 self.video_run(Press::Rate((v / over).max(1.), a), 2, Fit::Asked, 1., None)?;
             }
@@ -2280,12 +2278,11 @@ mod tests {
                 assert_eq!(stream(&j, "video")["avg_frame_rate"], "24000/1001");
             }
         }
-        // One channel at more than Opus gives one; and the whole keeps to its rate.
+        // One channel at more than Opus gives one.
         for (f, goal, rate) in [(WebM, usual(WebM), 512), (H264, usual(H264), 96), (H264, Goal::Rate(800), 64)] {
             let made = run(Job { audio_rate: Some(rate), ..job(&clip, f, goal) });
             assert!((secs(&probe(&made)["format"]) - 2.).abs() < 0.07);
         }
-        assert_eq!(try_run(&Job { audio_rate: Some(96), ..job(&clip, H264, Goal::Rate(90)) }), Err(SOUND_ALONE.into()));
         assert_eq!(try_run(&Job { audio_rate: Some(96), ..job(&clip, H264, Goal::Bytes(20_000)) }), Err(SOUND_ALONE.into()));
     }
 
