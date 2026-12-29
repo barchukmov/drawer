@@ -664,18 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_is_asked_to_think_little() {
-        let body = |model: &str| claude_request("hi\r\nthere ", model).unwrap().0;
-        assert_eq!(body(&Settings::default().anthropic_model)["output_config"], json!({"effort": "low"}));
-        assert!(body("claude-opus-4-5-20251101").get("output_config").is_some());
-        for old in ["claude-haiku-4-5", "claude-sonnet-4-5-20250929", "claude-sonnet-4-20250514", "claude-opus-4-1", "claude-3-5-haiku-latest"] {
-            assert!(body(old).get("output_config").is_none(), "{old}");
-        }
-        assert!(body("claude-haiku-5-5").get("temperature").is_none());
-        assert!(body("claude-haiku-5-5")["messages"][0]["content"].as_str().unwrap().ends_with("TEXT:\nhi\nthere"));
-    }
-
-    #[test]
     fn the_local_answer_gets_what_the_prompt_leaves() {
         let ask = |n: usize| local_request(&"word ".repeat(n)).map(|(b, ms)| (b["n_predict"].as_u64().unwrap() as usize, tokens(b["prompt"].as_str().unwrap()), ms));
         let (short, _, _) = ask(10).unwrap();

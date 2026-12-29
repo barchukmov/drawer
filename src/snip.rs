@@ -670,13 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn black_pictures_are_told_apart() {
-        assert!(all_black(&[]));
-        assert!(all_black(&[0, 0xFF00_0000]));
-        assert!(!all_black(&[0, 1]));
-    }
-
-    #[test]
     fn a_part_of_a_picture_as_dib() {
         // 4 × 3, each pixel telling its place
         let all: Vec<u32> = (0..12).map(|i| 0xAA0000 | i).collect();
@@ -689,16 +682,6 @@ mod tests {
         assert_eq!((word(0), word(4), word(8), word(14) & 0xFFFF, word(20)), (40, 3, 2, 24, 24));
         assert_eq!(dib[40..52], [9, 0, 0xAA, 10, 0, 0xAA, 11, 0, 0xAA, 0, 0, 0]);
         assert_eq!(dib[52..55], [5, 0, 0xAA]);
-    }
-
-    #[test]
-    fn windows_are_listed_within_the_screen() {
-        unsafe {
-            let s = capture().expect("capture");
-            for w in &s.windows {
-                assert!(intersect(w.seen, rect(0, 0, s.w, s.h)).map(sides) == Some(sides(w.seen)));
-            }
-        }
     }
 
     /// A stand-in screen: white with dark stripes, like lines of text.

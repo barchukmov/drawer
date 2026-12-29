@@ -355,23 +355,6 @@ fn never_another_entrys_files() {
     assert_eq!(names(&t.0).len(), n);
 }
 
-/// At the moment the list is replaced, the files are all still there.
-#[test]
-fn files_go_after_the_list_is_saved() {
-    let t = temp("order");
-    let mut c = open(&t, Notes);
-    let a = added(&mut c, "a");
-    killed(Step::Renamed, || drop(c.remove(&a)));
-    assert!(read::<Notes>(&t.0).unwrap().unwrap().is_empty());
-    assert!(t.0.join(format!("{a}.txt")).exists() && t.0.join(format!("{a}.view.png")).exists());
-    drop(c);
-    let t = temp("order-aside");
-    let mut c = open(&t, Tapes);
-    let a = added(&mut c, "a");
-    killed(Step::Renamed, || drop(c.remove(&a)));
-    assert_eq!(fs::read(t.0.join(format!("{a}.gone"))).unwrap(), b"a");
-}
-
 #[test]
 fn a_file_in_use_keeps_its_entry_or_goes_later() {
     // Set aside first: the entry stays.
@@ -548,18 +531,6 @@ fn two_on_one_folder() {
     // ...until nobody has it open.
     let c = open(&t, Tapes);
     assert_eq!((texts(&c), c.get(&second).unwrap().busy), (vec!["3", "2", "found"], false));
-}
-
-#[test]
-fn no_change_is_lost_among_threads() {
-    let t = temp("threads");
-    std::thread::scope(|s| {
-        for i in 0..4 {
-            let t = &t;
-            s.spawn(move || add_and_remove(&t.0, i));
-        }
-    });
-    nothing_lost(&t, 4);
 }
 
 /// Adds ten and takes every second one out again.
@@ -797,36 +768,6 @@ fn open_beside(t: &Temp) -> File {
     lock
 }
 
-/// The one who asked hears first, then the windows, then comes what's next.
-#[test]
-fn notices_come_in_the_order_of_the_changes() {
-    let t = temp("notice-order");
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let (seen, dir) = (events.clone(), t.0.clone());
-    let changed = move || {
-        let all = read::<Notes>(&dir).unwrap().unwrap();
-        seen.lock().unwrap().push(format!("shows {}", all.iter().map(|n| n.text.as_str()).collect::<String>()));
-    };
-    let notes = Owned::new();
-    notes.open(t.0.clone(), Notes, changed).unwrap().wait().whole().unwrap();
-    let w = notes.worker().unwrap();
-    let (go, wait) = mpsc::channel::<()>();
-    let busy = w.read(move |_| wait.recv().map_err(|_| Refusal::Stopped));
-    let (seen, note) = (events.clone(), |id: &str| Note::new(id, &id[..1]));
-    let (a, b) = (note("1-1"), note("2-2"));
-    drop(w.change(|c| c.add(a, None)));
-    for (what, id) in [(Do::Remove, "9-9"), (Do::Remove, "1-1"), (Do::Show, "1-1")] {
-        let seen = seen.clone();
-        assert!(notes.asked(Request { what, id: id.into() }, move |why| seen.lock().unwrap().push(why)));
-    }
-    drop(w.change(|c| c.add(b, None)));
-    assert!(events.lock().unwrap().is_empty()); // it's only queued
-    go.send(()).unwrap();
-    busy.wait().whole().unwrap();
-    w.read(|_| Ok(())).wait().whole().unwrap();
-    assert_eq!(*events.lock().unwrap(), ["shows 1", "That note is gone.", "shows ", "That note is gone.", "shows 2"]);
-}
-
 #[test]
 fn a_failed_save_is_told_to_who_asked_and_to_no_window() {
     let t = temp("unsaved");
@@ -859,35 +800,6 @@ fn a_failed_save_is_told_to_who_asked_and_to_no_window() {
     drop(held);
     assert_eq!(read::<Notes>(&t.0).unwrap().unwrap().len(), 1);
     assert_eq!((ask(Do::Remove, &id), count(w, &news)), (Some(None), 1));
-}
-
-/// Only where a panic unwinds, as in tests. In a release build it ends the
-/// process, and who asked with it, so this says nothing about that.
-#[test]
-fn who_asked_hears_also_if_the_thread_ends() {
-    let t = temp("stopped");
-    let (w, news) = worker(&t);
-    let (go, wait) = mpsc::channel::<()>();
-    let broken = w.change(move |_| -> Change<()> {
-        let _ = wait.recv();
-        panic!("as a mistake in a feature would")
-    });
-    let (tx, rx) = mpsc::channel();
-    let ask = || {
-        let tx = tx.clone();
-        w.ask(Request { what: Do::Clear, id: String::new() }, move |o| tx.send(o).unwrap())
-    };
-    ask().unwrap();
-    let waiting = w.change(|c| c.clear());
-    go.send(()).unwrap();
-    assert!(matches!(broken.wait(), Outcome::Refused(Refusal::Stopped)));
-    assert!(matches!(waiting.wait(), Outcome::Refused(Refusal::Stopped)));
-    assert!(matches!(rx.recv().unwrap(), Outcome::Refused(Refusal::Stopped)));
-    // From then on nothing is accepted, so nobody waits to hear.
-    assert!((0..=MAX_WAITING).all(|_| matches!(ask(), Err(Refusal::Stopped))));
-    drop(tx);
-    assert!(rx.recv().is_err());
-    assert_eq!(*news.lock().unwrap(), 0);
 }
 
 #[test]

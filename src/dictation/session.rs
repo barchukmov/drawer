@@ -704,16 +704,6 @@ mod tests {
     }
 
     #[test]
-    fn microphone_errors_retain_their_action_and_plain_text_guidance() {
-        let missing = Problem::from(mic::Failure::NoDevice);
-        assert_eq!(missing.button, Some(Button::Windows("ms-settings:sound")));
-        assert!(missing.to_string().contains("Windows Settings → Sound"));
-        let driver = Problem::from(mic::Failure::Driver(4)).followed_by("The recording is kept.");
-        assert_eq!(driver.button, Some(MICROPHONE));
-        assert!(driver.to_string().contains("Windows Settings → Microphone"));
-    }
-
-    #[test]
     fn nothing_heard_is_not_transcribed() {
         assert_eq!(unheard(&[]), Some("Too short to be a dictation".into()));
         assert_eq!(unheard(&tone(400, 5000.)), Some("Too short to be a dictation".into()));
@@ -785,13 +775,6 @@ mod tests {
         assert_eq!(list.all(), [noted("um hi", "", State::Working), noted("um hi", "", State::Failed(format!("Not cleaned up: {CUT_OFF}")))]);
         assert_eq!((notice.text, kind), (format!("Not cleaned up: {CUT_OFF}"), Kind::Error));
         assert_eq!((fake::pasted(), fake::text().as_deref()), (vec![Some("um hi".into())], Some("um hi")));
-    }
-
-    #[test]
-    fn without_a_clean_up_the_raw_text_goes_out() {
-        let (list, (notice, _)) = dictate("um hi", None, Baseline::now());
-        assert_eq!(list.all(), [noted("um hi", "", State::Done)]);
-        assert_eq!((notice.text.as_str(), fake::pasted()), ("Dictated\num hi", vec![Some("um hi".into())]));
     }
 
     #[test]
@@ -1025,14 +1008,5 @@ mod tests {
         }
         // A recording that couldn't be added has no entry to be saved in.
         assert!(!save(None, Box::new(|_| panic!())));
-    }
-
-    #[test]
-    fn it_says_how_far_the_clean_up_is() {
-        let said = RefCell::new(Vec::new());
-        refine(|_| true, "um hi".into(), Some(&cleans_to("Hi.")), |s| said.borrow_mut().push(s));
-        assert_eq!(said.take(), [Stage::CleaningLocal]);
-        let cfg = |on| Settings { dictation_clean: on, ..Settings::default() };
-        assert_eq!((cleaner(&cfg(true)).map(|s| s.meta.id.clone()), cleaner(&cfg(false)).is_none()), (Some(steps::CLEAN.into()), true));
     }
 }

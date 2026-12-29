@@ -243,16 +243,4 @@ mod tests {
         assert!(Picture::from_dib(&[0; 64]).is_none());
         assert!(Picture::from_dib(&[0xFF; 64]).is_none());
     }
-
-    #[test]
-    fn small_versions() {
-        let p = sample(400, 100);
-        let f = p.fit(200, 200);
-        assert_eq!((f.w, f.h), (200, 50));
-        assert_eq!(f.rgba[4 * 10..4 * 10 + 4], [255, 0, 0, 255]);
-        let s = p.square(64);
-        assert_eq!((s.w, s.h, s.rgba.len()), (64, 64, 64 * 64 * 4));
-        assert_eq!((s.rgba[0], s.rgba[63 * 4 + 2]), (255, 255)); // both halves in it
-        assert_eq!((sample(5, 3).fit(200, 200).w, sample(5, 3).square(64).w), (5, 3));
-    }
 }

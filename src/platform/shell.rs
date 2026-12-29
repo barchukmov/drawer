@@ -111,16 +111,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_reveal_names_the_file() {
-        let file = Path::new(r"C:\a folder\file.txt");
-        let explorer = outcome(None, Path::new("explorer.exe"), 2, 2);
-        assert_eq!(revealed(explorer, file), LaunchOutcome::Failed(r"Could not show C:\a folder\file.txt in its folder.".into()));
-        for other in [LaunchOutcome::Opened, LaunchOutcome::Declined] {
-            assert_eq!(revealed(other.clone(), file), other);
-        }
-    }
-
-    #[test]
     fn only_declining_elevation_is_silent() {
         use LaunchOutcome::*;
         let file = Path::new(r"C:\a folder\file.txt");

@@ -1,5 +1,7 @@
 # Drawer audit
 
+`tests/audit.rs`, named below, is gone: the storage and rank tests beside the code cover its cases.
+
 *Written before the rewrite (`REWRITE-PLAN.md`): files, lines and windows named below may be gone.*
 
 ## Remediation

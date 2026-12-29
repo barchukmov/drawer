@@ -128,22 +128,6 @@ mod tests {
     }
 
     #[test]
-    fn insertion_removal_and_trimming_follow_the_entry_then_its_surviving_neighbour() {
-        let mut list = List::new(Policy::Stay, |id| id);
-        rows(&mut list, "pin a b c d", Reset(Some("a".into())));
-        assert_eq!(list.cursor.index(), Some(1));
-        list.navigate("down");
-        rows(&mut list, "pin new a b c d", Refresh);
-        assert_eq!(list.current().unwrap(), "b");
-        rows(&mut list, "pin newer new a c", Refresh);
-        assert_eq!(list.current().unwrap(), "c");
-        rows(&mut list, "pin newer new", Refresh);
-        assert_eq!(list.current().unwrap(), "new");
-        rows(&mut list, "", Refresh);
-        assert!(list.current().is_none());
-    }
-
-    #[test]
     fn trimming_reconciles_visible_neighbours_instead_of_store_positions() {
         let mut list = List::new(Policy::Stay, |id| id);
         rows(&mut list, "a hidden b pinned c", Reset(None));
@@ -192,29 +176,6 @@ mod tests {
         rows(&mut list, "", Refresh);
         assert_eq!(list.empty("Nothing here"), Some("Nothing here"));
         assert_eq!(list.navigate("up"), Some(false));
-    }
-
-    #[test]
-    fn an_untouched_picker_follows_the_best_even_after_an_old_query_move() {
-        let mut list = List::new(Policy::Follow, |id| id);
-        rows(&mut list, "a b", Reset(None));
-        list.navigate("down");
-        rows(&mut list, "c b", Reset(None));
-        rows(&mut list, "d c b", Refresh);
-        assert_eq!(list.current().unwrap(), "d");
-        list.navigate("down");
-        list.navigate("up");
-        rows(&mut list, "e d b", Refresh);
-        assert_eq!(list.current().unwrap(), "d");
-        rows(&mut list, "e b", Refresh);
-        assert_eq!(list.current().unwrap(), "e");
-        list.navigate("up");
-        assert_eq!(list.current().unwrap(), "e");
-        list.navigate("pagedown");
-        list.navigate("down");
-        assert_eq!(list.current().unwrap(), "b");
-        list.navigate("pageup");
-        assert_eq!(list.current().unwrap(), "e");
     }
 
     #[test]

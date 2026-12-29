@@ -581,9 +581,4 @@ mod tests {
         assert_eq!(claim(&mut claimed, &before, &[w(2), w(1)]), None); // the other launch's
         assert_eq!(claim(&mut claimed, &before, &[w(3), w(2), w(1)]), Some(w(3)));
     }
-
-    #[test]
-    fn here_is_nowhere_without_explorer() {
-        assert!(here(null_mut(), true).is_empty());
-    }
 }

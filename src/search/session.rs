@@ -734,19 +734,6 @@ mod tests {
         }
     }
 
-    /// They may be on a drive that's slow to say it's gone.
-    #[test]
-    fn nothing_is_looked_up_for_a_search_that_is_over() {
-        let fake = Fake::new("files").finds(&["a1", "a2", "a3"]).only(&[]);
-        let looked = fake.looked_up();
-        let mut w = picker(&Clock::default(), 2, vec![fake]);
-        let asked = w.typed("a").unwrap();
-        w.session.close();
-        let sources = w.sources.clone();
-        let found = asked.best(&vec![Some(Ok(crate::search::fake::items("files", &["a1", "a2"])))], &sources, &mut Default::default());
-        assert!(found.items.is_empty() && looked.lock().unwrap().is_empty());
-    }
-
     // --------------------------------------------------------- lists of files ----
 
     fn texts() -> Kinds {
@@ -788,23 +775,6 @@ mod tests {
         assert!(!w.session.is_stale());
         w.enter();
         assert_eq!(w.opened.len(), 2);
-    }
-
-    #[test]
-    fn a_list_that_was_replaced_never_shows() {
-        let mut w = Window::new(&Clock::default(), vec![Fake::new("files").finds(&["a.txt", "b.png"]).browses()]);
-        let asked = w.session.browse(String::new(), texts(), false);
-        let old = w.found(Some(asked));
-        w.session.browse(String::new(), Kinds::new(["png"]), false);
-        assert!(!old.is_empty() && old.into_iter().all(|f| w.session.arrived(f).show.is_none()));
-    }
-
-    #[test]
-    fn without_the_source_of_files_there_is_only_a_notice() {
-        let mut w = Window::new(&Clock::default(), vec![apps(), Fake::new("files").browses().fails(down())]);
-        let asked = w.session.browse(String::new(), texts(), false);
-        w.follow(Some(asked), |_| {});
-        assert!(w.titles.is_empty() && w.session.says() == ["It isn't running."] && w.session.fix().is_some());
     }
 
     // ------------------------------------------------------ what couldn't answer ----

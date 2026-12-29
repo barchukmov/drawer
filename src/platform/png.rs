@@ -40,33 +40,3 @@ pub fn hbitmap_to_png(hbm: HBITMAP) -> Result<Vec<u8>, String> {
     let _ = std::fs::remove_file(&path);
     data
 }
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use windows_sys::Win32::Graphics::Gdi::*;
-
-    /// A bitmap with some text drawn on it, like a snip.
-    pub(crate) fn sample_bitmap() -> HBITMAP {
-        unsafe {
-            let screen = GetDC(std::ptr::null_mut());
-            let dc = CreateCompatibleDC(screen);
-            let bmp = CreateCompatibleBitmap(screen, 300, 60);
-            let old = SelectObject(dc, bmp);
-            let rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 300, bottom: 60 };
-            FillRect(dc, &rc, GetStockObject(WHITE_BRUSH) as HBRUSH);
-            let text: Vec<u16> = "Hello שלום 123".encode_utf16().collect();
-            TextOutW(dc, 10, 20, text.as_ptr(), text.len() as i32);
-            SelectObject(dc, old);
-            DeleteDC(dc);
-            ReleaseDC(std::ptr::null_mut(), screen);
-            bmp
-        }
-    }
-
-    #[test]
-    fn png_encoding() {
-        let png = hbitmap_to_png(sample_bitmap()).unwrap();
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    }
-}

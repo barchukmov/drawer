@@ -397,38 +397,4 @@ mod tests {
             assert_eq!(px, [9, 8, 7, 255, 1, 2, 3, 255]);
         }
     }
-
-    /// Reads the newest real files of each kind; says what came and how fast.
-    /// Run: cargo test previews_real_documents -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn previews_real_documents() {
-        let _com = crate::platform::com::ComApartment::enter();
-        for ext in ["pdf", "ai", "psd", "blend", "docx", "pptx", "xlsx"] {
-            let files = crate::spotlight::sources::everything::newest(if ext == "psd" { "psd size:>3mb" } else { ext }, 8);
-            let got: Vec<_> = files.iter().map(|p| {
-                let t = std::time::Instant::now();
-                let what = match read(p, ext, 1024, &|| false) {
-                    Some(Found::Png(b)) => {
-                        let mut d = png::Decoder::new(std::io::Cursor::new(b));
-                        d.set_transformations(png::Transformations::normalize_to_color8());
-                        let mut r = d.read_info().unwrap();
-                        let mut px = vec![0; r.output_buffer_size().unwrap()];
-                        let i = r.next_frame(&mut px).unwrap();
-                        let colors: std::collections::HashSet<_> = px.chunks_exact(i.color_type.samples()).collect();
-                        format!("png {}x{} {} colors", i.width, i.height, colors.len())
-                    }
-                    Some(Found::Jpeg(b)) => format!("jpeg {} KB", b.len() / 1024),
-                    Some(Found::Text(s)) => format!("{} chars", s.chars().count()),
-                    None => {
-                        let mut head = [0; 4];
-                        let _ = std::fs::File::open(p).and_then(|mut f| f.read(&mut head));
-                        format!("NONE ({:?}, {} KB)", String::from_utf8_lossy(&head), std::fs::metadata(p).map_or(0, |m| m.len() / 1024))
-                    }
-                };
-                format!("{what} {} ms", t.elapsed().as_millis())
-            }).collect();
-            println!("{ext}: {}", got.join("; "));
-        }
-    }
 }

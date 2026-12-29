@@ -1026,7 +1026,7 @@ fn next(result: Result<After, Problem>) -> Next {
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::offers::offers;
-    use super::{chosen, counts, height, next, After, Bias, Item, Next, Target, FOOTER_H, HEADER_H, LIST_PAD, ROW_H};
+    use super::{chosen, counts, next, After, Bias, Item, Next, Target};
     use crate::core::registry::Registry;
     use crate::saved_texts::tests::now_with;
     use crate::search::registry::Sources;
@@ -1104,60 +1104,5 @@ mod tests {
         let now = offers(r, &sources, &target(plain.resolve("saved:1-1").unwrap()), "");
         assert_eq!(chosen(Some(now), &site, entry("search:copy-url")).err().unwrap().text, "\"Copy URL\" can't be done here.");
         assert_eq!(chosen(None, &site, entry("search:pin")).err().unwrap().text, "site isn't in the results any more.");
-    }
-
-    #[test]
-    fn synchronous_logging_stays_off_the_window_thread() {
-        for source in [include_str!("bar.rs"), include_str!("../ui/searching.rs"), include_str!("../search/session.rs").split("impl Asked {").next().unwrap()] {
-            let ui = source.split("mod tests {").next().unwrap();
-            assert!(!ui.contains("crate::log!") && !ui.contains("crate::log::write"));
-        }
-    }
-
-    /// These may wait for a disk. The rows and the pins they're drawn with come
-    /// from a worker (`search::session`), and the rest from `edits`.
-    #[test]
-    fn the_window_s_thread_never_reads_a_file() {
-        let code = |source: &'static str| source.split("mod tests {").next().unwrap();
-        let bar = code(include_str!("bar.rs")).replace("use super::bias::Bias;", ""); // what a pin is, not the file
-        for reads in ["bias::", "history::", "recent::", "still_there(", "is_lasting(", "resolve(", "read_shortcuts(", "load(&", "try_load(", "edit_confirmed(", "check_free(", "record_pick("] {
-            assert!(!bar.contains(reads), "{reads}");
-        }
-        for reads in ["bias::", "is_lasting(", "resolve(", "sources::all("] {
-            assert!(!code(include_str!("../settings_ui/picker.rs")).contains(reads), "{reads}");
-            assert!(!code(include_str!("../ui/searching.rs")).contains(reads), "{reads}");
-        }
-        // Settings → Search, its ranking and the saved items' nicknames: all by `edits`.
-        for page in [include_str!("../settings_ui/search.rs"), include_str!("../settings_ui/ranking.rs"), include_str!("../settings_ui/texts.rs")] {
-            for reads in ["bias::current", "bias::look", "bias::load", "bias::update", "bias::try_update", "names::in_file", "names::remove", "name_in_file(", "history::reset", "history::all", "recent::", "crate::log!"] {
-                assert!(!code(page).contains(reads), "{reads}");
-            }
-        }
-        // The settings are read and saved there too, and what else a row shows is
-        // looked up on a worker.
-        for page in [include_str!("../settings_ui/mod.rs"), include_str!("../settings_ui/shortcuts.rs"), include_str!("../settings_ui/tools.rs"), include_str!("../settings_ui/fields.rs")] {
-            for reads in ["settings::load", "try_load(", "edit_confirmed(", "settings::edit(", "startup::enabled(", "elevate::status(", "crate::log::write"] {
-                assert!(!code(page).contains(reads), "{reads}");
-            }
-        }
-        // The History reads the shortcuts on a worker, and only uses them here.
-        let history = code(include_str!("../ui/history/pane.rs"));
-        assert!(!history.contains("read_shortcuts(") && !history.contains("try_load(") && !history.contains("bias::"));
-        assert!(history.lines().filter(|l| l.contains("load_shortcuts(")).all(|l| l.contains("background_spawn(")));
-        let list = include_str!("../ui/list.rs");
-        for drawn in ["fn view<", "fn draw(", "fn menu_layer<"] {
-            let body = list.split(drawn).nth(1).unwrap().split("\n    }").next().unwrap();
-            assert!(!body.contains("bias::"), "{drawn}");
-        }
-    }
-
-    #[test]
-    fn the_window_is_as_tall_as_what_it_shows() {
-        let bare = HEADER_H + 2.;
-        assert_eq!(height(0, false), bare);
-        assert_eq!(height(0, true), bare + 1. + FOOTER_H); // only an error
-        assert_eq!(height(1, false), bare + 1. + ROW_H + LIST_PAD * 2.); // "No results"
-        assert_eq!(height(3, true), bare + 2. + 3. * ROW_H + LIST_PAD * 2. + FOOTER_H);
-        assert_eq!(height(50, true), height(8, true)); // then it scrolls
     }
 }

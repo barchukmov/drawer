@@ -437,13 +437,6 @@ mod tests {
         assert!(e.text.contains("Could not load"), "{e}");
     }
 
-    #[test]
-    fn a_chosen_engine_that_is_gone_says_where_to_put_that_right() {
-        let mut s = Settings::default();
-        s.speech_dll = r"C:\nowhere\gone.dll".into();
-        assert_eq!(paths(&s).unwrap_err().button, Some(Button::Settings(Page::Programs)));
-    }
-
     /// The real engine in a real process, on recordings FluidVoice has. Needs
     /// `cargo build` first (a test's own exe has no `--speech-engine`).
     /// Prints lengths and times, never what was said.

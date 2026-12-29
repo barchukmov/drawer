@@ -453,46 +453,4 @@ mod tests {
         assert!(!hidden("Pirates!", Some("steam://rungameid/3920")));
         assert!(!hidden("Terminal", None));
     }
-
-    /// Reads the real Applications folder: `cargo test real_index -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn real_index() {
-        let _com = ComApartment::enter();
-        let t = Instant::now();
-        let (apps, items) = read_apps();
-        let took = t.elapsed();
-        let n = items.len();
-        load_icons(items);
-        println!("{} apps in {took:?}; {n} icons in {:?}", apps.len(), t.elapsed() - took);
-        for a in apps.iter().take(8) {
-            println!("  {} | {} | {:?} | {:?}", a.name, a.parsing, a.target, a.package_dir);
-        }
-        assert!(apps.len() > 10);
-        *INDEX.lock().unwrap() = Some(Arc::new(Index { apps, built: Instant::now() }));
-        let t = Instant::now();
-        let (again, todo) = read_apps();
-        println!("re-read: {} apps, {} icons to load, in {:?}", again.len(), todo.len(), t.elapsed());
-
-        let src = Apps(crate::core::registry::shared());
-        for q in ["note", "term", "chrome", "code"] {
-            let items = src.search(&Query { text: q.into(), candidates: 5 }, &AtomicBool::new(false)).unwrap();
-            println!("{q:?}:");
-            for it in &items {
-                println!("  {} [{}] boost {} icon {}", it.title, it.subtitle, it.boost, matches!(it.icon, Some(Icon::Image(_))));
-            }
-        }
-        let note = src.search(&Query { text: "note".into(), candidates: 10 }, &AtomicBool::new(false)).unwrap();
-        assert!(note.iter().any(|i| i.title.to_lowercase().contains("notepad")));
-
-        let icons = ICONS.lock().unwrap();
-        let icons = icons.as_ref().expect("no icons");
-        println!("{} icons cached", icons.len());
-        let png = icons.values().next().unwrap().bytes().to_vec();
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        let dec = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
-        let info = dec.info();
-        println!("icon {}x{}", info.width, info.height);
-        assert!(info.width >= ICON_PX);
-    }
 }

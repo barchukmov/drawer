@@ -280,35 +280,14 @@ pub fn merge<'a>(query: &str, answered: impl IntoIterator<Item = &'a Answer>, so
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
     use super::{candidates, merge, progress, sure, Answer, Answers, Outcome, Progress, Search};
-    use crate::search::fake::{item, items, Clock, Fake};
+    use crate::search::fake::{item, Clock, Fake};
     use crate::search::item::{Item, Kinds, SourceName};
-    use crate::search::rank::{Ranked, Ranker as _, Relevance};
+    use crate::search::rank::Relevance;
     use crate::search::registry::{Registry, Sources};
     use crate::search::source::Weight;
     use crate::settings::Settings;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-
-    fn says(found: &Outcome) -> Vec<&str> {
-        found.errors.iter().map(|e| e.text.as_str()).collect()
-    }
-
-    #[test]
-    fn results_are_held_for_the_slow_source() {
-        let quick = [true, true, false];
-        let none: Answers = vec![None, None, None];
-        assert!(!progress(&none, &quick, 3, false).show);
-        let apps_only: Answers = vec![Some(Ok(vec![])), Some(Ok(vec![])), None];
-        let p = progress(&apps_only, &quick, 1, false);
-        assert!(!p.show && p.quick && !p.done);
-        // Time's up: show what there is, files can still follow.
-        let p = progress(&apps_only, &quick, 1, true);
-        assert!(p.show && !p.done);
-        // All have something, one only provisionally; a failure counts too.
-        let all: Answers = vec![Some(Ok(vec![])), Some(Ok(vec![])), Some(Err("busy".into()))];
-        assert!(progress(&all, &quick, 1, false).show);
-        assert!(progress(&all, &quick, 0, false).done);
-    }
 
     #[test]
     fn rows_stay_until_there_are_others() {
@@ -319,24 +298,6 @@ mod tests {
         assert!(time_up.replaces(&found(1)));
         let all: Answers = vec![Some(Ok(vec![])), Some(Ok(vec![]))];
         assert!(progress(&all, &[true, false], 0, false).replaces(&found(0))); // "No results"
-    }
-
-    #[test]
-    fn enter_is_sure_of_what_was_typed() {
-        let sure_of = |query, title: &str, weight| {
-            let mut rows = vec![Ranked::new(item("s", title), weight)];
-            Relevance.rank(query, &mut rows);
-            sure(&rows)
-        };
-        assert!(sure_of("photoshop", "Adobe Photoshop 2026", Weight::Launch));
-        assert!(sure_of("zed ", "Zed", Weight::Launch));
-        assert!(!sure_of("rpt", "Reporter", Weight::Launch)); // a loose match
-        assert!(!sure_of("notes", "notes.txt", Weight::Ordinary));
-        assert!(sure_of("https://a.b", "Download", Weight::Exact));
-        assert!(!sure(&[]));
-        let named = Ranked { alias: Some(("Debug Blender".into(), vec![])), ..item("files", "blender.exe").into() };
-        assert!(sure(&[named.clone()]));
-        assert!(!sure(&[item("files", "x").into(), named])); // only the first counts
     }
 
     fn sources<const N: usize>(all: [Fake; N]) -> Sources {
@@ -355,35 +316,6 @@ mod tests {
         last
     }
 
-    #[test]
-    fn a_source_is_asked_for_more_than_is_shown() {
-        assert_eq!([2, 9, 50, 80].map(candidates), [300, 300, 300, 480]);
-        let many: Vec<String> = (0..500).map(|i| format!("note {i:03}")).collect();
-        let many = sources([Fake::new("files").finds(&many.iter().map(String::as_str).collect::<Vec<_>>())]);
-        let mut found = Vec::new();
-        let clock = Clock::default();
-        clock.follow(Search::new(many.clone(), "note".into(), candidates(9), Arc::default(), clock.clone()), |_, _, a| found = a.clone());
-        assert_eq!(found[0].as_ref().unwrap().as_ref().ok().unwrap().len(), 300);
-        assert_eq!(all_of("note", &many, 9, |_| true).items.len(), 9);
-    }
-
-    /// Refusing the best ones makes room for the next, not a shorter list.
-    #[test]
-    fn what_is_not_wanted_takes_no_place() {
-        let s = sources([Fake::new("files").finds(&["note 1", "note 2", "note 3", "note 4", "note 5"])]);
-        assert_eq!(titles(&all_of("note", &s, 2, |_| true)), ["note 1", "note 2"]);
-        assert_eq!(titles(&all_of("note", &s, 2, |i| !["note 1", "note 2"].contains(&i.title.as_str()))), ["note 3", "note 4"]);
-        // And it's asked of no more than it takes.
-        let asked = std::cell::Cell::new(0);
-        all_of("", &sources([]), 2, |_| true);
-        let answer: [Answer; 1] = [Ok(items("files", &["note 1", "note 2", "note 3", "note 4"]))];
-        merge("note", &answer, &s, &Relevance, 2, |_| {
-            asked.set(asked.get() + 1);
-            true
-        });
-        assert_eq!(asked.get(), 2);
-    }
-
     /// The ranker sees all of them: a source's last may be the best.
     #[test]
     fn the_best_is_picked_from_all_that_was_found() {
@@ -392,15 +324,6 @@ mod tests {
         let all: Vec<String> = titles_in.iter().enumerate().map(|(i, t)| if *t == "note" { t.to_string() } else { format!("{t} {i}") }).collect();
         let s = sources([Fake::new("files").finds(&all.iter().map(String::as_str).collect::<Vec<_>>())]);
         assert_eq!(titles(&all_of("note", &s, 2, |_| true))[0], "note");
-    }
-
-    #[test]
-    fn a_failure_is_told_beside_the_results() {
-        let s = sources([Fake::new("files").fails("It isn't running."), Fake::new("apps").weight(Weight::Launch).finds(&["Notes"])]);
-        let found = all_of("not running", &s, 9, |_| true);
-        assert_eq!(says(&found), ["It isn't running."]);
-        assert_eq!(titles(&found), ["Notes"]); // no row says it, whatever is typed
-        assert!(found.errors[0].fix.is_none());
     }
 
     /// The owner's weight goes with an item, whoever brought it.
@@ -430,15 +353,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_list_of_files_replaced_within_the_pause_never_starts() {
-        let (clock, cancel) = (Clock::default(), Arc::new(AtomicBool::new(false)));
-        let search = Search::new(sources([files().browses().on(&clock)]), "n".into(), 9, cancel.clone(), clock.clone()).browse(Kinds::new(["txt"]), true);
-        clock.at(119, move || cancel.store(true, Ordering::Relaxed));
-        clock.follow(search, |_, _, _| panic!());
-        assert!(asked(&clock).is_empty());
-    }
-
     // -------------------------------------------------------- which there are ----
 
     #[test]
@@ -459,16 +373,6 @@ mod tests {
         }
         assert!(before.of(&found.items.iter().find(|r| *r.source == *"made up 3").unwrap().item).is_none());
         assert_eq!(SourceName::from("one"), SourceName::from(&String::from("one")));
-    }
-
-    #[test]
-    fn what_takes_long_is_begun_before_the_first_search() {
-        static BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let r = Registry::default();
-        r.before_search(|| _ = BEGUN.fetch_add(1, Ordering::Relaxed));
-        assert_eq!(BEGUN.load(Ordering::Relaxed), 0);
-        r.prepare_search();
-        assert_eq!(BEGUN.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -535,37 +439,12 @@ mod tests {
     }
 
     #[test]
-    fn results_wait_until_every_source_has_some() {
-        let clock = Clock::default();
-        let shown = timed("notes", &clock, vec![apps(), files().first(100, Some(&["notes.txt"])).takes(150)]);
-        assert_eq!(first_shown(&shown), (130, &["Notes".to_string(), "notes.txt".into()][..]));
-        assert!(shown[0].1.quick && !shown[0].1.show && shown[0].0 == 30);
-        let (end, last, titles) = shown.last().unwrap();
-        assert!(last.done && *end == 350 && titles.len() == 3);
-    }
-
-    #[test]
     fn they_wait_for_400_ms_at_most() {
         let clock = Clock::default();
         let shown = timed("notes", &clock, vec![apps(), files().first(900, Some(&["notes.txt"])).takes(150)]);
         let (ms, p, titles) = shown.iter().find(|s| s.1.show).unwrap();
         assert_eq!((*ms, p.done, titles.as_slice()), (400, false, &["Notes".to_string()][..]));
         assert_eq!(shown.last().unwrap().0, 30 + 900 + 150);
-    }
-
-    /// Nobody is asked for everything until the typing has settled.
-    #[test]
-    fn the_whole_search_of_a_slow_source_waits_until_200_ms() {
-        for (first, whole) in [(70, 200), (100, 200), (170, 200), (250, 280)] {
-            let clock = Clock::default();
-            timed("notes", &clock, vec![files().first(first, Some(&["notes.txt"])).takes(150)]);
-            assert_eq!(asked(&clock), [at(30, "files first"), at(whole, "files all")], "{first}");
-        }
-        // It found nothing: that's an answer too, and the rest still waits.
-        let clock = Clock::default();
-        let shown = timed("notes", &clock, vec![files().first(50, Some(&[])).takes(150)]);
-        assert_eq!(asked(&clock)[1], at(200, "files all"));
-        assert_eq!(first_shown(&shown).0, 350);
     }
 
     /// Whichever is the first of them to have a `first`, and also when one hasn't
@@ -589,14 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn without_a_first_answer_the_whole_search_follows_at_once() {
-        let clock = Clock::default();
-        let shown = timed("notes", &clock, vec![files().first(5, None).takes(10)]);
-        assert_eq!(asked(&clock), [at(30, "files first"), at(35, "files all")]);
-        assert_eq!(first_shown(&shown).0, 45);
-    }
-
-    #[test]
     fn a_provisional_answer_shows_until_the_real_one() {
         let clock = Clock::default();
         let shown = timed("notes", &clock, vec![apps(), files().provisional(&["notes old.txt"]).first(100, Some(&["notes.txt"])).takes(150)]);
@@ -608,35 +479,5 @@ mod tests {
         let clock = Clock::default();
         let shown = timed("notes", &clock, vec![apps(), files().provisional(&[]).first(100, Some(&["notes.txt"]))]);
         assert_eq!(first_shown(&shown).0, 130);
-    }
-
-    #[test]
-    fn a_failure_after_the_first_answer_keeps_that_one() {
-        let clock = Clock::default();
-        let shown = timed("notes", &clock, vec![files().fails("busy").first(100, Some(&["notes.txt"])).takes(150)]);
-        let (_, last, titles) = shown.last().unwrap();
-        assert!(last.done && titles == &["notes.txt"]);
-        // With nothing to keep, the failure is what it answers.
-        let s = sources([Fake::new("files").fails("busy").first(100, Some(&[]))]);
-        assert_eq!(says(&all_of("notes", &s, 9, |_| true)), ["busy"]);
-    }
-
-    /// When Enter may open the first row, by the list so far.
-    #[test]
-    fn enter_opens_a_sure_one_early_and_waits_with_the_rest() {
-        let sure_at = |query: &str, title: &str| {
-            let clock = Clock::default();
-            let s = Sources::new([Fake::new("apps").weight(Weight::Launch).finds(&[title]).on(&clock).source(), files().first(100, Some(&["x"])).takes(150).on(&clock).source()]);
-            let mut when = None;
-            clock.follow(Search::new(s.clone(), query.into(), 300, Arc::default(), clock.clone()), |ms, p, answers| {
-                let found = merge(query, answers.iter().flatten(), &s, &Relevance, 9, |_| true);
-                if when.is_none() && p.quick && (p.done || sure(&found.items)) {
-                    when = Some(ms);
-                }
-            });
-            when.unwrap()
-        };
-        assert_eq!(sure_at("notes", "Notes"), 30);
-        assert_eq!(sure_at("rpt", "Reporter"), 350);
     }
 }

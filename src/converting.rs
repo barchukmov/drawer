@@ -231,24 +231,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Run: cargo test starts_programs_fast -- --ignored --nocapture
-    #[test]
-    #[ignore = "measures"]
-    fn starts_programs_fast() {
-        use std::os::windows::process::CommandExt as _;
-        let probe = programs::ffprobe().unwrap();
-        for (what, exe, args) in [("ffprobe", probe.as_path(), "-version"), ("where", Path::new(r"C:\Windows\System32\where.exe"), "/?")] {
-            let all: Vec<String> = (0..4).map(|_| {
-                let t = std::time::Instant::now();
-                let mut c = std::process::Command::new(exe).arg(args).creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
-                let started = t.elapsed().as_millis();
-                c.wait().unwrap();
-                format!("{started}/{}", t.elapsed().as_millis())
-            }).collect();
-            println!("{what}: {all:?} ms");
-        }
-    }
-
     struct Folder(PathBuf);
 
     impl Folder {

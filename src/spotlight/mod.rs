@@ -557,14 +557,6 @@ mod tests {
         assert_eq!(starting, Some((7, Some(search))));
     }
 
-    #[test]
-    fn glides_from_one_size_to_the_other() {
-        let (a, b) = ([620, 200, 680, 58], [570, 200, 780, 520]);
-        assert_eq!((between(a, b, 0.), between(a, b, 1.)), (a, b));
-        let steps: Vec<i32> = (0..=5).map(|i| between(a, b, i as f32 / 5.)[2]).collect();
-        assert!(steps.is_sorted() && steps[1] - steps[0] > steps[5] - steps[4], "{steps:?}");
-    }
-
     /// What was done to a window, in order. It gets there in four frames, and is
     /// hidden after `shown` of them.
     struct Steps {

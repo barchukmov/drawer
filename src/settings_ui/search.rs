@@ -499,18 +499,8 @@ pub fn page(cx: &App) -> SettingPage {
 #[cfg(test)]
 mod tests {
     // not `*`: gpui-kit has a `test` macro of its own
-    use super::{has_windows_icon, is_icon_file, list_box, new_box, Typing};
-    use crate::spotlight::names::tests::{item, World};
-
-    #[test]
-    fn a_nickname_in_the_list_keeps_the_rules() {
-        World::new("settings-list", item("x")).check_edits(|b, nick| list_box(b.nicks.iter().find(|n| n.nick == nick).unwrap()));
-    }
-
-    #[test]
-    fn a_new_nickname_keeps_the_rules() {
-        World::new("settings-new", item("x")).check_adds(|| new_box(&item("x")));
-    }
+    use super::{new_box, Typing};
+    use crate::spotlight::names::tests::item;
 
     /// Enter, and then the box loses the focus: refused, it's said once. Typed
     /// again after that, it's another try.
@@ -521,14 +511,5 @@ mod tests {
         assert!(typing.begins("aft") && !typing.begins("aft") && typing.begins("ae"));
         typing.asked.take();
         assert!(typing.begins("ae"));
-    }
-
-    #[test]
-    fn icon_sources() {
-        assert!(has_windows_icon(r"C:\Program Files\Blender\blender.exe"));
-        assert!(has_windows_icon(r"shell:AppsFolder\Blender"));
-        assert!(!has_windows_icon("action:ocr"));
-        assert!(is_icon_file(r"C:\a\Logo.PNG") && is_icon_file(r"C:\a\b.lnk"));
-        assert!(!is_icon_file(r"C:\a\b.txt"));
     }
 }

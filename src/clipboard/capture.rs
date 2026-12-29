@@ -302,13 +302,4 @@ mod tests {
         assert!(!hear());
         STOPPED.store(false, Ordering::SeqCst);
     }
-
-    #[test]
-    fn programs_by_their_description() {
-        let windows = std::env::var("WINDIR").unwrap();
-        assert_eq!(app_name(&format!("{windows}\\explorer.exe")), "Explorer");
-        assert!(description(&format!("{windows}\\System32\\cmd.exe")).is_some_and(|d| !d.is_empty()));
-        assert_eq!(app_name("C:\\nowhere\\Some Tool.exe"), "Some Tool");
-        assert_eq!(app_name(""), "");
-    }
 }

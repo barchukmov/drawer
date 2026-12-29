@@ -289,11 +289,10 @@ Rust 1.100 or newer; `rust-toolchain.toml` pins it, so rustup fetches it on firs
 cargo build --release
 ```
 
-Run `cargo test` for the ordinary suite. The slower storage and rank regression tests
-use disposable files and are run separately with
-`cargo test --test audit -- --ignored`.
+Run `cargo test` for the ordinary suite.
 
-The live tests use a real llama-server and the Vision API with a dummy key.
+The ignored tests use what's on this PC: a real llama-server, ffmpeg and Everything.
+Some open windows.
 
 ```powershell
 $env:LANGSWAP_LLAMA_SERVER = 'C:\path\to\llama-server.exe'; cargo test -- --ignored --nocapture --test-threads 1
