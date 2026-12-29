@@ -14,6 +14,8 @@
 use crate::platform::wait::{pump_for, pump_until};
 use crate::platform::wide;
 use std::cell::{Cell, RefCell};
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, TryRecvError};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
@@ -21,8 +23,10 @@ use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DW
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE};
+use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Screenshots};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "DrawerSnip";
@@ -121,6 +125,43 @@ pub struct Snip {
     pub h: i32,
     /// 0x??RRGGBB, top row first.
     px: Vec<u32>,
+}
+
+/// Saves a capture as a file of its own in `folder`, or in Windows' Screenshots.
+/// Reads and writes the disk: not for a window's thread.
+pub fn save(png: &[u8], folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    use crate::elevate::known_folder;
+    let folder = match folder {
+        Some(folder) if folder.is_dir() => folder,
+        Some(_) => return Err("The folder for screenshots isn't there.".into()),
+        None => {
+            let usual = known_folder(&FOLDERID_Screenshots).or_else(|| Some(known_folder(&FOLDERID_Pictures)?.join("Screenshots")));
+            let usual = usual.ok_or("Windows has no folder for screenshots.")?;
+            std::fs::create_dir_all(&usual).map_err(|e| format!("It couldn't be saved as a file: {e}"))?;
+            usual
+        }
+    };
+    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    let name = format!("Screenshot {:04}-{:02}-{:02} {:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let mut n = 1;
+    loop {
+        let path = folder.join(if n == 1 { format!("{name}.png") } else { format!("{name} ({n}).png") });
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                return match file.write_all(png) {
+                    Ok(()) => Ok(path),
+                    Err(e) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path); // half of it is no picture
+                        Err(format!("It couldn't be saved as a file: {e}"))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) => return Err(format!("It couldn't be saved as a file: {e}")),
+        }
+    }
 }
 
 impl Snip {
@@ -604,6 +645,16 @@ pub fn select(abort: impl Fn() -> bool) -> Result<Option<Snip>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_capture_never_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("drawer-snip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (save(b"a", Some(dir.clone())).unwrap(), save(b"b", Some(dir.clone())).unwrap());
+        assert_eq!([&a, &b].map(|p| std::fs::read(p).unwrap()), [b"a", b"b"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(save(b"c", Some(dir.clone())).is_err() && !dir.exists());
+    }
 
     /// Capture + crop without showing the overlay.
     #[test]

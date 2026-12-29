@@ -145,6 +145,11 @@ impl<W> Session<W> {
         }
     }
 
+    /// The same as in [`Session::new`], from the next search on.
+    pub fn show_at_most(&mut self, visible: usize) {
+        self.visible = visible;
+    }
+
     // ------------------------------------------------------ what happened ----
 
     /// This is in the box now, or it's to be searched for once more. The one under

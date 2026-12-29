@@ -12,7 +12,7 @@ use super::mic::{self, Mic};
 use super::store::{self, Dictations, Entry, State, Store};
 use super::{engine, wav, HISTORY};
 use crate::actions;
-use crate::base::{messages::WM_DICTATION, notices::{Button, Kind, Problem}, redact, show};
+use crate::base::{messages::{Page, WM_DICTATION}, notices::{Button, Kind, Problem}, redact, show};
 use crate::collections::{self, Policy as _, Refusal};
 use crate::core::commands::Ctx;
 use crate::core::content::{Content, Origin};
@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -42,8 +42,6 @@ pub const TIMER_HOLD: usize = 0x5560;
 pub const TIMER_STATUS: usize = 0x5561;
 /// A little more than a result stays up.
 const STATUS_MS: u32 = 2500;
-/// Held longer than this, the shortcut stops the recording when let go.
-const HOLD_MS: u128 = 500;
 /// 0.3 s of the user's, plus the tail `mic` adds.
 const SHORTEST_MS: u64 = 450;
 
@@ -60,12 +58,13 @@ enum Hold {
 }
 
 impl Hold {
-    /// The key is `down` now, `ms` after the press. Whether to stop.
-    fn look(&mut self, down: bool, ms: u128) -> bool {
+    /// The key is `down` now, `ms` after the press; from `hold` on it's held.
+    /// Whether to stop.
+    fn look(&mut self, down: bool, ms: u128, hold: u128) -> bool {
         match (*self, down) {
             (Hold::Talking, false) => return true,
             (Hold::Pressed, false) => *self = Hold::Tapped,
-            (Hold::Pressed, true) if ms >= HOLD_MS => *self = Hold::Talking,
+            (Hold::Pressed, true) if ms >= hold => *self = Hold::Talking,
             _ => {}
         }
         false
@@ -190,7 +189,7 @@ fn start(ctx: &Ctx) -> Result<(), Problem> {
     let n = COUNT.get() + 1;
     COUNT.set(n);
     let since = Instant::now();
-    let mic = Mic::open(move |news| {
+    let mic = Mic::open(Duration::from_secs(cfg.dictation_minutes as u64 * 60), move |news| {
         post(match news {
             mic::News::Started => {
                 log!("dictation: listening after {} ms", since.elapsed().as_millis());
@@ -295,10 +294,11 @@ pub fn on_timer(hwnd: HWND, id: usize, busy: bool) {
         }
         return;
     }
+    let hold = settings::get().dictation_hold_ms as u128;
     let (stop, waiting) = LIVE.with_borrow_mut(|l| match l {
         Some(l) => {
             let down = unsafe { GetAsyncKeyState(l.vk as i32) } as u16 & 0x8000 != 0;
-            (l.hold.look(down, l.since.elapsed().as_millis()), l.hold != Hold::Tapped)
+            (l.hold.look(down, l.since.elapsed().as_millis(), hold), l.hold != Hold::Tapped)
         }
         None => (false, false),
     });
@@ -447,12 +447,18 @@ fn copy_out(hwnd: HWND, Picked { text, saved, since }: Picked) -> Option<(Proble
     (outcome != Outcome::Copied(Why::CopyRequested)).then(|| outcome.notice(""))
 }
 
-/// Pastes the text and leaves it on the clipboard. Returns what to say.
+/// Pastes the text and leaves it on the clipboard, or only copies it if that's what
+/// the user wants. Returns what to say.
 fn paste(hwnd: HWND, h: Heard) -> (Problem, Kind) {
+    let to = if settings::get().dictation_paste { To::Replace(h.target) } else { To::Copy };
+    hand_out(hwnd, h, to)
+}
+
+fn hand_out(hwnd: HWND, h: Heard, to: To) -> (Problem, Kind) {
     let done = format!("Dictated\n{}", h.text.split_whitespace().take(60).collect::<Vec<_>>().join(" "));
     log!("dictation: {} characters, {}", h.text.chars().count(), if h.saved { "saved" } else { "not saved" });
-    let outcome = delivery::deliver(hwnd, request(h.text, h.saved, To::Replace(h.target), h.since));
-    let as_asked = matches!(outcome, Outcome::Pasted { .. });
+    let outcome = delivery::deliver(hwnd, request(h.text, h.saved, to, h.since));
+    let as_asked = matches!(outcome, Outcome::Pasted { .. } | Outcome::Copied(Why::CopyRequested));
     let (went, kind) = outcome.notice(done);
     let Some(note) = h.note else { return (went, kind) };
     let said = if as_asked {
@@ -584,10 +590,15 @@ fn new(mic: Mic, target: Target, app: String, since: Baseline) -> Result<Heard, 
     let note = match (failed, end) {
         (Some(e), _) => Some(e.context("Not cleaned up")),
         (None, mic::End::Gone) => Some("Microphone stopped\nStopped transcribing".into()),
-        (None, mic::End::TooLong) => Some("Stopped at 10 minutes\nThe longest a dictation can be".into()),
+        (None, mic::End::TooLong) => Some(too_long(cfg.dictation_minutes)),
         (None, mic::End::Stopped) => None,
     };
     Ok(Heard { text, saved, target, since, note })
+}
+
+fn too_long(minutes: u32) -> Problem {
+    let s = if minutes == 1 { "" } else { "s" };
+    Problem::new(format!("Stopped at {minutes} minute{s}\nThe longest a dictation can be"), Button::Settings(Page::Dictation))
 }
 
 /// A recording given up with Esc, kept to be transcribed later if wanted.
@@ -693,7 +704,7 @@ mod tests {
     fn a_tap_toggles_and_a_hold_talks() {
         let run = |looks: &[(bool, u128)]| {
             let mut h = Hold::Pressed;
-            let stopped = looks.iter().position(|&(down, ms)| h.look(down, ms));
+            let stopped = looks.iter().position(|&(down, ms)| h.look(down, ms, 500));
             (stopped, h)
         };
         assert_eq!(run(&[(true, 30), (false, 200), (false, 900)]), (None, Hold::Tapped));

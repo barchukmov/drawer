@@ -23,6 +23,8 @@ pub enum CleanError {
     EngineFailed(String),
     /// The text doesn't fit, or the answer was cut off.
     TooLong,
+    /// It would fit, but for the user's own prompt.
+    PromptTooLong,
     /// Nothing came back for a text that has something in it.
     Empty,
     Refused,

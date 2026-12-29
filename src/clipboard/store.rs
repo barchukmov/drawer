@@ -17,8 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Longer text goes to a file; the list keeps its start, to show and search.
 const INLINE: usize = 16 << 10;
-/// The images together take no more than this; the oldest go first.
-const MAX_IMAGE_BYTES: u64 = 1 << 30;
 
 /// What the list has as the program of what Drawer put on the clipboard.
 pub const DRAWER: &str = "Drawer";
@@ -201,13 +199,15 @@ impl Policy for Copies {
     /// The oldest past `keep`, or past the images' share of the disk. An older
     /// image doesn't take the place of a bigger one that went.
     fn trim(&self, entries: &[Entry], keep: usize) -> Vec<String> {
+        // As with `keep`, what the user wants once it's their turn.
+        let most = crate::settings::get().image_limit();
         let (mut n, mut images) = (0, 0u64);
         let too_many = |e: &&Entry| {
             n += 1;
             let mut full = false;
             if let Body::Image(i) = &e.content.body {
                 images = images.saturating_add(i.bytes);
-                full = images > MAX_IMAGE_BYTES;
+                full = images > most;
             }
             // The one just copied stays, however big.
             n > 1 && (n > keep || full)

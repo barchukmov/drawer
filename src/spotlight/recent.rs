@@ -4,8 +4,6 @@
 use crate::base::storage;
 use std::path::Path;
 
-const MAX: usize = 100;
-
 fn file() -> std::path::PathBuf {
     std::env::current_exe().map(|p| p.with_file_name("drawer-searches.txt")).unwrap_or_else(|_| "drawer-searches.txt".into())
 }
@@ -35,13 +33,13 @@ pub fn remember(query: &str) {
 }
 
 fn add_to(path: &Path, query: &str) -> Result<(), String> {
-    storage::edit(path, |old| Ok(added(parse(old.unwrap_or_default()), query).join("\n") + "\n")).map_err(|e| e.about("the recent searches"))
+    storage::edit(path, |old| Ok(added(parse(old.unwrap_or_default()), query, crate::settings::get().recent_limit()).join("\n") + "\n")).map_err(|e| e.about("the recent searches"))
 }
 
-fn added(mut list: Vec<String>, query: &str) -> Vec<String> {
+fn added(mut list: Vec<String>, query: &str, keep: usize) -> Vec<String> {
     list.retain(|q| q != query);
     list.insert(0, query.into());
-    list.truncate(MAX);
+    list.truncate(keep);
     list
 }
 
@@ -49,10 +47,10 @@ fn added(mut list: Vec<String>, query: &str) -> Vec<String> {
 mod tests {
     #[test]
     fn newest_first_once() {
-        let list = super::added(vec!["a".into(), "b".into()], "b");
+        let list = super::added(vec!["a".into(), "b".into()], "b", 100);
         assert_eq!(list, ["b", "a"]);
-        let long = (0..150).fold(Vec::new(), |l, i| super::added(l, &i.to_string()));
-        assert_eq!((long.len(), long[0].as_str()), (super::MAX, "149"));
+        let long = (0..150).fold(Vec::new(), |l, i| super::added(l, &i.to_string(), 100));
+        assert_eq!((long.len(), long[0].as_str()), (100, "149"));
     }
 
     #[test]
