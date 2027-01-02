@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for Drawer. Build with packaging\build.ps1 (passes /DAppVersion=x.y.z).
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 [Setup]
@@ -145,19 +145,19 @@ var
   AppDir: String;
 begin
   AppDir := WizardDirValue;
-  SetItem(IDX_EVERYTHING, 'Everything (voidtools) and its command-line tool - instant file search; used by Ctrl+Alt+F and the search bar', InstalledEverything and InstalledEsCli, True);
-  SetItem(IDX_7ZIP, '7-Zip - used by the Ctrl+Alt+X extract / zip shortcut', Installed7Zip, True);
-  SetItem(IDX_TERMINAL, 'Windows Terminal - used by the Ctrl+Alt+T "Open in Terminal" shortcut', InstalledTerminal, True);
-  SetItem(IDX_LLAMA, 'llama.cpp - runs a local model for offline text cleanup', InstalledLlama(AppDir), True);
-  SetItem(IDX_MODEL, 'Local cleanup model: Qwen2.5 1.5B Instruct (about 1.1 GB download, Apache-2.0)',
+  SetItem(IDX_EVERYTHING, 'Everything - file search', InstalledEverything and InstalledEsCli, True);
+  SetItem(IDX_7ZIP, '7-Zip - zip and unzip', Installed7Zip, True);
+  SetItem(IDX_TERMINAL, 'Windows Terminal - Open in Terminal', InstalledTerminal, True);
+  SetItem(IDX_LLAMA, 'llama.cpp - local text cleanup', InstalledLlama(AppDir), True);
+  SetItem(IDX_MODEL, 'Qwen2.5 1.5B Instruct - local cleanup model (1.1 GB, Apache-2.0)',
     FileExists(ModelPath(AppDir)) or FileExists(ExpandConstant('{localappdata}\FluidVoice\FluidIntelligence\Models\fluid-1.1-pico-q4_k_m.gguf')), False);
 end;
 
 procedure InitializeWizard;
 begin
   HelperPage := CreateInputOptionPage(wpSelectTasks, 'Optional helpers',
-    'Software Drawer can use',
-    'Drawer works without these, but some features need them. Selected items are installed after Drawer itself. Anything that fails can be installed manually later.',
+    'Programs some features need',
+    'Installed after Drawer.',
     False, False);
   HelperPage.Add('Everything');
   HelperPage.Add('7-Zip');
@@ -261,8 +261,8 @@ begin
     TryWinget(IDX_LLAMA, 'llama.cpp', 'ggml.llamacpp', 'https://github.com/ggml-org/llama.cpp/releases', Failed);
     InstallModel(Failed);
     if Failed <> '' then
-      SuppressibleMsgBox('Drawer was installed, but these optional helpers could not be installed automatically:'
-        + #13#10 + Failed + #13#10#13#10 + 'You can get them manually from the links above.',
+      SuppressibleMsgBox('Drawer was installed, but these helpers were not:'
+        + #13#10 + Failed + #13#10#13#10 + 'Install them from the links above.',
         mbInformation, MB_OK, IDOK);
   end;
 end;

@@ -117,7 +117,7 @@ pub fn check(hwnd: HWND) {
         }
         Err(e) => {
             FAILED.set(Some((s, tries + 1)));
-            let msg = format!("Couldn't update drawer: {e}");
+            let msg = format!("Couldn't update Drawer: {e}");
             crate::log!("update failed (try {} of {TRIES})", tries + 1);
             if tries + 1 == TRIES {
                 show::notify(&msg, Kind::Error);

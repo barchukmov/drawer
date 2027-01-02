@@ -1,4 +1,4 @@
-//! Dependencies point down only (REWRITE-PLAN.md, section 3).
+//! Dependencies point down only.
 //!
 //! Finds every `crate::` path under `src/`, tests included, and fails on one that
 //! points at a higher layer, and on a module that isn't in `LAYERS`.

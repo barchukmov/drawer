@@ -18,15 +18,11 @@ drawer-searches.tmp
 drawer-searches.lock
 /clipboard/
 /dictation/
-langswap.ini
 drawer.log
-langswap.log
-/langswap/
 /drawer/
 drawer-usage.ini
 drawer-usage.ini.lock
 drawer-usage.ini.tmp
-langswap-usage.ini
 # Never commit third-party model weights or llama.cpp binaries (FluidVoice's model is non-commercial).
 *.gguf
 llama-server.exe

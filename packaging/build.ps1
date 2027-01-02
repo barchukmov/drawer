@@ -51,22 +51,22 @@ Copy-Item (Join-Path $root 'README.md') $stage
 Copy-Item (Join-Path $root 'LICENSE') $stage
 @"
 Drawer $version - portable
-==========================
 
-Run drawer.exe to open Settings. Drawer lives in the system tray.
-Run "drawer.exe --background" to start in the tray only, without opening Settings.
+Run drawer.exe. It opens Settings and stays in the tray.
+"drawer.exe --background" starts it in the tray only.
 
-Settings are saved to drawer.ini next to drawer.exe, so keep the folder somewhere
-writable. To uninstall, quit Drawer from the tray and delete the folder.
+Settings and data are saved next to drawer.exe. Keep it in a writable folder.
+To uninstall, quit Drawer from the tray and delete the folder.
 
-Optional helpers (install any you want, from PowerShell):
-  winget install --id voidtools.Everything --exact   # instant file search (Ctrl+Alt+F, spotlight bar)
-  winget install --id 7zip.7zip --exact              # extract / zip shortcut (Ctrl+Alt+X)
-  winget install --id Microsoft.WindowsTerminal --exact  # "terminal here" (Ctrl+Alt+T)
-  winget install --id ggml.llamacpp --exact          # llama.cpp, for offline text cleanup
+Optional helpers:
+  winget install --id voidtools.Everything --exact        # file search
+  winget install --id 7zip.7zip --exact                   # zip and unzip
+  winget install --id Microsoft.WindowsTerminal --exact   # Open in Terminal
+  winget install --id Gyan.FFmpeg --exact                 # converting and downloads
+  winget install --id yt-dlp.yt-dlp --exact               # downloads
+  winget install --id ggml.llamacpp --exact               # local text cleanup
 
-For local text cleanup, put a GGUF model (for example Qwen2.5-1.5B-Instruct Q4_K_M) in a
-"models" folder next to drawer.exe.
+For local text cleanup, put a GGUF model in a "models" folder next to drawer.exe.
 "@ | Set-Content -Encoding UTF8 (Join-Path $stage 'PORTABLE.txt')
 
 $zip = Join-Path $dist "Drawer-$version-portable.zip"
