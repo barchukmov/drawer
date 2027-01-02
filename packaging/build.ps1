@@ -71,7 +71,11 @@ For local text cleanup, put a GGUF model in a "models" folder next to drawer.exe
 
 $zip = Join-Path $dist "Drawer-$version-portable.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+# A virus scanner may hold the new exe for a moment.
+for ($i = 0; ; $i++) {
+    try { Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force -ErrorAction Stop; break }
+    catch { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
+}
 Remove-Item -Recurse -Force $stage
 
 foreach ($f in @($setup, $zip)) {
