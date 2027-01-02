@@ -5,7 +5,7 @@ use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNa
 use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, EnumWindows, GetClassNameW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE};
 
 #[cfg(test)]
-use super::fake::{front, pid_of as pid};
+use super::fake::{children, front, pid_of as pid};
 
 #[cfg(not(test))]
 fn front() -> HWND {
@@ -19,6 +19,17 @@ fn pid(window: HWND) -> u32 {
     pid
 }
 
+#[cfg(not(test))]
+fn children(window: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn add(child: HWND, out: LPARAM) -> i32 {
+        (*(out as *mut Vec<HWND>)).push(child);
+        1
+    }
+    let mut out = Vec::new();
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::EnumChildWindows(window, Some(add), &mut out as *mut Vec<HWND> as LPARAM) };
+    out
+}
+
 pub fn in_front(target: HWND) -> bool {
     !target.is_null() && front() == target
 }
@@ -26,6 +37,23 @@ pub fn in_front(target: HWND) -> bool {
 /// 0 without a window.
 pub fn pid_of(window: HWND) -> u32 {
     if window.is_null() { 0 } else { pid(window) }
+}
+
+/// The processes with a window in this one, its own first: a program that shows
+/// a web page (WebView2) has it in another process, which is the one that
+/// copies and pastes. Empty without a window.
+pub fn pids_in(window: HWND) -> Vec<u32> {
+    if window.is_null() {
+        return Vec::new();
+    }
+    let mut pids = vec![pid(window)];
+    for child in children(window) {
+        let pid = pid(child);
+        if pid != 0 && !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 /// The exe name of the program a window belongs to; empty without one.

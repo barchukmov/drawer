@@ -13,6 +13,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 pub const TRAY: HWND = 1 as HWND;
 /// The program the text is for.
 pub const EDITOR: HWND = 20 as HWND;
+/// A window inside `EDITOR`, of another process: a WebView2 page.
+pub const PAGE: HWND = 21 as HWND;
 /// Another program.
 pub const OTHER: HWND = 30 as HWND;
 
@@ -51,6 +53,8 @@ struct Desk {
     /// Windows doesn't let these through; all of them if empty.
     refused: Option<Vec<u16>>,
     slow: bool,
+    /// The program's page reads the clipboard, not its window.
+    page_reads: bool,
     pressed: Vec<(Vec<u16>, u16)>,
     /// What each Ctrl+V put in the program.
     pasted: Vec<Option<String>>,
@@ -115,6 +119,11 @@ pub fn refuse_keys_for(vk: u16) {
 /// The program doesn't get to reading what it's told to paste.
 pub fn be_slow() {
     desk(|d| d.slow = true);
+}
+
+/// What's pasted goes to `PAGE`.
+pub fn paste_in_page() {
+    desk(|d| d.page_reads = true);
 }
 
 pub fn answer_copy(f: impl Fn() + 'static) {
@@ -242,6 +251,10 @@ pub fn front() -> HWND {
     desk(|d| d.front) as HWND
 }
 
+pub fn children(window: HWND) -> Vec<HWND> {
+    if window == EDITOR { vec![PAGE] } else { Vec::new() }
+}
+
 pub fn pid_of(window: HWND) -> u32 {
     window as usize as u32
 }
@@ -270,7 +283,7 @@ pub fn press(mods: Vec<u16>, vk: u16) -> bool {
         let got = if desk(|d| d.slow) {
             None
         } else {
-            desk(|d| d.reader = d.front as u32);
+            desk(|d| d.reader = if d.page_reads { PAGE as usize } else { d.front } as u32);
             text()
         };
         desk(|d| {

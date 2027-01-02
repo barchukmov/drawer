@@ -56,7 +56,7 @@ pub fn copy_timed(c: &Ctx, timeout_ms: u64) -> Result<Option<(String, bool)>, Pr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::fake::{self, EDITOR, OTHER, TRAY};
+    use crate::platform::fake::{self, EDITOR, OTHER, PAGE, TRAY};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 
     const CTX: Ctx = Ctx { hwnd: TRAY, target: EDITOR, vk: 0 };
@@ -79,6 +79,27 @@ mod tests {
         assert_eq!(clip::user_copies(), copies);
         assert!(!clip::borrowed());
         assert_eq!(clip::restored(), clip::seq());
+    }
+
+    /// WebView2 programs copy and paste from another process than their window's.
+    #[test]
+    fn a_page_inside_the_window_is_the_program_too() {
+        let had = before();
+        let copies = clip::user_copies();
+        fake::answer_copy(|| fake::copies(PAGE, "selected"));
+        assert_eq!(copy_timed(&CTX, 50), Ok(Some(("selected".into(), false))));
+        assert_eq!((fake::on_clipboard(), clip::user_copies()), (had.clone(), copies));
+
+        fake::paste_in_page();
+        let loan = clip::offer_text(TRAY, EDITOR, "new", 0x409, None).unwrap();
+        assert!(keys::paste());
+        assert!(clip::target_read());
+        assert_eq!(clip::finish(TRAY, loan), Ok(clip::Written::Yes));
+        assert_eq!(fake::on_clipboard(), had);
+
+        // Once it's over, what it copies is the user's own.
+        fake::copies(PAGE, "theirs");
+        assert_eq!(clip::user_copies(), copies + 1);
     }
 
     #[test]

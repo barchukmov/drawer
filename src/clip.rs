@@ -13,7 +13,7 @@
 //! replaces something the user copied later.
 
 use crate::platform::wait::pump_for;
-use crate::platform::window::{in_front, pid_of, process_name};
+use crate::platform::window::{in_front, pid_of, pids_in, process_name};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::HWND;
@@ -31,8 +31,8 @@ pub type Formats = [(u32, Vec<u8>)];
 struct State {
     /// What's offered but not made yet: UTF-16 with its zero.
     pending: Mutex<Option<Vec<u8>>>,
-    /// The program we paste into.
-    target: AtomicU32,
+    /// The processes of the program we paste into.
+    target: Mutex<Vec<u32>>,
     target_read: AtomicBool,
     rendered: AtomicBool,
     /// From `borrow` until the clipboard is given back: what's on it meanwhile
@@ -60,20 +60,21 @@ struct Changes {
     /// What Drawer last put there for good, if that's what it did last. Only
     /// true of the clipboard while `ours` owns it: see [`written`].
     written: Option<Record>,
-    /// The program that was sent Ctrl+C: what it copies is for Drawer.
-    asked: u32,
+    /// The processes of the program that was sent Ctrl+C: what they copy is
+    /// for Drawer.
+    asked: Vec<u32>,
 }
 
 impl State {
     const fn new() -> State {
         State {
             pending: Mutex::new(None),
-            target: AtomicU32::new(0),
+            target: Mutex::new(Vec::new()),
             target_read: AtomicBool::new(false),
             rendered: AtomicBool::new(false),
             borrowed: AtomicBool::new(false),
             restored: AtomicU32::new(0),
-            changes: Mutex::new(Changes { seq: 0, copies: 0, picks: 0, asks: 0, picked: 0, ours: 0, written: None, asked: 0 }),
+            changes: Mutex::new(Changes { seq: 0, copies: 0, picks: 0, asks: 0, picked: 0, ours: 0, written: None, asked: Vec::new() }),
         }
     }
 }
@@ -155,7 +156,7 @@ pub fn rendered() -> bool {
 
 /// Also when a job ends, however it ended.
 pub fn give_back() {
-    changes().asked = 0;
+    changes().asked.clear();
     state().borrowed.store(false, Ordering::SeqCst);
 }
 
@@ -180,7 +181,8 @@ fn look() -> MutexGuard<'static, Changes> {
         c.seq = now;
         let owner = win::owner();
         let ours = !owner.is_null() && owner as usize == c.ours;
-        let answer = c.asked != 0 && [0, c.asked].contains(&pid_of(owner));
+        let pid = pid_of(owner);
+        let answer = !c.asked.is_empty() && (pid == 0 || c.asked.contains(&pid));
         if !ours && !answer {
             c.copies += 1;
         }
@@ -498,7 +500,7 @@ fn borrow(hwnd: HWND, target: HWND, since: Option<Baseline>) -> Result<Loan, Ref
 pub fn begin_copy(hwnd: HWND, target: HWND) -> Result<Loan, Refusal> {
     let _o = open(hwnd).ok_or(Refusal::Unavailable)?;
     let loan = borrow(hwnd, target, None)?;
-    changes().asked = pid_of(target);
+    changes().asked = pids_in(target);
     Ok(loan)
 }
 
@@ -659,7 +661,7 @@ pub fn offer_text(hwnd: HWND, target: HWND, text: &str, lcid: u32, since: Option
     let _o = open(hwnd).ok_or(Refusal::Unavailable)?;
     let loan = borrow(hwnd, target, since)?;
     let s = state();
-    s.target.store(pid_of(target), Ordering::SeqCst);
+    *s.target.lock().unwrap() = pids_in(target);
     *s.pending.lock().unwrap() = Some(utf16(text));
     s.target_read.store(false, Ordering::SeqCst);
     s.rendered.store(false, Ordering::SeqCst);
@@ -682,7 +684,7 @@ pub fn render(fmt: u32) {
     }
     s.rendered.store(true, Ordering::SeqCst);
     let pid = pid_of(win::reader());
-    if pid == 0 || pid == s.target.load(Ordering::SeqCst) {
+    if pid == 0 || s.target.lock().unwrap().contains(&pid) {
         s.target_read.store(true, Ordering::SeqCst);
     }
     crate::log!("clipboard text rendered for {}", process_name(pid));
